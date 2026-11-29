@@ -820,13 +820,15 @@ M9.1 验收条件：
 
 **组件删除：首版仅写 BDTool 管理的隔离副本，未注册、未验收。** 保存目标 Prefab 可触发回调改写非目标文件，故首版不直接写活动工程，也不自动回写来源工程。用户获得经 Unity 重新导入、回读的副本差异，供人工审查；仅对副本作出的证明不延伸到来源工程。受控工程、过期拒绝、目标及非目标文件验证、CLI/MCP 真实写入门槛见 [0024](../decisions/0024-bdtool-m11-component-remove-discovery.md)。删除和两个工作流仍是待交付项。
 
-M11.7 内部模板已验证：本地主机发布程序集展开固定工程，真实 Unity 6.6 在副本删除默认根 BoxCollider，第二个 Editor 独立回读；三种拒绝均未创建目标。见 [0024：隔离模板与双进程实写验收](../decisions/0024-bdtool-m11-component-remove-discovery.md#隔离模板与双进程实写验收内部)。尚缺应用 Preview/Confirm 的来源 CAS、主机执行及公共 CLI/MCP 验收；不代表公开交付。
+M11.7 内部模板已验证：本地主机发布程序集展开固定工程，真实 Unity 6.6 在副本删除默认根 BoxCollider，第二个 Editor 独立回读；三种拒绝均未创建目标。见 [0024：隔离模板与双进程实写验收](../decisions/0024-bdtool-m11-component-remove-discovery.md#隔离模板与双进程实写验收内部)。
 
-Windows 双文件只读快照和跨进程 Preview/Confirm 已在内部 Provider 验收。主机重验双 SHA、身份和真实候选，固定消费标记禁止重复投递；只改 `.meta` 也拒绝。30 项定向、1304 项 Release 回归、12 轮双进程争用和 Unity 6.6 隔离实写/独立回读通过，见 [0024 的凭据证据](../decisions/0024-bdtool-m11-component-remove-discovery.md#跨进程预览凭据内部-provider-已验收)。下一步是受控 Editor 执行器、项目外账本路由，以及 CLI/MCP 双入口验收；当前不能从公开入口执行删除。
+Windows 双文件只读快照和跨进程 Preview/Confirm 已在内部 Provider 验收。主机重验双 SHA、身份和真实候选，固定消费标记禁止重复投递；只改 `.meta` 也拒绝。30 项定向、1304 项 Release 回归、12 轮双进程争用和 Unity 6.6 隔离实写/独立回读通过，见 [0024 的凭据证据](../decisions/0024-bdtool-m11-component-remove-discovery.md#跨进程预览凭据内部-provider-已验收)。
 
 执行器的 Editor 安装绑定已单独验收：每次实际启动前复核固定安装位置、完整版本及预置 SHA；已验证同版本但字节变动会被拒绝。见 [0024 的安装绑定证据](../decisions/0024-bdtool-m11-component-remove-discovery.md#editor-安装绑定内部主机配置已验收)。
 
-产品运行器已在隔离 Unity 6.6 通过正例、确认前来源变动、阶段超时、运行中取消、运行中来源变动五个场景，工作树 Release 1345/1345。见 [0024 运行器验收](../decisions/0024-bdtool-m11-component-remove-discovery.md#隔离运行器主审与验收)。下一项是来源工程外的 Activity/Artifact 路由，以及公共 Preview/Confirm、CLI/MCP 双入口验收。尚未注册或发布 `unity.component.remove`。
+产品运行器已在隔离 Unity 6.6 通过正例、确认前来源变动、阶段超时、运行中取消、运行中来源变动五个场景，工作树 Release 1345/1345。见 [0024 运行器验收](../decisions/0024-bdtool-m11-component-remove-discovery.md#隔离运行器主审与验收)。
+
+公共网关的**拒绝路径**已在真实 CLI/MCP 验证：未注册的 `unity.component.remove` 不写来源 `.bdtool`，也不落盘调用凭据；其余操作仍走原审计。下一项是实现并配置项目外的审计/产物端口，接通 Preview/Confirm，最后验收两个公共入口的正、反例。当前无公共删除功能或新发行包。见 [0024 拒绝路径验收](../decisions/0024-bdtool-m11-component-remove-discovery.md#公共网关先拒绝再接线)。
 
 交付：
 

@@ -135,3 +135,11 @@
 | SourceChanged | `d2fa332b11494405ba99811bf32e6163` | apply 标记出现后外部只改合成来源 meta；独立回读完成，`source-recheck` 拒绝，保留外部修改且无成功报告。 |
 
 `results/targeted.trx` 清单反例及正例 18/18；`results/all.trx` 工作树 Release 1345/1345，无跳过。窄 Git 树独立导出 Provider Release 为 0 错误、10 个既有 Unity 守卫可空性警告，真实正例见 `90c10d18d1cf40e5b741419bf757bc02/acceptance.json`。没有证明整个子进程树已退出；本次没有复跑 EditMode，未开放公共命令，也没有新发行包。
+
+### 公共网关先拒绝再接线
+
+证据根 `E:/AI/BDTools/M7TestArea/m11-7-audit-routing-20261129`。基线 `baseline-286a5b8702e045e6884b125e86c2f46c/source`：对空合成来源发起未注册 CLI 操作，退出 2/NOT_FOUND，却在来源 `.bdtool/state/activity/` 的 JSON 写入了合成凭据。仅禁止业务 Provider 回写不能满足零写入要求。
+
+主审决定：先验 operation/activity ID，再对精确操作 ID 检查目录并分流，发生在输入摘要、大载荷 Artifact 和普通 Activity 之前。未注册保留 NOT_FOUND；目录不可用或缺少主机专用路由时拒绝，不降级为普通操作。没有向生产组合根注入假路由，也没有改变其他操作的记录方式。
+
+工作树 Release `results/release.trx` 1355/1355，无跳过；窄树独立导出 `results/targeted-export.trx` 10/10。真实 CLI 和 stdio MCP 分别发送未发布操作，错误不回显凭据，关闭进程后来源仍空。单测另用超过通用 Artifact 阈值的输入对照相邻操作；配置分支使用测试替身，不计为公开成功验收。项目外审计的持久化、数据最小化、主机配置及公共两阶段执行仍待实现；不要把原始票据放进外部诊断或产物。
