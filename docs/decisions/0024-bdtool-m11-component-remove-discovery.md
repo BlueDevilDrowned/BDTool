@@ -143,3 +143,9 @@
 主审决定：先验 operation/activity ID，再对精确操作 ID 检查目录并分流，发生在输入摘要、大载荷 Artifact 和普通 Activity 之前。未注册保留 NOT_FOUND；目录不可用或缺少主机专用路由时拒绝，不降级为普通操作。没有向生产组合根注入假路由，也没有改变其他操作的记录方式。
 
 工作树 Release `results/release.trx` 1355/1355，无跳过；窄树独立导出 `results/targeted-export.trx` 10/10。真实 CLI 和 stdio MCP 分别发送未发布操作，错误不回显凭据，关闭进程后来源仍空。单测另用超过通用 Artifact 阈值的输入对照相邻操作；配置分支使用测试替身，不计为公开成功验收。项目外审计的持久化、数据最小化、主机配置及公共两阶段执行仍待实现；不要把原始票据放进外部诊断或产物。
+
+### 项目外审计路由验收（非公共入口）
+
+主机绑定的 `IsolatedPrefabRemovalRoute` 在项目外、按物理工程分区创建独立审计。每次调用仅接受一种输入形态，先落 started；只有确认成功且核对同工程的运行报告、实际 diff 哈希与运行标识后，才发布差异并最后发布 finished。失败不回显输入，普通来源 Activity/Artifact 不参与。审计根和安装须由可信主机控制；不能防守同账户篡改。重复确认拒绝且不再启动 Unity，当前回报 `failed`，不据此自动重试。
+
+证据根 `E:/AI/BDTools/M7TestArea/m11-7-external-review-20261129`：工作树全量 Release `results/final.trx` 1420/1420；按检查点独立导出的两组测试 `results/export.trx` 65/65，均无跳过。`tools/prefab-review/Test-ExternalReviewRoute.ps1` 在工作树 `9fb3a66bf9c8424ab98a021abd7fb12f/acceptance.json` 与导出树 `aa0513e3448844f6bd2028b33ba32eb6/acceptance.json` 两次实际通过：新实例确认，Unity 6000.6.0f1 执行并回读，来源 Prefab/meta 哈希和条目未变；外部差异经 git apply --check，拒绝/取消/重投不发布产物，审计分区内没有票据或输入标记。不等价于跨宿主进程验证。尚未注册公共命令或发布发行包。

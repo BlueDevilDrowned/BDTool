@@ -10,7 +10,7 @@ internal static class ReviewResultEvidence
     private static readonly UTF8Encoding Utf8 = new(false, true);
 
     /// <summary>从实际前后像生成单个统一差异块；仅允许移除指定根槽与末尾 BoxCollider 文档。</summary>
-    internal static void WriteDiff(string run, PrefabRemovalClaim claim)
+    internal static string WriteDiff(string run, PrefabRemovalClaim claim)
     {
         byte[] original = ReadChecked("incoming/target.prefab", claim.Source.PrefabSha256);
         byte[] actual = ReadChecked("UnityProject/Assets/target.prefab", claim.CandidateSha256);
@@ -33,7 +33,9 @@ internal static class ReviewResultEvidence
         }
         if (!actual.AsSpan().SequenceEqual(Utf8.GetBytes(result.ToString()))) throw new InvalidDataException("实际结果含预期删除以外的字节差异。");
         using var output = new FileStream(Path.Combine(run, "evidence/isolated-only.diff"), FileMode.CreateNew, FileAccess.Write, FileShare.None);
-        output.Write(Utf8.GetBytes(diff.ToString()));
+        byte[] payload = Utf8.GetBytes(diff.ToString());
+        output.Write(payload);
+        return Convert.ToHexStringLower(SHA256.HashData(payload));
 
         byte[] ReadChecked(string path, string expected)
         {

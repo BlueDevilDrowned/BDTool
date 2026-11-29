@@ -830,6 +830,8 @@ Windows 双文件只读快照和跨进程 Preview/Confirm 已在内部 Provider 
 
 公共网关的**拒绝路径**已在真实 CLI/MCP 验证：未注册的 `unity.component.remove` 不写来源 `.bdtool`，也不落盘调用凭据；其余操作仍走原审计。下一项是实现并配置项目外的审计/产物端口，接通 Preview/Confirm，最后验收两个公共入口的正、反例。当前无公共删除功能或新发行包。见 [0024 拒绝路径验收](../decisions/0024-bdtool-m11-component-remove-discovery.md#公共网关先拒绝再接线)。
 
+**后续进度：项目外审计和专用 Preview/Confirm 路由已通过独立导出与真实 Unity 6.6 验证。** 详见 [0024 审计路由验收](../decisions/0024-bdtool-m11-component-remove-discovery.md#项目外审计路由验收非公共入口)。未配置公共宿主，不能从 CLI/MCP 成功调用。下一步为可信主机启用、发现与执行一致性、双入口跨进程验收；删除及两个工作流不记作已交付。
+
 交付：
 
 - Prefab inspect/patch/validate；

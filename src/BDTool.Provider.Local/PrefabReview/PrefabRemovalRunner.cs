@@ -53,7 +53,7 @@ public sealed class PrefabRemovalRunner
             int readBackPid = await Launch(ReviewStage.ReadBack).ConfigureAwait(false);
             ReviewInventory.Capture(run, "readback").RequireSame(applied);
             phase = "diff";
-            ReviewResultEvidence.WriteDiff(run, claim);
+            string diffSha256 = ReviewResultEvidence.WriteDiff(run, claim);
             phase = "source-recheck";
             // 这次读取只是最终时刻的比较，不把历史双文件快照描述为文件系统事务。
             PrefabReviewSource.Read(_source, claim.Source.AssetPath).RequireUnchanged(claim.Source.PrefabSha256, claim.Source.MetaSha256);
@@ -61,7 +61,8 @@ public sealed class PrefabRemovalRunner
             var result = new PrefabRemovalRun(run, claim.Source.AssetPath, claim.CandidateSha256, warmPid, applyPid, readBackPid);
             phase = "report";
             Record(evidence, "result.json", new { status = "verified-copy", result, claim.Guid, claim.RootId,
-                claim.TransformId, claim.ColliderId, claim.Source.PrefabSha256, claim.Source.MetaSha256, sourceWritten = false });
+                claim.TransformId, claim.ColliderId, claim.Source.PrefabSha256, claim.Source.MetaSha256, sourceWritten = false,
+                projectBindingSha256 = PrefabReviewAudit.ProjectHash(_source), diffSha256 });
             return result;
         }
         catch (Exception ex)
