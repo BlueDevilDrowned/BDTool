@@ -1,0 +1,105 @@
+#requires -Version 7.5
+# 内部验收工具：只接受历史隔离样本，不接受调用方提供的工程路径。
+[CmdletBinding()]
+param([ValidateSet('Positive','UnknownField')][string]$Case = 'Positive', [string]$ProviderAssembly)
+$ErrorActionPreference = 'Stop'
+$testArea = 'E:/AI/BDTools/M7TestArea'
+$owned = Join-Path $testArea 'm11-7-review-batch-20261129'
+$sample = Join-Path $PSScriptRoot 'fixture/target.prefab'
+$repo = (Get-Item $PSScriptRoot).Parent.Parent.FullName
+$unity = 'D:/Unity文件夹/6000.6.0f1/Editor/Unity.exe'
+$prefabSha = '93A8CD5FE119EA337F15CFEFA69D03A887382DA7301891EA462F4FD05CA3CAAC'
+$metaSha = '4F4AE1E159E1C74538F0601ADBA20D10BC0FB6D780EC6AF1A2743A267F2F8D07'
+$src = [IO.File]::ReadAllBytes($sample)
+$meta = [IO.File]::ReadAllBytes("$sample.meta")
+if ((Get-FileHash $sample).Hash -ne $prefabSha -or (Get-FileHash "$sample.meta").Hash -ne $metaSha) { throw '历史隔离样本不符' }
+if ($Case -eq 'UnknownField') {
+    $text = [Text.Encoding]::UTF8.GetString($src).Replace('  m_Layer: 0', '  unexpectedReference: {fileID: 1, guid: 11111111111111111111111111111111, type: 3}')
+    $src = [Text.Encoding]::UTF8.GetBytes($text)
+    $changed = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($src))
+    if ($changed -eq $prefabSha) { throw '负例未构造' }; $prefabSha = $changed
+}
+[void][IO.Directory]::CreateDirectory($owned)
+if (!$ProviderAssembly) { $ProviderAssembly = Join-Path $repo 'src/BDTool.Provider.Local/bin/Release/net10.0/BDTool.Provider.Local.dll' }
+[void][Reflection.Assembly]::LoadFrom($ProviderAssembly)
+$run = [BDTool.Provider.Local.PrefabReview.PrefabReviewProject]::Stage($owned,$src,$meta,$prefabSha,$metaSha)
+$proj = Join-Path $run 'UnityProject'
+$evidence = Join-Path $run 'evidence'
+$logs = Join-Path $run 'logs'
+$tempDir = Join-Path $run 'temp'
+foreach ($dir in @($logs,$tempDir)) { [void][IO.Directory]::CreateDirectory($dir) }
+# 独立核对发布程序集展开的全部八份文件跟本次审核的源码一致，且没有额外持久文件。
+$core = Join-Path $repo 'unity/com.bdtool.ai-core/Editor'
+if (@(Get-ChildItem -LiteralPath $proj -File -Force -Recurse).Count -ne 8) { throw '模板文件数量不符' }
+foreach ($file in @("$core/UnityCoreException.cs","$core/Services/PrefabRootPatchDiskGuard.cs","$core/Services/PrefabComponentAddDiskGuard.cs","$core/Services/PrefabPatchInputValidation.cs","$PSScriptRoot/Editor/ReviewPrefabAdmission.cs","$PSScriptRoot/Editor/ReviewBatch.cs")) {
+    if ((Get-FileHash $file).Hash -ne (Get-FileHash (Join-Path "$proj/Assets/Editor" ([IO.Path]::GetFileName($file)))).Hash) { throw "嵌入工具与源码不符：$file" }
+}
+foreach ($file in @('Packages/manifest.json','ProjectSettings/ProjectVersion.txt')) {
+    if ((Get-FileHash "$PSScriptRoot/$file").Hash -ne (Get-FileHash "$proj/$file").Hash) { throw "嵌入配置不符：$file" }
+}
+$rootId = '2866520659692507341'
+$transformId = '6267642279656454199'
+$colliderId = '3607925450391752611'
+
+# 每次从新 Editor 进程取得日志和真实退出码；批处理失败必须落在预期拒绝点。
+function Invoke-Editor([string]$label,[string]$method,[string]$refusal = '',[string]$sha = $prefabSha,[string]$id = $colliderId) {
+    $info = [Diagnostics.ProcessStartInfo]::new($unity)
+    $info.UseShellExecute = $false; $info.CreateNoWindow = $true
+    foreach ($arg in @('-batchmode','-nographics','-quit','-projectPath',$proj,'-logFile',"$logs/$label.log")) { $info.ArgumentList.Add($arg) }
+    if ($method) { $info.ArgumentList.Add('-executeMethod'); $info.ArgumentList.Add("BDTool.PrefabReview.ReviewBatch.$method") }
+    foreach ($kv in @{RUN=$run;PREFAB_SHA=$sha;META_SHA=$metaSha;ROOT_ID=$rootId;TRANSFORM_ID=$transformId;COLLIDER_ID=$id}.GetEnumerator()) { $info.Environment["BDTOOL_REVIEW_$($kv.Key)"] = $kv.Value }
+    $info.Environment['TEMP'] = $tempDir; $info.Environment['TMP'] = $tempDir
+    $process = [Diagnostics.Process]::Start($info)
+    try {
+        if (!$process.WaitForExit(600000)) { throw "Editor 超时，保留现场；PID=$($process.Id)" }
+        $code = $process.ExitCode
+        $log = [IO.File]::ReadAllText("$logs/$label.log")
+        [IO.File]::WriteAllText("$logs/$label.exit", "$code")
+        if ($refusal) {
+            if ($code -eq 0 -or !$log.Contains($refusal)) { throw "$label 未在预期边界拒绝，exit=$code" }
+        } elseif ($code -ne 0 -or $log -match 'error CS\d+|Scripts have compiler errors') { throw "$label 执行失败，exit=$code" }
+    } finally { $process.Dispose() }
+}
+
+# Unity 持久输入由 Assets、Packages 和 ProjectSettings 的完整相对路径与 SHA 定义。
+function Save-Inventory([string]$label) {
+    $items = @(foreach ($dir in 'Assets','Packages','ProjectSettings') {
+        foreach ($f in Get-ChildItem -Force -Recurse -File -LiteralPath "$proj/$dir") {
+            $path = [IO.Path]::GetRelativePath($proj,$f.FullName).Replace('\','/')
+            "$path`t$((Get-FileHash -LiteralPath $f.FullName).Hash)"
+        }
+    }) | Sort-Object
+    [IO.File]::WriteAllLines("$evidence/$label.manifest",[string[]]$items)
+    return $items
+}
+
+Write-Output "验收目录：$run（$Case）"
+Invoke-Editor warm ''
+$lock = Get-Content -Raw -LiteralPath "$proj/Packages/packages-lock.json" | ConvertFrom-Json -AsHashtable
+if ($lock.dependencies.Count -ne 1 -or $lock.dependencies['com.unity.modules.physics'].source -ne 'builtin' -or $lock.dependencies['com.unity.modules.physics'].version -ne '1.0.0') { throw '已解析包与固定内建包清单不符' }
+$baseline = @(Save-Inventory warm)
+$target = "$proj/Assets/target.prefab"
+function Assert-NoWrite([string]$label) {
+    if ((Test-Path $target) -or (Test-Path "$target.meta") -or (Test-Path "$evidence/apply.ok") -or (Test-Path "$evidence/readback.ok") -or
+        (Compare-Object $baseline @(Save-Inventory $label))) { throw "$label 拒绝后有持久变动" }
+}
+if ($Case -eq 'UnknownField') {
+    Invoke-Editor unknown Apply '不符合白名单'; Assert-NoWrite unknown
+} else {
+    Invoke-Editor stale Apply 'incoming 快照摘要不匹配' ('0' * 64); Assert-NoWrite stale
+    Invoke-Editor wrongId Apply '不符合白名单' $prefabSha '1'; Assert-NoWrite wrongId
+    Invoke-Editor apply Apply
+    $applied = @(Save-Inventory applied)
+    $changes = @(Compare-Object $baseline $applied)
+    if ($changes.Count -ne 2 -or @($changes | Where-Object { $_.SideIndicator -ne '=>' -or $_.InputObject -notmatch '^Assets/target\.prefab(?:\.meta)?\t' }).Count) { throw '实写后持久差异不是新增目标二件套' }
+    Invoke-Editor readback ReadBack
+    if (Compare-Object $applied @(Save-Inventory readback)) { throw '独立回读产生持久差异' }
+    $resultHash = (Get-FileHash $target).Hash
+    if ((Get-Content -Raw "$evidence/readback.ok") -ne $resultHash -or (Get-FileHash "$target.meta").Hash -ne $metaSha) { throw '回读证据不匹配' }
+    $diff = & git --no-pager diff --no-index --no-ext-diff -- "$run/incoming/target.prefab" $target
+    if ($LASTEXITCODE -ne 1) { throw '没有可审查差异' }; [IO.File]::WriteAllLines("$evidence/isolated-only.diff",[string[]]$diff)
+}
+if ((Get-FileHash "$run/incoming/target.prefab").Hash -ne $prefabSha -or (Get-FileHash "$run/incoming/target.prefab.meta").Hash -ne $metaSha -or
+    (Get-FileHash $sample).Hash -ne '93A8CD5FE119EA337F15CFEFA69D03A887382DA7301891EA462F4FD05CA3CAAC' -or (Get-FileHash "$sample.meta").Hash -ne $metaSha) { throw '输入或历史样本发生变化' }
+[IO.File]::WriteAllText("$evidence/acceptance.json",(@{case=$Case;status='passed';run=$run;source='isolated snapshot';prefabSha256=$prefabSha;metaSha256=$metaSha;publicCommand=$false} | ConvertTo-Json))
+Write-Output "通过：$evidence/acceptance.json"

@@ -820,7 +820,7 @@ M9.1 验收条件：
 
 **组件删除：首版仅写 BDTool 管理的隔离副本，未注册、未验收。** 保存目标 Prefab 可触发回调改写非目标文件，故首版不直接写活动工程，也不自动回写来源工程。用户获得经 Unity 重新导入、回读的副本差异，供人工审查；仅对副本作出的证明不延伸到来源工程。受控工程、过期拒绝、目标及非目标文件验证、CLI/MCP 真实写入门槛见 [0024](../decisions/0024-bdtool-m11-component-remove-discovery.md)。删除和两个工作流仍是待交付项。
 
-M11.7 的内部实现已能从受限 Prefab 的源字节生成删除默认根 BoxCollider 后的候选。此步骤不写文件、不提供公共命令，也不能判断引用者；真实 Editor 测试记录见 [0024：内部目标字节候选](../decisions/0024-bdtool-m11-component-remove-discovery.md#已实现的内部目标字节候选)。
+M11.7 内部模板已验证：本地主机发布程序集展开固定工程，真实 Unity 6.6 在副本删除默认根 BoxCollider，第二个 Editor 独立回读；三种拒绝均未创建目标。见 [0024：隔离模板与双进程实写验收](../decisions/0024-bdtool-m11-component-remove-discovery.md#隔离模板与双进程实写验收内部)。尚缺应用 Preview/Confirm 的来源 CAS、主机执行及公共 CLI/MCP 验收；不代表公开交付。
 
 交付：
 

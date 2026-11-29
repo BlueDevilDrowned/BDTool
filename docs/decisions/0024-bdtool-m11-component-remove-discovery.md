@@ -1,6 +1,6 @@
 # 0024 · M11：组件删除安全性勘察
 
-状态：已决定采用隔离工作区首版；活动 Editor 直写不支持。内部字节候选已验，`unity.component.remove` 未注册、未验收、未发布。
+状态：仅写隔离副本的内部模板已通过 Unity 6.6 双进程验收；活动 Editor 直写不支持。公共 `unity.component.remove` 未注册、未验收、未发布。
 
 ## 已有证据
 
@@ -68,3 +68,19 @@
 `BDTool.Provider.Local.PrefabReview.PrefabReviewInput.Stage` 在主机可信的既有专用目录下新建本次运行目录。两份输入均先克隆并核对 SHA-256；只接受有界大小与冻结形态的七行默认 `.meta`，然后排他新建 `incoming/target.prefab` 和 `incoming/target.prefab.meta`。文件尚未放入 `Assets`。此层不接收来源路径，不加载或解析 Prefab，不证明工作区操作系统所有权，不防其他本地用户并发替换目录。
 
 2026-11-29 在当前工作树执行 `dotnet test tests/BDTool.Tests/BDTool.Tests.csproj -c Release --no-restore`（带 TRX 输出）：1255/1255 通过，含本次 24 项，0 失败、0 跳过。证据根为 `E:/AI/BDTools/M7TestArea/m11-7-input-20261129`，见 `results/release.trx`。另执行 `Verify-RealPrefabInput.ps1`，用先前独立 Unity 6.6 工程产生的真实两份输入验证 Release 程序集；`results/real-input.json` 记录存档仅有两份文件、两个 SHA-256 均与源一致，源文件复核不变。该验证没有启动 Unity。接下来是受控模板、导入前检查和真实隔离删除回读，不是已完成的 CLI/MCP 功能。
+
+## 隔离模板与双进程实写验收（内部）
+
+`PrefabReviewProject.Stage` 先以摘要暂存输入，再从主机程序集展开固定六个工具源文件、内建 physics 包清单和 Editor 版本；不扫描或复制来源工程。`ReviewPrefabAdmission.Candidate` 严格按三段有限白名单读取到文件末尾，才交给既有字节守卫。`ReviewBatch.Apply` 导入副本、实查 GUID/三个 ID/默认组件，改写候选、同步导入并核验；`ReadBack` 在另一进程重新计算候选、校验磁盘字节及导入对象。此阶段没有把内部入口注册为可对当前工程执行的命令。
+
+主审核：核对两份子任务的源码、导入前后顺序和失败分支。模板只接受规范无子物体的根、Transform 和默认 BoxCollider，不支持脚本、嵌套、任意字段或自定义碰撞体。使用主机独占目录，不抵御其他本机进程篡改工具、环境或运行根。预热后核验的 37 项是 Assets、Packages 和 ProjectSettings 下全部持久文件，不包括 Library 缓存和 Editor 日志。
+
+2026-11-29，当前工作树 `dotnet test -c Release` 1255/1255；本地 `dotnet publish src/BDTool.Cli -c Release` 后，从该发布输出加载 Provider，而非靠工作区复制脚本。`tools/prefab-review/Test-IsolatedReview.ps1` 两个 Case 分别创建全新工程，逐字节核验八份模板文件，包锁只含内建 `com.unity.modules.physics@1.0.0`。证据根 `E:/AI/BDTools/M7TestArea/m11-7-review-batch-20261129`：
+
+- `results/embedded-release.trx`；`internal-publish/BDTool.Provider.Local.dll` 的 SHA-256 为 `daa20cd6edd4c5a4c3338e840b4c20591d3fe31e75cc3a3459caaf0b6684e44f`。本地 publish 是验收输入，不是对外发行。
+- `c96d6c6d4a3e40d1b9c50511c4e001c8`：预热、Apply、独立 ReadBack 均 exit 0；过期摘要、错误 ID 均 exit 1，拒绝后完整持久清单不变且无成功标记。成功后仅新增目标和原字节 `.meta`。`evidence/isolated-only.diff` 仅删除根槽位和末尾 BoxCollider 文档，1489 → 917 字节；候选 SHA `020a241b4bf51764ee27b1b0c0ce8289a86e54884a14401b5b253aaefc2bddf1`。根与 Transform 持久身份保留。独立回读后清单与实写后完全相同。
+- `cbdc00145f87488bbcf5758213fc99a5`：以正确 SHA 提交含未知外部引用字段的副本，准入失败 exit 1，未创建目标或成功标记，持久清单不变。两次的输入快照和仓库中合成夹具保持原 SHA。原始 TitanFall2 验证工程不参与。
+
+复验：使用 PowerShell 7.6 / .NET 10、Unity `6000.6.0f1`，在仓库先构建 Release Provider，再分别运行 `tools/prefab-review/Test-IsolatedReview.ps1 -Case Positive` 和 `-Case UnknownField`。用 `-ProviderAssembly` 可检查独立发布目录的受信任程序集。下一门槛是应用主机确认时对来源进行只读 CAS、由主机管理执行和证据、再分别验收公共 CLI 和 MCP。此检查不能证明来源无消费者，不能用于自动回写。
+
+回滚点另从临时 Git 索引导出到干净目录：首轮发现历史检查点漏收 Contracts 的 `ArtifactReference.cs`，补入这个构建依赖及三个实际 Unity 守卫和原 `.meta`，未合入其余工作区改动。第二轮 `checkpoint-source-v2` 独立构建 Provider（0 警告、0 错误）；该检出执行 `Test-Admission.ps1` 34/34，通过报告 `E:/AI/BDTools/M7TestArea/m11-7-admission-fce5e6b522104057bae7082993913860/report.json`；同一检出的真实正例（含 stale/错 ID）见 `bf6cf24c808b48fb805c0db51988e712/evidence/acceptance.json`。1255 项全量测试是当前工作树结果，并非对窄检查点完整产品的声明。
