@@ -109,3 +109,13 @@
 - `tools/prefab-review/Test-IsolatedReview.ps1 -Case Positive`：`m11-7-review-batch-20261129/b7ab512d4a554d5e92627baef446b70c/evidence/acceptance.json`。预览进程 17184，确认进程 60428；真实 `6000.6.0f1` 预热、实写、独立回读 exit 0，过期摘要和错误 ID 的内部 Editor 调用 exit 1。回读 SHA `020a241b4bf51764ee27b1b0c0ce8289a86e54884a14401b5b253aaefc2bddf1` 与主机预览相同；非目标持久文件无差异，合成来源无新增且双 SHA 不变。
 
 下一门槛：生产主机以受信任的 Editor 配置消费已确认快照，控制进程生命周期、清单、结果证据和来源复核；外部 Activity/Artifact 路由和公共 CLI/MCP 尚未验收，`unity.component.remove` 未注册、未发布。
+
+### Editor 安装绑定（内部主机配置已验收）
+
+`PrefabReviewEditor.Bind` 从可信主机配置接收本机 Unity.exe 路径和预置 SHA-256；不从命令参数选可执行文件。`RequireCurrent` 在每次启动前重新核对三对目录隔离、真实安装卷路径、普通文件、固定摘要和 PE 产品版本。以 `Unity` / `6000.6.0f1_f7f8ed4d1e24` 为首版范围。此检查不是 Authenticode 验签，也不对整套安装依赖逐文件验签；主机必须维护可信安装、配置和稳定父目录。该类型不启动进程。
+
+2026-11-29 主审及验收（证据根仍为 E 盘 `M7TestArea`）：
+
+- 负例初测 `m11-7-editor-binding-20261129/results/targeted.trx` 22/23：系统未授予创建文件型符号链接的权限。改为真实目录 junction 叶和祖先，保留文件型链接未实测的限制。最终 `results/targeted-junction.trx` 23/23；工作树全量 `results/release.trx` 1327/1327、无跳过。
+- `Test-EditorBinding.ps1` 核验实际安装，再仅向 E 盘测试副本追加一个字节，完整产品版本未变、预配置 SHA 不再匹配，旧绑定拒绝重验且未启动副本：`m11-7-editor-binding-20261129/799c6014dff64ff0a2ca1adf8de67f80/binding.json`。窄 Git 树干净导出 Provider Release 0 错误、10 个前述警告，同一测试通过，`da369faaa3b74d2d84f3ce9f92a5a456/binding.json`。
+- 隔离验收脚本在每次真实启动前调用新绑定：`m11-7-review-batch-20261129/4f7e5a7c774242c69cf9ecf1d4daf1ab/evidence/acceptance.json`。预热、实写和独立回读通过；过期与错 ID 按预期拒绝，合成来源未变。Unity 启动、取消/超时和证据编排仍待产品运行器实现，不把脚本当作公共入口。

@@ -824,6 +824,8 @@ M11.7 内部模板已验证：本地主机发布程序集展开固定工程，�
 
 Windows 双文件只读快照和跨进程 Preview/Confirm 已在内部 Provider 验收。主机重验双 SHA、身份和真实候选，固定消费标记禁止重复投递；只改 `.meta` 也拒绝。30 项定向、1304 项 Release 回归、12 轮双进程争用和 Unity 6.6 隔离实写/独立回读通过，见 [0024 的凭据证据](../decisions/0024-bdtool-m11-component-remove-discovery.md#跨进程预览凭据内部-provider-已验收)。下一步是受控 Editor 执行器、项目外账本路由，以及 CLI/MCP 双入口验收；当前不能从公开入口执行删除。
 
+执行器的 Editor 安装绑定已单独验收：每次实际启动前复核固定安装位置、完整版本及预置 SHA；已验证同版本但字节变动会被拒绝，工作树 Release 1327/1327。见 [0024 的安装绑定证据](../decisions/0024-bdtool-m11-component-remove-discovery.md#editor-安装绑定内部主机配置已验收)。进程生命周期、证据清单及公共路由仍待完成。
+
 交付：
 
 - Prefab inspect/patch/validate；

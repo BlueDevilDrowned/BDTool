@@ -33,6 +33,8 @@ foreach ($member in @(@($sourcePrefab,$src),@("$sourcePrefab.meta",$meta))) {
 }
 $snapshot = [BDTool.Provider.Local.PrefabReview.PrefabReviewSource]::Read($sourceProject,'Assets/target.prefab')
 $snapshot.RequireUnchanged($prefabSha,$metaSha)
+# 本机验收装置预置固定安装指纹；不能对请求传入的 exe 现算摘要后直接信任。
+$editor = [BDTool.Provider.Local.PrefabReview.PrefabReviewEditor]::Bind($sourceProject,$owned,$unity,'748952e2be083672d36fca166483291a93a064eb898342492b7596723a917eb4')
 $preview = $null
 if ($Case -eq 'Positive') {
     # 预览在独立宿主进程退出后，当前宿主只能用收到的不透明票据确认，不能传回自报摘要。
@@ -80,6 +82,7 @@ function Invoke-Editor([string]$label,[string]$method,[string]$refusal = '',[str
     if ($method) { $info.ArgumentList.Add('-executeMethod'); $info.ArgumentList.Add("BDTool.PrefabReview.ReviewBatch.$method") }
     foreach ($kv in @{RUN=$run;PREFAB_SHA=$sha;META_SHA=$metaSha;ROOT_ID=$rootId;TRANSFORM_ID=$transformId;COLLIDER_ID=$id}.GetEnumerator()) { $info.Environment["BDTOOL_REVIEW_$($kv.Key)"] = $kv.Value }
     $info.Environment['TEMP'] = $tempDir; $info.Environment['TMP'] = $tempDir
+    $editor.RequireCurrent()
     $process = [Diagnostics.Process]::Start($info)
     try {
         if (!$process.WaitForExit(600000)) { throw "Editor 超时，保留现场；PID=$($process.Id)" }
