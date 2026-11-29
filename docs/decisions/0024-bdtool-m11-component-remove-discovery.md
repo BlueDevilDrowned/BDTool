@@ -119,3 +119,19 @@
 - 负例初测 `m11-7-editor-binding-20261129/results/targeted.trx` 22/23：系统未授予创建文件型符号链接的权限。改为真实目录 junction 叶和祖先，保留文件型链接未实测的限制。最终 `results/targeted-junction.trx` 23/23；工作树全量 `results/release.trx` 1327/1327、无跳过。
 - `Test-EditorBinding.ps1` 核验实际安装，再仅向 E 盘测试副本追加一个字节，完整产品版本未变、预配置 SHA 不再匹配，旧绑定拒绝重验且未启动副本：`m11-7-editor-binding-20261129/799c6014dff64ff0a2ca1adf8de67f80/binding.json`。窄 Git 树干净导出 Provider Release 0 错误、10 个前述警告，同一测试通过，`da369faaa3b74d2d84f3ce9f92a5a456/binding.json`。
 - 隔离验收脚本在每次真实启动前调用新绑定：`m11-7-review-batch-20261129/4f7e5a7c774242c69cf9ecf1d4daf1ab/evidence/acceptance.json`。预热、实写和独立回读通过；过期与错 ID 按预期拒绝，合成来源未变。Unity 启动、取消/超时和证据编排仍待产品运行器实现，不把脚本当作公共入口。
+
+### 隔离运行器主审与验收
+
+2026-11-29。主机内部 `PrefabRemovalRunner.ExecuteAsync` 仅接收票据和取消令牌，固定 Editor 每次启动前重验；首启前核对八个内嵌文件和四个目录。主审保留了两个独立证据来源：子进程的日志与进程标记，以及父进程在阶段之间读到的实际磁盘清单和字节差异。实写、回读均不打开来源工程；最终重读来源双摘要，不将此比较表述为事务或锁。
+
+在 E 盘 `M7TestArea/m11-7-runner-20261129/` 下，以 `tools/prefab-review/Test-RemovalRunner.ps1 -Case <场景>` 直接验证产品运行器，每行目录内有 `acceptance.json`：
+
+| 场景 | 证据目录 | 实测结果 |
+|---|---|---|
+| Positive | `fcb077dc912f4dd38ed64b5f08caadc3` | warm/apply/readback PID 32332/51408/64432 均退出 0；四份持久清单含目录分别 12/41/43/43 项，只新增目标两件套，回读不变；统一差异可由 `git apply --check` 应用到前像。 |
+| Stale | `6ca678a1a86e44778d74549bae91b8e7` | 确认前单独改 meta，被拒绝，未创建运行目录。 |
+| Timeout | `4967904fe918410c8145e652731518ee` | warm 超时，父进程 45144 确认退出，未启动 apply，未生成成功报告，票据不能重放。 |
+| Cancel | `3b52ab8b0f524d479d69f86d4612667c` | warm 日志出现后取消，父进程 65448 确认退出，未启动 apply，未生成成功报告，票据不能重放。 |
+| SourceChanged | `d2fa332b11494405ba99811bf32e6163` | apply 标记出现后外部只改合成来源 meta；独立回读完成，`source-recheck` 拒绝，保留外部修改且无成功报告。 |
+
+`results/targeted.trx` 清单反例及正例 18/18；`results/all.trx` 工作树 Release 1345/1345，无跳过。窄 Git 树独立导出 Provider Release 为 0 错误、10 个既有 Unity 守卫可空性警告，真实正例见 `90c10d18d1cf40e5b741419bf757bc02/acceptance.json`。没有证明整个子进程树已退出；本次没有复跑 EditMode，未开放公共命令，也没有新发行包。
