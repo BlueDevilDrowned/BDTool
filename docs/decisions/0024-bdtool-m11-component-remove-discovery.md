@@ -1,0 +1,70 @@
+# 0024 · M11：组件删除安全性勘察
+
+状态：已决定采用隔离工作区首版；活动 Editor 直写不支持。内部字节候选已验，`unity.component.remove` 未注册、未验收、未发布。
+
+## 已有证据
+
+- Unity `6000.6.0f1` 的早期单目标探针在一次性测试工程验证了默认 BoxCollider 的删除、两次同步导入及根和 Transform 持久 ID 不变，移除后的 916 字节与变更前仅含 Transform 的基线完全相同。见 `E:/AI/BDTools/M7TestArea/m11-component-probe-20261129/ProbeEvidence/report.json` 和 `delta-remove-vs-transform-only-baseline.txt`。这只证明目标本身可逆，不证明反向引用或实例覆盖安全，也不是公共入口验收。
+- 保存边界另在 `E:/AI/BDTools/M7TestArea/m11-component-remove-discovery-20261129` 验证。运行 `Unity.exe -batchmode -nographics -quit -projectPath <该隔离工程> -executeMethod BDToolRemovalDiscovery.CommitBoundaryProbe.Run -logFile <ProbeEvidence/commit-boundary-editor.log>`，Unity 退出 0。`ProbeEvidence/commit-boundary.txt` 记录保存期间触发目标的 `OnWillSaveAssets` 和 `OnPostprocessAllAssets`，随后显式同步导入再次触发 `OnPostprocessAllAssets`；回读确认测试组件已移除。回调只记录事件，没有改动其他资产。结论：保存和同步导入并非无回调的临界区；对可加载任意项目扩展的工程，不能用“只调用目标路径”推出没有其他副作用。
+- 副作用对照位于 `E:/AI/BDTools/M7TestArea/m11-component-remove-callback-effect-probe-20261129`。`Unity.exe -batchmode -nographics -quit -projectPath <该隔离工程> -executeMethod BDToolRemovalDiscovery.CallbackEffectProbe.Run -logFile <ProbeEvidence/unity-editor.log>` 退出 0。只显式保存目标 Prefab 的根活动位，合成项目的 `OnWillSaveAssets` 却实际改写 `Assets/CallbackEffectNonTarget.txt`；证据中的两个文件 SHA 都发生变化、两个 `.meta` 不变，目标组件仍存在。见 `ProbeEvidence/callback-effect.txt` 和日志 `CALLBACK_EFFECT_OK`。这是单目标 Unity 保存的非目标写入反例，不是 BDTool CLI/MCP 缺陷复现，也没有执行组件删除。
+- 直接替换对照位于 `E:/AI/BDTools/M7TestArea/m11-component-remove-direct-import-probe-20261129`。`Unity.exe -batchmode -nographics -quit -projectPath <该隔离工程> -executeMethod BDToolRemovalDiscovery.DirectReplaceImportProbe.Run -logFile <ProbeEvidence/unity-editor.log>` 退出 0；`ProbeEvidence/direct-replace-import.txt` 及日志均有 `DIRECT_REPLACE_IMPORT_OK`。探针仅从自己生成的普通 Prefab 删除根 BoxCollider 的槽位和末尾文档，直接替换该文件，未调用 Unity 保存。主代理独立比较三份 31 文件 SHA 清单：替换只改目标且未观察到回调，替换产生的备份逐字节等于原资产，但先前加载的对象仍带 BoxCollider。同步导入后 BoxCollider 消失、根和 Transform 持久身份不变、目标与 `.meta` 未再变化，但合成 `OnPostprocessAllAssets` 实际改写非目标哨兵文件。直接替换既不能替代 Editor 回读，也不能消除同步导入副作用；这里未测试写前条件与替换之间的并发保护，不构成生产删除或公共验收。
+- 同一隔离区的 `ProbeEvidence/Measure-ReplaceSharing.ps1` 退出 0，结果见 `ProbeEvidence/ReplaceSharing/report.json`。Windows 本机简单文本夹具上，持有 `FileShare.Read` 的读句柄时，第二个句柄既不能原地写，也不能基于路径替换；改为 `FileShare.Read | FileShare.Delete` 后，原地写仍失败，但独立句柄发起的 `File.Replace` 成功，原读句柄仍读到旧文件，而路径已指向新内容。故“保持读句柄且允许替换”不能把路径锁定为确认时的对象；这不是 Unity 资产并发测试，不推论所有文件系统。
+- 暂停资产导入对照位于 `E:/AI/BDTools/M7TestArea/m11-component-remove-asset-editing-probe-20261129`。命令为 `Unity.exe -batchmode -nographics -quit -projectPath <该隔离工程> -executeMethod BDToolRemovalDiscovery.AssetEditingBoundaryProbe.Run -logFile <ProbeEvidence/unity-editor.log>`；报告与日志均出现 `ASSET_EDITING_BOUNDARY_OK`，日志记录 Unity 批处理正常退出。主代理以 `Compare-Object` 独立核对四份 33 文件 SHA 清单：`StartAssetEditing` 内删除根 BoxCollider 并保存，改变目标以及 `OnWillSaveAssets` 写入的非目标哨兵；保存返回成功，但旧对象、保存返回对象和 `LoadAssetAtPath` 均仍带 BoxCollider。`StopAssetEditing` 后 `LoadAssetAtPath` 才读到删除结果，同时 `OnPostprocessAllAssets` 改写第二个非目标哨兵；再显式同步导入只再次改写该哨兵。最终根、Transform 持久身份和目标 `.meta` 不变。见 `ProbeEvidence/asset-editing-boundary.txt`。由此排除将暂停导入当作保存回调屏障或一致性回读的方案；只验证了这个合成工程，不算公开删除入口验收。
+- 磁盘与索引边界另在 `E:/AI/BDTools/M7TestArea/m11-component-remove-inventory-probe-20261129` 验证。运行 `Unity.exe -batchmode -nographics -quit -projectPath <该隔离工程> -executeMethod BDToolRemovalDiscovery.InventoryBoundaryProbe.Run -logFile <ProbeEvidence/inventory-boundary-editor.log>`，Unity 退出 0。`ProbeEvidence/inventory-boundary.txt` 显示新文件已在磁盘，但 `GetAllAssetPaths` 尚未列出；目标 Prefab SHA 和目标 `GetAssetDependencyHash` 都不变。显式同步刷新后才索引新文件。探针只在隔离区刷新，不把刷新当作用户工程中的无副作用预览；实际预览遇到索引与磁盘不一致，应拒绝而不是自动刷新。
+- 当前 `PrefabWriteLease` 只协调同一进程、同一个规范化目标路径，不能阻止其他进程修改引用资产，也不能协调其他路径上的写入。删除前后的证据必须覆盖它声称已经检查的使用者范围；仅复核目标与 `.meta` 不能证明覆盖完整性。
+- Unity 6.6 的 `AssetDatabase.GetDependencies` 从输入资产向外查依赖，只返回路径。`TryGetGUIDAndLocalFileIdentifier` 提供序列化引用所用的 GUID 和 `long` 本地 ID，不负责枚举引用者。现有 `PrefabImportedComponentIdentity` 正确绑定了持久对象、资产路径和这两个标识；现有 `PrefabComponentAddDiskGuard` 只解析目标文件。这些证据可以复用为目标身份证明，不能复用为项目级反向引用闭包。二进制/未知内容和扫描外的资产一旦无法分类，就不能从“未发现”推成“没有”。
+- 真实文本引用对照位于 `E:/AI/BDTools/M7TestArea/m11-component-remove-reference-probe-20261129`。`ReferenceProbe.MeasureOnly` 最终退出 0（`logs/04-measure-only-fixed.log`），`evidence/01-measurement-report.txt` 显示三个 ScriptableObject 分别指向同一 Prefab 的根、Transform 和 BoxCollider。三个引用者的直接依赖路径集合完全相同，目标只查到自身（递归），但文本中的三个本地 ID 不同。目标 SHA `286911c90d4ff81f49b9ca764a47c339d8b7615337dc9a062d41f484981b1fae` 不变。这是反例测量，不证明全部引用可枚举。
+- 独立二进制对照位于 `E:/AI/BDTools/M7TestArea/m11-component-remove-binary-probe-20261129`。创建进程和回读进程分开；以 `logs/06-measure-binary-restart.log` 的 `MEASURE_OK`、进程退出 0 和 `evidence/02-binary-measurement-report.txt` 为结果。新的 Unity 进程从 1716 字节的非 UTF-8、非 YAML ScriptableObject 回读持久 `ObjectReference`，GUID 与 `long` 本地 ID 同时匹配目标 BoxCollider。文本搜索未发现 GUID 或本地 ID；正向查该容器能看到目标，反向从目标查询只能看到目标自身。目标仍是文本 Prefab；回读前后目标及引用容器各自 SHA 均不变，主代理另外核对了磁盘哈希。早期同进程切换 `ForceBinary` 的尝试暂时改写了目标且引用者仍是 YAML，不计入成功证据；不得在操作或预览中切换用户工程的序列化设置。实测也不证明任意二进制格式的引用可被 Unity 索引。
+- 现有 `PrefabRootPatchShapeGuard` 只检查目标的层级 dirty 状态和当前同目标 Prefab Stage。已保存的场景实例添加覆盖在场景 YAML 中形成 `m_AddedComponents`，而源 Prefab SHA 完全不变；这是旧隔离探针的反例。Unity 提供的是针对已知实例根的覆盖读取；它不替代已保存资产、打开场景和 Stage 等所有使用者的发现。无覆盖记录和没有消费者不是同一结论。
+- 独立实例对照位于 `E:/AI/BDTools/M7TestArea/m11-component-remove-instance-probe-20261129`。Unity 批处理日志 `ProbeEvidence/unity-editor.log` 记录退出 0，`ProbeEvidence/report.json` 为 `passed`。已保存 `.unity` 的 `m_Size.x` 覆盖直接指向源 BoxCollider 的 GUID/本地 ID；`GetAddedComponents` 和 `GetRemovedComponents` 都为 0。另一个实例只存在于非活动且未保存的 additive 场景：共两个已加载场景，scene setup 只报告一个，查活动场景命中 0，遍历全部已加载场景命中 1；磁盘只含已保存的使用者。另证实 Variant 和嵌套实例可持有覆盖；嵌套场景只有外层 GUID，不含 Base GUID。打开 Variant 时当前 Prefab Stage 的路径是 Variant 而非源资产，不能只比较 Stage 与目标路径是否相等。始终未删除组件，源 Prefab 及 `.meta` 的字节哈希均保持不变。未测 dirty Stage、隐藏或自定义预览场景、第三方 Stage 和项目脚本自建对象，也没有验证这些场景中的公开入口拒绝行为。
+- 独立只读正例位于 `E:/AI/BDTools/M7TestArea/m11-component-remove-closed-snapshot-probe-20261129`。`ClosedSnapshotProbe.Measure` 在独立 Unity 批处理进程退出 0，见 `logs/03-measure.log` 和 `evidence/03-closed-snapshot-report.txt` 的 `MEASURE_OK`。两项物理 Assets 文件和两项索引文件相符；唯一已加载场景为空且不脏，无 Prefab Stage、持久场景或索引内可见使用者；根、Transform、BoxCollider 的导入持久 ID 与 YAML 锚一致。`Assets/Packages/ProjectSettings` 进程前后两份清单均为 31 个文件且逐项一致，见 `evidence/05-manifest-diff.txt`。这是盘点可复验的正例，不是提交正例：报告中仍有 Registry IDE 包，包缓存与解析返回口径不同，未证明执行代码白名单、无外部写入者或跨进程排他。探针未执行删除。
+
+### 现有提交基础的源码复核
+
+子代理完成只读调用链审查，主代理核对关键调用点；以下是源码结论，没有新增并发运行测试。
+
+- [`LocalWorkspaceKernel.ApplyAsync`](../../src/BDTool.Provider.Local/LocalWorkspaceKernel.cs#L551) 在提交前重验目标 SHA 和路径；[`AtomicFile.WriteAsync`](../../src/BDTool.Core/IO/AtomicFile.cs#L78) 随后写入临时文件并调用 `File.Move`。新建用 `overwrite:false`，能拒绝同名创建竞争；覆盖分支的 Move 不按预期 SHA 条件提交，最后一次校验和替换之间仍有窗口。不能将 `workspace.apply` 当作底层 CAS 或项目级提交门。
+- [`WorkspaceHandlers`](../../src/BDTool.Operations/Workspace/WorkspaceHandlers.cs#L259) 直接调用 Workspace，未参加 [`PrefabWriteLease`](../../src/BDTool.Operations/Projects/PrefabWriteLease.cs#L8) 的进程内路径租约。[`PathPolicy`](../../src/BDTool.Core/Workspace/PathPolicy.cs#L177) 与 [`PrefabInspectionPathGuard`](../../unity/com.bdtool.ai-core/Editor/Services/PrefabInspectionPathGuard.cs#L104) 的逐段检查可以拒绝已存在的重解析点，但没有按文件句柄核验物理身份或硬链接数，也不把检查和后续按路径打开绑定为一步。Unity 的 GUID 与本地 ID 用于标识导入对象，不是文件系统身份。
+- 现有 [`PrefabComponentAddService`](../../unity/com.bdtool.ai-core/Editor/Services/PrefabComponentAddService.cs#L253) 分开调用保存和同步导入，没有将回调隔离在临界区之外。这与上方 Unity 写入探针一致。即使为 Workspace 和 Editor 增加共同的合作锁，也仍需单独证明进程外写入、引用闭包和项目回调边界。
+
+## 已实现的内部目标字节候选
+
+`PrefabComponentAddDiskGuard.BuildDefaultBoxColliderRemovalCandidate` 仅接收源字节、诊断路径和预期的根、Transform、BoxCollider 三个本地 ID。它与添加操作的写后验证共用结构检查；在指定的三文档形态中，删除根组件列表中的一个槽位行和末尾的默认 BoxCollider 文档，其他字节原样保留。结果是新数组，源文件、Editor、Catalog 和 Provider 都不是这个函数的写入目标。这里没有实现通用 YAML 解析，也不证明其他文件或已加载对象没有引用目标。
+
+隔离验证工程为 `E:/AI/BDTools/M7TestArea/m11-component-removal-candidate-editmode-20261129`。在该目录用 PowerShell 7.4+ 运行 `./ProbeEvidence/Run-CandidateEditMode.ps1 -Run rN`（`N` 换为未使用的正整数）。脚本核对包的文件名和 SHA-256，再用 Unity `6000.6.0f1` 运行全套 EditMode，保留每次的 `core.sha256`、`unity.log`、`editmode.xml` 和 `exit.txt`。`r1` 为中间构建：74/74，但其测试文件与交接版不同，不用它代表最终源码。
+
+最终验收使用 `./ProbeEvidence/Run-CandidateEditMode.ps1 -Run r2`。Unity 与脚本退出码均为 0；`ProbeEvidence/r2/editmode.xml` 为 74 通过、0 失败、0 跳过，原有 64 个用例名称集合不变，另有 10 个内部候选用例。运行后再次比对仓库中包的 89 个文件，与 `r2/core.sha256` 的路径和 SHA-256 逐项一致（清单文件 SHA-256：`C77D200A43C3D0841050C74958EC21C36D29285B77002F8EAAD730CE912746C6`）。
+
+正例从真实 Prefab 添加 BoxCollider 前后的两次 Unity 序列化取样；候选逐字节还原添加前基线，源数组、源 Prefab、`.meta` 和已加载组件保持不变。中文/CRLF 变体在两份内存样本里显式设置字面中文，再验证尾文档的 UTF-8 字节偏移和还原结果。拒绝用例包括三种持久 ID 错配、组件缺失/未知或非默认形态、二进制、非法 UTF-8、空和超过 16 MiB 的输入。**本次通过的是目标字节候选，不是公开删除能力。** 本次未重跑 .NET 或 CLI/MCP 公共写入，也未发布。
+
+## 待证边界
+
+- 只在可枚举、可解释的有限范围内探索“源 Prefab 没有任何使用者”，不先实现允许有消费者但覆盖可解析的分支。必须说明持久文件、索引、已加载场景及编辑状态各自覆盖的范围；已知引用和无法判定是不同结果，但都不允许写。
+- 必须有独立正例证明该范围可被实际工程满足，还要用目标 SHA 不变的组件引用、二进制或未知资产、实例覆盖、未保存非活动场景等反例证明拒绝。保存和导入能执行项目回调；即使通过前置检查，也不得宣称同进程单目标租约提供项目级排他。
+- 预览与确认绑定的不是单个目标 SHA，而是可重验的目标与证明范围。当前未决定公开输入、状态或证据字段，未注册 Provider 能力，也未执行生产操作。
+
+### 写入边界与裁决条件
+
+目前的 Akio 活动 Editor 路径不具备已验证的项目级提交边界。即使所有当前检查为阴性，仍不能放行真实删除。只读正例证明最小批处理工程可清点，但仍未满足下面的提交条件；探针工程干净不等于任意工程都可安全写入。
+
+迁移 M11.6 的目标证明时，只复用它已经验证的范围。`PrefabComponentAddDiskGuard.EnsureSavedAndReconstruct` 将根槽位、组件反向所有权、默认字段和末尾文档绑定到同一目标，并可逐字节重建添加前基线；反向使用此结构只能生成受限删除的**目标候选**。目标候选的字节证明、确认前的使用者证明，以及从确认到写后回读的执行边界是三项独立条件，任何一项都不能替代另外两项。
+
+| 边界 | 可接受的证据 | 尚不能作为放行依据 |
+| --- | --- | --- |
+| 持久文件 | 规范路径下的实际文件和 `.meta` 清单、可解释的格式和有界内容指纹；核对索引项与磁盘。解释包的实际来源和内容，拒绝未知、未索引、越界或无法读取的输入 | 单独 `GetAllAssetPaths`、文本检索或单目标 SHA；把整个 `Library` 当资产清单 |
+| 使用者 | 可归属到任意其他资产或已加载实例的源 Prefab 关系即足以拒绝，不必先证明引用落在 BoxCollider 上；已知使用者和覆盖不足分别记录 | 目标自身的 `GetDependencies`；没有修改覆盖就当没有实例；只查活动场景或同路径 Stage |
+| 提交 | 可验证的工作区所有权和并发模型；保存/导入只能运行已知受控逻辑。确认时重验同一边界，写后验证目标及非目标持久文件 | 客户端传入“已独占”、同路径租约、绕过保存只做文件替换、写后发现变化再报错。裸替换不刷新已加载对象；事后发现副作用不能撤销已发生的写入 |
+
+2026-11-29 决策：首版采用 BDTool 创建并控制的隔离工程，只修改其中的目标，交付人工审查差异，不自动应用或回滚来源工程。此范围不提供直接编辑当前项目的后备路径；对隔离副本的引用检查也不证明来源项目没有消费者。未经确认或输入已过期时，不得将结果标记为可接受。
+
+1. 主机在可信专用根下为每次运行分配新目录；以源 Prefab 和 `.meta` 的 SHA-256 绑定预览，仅将两份有界输入存入工程 `Assets` 之外。不复制来源工程的脚本、包或设置，不接受客户端提供的运行根。此步骤不代表已生成有效 Unity 工程或完成删除。
+2. 采用受控模板和工具代码，在导入前验证受限目标和默认导入元数据；确认时重验快照、目标身份与受控输入范围。运行环境、包或使用者无法解释时拒绝。不得在来源工程运行删除或保存回调。
+3. 在副本实写、同步导入、独立回读；对照含根/Transform 身份、目标 `.meta`、非目标持久文件和来源输入的证据，导出明确标为「仅隔离副本」的差异。公共 CLI、MCP 的正例、过期输入和拒绝用例均验收后，才宣告交付。
+
+原始 TitanFall2 验证工程与 M11.6 已验收样本均未参与本次探针。
+
+## 首版实现进度：隔离输入存档
+
+`BDTool.Provider.Local.PrefabReview.PrefabReviewInput.Stage` 在主机可信的既有专用目录下新建本次运行目录。两份输入均先克隆并核对 SHA-256；只接受有界大小与冻结形态的七行默认 `.meta`，然后排他新建 `incoming/target.prefab` 和 `incoming/target.prefab.meta`。文件尚未放入 `Assets`。此层不接收来源路径，不加载或解析 Prefab，不证明工作区操作系统所有权，不防其他本地用户并发替换目录。
+
+2026-11-29 在当前工作树执行 `dotnet test tests/BDTool.Tests/BDTool.Tests.csproj -c Release --no-restore`（带 TRX 输出）：1255/1255 通过，含本次 24 项，0 失败、0 跳过。证据根为 `E:/AI/BDTools/M7TestArea/m11-7-input-20261129`，见 `results/release.trx`。另执行 `Verify-RealPrefabInput.ps1`，用先前独立 Unity 6.6 工程产生的真实两份输入验证 Release 程序集；`results/real-input.json` 记录存档仅有两份文件、两个 SHA-256 均与源一致，源文件复核不变。该验证没有启动 Unity。接下来是受控模板、导入前检查和真实隔离删除回读，不是已完成的 CLI/MCP 功能。

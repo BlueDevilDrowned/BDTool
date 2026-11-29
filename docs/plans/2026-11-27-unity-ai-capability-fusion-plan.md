@@ -1,0 +1,1060 @@
+# BDTool Unity AI 能力融合与后续优化计划
+
+- 文档版本：`1.4`
+- 日期：`2026-11-27`
+- 状态：`M8` 已完成并冻结；`M9.1` 已完成；`M10` 只读切片、`M11.1` 至 `M11.6` Prefab/组件安全编辑切片已通过源码集成验收（未发布）；`M11` 未完成
+- 适用项目：`E:\AI\BDTools\BDTool`
+- 关联方案：Akio `unity-cli`、Unity Official Pipeline/CLI、`unity-mcp`、BDTool 当前 Application/Gateway/Catalog/Provider/Activity/Formation/Desktop
+
+> 本文档是持续目标的任务清单和验收基线。计划、源码集成验收、Git 同步和发行是独立状态；不得覆盖当前工作区已有的用户修改。
+
+## 0. 当前基线事实
+
+本版本计划以以下事实为准：
+
+- M8 的实现与可执行证据已完成，验收记录见 `docs/decisions/0015-bdtool-m8-acceptance.md`。
+- M8 的 Git 回滚基线为 `8d6fc93dbb28e2c4ff825b9849ca9dba36fa4831`（`v1.3.0-m8.1`）；M8.2–M8.4 的实现、测试和文档仍保留在当前未提交工作树，不能假定已经推送到远端。
+- M8 的离屏视觉证据位于 `E:\AI\BDTools\M7TestArea\visual-m8`；真实 Unity 验证使用隔离目录，未修改 `D:\UnityHub\Project\TitanFall2验证`。
+- M8 基线有 14 个公共业务操作；M9.1 新增 2 个只读能力查询，M10 新增 4 个只读 Unity 检查，M11.2–M11.3 新增 2 个 Prefab 只读操作，M11.4–M11.5 新增 2 个受限 Prefab/组件写入，当前 `catalog/operations.json` 共 24 个操作。新增能力须通过受控 Catalog/Contracts 变更，不能把 Provider 的底层工具直接当作已验证公共能力。
+- 已完成的 M8 能力包括 Activity 查询与跟随、Unity Console 元数据浏览、Codex 项目配置受控合并与备份、Formation 审核/返工、Settings 持久化、深浅主题、窄视口和离屏视觉回归基础。
+- 当前仍未完成或未实测的范围包括 Unity Test Runner、截图、真实运行 Job 查询/取消、Profiler、场景切换、Windows 原生真窗口交互、屏幕阅读器、系统 125%/150% 缩放，以及 Codex 宿主实际加载/信任状态；这些限制不能被 M8 的 UI 占位或离屏证据覆盖。
+
+本节是现状记录，不等价于对后续能力的实现授权。
+
+## 1. 结论
+
+BDTool 不应把 Akio、Unity Official Pipeline 和其他 Unity MCP 方案的工具数量简单相加，而应成为 **AI 操作 Unity 的唯一公共入口**：
+
+```text
+AI / Codex / MCP / CLI
+          ↓
+BDTool 高层 Operation / Workflow
+          ↓
+Scope、Capability、Policy、Budget、Lease
+          ↓
+Provider Adapter
+     ┌────┴────┐
+   Akio     Official
+     └────┬────┘
+       Unity Editor
+          ↓
+保存 / 导入 / 编译 / 回读 / 验证
+          ↓
+Activity + Artifact + Proof + 可审查结果
+```
+
+核心取舍如下：
+
+| 方案 | 在 BDTool 中的定位 | 不应承担的职责 |
+| --- | --- | --- |
+| BDTool | 唯一公共入口、工作流、治理、证据、统一错误和用户界面 | 不直接实现所有 Unity 细节 |
+| Akio `unity-cli` | 当前主要 Unity 能力后端，优先承载高级编辑和测试能力 | 不直接暴露给普通 AI 调用 |
+| Unity Official Pipeline | 官方兼容基线、状态/场景/Console/脚本扩展通道 | 不承诺与 Akio 能力完全对等 |
+| `unity-mcp` | 工具分组、资源、路由和工作流设计参考；必要时作为内部 Provider 能力来源 | 不与 BDTool MCP、Akio MCP 平行暴露 |
+| Desktop | 让人看到 AI 做了什么、暂停/批准/取消/复核 | 不成为 AI 的主要调用入口 |
+
+这意味着当前项目不是“底层接入失败”，而是 **底层接入和治理骨架已经存在，但高层 Unity 能力、成熟工作流和动态能力暴露仍然不足**。
+
+## 2. 当前基线
+
+### 2.1 已有能力
+
+当前 BDTool 已具备：
+
+- Local、Akio、Official Provider 分层；
+- CLI、MCP Adapter、Application Gateway、Operation Catalog；
+- 项目上下文、Editor 连接状态、场景层级读取；
+- Console 状态/读取入口；
+- Prefab 快照、层级与组件槽位只读检查和单个 Prefab 根对象 `activeSelf` 写入；
+- `dry-run`、SHA-256 CAS、保存后回读、stale CAS 拒绝；
+- Activity、Artifact、诊断导出；
+- Codex Skill、Formation/Agent 派发基础；
+- WPF Presentation/Desktop Shell 和 Unity、Activity、Artifacts、Formation、Codex、Settings 页面骨架。
+
+### 2.2 当前 Catalog
+
+当前 Catalog 有 24 个公共操作（M8 兼容业务操作 14 个、M9.1 能力查询 2 个、M10 检查操作 4 个、M11.2–M11.3 Prefab 只读操作 2 个、M11.4–M11.5 Prefab/组件写入 2 个）：
+
+```text
+system.doctor
+operations.list
+operations.describe
+capabilities.list
+capabilities.describe
+project.context
+project.console-status
+project.console-get
+project.inspect
+project.probe
+project.asset-snapshot
+project.prefab-set-active
+workspace.read
+workspace.search
+workspace.fingerprint
+workspace.apply
+unity.scene.inspect
+unity.gameobject.inspect
+unity.prefab.inspect
+unity.prefab.validate
+unity.prefab.patch
+unity.component.modify
+workflow.inspect-scene
+workflow.inspect-unity-project
+```
+
+当前只暴露少量 Unity 能力，不能据此判断 Akio 或 Official 本身只有这些能力。
+
+### 2.3 当前 Provider 差距
+
+| 能力 | Akio | Official | 当前 BDTool 状态 |
+| --- | --- | --- | --- |
+| Editor 状态 | 有 | 有限支持 | 已接入 Provider 能力声明 |
+| Scene/GameObject 检查 | `get_hierarchy` | `scene get_hierarchy` | `project.inspect` 已接入 |
+| Custom Probe | `bdtool_read_only_probe` | 不支持 | `project.probe` 有 Provider 差异 |
+| Prefab 快照 | `bdtool_core_read` | 脚本评估生成 | `project.asset-snapshot` 已接入 |
+| Prefab 层级与组件槽位 | `bdtool_prefab_inspect` | 不支持 | `unity.prefab.inspect` 和 `unity.prefab.validate` 共用此绑定，不回退到扁平快照 |
+| Prefab 根对象 activeSelf | `bdtool_core_prefab_set_active` | 脚本评估生成 | `project.prefab-set-active` 已接入 |
+| 按持久标识 patch Prefab 根 activeSelf | `bdtool_prefab_patch` | 不支持 | `unity.prefab.patch`，不回退到旧 set-active |
+| Console | 当前未声明完整能力 | 官方公共 API | `project.console-*` 仅支持声明能力的 Provider |
+| 其余 Akio 约 100 个工具 | 底层已有 | 通常无等价公共能力 | 尚未上移为 BDTool 公共操作 |
+
+### 2.4 当前限制必须保留
+
+在后续扩大能力前，不能删除或弱化这些边界：
+
+- Official 不自动 fallback 到 Akio；
+- 未声明或未验证的能力返回稳定的 `CAPABILITY_UNSUPPORTED`，不能伪造成功；
+- AI 不能直接绕过 Gateway 调用 Provider；
+- 写操作必须有明确目标、风险级别、验证和 Activity；
+- Prefab、场景、脚本等资产的并发写入必须受范围和租约控制；
+- M8 已完成并冻结；Console 日志元数据浏览、Codex 配置合并/备份、Formation 审核/返工、Settings 接入和视觉回归基础均已有实现与可执行证据。M9 不得把以下未完成范围写成 available：Unity Test Runner、截图、真实运行 Job 查询/取消、Profiler、场景切换、Windows 原生真窗口交互、屏幕阅读器、系统 125%/150% 缩放和 Codex 宿主实际加载/信任。
+
+## 3. 目标和非目标
+
+### 3.1 目标
+
+1. 让 AI 能以稳定、少步骤、可发现的方式操作 Unity。
+2. 把底层 Provider 工具转换为有语义的、可验证的 BDTool 操作。
+3. 让 AI 不需要因项目路径、时间窗口、输入参数或监听字段变化而反复编写一次性脚本。
+4. 让每次操作都产生可机器消费的结果、错误、产物和证明。
+5. 让人类可以查看、批准、暂停、取消、回放和复核 AI 行为。
+6. 让 Akio 和 Official 可以独立演进，Provider 缺失时仍能返回准确能力矩阵。
+
+### 3.2 非目标
+
+本计划不承诺：
+
+- 一次性搬运 Akio 全部工具到 BDTool Catalog；
+- 让 Official 与 Akio 达到完全能力对等；
+- 复制 Akio、`unity-mcp` 或 UE MCP 仓库代码；
+- 直接读取 Codex 隐藏推理、私有会话或认证 Token；
+- 用 BDTool 替代 Rider/Visual Studio 的 C# 断点调试；
+- 第一阶段实现完整商业化 Unity 插件或所有动画/VFX/Profiler 能力；
+- 让多个 AI 同时直接修改同一 Scene、Prefab 或脚本。
+
+## 4. 总体架构决策
+
+### 4.1 四层能力模型
+
+后续能力按四层组织，禁止把所有底层工具直接塞入 Catalog：
+
+#### L0：Provider 原子能力
+
+例如：
+
+```text
+get_hierarchy
+get_gameobject
+get_component
+set_component_property
+get_prefab
+run_tests
+get_test_status
+capture_screenshot
+```
+
+特点：贴近具体 Provider，参数可能复杂，适合 Adapter 或专家模式，不是普通 AI 的默认入口。
+
+#### L1：BDTool 原子 Operation
+
+面向稳定语义，例如：
+
+```text
+unity.scene.inspect
+unity.gameobject.inspect
+unity.component.modify
+unity.prefab.inspect
+unity.prefab.patch
+unity.tests.run
+unity.tests.status
+unity.screenshot.capture
+```
+
+每个操作必须拥有：
+
+- 稳定 Operation ID；
+- 输入/输出 JSON Schema；
+- effect 和风险级别；
+- 所需 capability；
+- 目标范围；
+- dry-run 规则；
+- 幂等/重试规则；
+- 验证策略；
+- Activity、Artifact、Proof 产出规则；
+- Provider 支持矩阵。
+
+#### L2：BDTool Workflow
+
+面向 AI 的默认调用入口，例如：
+
+```text
+workflow.inspect-unity-project
+workflow.inspect-scene
+workflow.safe-edit-prefab
+workflow.modify-component
+workflow.fix-missing-reference
+workflow.run-tests-and-report
+workflow.validate-build
+```
+
+Workflow 负责减少 AI 的编排负担，把“读取前置状态、执行编辑、保存、等待导入/编译、回读、验证、生成报告”固定化。
+
+#### L3：任务和治理
+
+由 Gateway、Formation、Activity、Artifact 和 Desktop 共同提供：
+
+- 任务目标和验收条件；
+- scope、lease、budget、timeout、cancel；
+- 风险审批；
+- 失败恢复和人工接管；
+- 尝试、提交、审核、返工历史；
+- 可回放的事件记录和证据索引。
+
+### 4.2 默认暴露策略
+
+AI 默认只看到：
+
+```text
+context / diagnose / scene / prefab / code / tests / build
+```
+
+只有在以下条件满足时才暴露更底层能力：
+
+- AI 明确请求专家模式；
+- 当前任务声明了对应领域；
+- Provider 能力矩阵确认支持；
+- Gateway 通过权限、范围和风险检查；
+- 每次调用写入 Activity；
+- 对写操作启用 dry-run 或预览/确认。
+
+`raw provider tool call` 只作为诊断和专家逃生舱，默认关闭或需要高权限，不得成为正常工作流。
+
+## 5. Provider 融合策略
+
+### 5.1 Capability Registry
+
+新增能力注册抽象，建议放入 Contracts/Application 边界，避免 Akio 映射字典无限增长：
+
+```text
+ProviderCapabilityDescriptor
+ProviderToolDescriptor
+OperationBinding
+CapabilityMatrix
+```
+
+每个 `OperationBinding` 至少包含：
+
+```text
+operationId
+providerId
+providerToolName
+inputMapper
+outputMapper
+riskLevel
+mutating
+requiredCapabilities
+supportedContexts
+verificationPlan
+fallbackPolicy
+```
+
+重要原则：
+
+- Provider 只报告真实支持的能力；
+- Catalog 只注册公共 Operation/Workflow，不注册 Provider 品牌工具；
+- 一个公共 Operation 可以有多个 Provider Binding；
+- Binding 缺失时返回 `CAPABILITY_UNSUPPORTED`，不尝试隐式切换到另一个 Provider；
+- Official 的脚本评估能力必须使用有限、生成式、可验证的 typed 契约，不能退化为任意 C# 执行入口；
+- Akio 的 custom tool 需要记录工具来源和版本，不能只依赖名称字符串。
+
+### 5.2 Provider 选择
+
+推荐默认策略：
+
+1. 用户或项目设置明确指定 Provider 时，严格使用指定 Provider；
+2. 未指定时，根据任务需求和已连接实例选择默认 Provider；
+3. 能力不支持时返回候选能力和原因；
+4. 只有在任务策略显式允许时，才允许用户确认后切换 Provider；
+5. 不把 Provider 切换当作透明重试，避免重复写入。
+
+### 5.3 取舍矩阵
+
+| 场景 | 优先 Provider | 说明 |
+| --- | --- | --- |
+| 连接诊断、项目上下文、场景层级、Console | Official 或两者均可 | 优先官方稳定公共契约 |
+| Prefab、组件、动画、Timeline、Addressables | Akio | 先复用成熟底层工具，再通过 Adapter 收敛输入输出 |
+| 自定义项目探针 | Akio custom tool | 需要项目侧显式注册、版本和 schema |
+| 统一验证、Activity、Artifact、CAS、任务治理 | BDTool | 不应放到 Provider |
+| Provider 不支持的能力 | 明确 unsupported | 不伪造 fallback，不返回占位成功 |
+
+## 6. 能力建设优先级
+
+### P0：M8 收尾和公共能力地基
+
+必须先完成：
+
+- 复用已冻结的 M8 交付证据；将仍未实测的 Windows 真窗口、无障碍、缩放、Codex 宿主加载与信任状态单独追踪；
+- Activity 的输入/输出摘要、错误、证据和产物索引；
+- Provider capability matrix；
+- Operation/Workflow 的统一错误、超时、取消和证明模型；
+- Catalog 生成和 MCP/CLI/Skill 的一致性测试。
+
+完成标准：同一构建的 CLI 和 MCP 发布相同的操作集合与 schema；同一操作保持一致的状态、错误语义和 Activity 数据结构，保留真实入口来源。项目级 Skill 通过 CLI 查询当前 Catalog 与 Provider 能力，不维护另一份操作清单；其固定示例须由同源对照测试覆盖。
+
+### P1：Unity 诊断闭环
+
+新增或上移：
+
+```text
+unity.editor.status
+unity.console.summary
+unity.console.entries
+unity.compilation.status
+unity.project.snapshot
+unity.scene.inspect
+unity.gameobject.inspect
+unity.asset.dependencies
+```
+
+优先解决 AI 最常见的“看不清当前状态、无法判断上一步是否生效、无法定位编译错误”问题。
+
+建议工作流：
+
+```text
+workflow.inspect-unity-project
+workflow.diagnose-editor
+workflow.inspect-scene
+```
+
+### P2：Scene/GameObject/Component 稳定编辑
+
+新增或上移：
+
+```text
+unity.scene.open
+unity.scene.save
+unity.gameobject.create
+unity.gameobject.modify
+unity.gameobject.delete
+unity.component.add
+unity.component.modify
+unity.component.remove
+```
+
+要求：
+
+- 目标使用稳定路径或 GlobalObjectId/Provider 稳定 ID；
+- 写入前返回预览差异；
+- 写入后回读目标；
+- 场景保存状态明确返回；
+- 删除和大范围修改默认需要确认；
+- 与现有 workspace CAS 区分：Editor 资产使用 Editor 侧版本/快照校验，不能只依赖文件 SHA-256。
+
+### P3：Prefab 完整闭环
+
+当前 `project.prefab-set-active` 只是最小写入切片，后续扩展为：
+
+```text
+unity.prefab.inspect
+unity.prefab.create
+unity.prefab.modify
+unity.prefab.apply-instance
+unity.prefab.revert-instance
+unity.prefab.validate
+```
+
+推荐 AI 默认调用：
+
+```text
+workflow.safe-edit-prefab
+```
+
+固定流程：
+
+```text
+inspect → plan/diff → lease → apply → save/import → inspect → validate → proof
+```
+
+### P4：代码、测试、截图和 Build 验证
+
+新增或上移：
+
+```text
+unity.code.inspect
+unity.code.edit
+unity.tests.run
+unity.tests.status
+unity.screenshot.capture
+unity.video.capture
+unity.build.validate
+unity.build.status
+```
+
+优先把“启动测试”与“测试通过”区分开：异步 Job 只有最终状态为 `succeeded/passed` 才能作为通过证据。
+
+推荐工作流：
+
+```text
+workflow.run-tests-and-report
+workflow.validate-build
+workflow.capture-proof
+```
+
+### P5：高级领域按真实任务再接入
+
+按需求逐步增加：
+
+```text
+animation / animator / timeline
+addressables / VFX / UI
+input-system
+profiler / performance
+playback / runtime observation
+```
+
+原则是“有任务才接入”，不以工具数量作为完成指标。
+
+## 7. AI 友好设计
+
+### 7.1 少调用而不是多工具
+
+AI 需要的是可预测的闭环，而不是 143 个工具名。每个 Workflow 应尽量做到：
+
+```text
+一次调用提交目标
+→ BDTool 生成执行计划
+→ 逐步执行并记录事件
+→ 返回结果、差异、失败点和下一步建议
+```
+
+对于复杂任务，允许 AI 使用：
+
+```text
+plan → approve → execute → verify
+```
+
+而不是让 AI 自己手工拼装十几个底层工具。
+
+### 7.2 输入设计
+
+避免强制 AI 编写项目特定脚本来监听参数。输入应支持：
+
+- `projectRef`、`editorRef`、`scope`；
+- 稳定目标选择器：路径、GUID、层级路径、组件类型；
+- `parameters` typed object；
+- `conditions`、`watch`、`timeout`、`sampling`；
+- `expectedState` 和 `assertions`；
+- `dryRun`、`approval`、`retryPolicy`；
+- `artifactPolicy`。
+
+对于不稳定字段，返回 schema、候选值和当前快照，而不是让 AI 猜字符串。
+
+### 7.3 能力发现
+
+推荐提供：
+
+```text
+capabilities.list
+capabilities.describe
+operations.list --domain prefab
+operations.describe unity.prefab.modify
+workflows.list
+workflows.describe workflow.safe-edit-prefab
+```
+
+能力描述必须包含：
+
+- 可用 Provider；
+- 所需 Unity 版本/包；
+- 是否需要运行 Editor/Play Mode；
+- 是否写入；
+- 风险等级；
+- 是否支持 dry-run；
+- 验证方式；
+- 不支持时的替代路径。
+
+### 7.4 稳定结果信封
+
+统一结果保持机器友好：
+
+```json
+{
+  "success": true,
+  "status": "completed",
+  "operationId": "unity.prefab.modify",
+  "taskId": "task-...",
+  "providerId": "akio",
+  "data": {},
+  "changedAssets": [],
+  "warnings": [],
+  "errors": [],
+  "artifacts": [],
+  "proof": {
+    "checks": [],
+    "verifiedAt": "..."
+  },
+  "next": null
+}
+```
+
+禁止仅依赖中文错误消息；错误码必须稳定，至少区分：
+
+```text
+CAPABILITY_UNSUPPORTED
+INVALID_TARGET
+PRECONDITION_FAILED
+EDITOR_UNREACHABLE
+EDITOR_BUSY
+JOB_STARTED
+JOB_RUNNING
+JOB_FAILED
+VERIFICATION_FAILED
+CANCELLED
+DELIVERY_UNKNOWN
+```
+
+## 8. 回放、监听和调试能力的规划位置
+
+回放不是第一阶段独立的大系统，而应作为 **任务执行记录 + 可选运行时观测** 的组合能力。
+
+### 8.1 三种数据
+
+1. **Command/Event Log**：记录 BDTool 调用了什么、输入摘要、输出、状态变化、时间线和错误。
+2. **State Snapshot**：在关键节点保存 Unity/项目/目标资产的结构化快照和哈希。
+3. **Runtime Trace**：在 Play Mode 或运行时按条件采样参数、事件、截图、性能计数器。
+
+### 8.2 设计原则
+
+- 监听规则使用 JSON/Schema 定义，不要求每次变化都重写脚本；
+- 监听对象、字段、时间窗、采样频率、事件条件、最大数据量和脱敏策略均为配置；
+- 先记录元数据和变化事件，只有命中条件才采样大对象/截图；
+- 回放输入和环境指纹必须保存；
+- 回放结果必须标记为“重现成功、部分重现、环境不一致或未验证”；
+- 不把任意 C# 代码执行作为默认监听方式。
+
+### 8.3 建议接口形态
+
+```text
+trace.session.start
+trace.session.stop
+trace.session.status
+trace.query
+trace.replay
+trace.compare
+```
+
+示例配置：
+
+```json
+{
+  "target": {
+    "scene": "Assets/Scenes/Test.unity",
+    "objects": ["Player", "/Gameplay/Enemy*"],
+    "components": ["CharacterController", "PlayerMotor"]
+  },
+  "window": {
+    "mode": "play-session",
+    "startAfterSeconds": 0,
+    "durationSeconds": 20
+  },
+  "watch": [
+    { "path": "Player/PlayerMotor.velocity", "sample": "fixed-step" },
+    { "path": "Player/Health.current", "onChange": true },
+    { "event": "Player.Died" }
+  ],
+  "assertions": [
+    { "path": "Player/Health.current", "operator": "gte", "value": 0 }
+  ],
+  "limits": {
+    "maxEvents": 10000,
+    "maxBytes": 52428800
+  }
+}
+```
+
+此能力应在 P5/P6 之后推进，先确保任务、Activity、Artifact、Job 和证明模型稳定。
+
+## 9. 任务治理和人工控制
+
+### 9.1 任务状态
+
+建议统一状态机：
+
+```text
+planned
+→ awaiting-approval
+→ running
+→ awaiting-verification
+→ completed
+
+running → cancelling → cancelled
+running → failed
+running → delivery-unknown
+awaiting-verification → rework
+```
+
+`started` 不等于 `passed`，`submitted` 不等于 `completed`。
+
+### 9.2 约束
+
+每个任务必须可表达：
+
+- 允许访问的项目和目录；
+- 允许写入的资产类型；
+- 目标资产 lease；
+- 最大时间、调用数、输出大小和成本预算；
+- 是否允许 Play Mode、Build、脚本评估；
+- 是否需要人工批准；
+- 失败后可重试次数；
+- 验证条件和证据要求。
+
+### 9.3 风险分级
+
+| 等级 | 示例 | 默认策略 |
+| --- | --- | --- |
+| R0 | 读取上下文、查询层级、读取 Console 摘要 | 自动执行 |
+| R1 | 截图、测试启动、只读探针 | 自动执行并记录 |
+| R2 | 修改组件、Prefab、场景、脚本 | dry-run/差异预览后执行 |
+| R3 | 删除资产、批量修改、Build、运行时注入 | 人工批准、强制验证 |
+| R4 | 任意脚本/原始 Provider 调用、跨项目操作 | 默认禁止，仅专家授权 |
+
+## 10. 目录和模块演进计划
+
+计划中的新增职责建议如下，避免把逻辑继续堆到现有 Kernel：
+
+```text
+BDTool.Contracts
+  Capabilities/
+  Operations/
+  Workflows/
+  Tracing/
+  Verification/
+
+BDTool.Application
+  CapabilityRegistry
+  OperationDispatcher
+  WorkflowRunner
+  PolicyEvaluator
+  VerificationRunner
+
+BDTool.Operations
+  Unity/
+    Diagnostics/
+    Scene/
+    GameObject/
+    Prefab/
+    Tests/
+    Build/
+    Trace/
+
+BDTool.Provider.Akio
+  AkioCapabilityCatalog
+  AkioOperationBindings
+  AkioInputMappers
+  AkioOutputMappers
+
+BDTool.Provider.Official
+  OfficialCapabilityCatalog
+  OfficialOperationBindings
+  OfficialTypedScriptOperations
+
+BDTool.Activity
+  ActivityEventStore
+  ArtifactIndex
+  ProofStore
+
+BDTool.Orchestration
+  TaskScope
+  LeaseManager
+  BudgetGuard
+  CancellationCoordinator
+```
+
+暂不建议：
+
+- 在 `AkioEditorKernel.cs` 中继续添加几百行静态 if/switch；
+- 让 Desktop 直接解析 Akio/Official 原始输出；
+- 让 MCP Adapter 自己实现 Provider 选择或验证；
+- 用 partial 文件掩盖单类职责集中。
+
+## 11. 里程碑和实施顺序
+
+持续目标覆盖本计划的全部交付项，不在 M11 结束时停下。按以下顺序推进；每个切片先冻结契约和验收条件，再实施、由主代理审核并记录验证证据：
+
+1. 完成 M11 剩余组件添加、删除和两个工作流；删除须先解决反向引用与实例覆盖的判定，不用单个 Prefab SHA 代替该证明。
+2. 闭合公共入口和诊断欠项：补验 CLI/MCP/Skill 同源 Catalog；按 §6 P1 验收还未覆盖的独立诊断能力及 `workflow.diagnose-editor`，对已有同等能力优先复用，不重复造入口。核实 Activity、错误/证明基础与 M12 的接口边界。
+3. 按 §6 P2–P3 依次补齐场景打开/保存、GameObject 创建/修改/删除、Prefab 创建和受限修改/实例应用/还原。分别定义脏状态、影响范围、确认和回读规则；不得把 M11.4 的根状态验证当作这些操作的证据。
+4. 顺序完成 M12 → M13 → M14 → M15。P4 的代码检查/编辑归入 M13 前置切片，视频取证归入 M12 截图与 Job 通过后的独立切片。M15 按实际任务定优先级，每个领域单独验收，不能以底层工具数量代替闭环。
+5. 逐项对照 §6、本节及 §15 审核全部里程碑，覆盖适用的 CLI、MCP、Desktop 和真实 Unity 隔离环境；补验 M8 剩余真窗口、无障碍、缩放、Codex 宿主加载与信任状态。既有证据仍适用则复用，发生变更则补测。
+
+本地通过不是发布完成。若某项验收需要尚未具备的环境、用户输入或另行授权，记录确切的缺口；未验收的任务不勾销，也不为启动下一切片而降低现有门槛。
+
+### M9：能力目录和适配层（分阶段）
+
+交付：
+
+- Provider capability registry/matrix；
+- OperationBinding 和统一 mapper 契约；
+- `capabilities.list/describe`；
+- CLI、MCP、Skill 共用 catalog；
+- Akio/Official 能力差异的 contract tests。
+
+验收：
+
+- 能准确回答“这个项目当前能做什么”；
+- Official 不支持的能力返回 `CAPABILITY_UNSUPPORTED`；
+- 不改变现有 14 个操作语义；
+- 无 Provider 直连路径。
+
+#### M9.1：Capability Registry + Prefab/Scene 差异审计
+
+M9.1 是当前已授权的首个实施切片，先建立“可发现、可解释、不可伪造”的能力注册表，再决定哪些能力进入公共 Catalog。它不是一次性迁移 Akio 工具，也不等于完整 Prefab/Scene 编辑。
+
+首个切片按以下顺序推进：
+
+1. `M9.1-A`：冻结 `Capability`、`CapabilityBinding`、Provider 状态和描述字段的 Contracts；
+2. `M9.1-B`：在 Core 建立只读 Registry，并为 Akio/Official 适配 Provider 描述元数据；
+3. `M9.1-C`：通过 Application/Catalog 暴露只读 `capabilities.list` 与 `capabilities.describe`，不让 Desktop 或 MCP 直接调用 Provider；
+4. `M9.1-D`：保留并回归当前 14 个操作，补充 Prefab/Scene 能力差异审计和契约测试。
+
+当前进度：`M9.1-A` 至 `M9.1-D` 已完成。Contracts/Core/Operation 定向测试 16/16、全量测试 680/680、Release 构建、格式检查和差异检查均通过；14 个既有操作保持兼容，Prefab/Scene/Console 的 Provider 差异已在隔离 Unity 6 区域完成证据复核。完整 Prefab/Scene 编辑仍保留为后续范围，详见决策记录 `docs/decisions/0016-bdtool-m9-1-capability-registry.md`。
+
+M9.1 的能力状态至少区分：
+
+```text
+available       已有对应契约、Provider 声明和本环境验证证据
+unverified      有契约或 Provider 声明，但当前环境尚未完成真实验证
+unsupported     当前 Provider 或公共契约明确不支持
+planned         仅在计划中，尚未进入可调用实现
+```
+
+Provider 声明不能单独把能力标成 `available`；没有真实验证证据的能力最多是 `unverified`。`planned` 和 `unsupported` 均不得进入成功执行路径。
+
+M9.1 验收条件：
+
+- AI 可以读取当前能力、Provider 绑定、风险、前置条件、验证方式和替代路径；
+- Akio/Official 的 Prefab、Scene、Console、Test、Screenshot 差异可解释；
+- `available`、`unverified`、`unsupported`、`planned` 不混用，且 unsupported 不被映射为成功；
+- `capabilities.list/describe` 通过 Gateway 进入，不能读取全局配置、绕过项目边界或直连 Provider；
+- 现有 14 个操作的输入、输出、错误码和行为保持兼容；
+- 离线 Contract/Core 测试通过后，使用 `E:\AI\BDTools\M7TestArea` 下的新隔离区域完成必要的 Unity 6 真实验证；
+- 文档记录实际命令、退出码、产物路径和未验证范围。
+
+### M10：诊断、Scene 和 GameObject
+
+实施边界与验证证据见 [0017](../decisions/0017-bdtool-m10-unity-inspection.md)。仅为活动场景提供只读能力；不覆盖打开/保存、完整 Prefab 检查、Runtime 或自动启用 Provider。
+
+交付：
+
+- 诊断/Console/编译状态高层操作；
+- Scene/GameObject inspect；
+- 精确层级路径与受 Editor 进程、场景路径约束的可回传对象引用；
+- 只读工作流 `workflow.inspect-unity-project`、`workflow.inspect-scene`。
+
+验收结果：
+
+- `workflow.inspect-unity-project` 一次读取项目、Editor、Console 和活动场景；如需定位对象，可用 `unity.gameobject.inspect` 读取目标快照。
+- CLI 返回的作用域引用可在同一个 Editor 进程、同一个活动场景内通过 MCP 回读；验证了同名歧义和过期引用被拒绝，不承诺跨场景重载或跨 Editor 重启稳定。
+- 真实 Unity `6000.6.0f1` 隔离项目的 CLI/MCP 端到端验收通过，478 个项目文件哈希不变；Release 回归 790/790 通过。命令、证据和未验证范围见 [0017](../decisions/0017-bdtool-m10-unity-inspection.md)。
+
+### M11：Prefab 和 Component 安全编辑
+
+`M11.1` 已验收：加固已有 `project.prefab-set-active`，未增加 Catalog 操作（仍为 20 个）。真实 Unity `6000.6.0f1` 中，Official 和 Akio 的 CLI 预览、真实保存、stale 拒绝与 stdio MCP 预览均通过；逐文件核验 480 个项目文件，真实写仅改变各自的目标 Prefab，无关脏资产未被保存。Release 回归 812/812。详见 [0018](../decisions/0018-bdtool-m11-prefab-activation-safety.md)。
+
+`M11.2` 已在真实 Unity `6000.6.0f1` 上通过 CLI 与 stdio MCP 验收；491 个项目文件逐文件核验无变化，旧快照保持兼容，Release 回归 892/892。详见 [0019](../decisions/0019-bdtool-m11-prefab-inspection.md)。当前文件 SHA 不等价于通用对象级 CAS。
+
+**M11.2：只读 `unity.prefab.inspect`。** Akio 的 `bdtool_core_read` 与 Official 固定 `script eval` 都只返回旧的扁平快照（根名、直接子对象数与磁盘 SHA 等），场景 `get_hierarchy` 也不能定位任意指定 Prefab。保持 `project.asset-snapshot` 输入输出不变；新增独立的 typed capability，通过 Akio 的只读 Core/Adapter 工具实现并验收。Official 在专用固定路径实测以前明确不支持，不回退到场景或旧快照。
+
+- 输入只有 `assetPath`（项目 `Assets/` 内的规范化 `.prefab` 相对路径，拒绝项目边界逃逸）、`maxDepth`（默认 8，范围 0–32）、`maxObjects`（默认 500，范围 1–2000）、`maxComponentSlots`（默认 1500，范围 0–5000，全结果共用；0 表示不读取组件）。未知字段、非法类型或预算越界返回 `INVALID_ARGUMENT`。
+- 结果包含 `assetPath`、`sha256`、`unityVersion`、`nodes`、`hierarchyTruncated`、`componentsTruncated`。节点按 Unity sibling 顺序先序排列，包含 `index`、`parentIndex`（根为 `null`）、`name`、`activeSelf`、`components`；组件按对象中的槽位顺序返回槽位索引及类型全名/程序集名，缺失脚本只标记缺失，不猜测类型。组件不读取序列化值。显式不请求组件不计作截断；报告预算截断不等于已看到完整 Prefab。
+- 节点和槽位索引仅用于解释本次返回，支持区分同名节点，不是写入引用或 CAS。SHA 是单个磁盘文件证据，不能给导入缓存、依赖或编辑状态背书。读取期间检测到文件指纹变化返回 `PRECONDITION_FAILED`；合法路径不存在返回 `NOT_FOUND`，存在但无法载入有效 Prefab 返回 `EXECUTION_FAILED`，Provider 或只读工具能力未装配返回 `CAPABILITY_UNSUPPORTED`。坏响应不得降级为成功空快照。
+- 验收：通过真实 CLI 与 MCP 读取含同名子节点和组件的 Prefab，覆盖预算截断、缺失目标和不支持 Provider；对隔离项目 `Assets/Packages/ProjectSettings` 逐文件核验不变。Provider 只读取导入资产，不打开场景或 Prefab 编辑模式，不调用 Undo、保存或导入。变体、嵌套 Prefab、缺失脚本的支持只能按实际验证结果记录。
+
+**M11.3：只读 `unity.prefab.validate`。** 复用 `unity.prefab.inspect` 的输入、预算和专用 Provider 路由，首版只检查实际返回的缺失脚本槽位，同名兄弟不算问题。已确认缺失脚本则 `data.outcome=failed`；无发现且有截断或跳过组件则 `incomplete`；两个维度均覆盖且无发现才 `passed`。`status=completed` 仅表示检查已执行。该结论不包含依赖完整性、Variant 继承语义、序列化值或项目级有效性。
+
+`M11.3` 已在真实 Unity `6000.6.0f1` 上通过 CLI 与 stdio MCP 验收。独立 Unity API 确认夹具恰有一个缺失脚本槽位；验收前后 494 个项目持久文件清单完全相同，Release 回归 911/911。详见 [0020](../decisions/0020-bdtool-m11-prefab-validation.md)。
+
+**M11.4：最小 Prefab patch（通过源码集成验收，未发布）。** `unity.prefab.patch` 只允许普通、非嵌套 Prefab 根对象的 `activeSelf` 变更，保留旧 `project.prefab-set-active`；只有 Akio 专用绑定受支持。写入绑定单资产、持久根 ID、期望旧值和文件 SHA，进程内租约不替代跨进程锁。预览和 no-op 不保存、不导入、不写 Undo；真实保存必须回读同一标识和实际值，写后 SHA 必须等于根活动位单字节 delta 的预计算结果，并由 Workspace 交叉核验。提交后结果无法证明时返回 `EXECUTION_UNCERTAIN`，不自动重试。
+
+真实 Unity `6000.6.0f1` 的公共 CLI 预览及正向写、stdio MCP 逆向恢复和拒绝路径均通过；519 个持久文件中，正向只改目标根活动位，恢复后清单完全一致。.NET Release 回归 1045/1045，独立 Unity EditMode 31/31。详见 [0021](../decisions/0021-bdtool-m11-prefab-root-patch.md)。
+
+**M11.5：`unity.component.modify`（通过源码集成验收，未发布）。** 首版只接受普通、非嵌套、无子节点且仅有 Transform 和唯一 BoxCollider 的 Prefab 根；唯一可写字段为 `UnityEngine.BoxCollider.isTrigger`。不收类型名、组件索引、属性名或任意反射请求；不保证使用该 Prefab 的实例行为不受源值改变影响。
+
+- `unity.prefab.inspect` 新增可选布尔 `includeRootBoxColliderState`（默认 false，不发送到旧 Adapter）；开启时必须有至少两个组件槽位预算。只有根及其单一 BoxCollider 符合上述导入形态、存在同资产持久身份时，结果才附加 `rootBoxCollider: { componentLocalFileId, isTrigger }`。默认和不符合时省略该字段，不改变原组件槽位、校验工作流或旧 Provider 响应；该值是导入态只读观察，不是写权限。
+- 公共修改输入恰为 `assetPath`、`rootIdentity: {assetGuid, localFileId}`、`componentLocalFileId`、`expectedSha256`、`expectedIsTrigger`、`desiredIsTrigger`、`dryRun`，七项显式必填。GUID、十进制本地 ID、SHA 沿用 M11.4；组件 ID 不得等于根 ID。外层可强制预览。Akio 私有工具 `bdtool_component_modify` 展平为 `assetPath, assetGuid, rootLocalFileId, componentLocalFileId, expectedSha256, expectedIsTrigger, desiredIsTrigger, dryRun`；必须声明 mutating，复用 Gateway、单资产范围与 Prefab 共享写租约。Official 明确 `CAPABILITY_UNSUPPORTED`，无回退。
+- Editor 保存前同时核对磁盘 SHA、meta GUID、导入根与组件身份及旧值。磁盘为 M11.4 的有界规范文本子集，仅允许无子节点根 GameObject、Transform 和 BoxCollider 三个对应文档；根槽位引用、两组件反向所有权与 Transform 父子关系须一致，且唯一规范 `m_IsTrigger` 为 `0` 或 `1`。必须在临时加载前通过磁盘预检；临时对象 GUID/本地 ID 和旧值仅用于核对，不代替导入态身份。
+- 预览和 no-op 不加载、不保存、不导入、不写 Undo，返回原 SHA 和原值。写入前重复前置条件，保存并同步导入单资产后回读实际值和同一持久 ID；写后 SHA 必须等于原文件单字节修改的预计算值，且由 Workspace 交叉核验。公开证据字段为 `assetPath, rootIdentity, componentLocalFileId, previousSha256, newSha256, previousIsTrigger, desiredIsTrigger, observedIsTrigger, wouldChange, dryRun, saved, verified`。只有确认真实写入才返回 `changedAssets`；交付后未知返回 `EXECUTION_UNCERTAIN`，禁止自动重试或回滚。非法输入或不支持资产形态为 `INVALID_ARGUMENT`，有效目标的身份、SHA 或旧值不匹配为 `PRECONDITION_FAILED`，资产不存在为 `NOT_FOUND`。
+- 验收：旧 inspect 及根 patch 不回归；Release 全量、独立 Unity 6.6 EditMode；新隔离工程里的公共 CLI 预览与正写、stdio MCP 逆写、只读身份/值读取、结构与 stale 拒绝、Official 不支持，逐文件核对正写只改 `m_IsTrigger` 一个字节和恢复后完整清单。真实组件探针已证明该最小夹具可逆且二次导入标识稳定，但不替代公共入口验收。
+
+真实 Unity `6000.6.0f1` 通过公共 CLI 正向写与 stdio MCP 逆写，目标 `m_IsTrigger` 单字节变化，恢复后 542 个持久文件的清单字节完全一致。.NET Release 1156/1156、独立 Unity EditMode 49/49。详见 [0022](../decisions/0022-bdtool-m11-component-modify.md)。
+
+**M11.6：`unity.component.add`（已通过源码集成验收，未发布）。** 首版只在已验证的 Unity `6000.6.0f1`、Akio 专用桥接上，向普通、非嵌套、无子节点并且根恰有一个 `UnityEngine.Transform` 的有界文本 Prefab 加一个默认 `UnityEngine.BoxCollider`。不接受自定义值、任意类型名、组件索引、已有 BoxCollider、场景对象、Variant 或嵌套。其他 Editor 版本/Official 明确 `CAPABILITY_UNSUPPORTED`；形态不支持为 `INVALID_ARGUMENT`，不是 no-op。源资产变更可能影响其使用者；没有跨进程锁或实例隔离保证。
+
+- 公开输入严格且恰为 `assetPath, rootIdentity: {assetGuid, localFileId}, componentKind: "boxCollider", expectedSha256, dryRun`。沿用 M11.5 的路径/GUID/本地 ID/SHA 和外层预览规则。Workspace 取目标与现有 `.meta` 的唯一 SHA，单资产写范围只含 Prefab；扩展复用 Prefab 共享租约和 Gateway。应用层 Editor 输入和 Akio 私有工具 `bdtool_component_add` 都使用展平的 `assetPath, assetGuid, rootLocalFileId, componentKind, expectedSha256, expectedMetaSha256, dryRun`。`expectedMetaSha256` 是应用层观测，不是公开输入。提交后只有 Workspace 同时核对目标和不变的 `.meta`，才承认证据。断言 SHA 或身份不匹配属 `PRECONDITION_FAILED`，资产不在为 `NOT_FOUND`。
+- Core 在加载临时内容前对照持久导入根/Transform、目标 SHA、meta SHA/GUID，以及严格磁盘形态：正好根 GameObject 和关联 Transform 两个普通文档，根槽位只指该 Transform、反向所属匹配、无父无子、无派生或外部对象引用。临时加载后再校验根和 Transform 持久身份、形态及外部磁盘条件；真实写只在隔离内容上 AddComponent 并只保存/导入目标。预览不加载、不添加、不保存、不导入、不写 Undo。默认态为 `isTrigger=false`、enabled、零 center、单位 size、无外部物理材质。
+- 保存后同步导入，以同一根和 Transform、唯一新 BoxCollider 的 AssetDatabase 持久 ID、磁盘 `!u!65` 锚、根新槽位与组件反向所有权互证。严格检查默认 BoxCollider 文档；从写后原始字节移除唯一新增的根槽位行/末尾文档后，必须逐字节还原写前 Prefab，`.meta` SHA 必须完全未变，新 ID 不能与基线锚重复。不能预猜新 ID、写后 SHA 或用临时 ID 充数。只要保存开始后无法证明结果，即 `EXECUTION_UNCERTAIN`，不自动重试、不回滚、不调用 remove。
+- 公共结果字段 `assetPath, rootIdentity, transformLocalFileId, componentKind, previousSha256, newSha256, metaSha256, wouldChange, dryRun, saved, verified`；只有真实验证成功时才额外返回 `componentLocalFileId` 和单目标 `changedAssets`。Akio/应用内部成功结果将根身份展平为 `assetGuid, rootLocalFileId`，其余字段相同（Adapter 在预览省略 `componentLocalFileId`；公开层再恢复嵌套根身份）。预览返回原 SHA、`wouldChange=true` 与 `saved=verified=false`，真实成功返回不同的新 SHA、`wouldChange=saved=verified=true`。投递后丢失、伪造/不完整证据或工作区不一致不发布成功 Proof。
+- 验收：独立 Unity EditMode 验证默认值、添加前/后双形态、字节重建、meta 无变化和同步导入 ID 稳定；全量 Release；两个一次性隔离样本分别走公共 CLI/MCP，预览、错身份/stale/不支持形态和 Official 均无副作用，真实正写后用独立解析和完整项目清单核对只增目标槽位/文档，再保留样本与证据。不用删除来恢复测试。原理探针见 `E:/AI/BDTools/M7TestArea/m11-component-probe-20261129/ProbeEvidence`，不替代公开验收。
+
+.NET Release 1231/1231，独立 Unity `6000.6.0f1` EditMode 64/64；公共 CLI 和 stdio MCP 各实写一次，516 个持久文件只变两份预定 Prefab，独立解析可逐字节重建两份原资产。详见 [0023](../decisions/0023-bdtool-m11-component-add.md)。
+
+**组件删除：首版仅写 BDTool 管理的隔离副本，未注册、未验收。** 保存目标 Prefab 可触发回调改写非目标文件，故首版不直接写活动工程，也不自动回写来源工程。用户获得经 Unity 重新导入、回读的副本差异，供人工审查；仅对副本作出的证明不延伸到来源工程。受控工程、过期拒绝、目标及非目标文件验证、CLI/MCP 真实写入门槛见 [0024](../decisions/0024-bdtool-m11-component-remove-discovery.md)。删除和两个工作流仍是待交付项。
+
+M11.7 的内部实现已能从受限 Prefab 的源字节生成删除默认根 BoxCollider 后的候选。此步骤不写文件、不提供公共命令，也不能判断引用者；真实 Editor 测试记录见 [0024：内部目标字节候选](../decisions/0024-bdtool-m11-component-remove-discovery.md#已实现的内部目标字节候选)。
+
+交付：
+
+- Prefab inspect/patch/validate；
+- Component add/modify/remove；
+- 预览差异、lease、CAS/快照检查、保存后回读；
+- `workflow.safe-edit-prefab`、`workflow.modify-component`。
+
+验收：
+
+- 只改目标资产；
+- stale 目标被拒绝且无副作用；
+- 失败保留错误和中间证据；
+- Akio 优先，Official 能力不足时明确 unsupported 或走有限 typed 脚本路径。
+
+### M12：测试、截图、Job 和验证报告
+
+交付：
+
+- tests run/status；
+- screenshot capture；
+- Job 状态/取消/超时/DeliveryUnknown；
+- `workflow.run-tests-and-report`、`workflow.capture-proof`。
+
+验收：
+
+- 启动测试不被报告为通过；
+- 只有最终成功状态进入 proof；
+- 取消和未知投递状态可追踪；
+- Activity、Artifact、Desktop 可查看。
+
+### M13：Build 和项目验证
+
+交付：
+
+- build validate/status；
+- 编译、资源、场景、测试综合报告；
+- `workflow.validate-build`。
+
+验收：
+
+- 构建产物、日志、警告、错误和环境指纹齐全；
+- 不把编译成功等同于运行时质量通过；
+- 失败可定位到阶段和证据。
+
+### M14：配置驱动 Runtime Trace / Replay
+
+交付：
+
+- trace session、watch、query、compare、replay；
+- 输入/环境指纹、时间窗、采样、数据上限；
+- 断点式快照和差异报告；
+- Desktop Trace/Replay 页面。
+
+验收：
+
+- 同一配置可重复执行，不依赖一次性脚本；
+- 数据超限会受控停止并报告；
+- 环境不一致被明确标记；
+- 回放结果有可审查证据。
+
+### M15：高级领域和专家通道
+
+按实际任务增加 Animator、Timeline、Addressables、VFX、Input System、Profiler 和运行时调试。
+
+验收标准不是“工具数量”，而是每个领域至少有：
+
+```text
+能力发现 + 一个高层 Operation + 一个闭环 Workflow + 验证 + Activity/Artifact/Proof
+```
+
+## 12. 测试和验收策略
+
+### 12.1 契约测试
+
+- Catalog Schema 与 Handler 一致；
+- CLI、MCP、Skill 的输入输出一致；
+- 每个 Operation 的错误码稳定；
+- Provider 能力矩阵与实际声明一致；
+- 不支持能力不会被映射为成功。
+
+### 12.2 Provider 测试
+
+- Akio/Official 各自的 input/output mapper；
+- Editor 不可达、忙、超时、取消、重复请求；
+- Official typed script 的输入白名单和输出 schema；
+- Provider 版本、Unity 版本、包版本不兼容。
+
+### 12.3 安全和并发测试
+
+- scope 越界；
+- 资产 lease 冲突；
+- stale CAS/快照；
+- 二次提交和重复 request；
+- 删除/批量写入审批；
+- Activity 脱敏和 Token 不落盘。
+
+### 12.4 真实 Unity 验证
+
+每个新增写操作至少需要：
+
+```text
+隔离项目
+→ 读取前快照
+→ dry-run/差异
+→ 真实执行
+→ 保存/导入/编译等待
+→ 回读
+→ 断言
+→ 失败恢复或回滚证据
+```
+
+每个异步 Job 至少需要：
+
+```text
+start → poll → final status → artifact/proof
+```
+
+### 12.5 性能口径
+
+只有在明确输入、Unity 版本、Provider、机器和统计方式后，才报告性能变化。工具数量减少不等于性能提升；高层 Workflow 的价值首先以调用次数、失败率、验证完整性和 AI 成功率衡量。
+
+## 13. 开发执行规则
+
+1. M8 已完成并冻结；从 M9.1-A 的 Contracts 和能力状态语义开始，不重复把已完成的 M8 事项列为前置阻塞。
+2. 每个里程碑先更新决策记录，再实现代码。
+3. 先冻结 Contracts 和错误语义，再并行实现 Provider Adapter、Operation、Workflow、Skill 和测试。
+4. 每个文件只允许一个明确写入负责人；保留当前用户未提交修改。
+5. 主代理审核真实 diff、调用链、测试命令和真实 Unity 证据，不仅采信总结。
+6. 未真实验证的 Provider 能力标记为 planned/unsupported，不写成 available。
+7. M10 只读检查与 M11.1–M11.6 Prefab/组件切片已通过源码验收；下一项为组件删除，随后才进入工作流。不将读取索引、活动状态或 `isTrigger` 写入泛化为任意组件或属性编辑。按 §11 后续顺序实施，不越阶段启动 Runtime Trace/Replay、批量迁移 Akio 工具或 Desktop 大改。
+8. 任何真实 Unity 验证必须使用 `E:\AI\BDTools\M7TestArea` 下的隔离区域，不修改 `D:\UnityHub\Project\TitanFall2验证`。
+9. 用户已授权为本次变更推送可回滚的 Git 检查点。仅纳入已审核的本次文件，不批量暂存或连带推送工作树中的 M8 用户改动。检查点不是发布。
+
+## 14. 首个实施包：M9.1-A 至 M9.1-D
+
+当前首个实施包确定为 **M9.1：Capability Registry + Prefab/Scene 差异审计**，原因：
+
+- 不需要一次性引入全部 143 个 Akio 工具；
+- 可以先解决“底层已有能力但 BDTool 不知道如何暴露”的核心问题；
+- 能让 AI 在调用前知道支持矩阵和风险；
+- 能为后续 Prefab、Scene、Test、Trace 复用同一适配契约；
+- 可以用现有 14 个操作保持兼容，增量演进。
+
+M9.1 不同时实现完整 Prefab 编辑、运行时回放或 Desktop 大改。实施边界为：
+
+```text
+M9.1-A：Capability/Binding Contracts
+M9.1-B：Akio/Official Registry 适配
+M9.1-C：capabilities.list/describe
+M9.1-D：现有 14 操作迁移和契约测试
+```
+
+`M9.1-A` 至 `M9.1-D` 已完成，见 §11 与决策 0016。完整 Prefab/Scene 编辑不属于 M9.1；CLI/MCP/Skill 同源 Catalog 的整体补验仍由 §11 追踪。
+
+## 15. 完成定义
+
+本计划整体完成的定义：
+
+- BDTool 是 AI 调用 Unity 的唯一稳定入口；
+- AI 默认使用高层 Workflow，不依赖一次性脚本拼接；
+- Akio 和 Official 的能力差异可发现、可解释、不可伪造；
+- 写操作具备 scope、预览、验证、证据和可恢复边界；
+- Job、取消、失败、DeliveryUnknown 和人工接管有统一状态；
+- Activity、Artifact、Proof 可在 CLI/MCP/Desktop 中关联查看；
+- Runtime Trace/Replay 可配置监听输入、状态、时间窗和采样限制；
+- 真实 Unity 隔离项目和自动化契约测试均有证据；
+- 未实现能力明确标注为 unsupported/planned，而不是以占位功能掩盖。
+
+### 15.1 M9.1 完成定义
+
+- Registry Contracts 已冻结并由 Contracts/Core 所有，不依赖 Desktop 或 Provider 私有类型；
+- Akio/Official 的能力描述与绑定状态可序列化、可审计，不含 Token、宿主会话或原始响应；
+- `capabilities.list/describe` 的只读查询已通过 Gateway 进入，并具有稳定错误语义；
+- 当前 14 个操作回归通过，新增能力查询不会改变既有操作语义；
+- Prefab/Scene 差异审计有明确证据，未验证能力没有被标记为 available；
+- 离线测试与隔离 Unity 6 验证均有命令、退出码和产物记录；
+- 明确记录未实现的完整 Prefab 编辑、Runtime Trace/Replay、测试/截图/Job 扩展范围。
+
+## 16. M9.1 明确不做的范围
+
+在 M9.1 完成前，不执行以下超出当前切片的工作：
+
+- 不实现完整 Prefab 编辑、Scene 批量编辑或组件通用修改；
+- 不实现 Runtime Trace/Replay、Profiler、截图、Test Runner 或真实 Job 取消；
+- 不批量迁移 Akio 的 100+ 底层工具，也不把 `unity-mcp` 工具平行暴露给普通 AI；
+- 不让 Desktop、MCP 或 Skill 绕过 Gateway 直连 Provider；
+- 不修改原始 TTF2 Unity 项目；
+- 不把 Provider 静态声明当作真实可用证据；
+- 不覆盖当前用户未提交改动，不提交或推送 Git，除非用户另行明确要求。
+
+---
+
+## 附录 A：建议的 AI 调用示例
+
+### A.1 查询能力
+
+```text
+capabilities.list(domain="prefab", task="modify")
+→ 返回：支持的 Provider、风险、前置条件、是否支持 dry-run、验证计划
+```
+
+### A.2 安全修改 Prefab
+
+```text
+workflow.safe-edit-prefab(
+  target={"assetPath":"Assets/Prefabs/Player.prefab"},
+  patch=[{"component":"BoxCollider","property":"size","value":[1,2,1]}],
+  dryRun=false,
+  approval="required",
+  verify=["reopen-and-read","compile-clean"]
+)
+```
+
+### A.3 配置驱动监听
+
+```text
+trace.session.start(
+  target={"scene":"Assets/Scenes/Test.unity","objects":["Player"]},
+  window={"mode":"play-session","durationSeconds":20},
+  watch=[
+    {"path":"Player/Health.current","onChange":true},
+    {"path":"Player/Movement.velocity","sample":"fixed-step"}
+  ],
+  assertions=[{"path":"Player/Health.current","operator":"gte","value":0}]
+)
+```
+
+这些示例表达目标接口，不代表当前 Catalog 已经支持。
+
+## 附录 B：与当前已有文档的关系
+
+- `README.md`：当前实现状态和已验证能力的事实来源；
+- `docs/decisions/0001...0015`：已经完成或正在验收的里程碑决策记录；
+- `skills/`：当前可安装给 Codex 的 Skill；
+- `MyUnityAI/DESIGN.md` 等：较早的 MyUnityAI 产品设计参考；本计划以当前 BDTool 的实际产品名、Catalog 和 Provider 状态为准；
+- `unity-cli/docs/tools.md`：Akio 底层能力参考，不是 BDTool 公共 API 清单。
