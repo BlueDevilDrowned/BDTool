@@ -33,6 +33,26 @@ foreach ($member in @(@($sourcePrefab,$src),@("$sourcePrefab.meta",$meta))) {
 }
 $snapshot = [BDTool.Provider.Local.PrefabReview.PrefabReviewSource]::Read($sourceProject,'Assets/target.prefab')
 $snapshot.RequireUnchanged($prefabSha,$metaSha)
+$preview = $null
+if ($Case -eq 'Positive') {
+    # 预览在独立宿主进程退出后，当前宿主只能用收到的不透明票据确认，不能传回自报摘要。
+    $previewCommand = {
+        $ErrorActionPreference = 'Stop'
+        [void][Reflection.Assembly]::LoadFrom($args[0])
+        $hostStore = [BDTool.Provider.Local.PrefabReview.PrefabReviewReceipts]::new($args[1],$args[2],$null)
+        $p = $hostStore.Preview('Assets/target.prefab','2c74643b8be559f409388f08da147582','2866520659692507341','6267642279656454199','3607925450391752611')
+        @{pid=$PID;id=$p.ReceiptId;candidate=$p.CandidateSha256;summary=$p.Summary} | ConvertTo-Json -Compress
+    }
+    $json = & (Join-Path $PSHOME 'pwsh.exe') -NoLogo -NoProfile -NonInteractive -CommandWithArgs $previewCommand.ToString() $ProviderAssembly $sourceProject $owned
+    if ($LASTEXITCODE -ne 0) { throw '独立预览进程失败' }
+    $preview = $json | ConvertFrom-Json
+    if (!$preview.pid -or $preview.pid -eq $PID -or $preview.id -cnotmatch '^[0-9a-f]{64}$') { throw '未取得跨进程票据' }
+    $hostStore = [BDTool.Provider.Local.PrefabReview.PrefabReviewReceipts]::new($sourceProject,$owned,$null)
+    $snapshot = $hostStore.Confirm($preview.id)
+    $rejected = $false
+    try { [void]$hostStore.Confirm($preview.id) } catch [IO.IOException] { $rejected = $true }
+    if (!$rejected) { throw '已消费票据未拒绝重复投递' }
+}
 $run = $snapshot.Stage($owned)
 $proj = Join-Path $run 'UnityProject'
 $evidence = Join-Path $run 'evidence'
@@ -106,6 +126,7 @@ if ($Case -eq 'UnknownField') {
     Invoke-Editor readback ReadBack
     if (Compare-Object $applied @(Save-Inventory readback)) { throw '独立回读产生持久差异' }
     $resultHash = (Get-FileHash $target).Hash
+    if ($resultHash -ne $preview.candidate) { throw 'Unity 实际回读候选与先前宿主预览不符' }
     if ((Get-Content -Raw "$evidence/readback.ok") -ne $resultHash -or (Get-FileHash "$target.meta").Hash -ne $metaSha) { throw '回读证据不匹配' }
     $diff = & git --no-pager diff --no-index --no-ext-diff -- "$run/incoming/target.prefab" $target
     if ($LASTEXITCODE -ne 1) { throw '没有可审查差异' }; [IO.File]::WriteAllLines("$evidence/isolated-only.diff",[string[]]$diff)
@@ -115,5 +136,5 @@ if ((Get-FileHash "$run/incoming/target.prefab").Hash -ne $prefabSha -or (Get-Fi
 $finalSource = [BDTool.Provider.Local.PrefabReview.PrefabReviewSource]::Read($sourceProject,'Assets/target.prefab')
 $finalSource.RequireUnchanged($snapshot.PrefabSha256,$snapshot.MetaSha256)
 if (@(Get-ChildItem -LiteralPath $sourceProject -Recurse -Force).Count -ne 3) { throw '合成来源出现非预期文件或目录' }
-[IO.File]::WriteAllText("$evidence/acceptance.json",(@{case=$Case;status='passed';run=$run;source=$sourceProject;prefabSha256=$prefabSha;metaSha256=$metaSha;publicCommand=$false} | ConvertTo-Json))
+[IO.File]::WriteAllText("$evidence/acceptance.json",(@{case=$Case;status='passed';run=$run;source=$sourceProject;prefabSha256=$prefabSha;metaSha256=$metaSha;previewPid=$preview.pid;confirmPid=$PID;previewCandidate=$preview.candidate;publicCommand=$false} | ConvertTo-Json))
 Write-Output "通过：$evidence/acceptance.json"

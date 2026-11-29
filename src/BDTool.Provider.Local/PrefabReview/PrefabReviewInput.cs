@@ -12,7 +12,7 @@ public static class PrefabReviewInput
 {
     // 只认 6000.6.0f1 默认导入器的七行 ASCII 文本；整份采用同一种换行，最后一行也必须结束。
     private static readonly Regex DefaultImporter = new(
-        @"\AfileFormatVersion: 2(?<eol>\r?\n)guid: (?!0{32})[0-9a-f]{32}\k<eol>" +
+        @"\AfileFormatVersion: 2(?<eol>\r?\n)guid: (?<guid>(?!0{32})[0-9a-f]{32})\k<eol>" +
         @"PrefabImporter:\k<eol>  externalObjects: \{\}\k<eol>" +
         @"  userData: ?\k<eol>  assetBundleName: ?\k<eol>  assetBundleVariant: ?\k<eol>\z",
         RegexOptions.CultureInvariant);
@@ -26,9 +26,7 @@ public static class PrefabReviewInput
     {
         byte[] prefabCopy = CheckedSnapshot(prefab, 16 * 1024 * 1024, expectedPrefabSha256, "Prefab");
         byte[] metaCopy = CheckedSnapshot(meta, 4096, expectedMetaSha256, "meta");
-        // Latin1 将字节一对一映射成字符；非 ASCII、BOM 或额外行均不可能匹配白名单。
-        if (!DefaultImporter.IsMatch(Encoding.Latin1.GetString(metaCopy)))
-            throw new InvalidDataException("meta 不符合默认 PrefabImporter 七行格式。");
+        CheckedImporterGuid(metaCopy);
 
         string root = CheckedRoot(ownedRoot);
         string run = Path.Combine(root, Guid.NewGuid().ToString("N"));
@@ -40,6 +38,14 @@ public static class PrefabReviewInput
         WriteNew(Path.Combine(incoming, "target.prefab"), prefabCopy);
         WriteNew(Path.Combine(incoming, "target.prefab.meta"), metaCopy);
         return run;
+    }
+
+    /// <summary>从有界的私有快照验证整份默认 meta；Latin1 一对一映射使非 ASCII 字节不能混入白名单。</summary>
+    internal static string CheckedImporterGuid(byte[] meta)
+    {
+        Match match = DefaultImporter.Match(Encoding.Latin1.GetString(meta));
+        if (!match.Success) throw new InvalidDataException("meta 不符合默认 PrefabImporter 七行格式。");
+        return match.Groups["guid"].Value;
     }
 
     /// <summary>只对有界副本计算摘要，后续格式检查和写入均不再使用调用方数组。</summary>

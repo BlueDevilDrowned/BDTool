@@ -6,7 +6,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace BDTool.Provider.Local.PrefabReview;
 
-/// <summary>主机绑定工程中 Prefab 及元数据的原始快照。不公开数组，不解释 Unity 内容。</summary>
+/// <summary>主机绑定工程中 Prefab 及元数据的私有快照。读取时不解释 Unity 内容，生成候选时才执行准入。</summary>
 public sealed class PrefabReviewSource
 {
     private const int MaxBytes = 4096;
@@ -65,12 +65,36 @@ public sealed class PrefabReviewSource
             throw new InvalidDataException("Prefab 或 .meta 与预期摘要不一致。");
     }
 
+    /// <summary>以默认 meta 绑定小写 GUID，以隔离 Editor 同一准入入口核对三个 ID；摘要只证明候选字节。</summary>
+    internal string CandidateSha256(string guid, string rootId, string transformId, string colliderId)
+    {
+        if (!string.Equals(PrefabReviewInput.CheckedImporterGuid(_meta), guid, StringComparison.Ordinal))
+            throw new InvalidDataException("资产 GUID 与默认 meta 不一致。");
+
+        try
+        {
+            byte[] candidate = global::BDTool.PrefabReview.ReviewPrefabAdmission.Candidate(_prefab, rootId, transformId, colliderId);
+            return Convert.ToHexStringLower(SHA256.HashData(candidate));
+        }
+        catch (global::BDTool.UnityCore.UnityCoreException ex)
+        {
+            throw new InvalidDataException("Prefab 未通过候选重建校验。", ex);
+        }
+    }
+
     /// <summary>确认专用根与工程分离，再用私有快照展开模板，不重新读取源资产。</summary>
     public string Stage(string ownedRoot) => PrefabReviewProject.Stage(CheckedReviewRoot(_projectRoot, ownedRoot),
         _prefab, _meta, PrefabSha256, MetaSha256);
 
     /// <summary>校验主机绑定的既有工程根；不要求任何特定资产存在。</summary>
     internal static string CheckedProjectRoot(string projectRoot) => CheckedDirectory(projectRoot, out _);
+
+    /// <summary>每次从既有工程目录句柄取得卷 GUID 规范键，供签发凭据和重验时绑定实际位置。</summary>
+    internal static string ProjectBindingKey(string projectRoot)
+    {
+        CheckedDirectory(projectRoot, out string key);
+        return key;
+    }
 
     /// <summary>校验既有且与工程互不包含的专用根；不创建目录，也不探查资产。</summary>
     internal static string CheckedReviewRoot(string projectRoot, string ownedRoot)

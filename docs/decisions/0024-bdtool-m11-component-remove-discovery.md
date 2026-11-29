@@ -96,3 +96,16 @@
 `PrefabReviewSource.Read` 首版只支持 Windows 的本机普通路径，拒绝设备/共享路径、重解析父链、非规范资产名。两份只读句柄都已取得后各读最多 4096 字节；`RequireUnchanged` 比较每份 SHA；`Stage` 使用私有快照，不按路径重取内容。工程根/审查根通过目录句柄的最终卷路径排除重叠，保留主机独占、父链和卷挂载稳定这一前提。两个句柄不是通用文件系统事务。没有在操作系统上制造 SUBST/映射驱动来测试这类别名，不将源码检查当实测。
 
 2026-11-29：第一次定向编译暴露测试调用了错误的重解析夹具；修正后 `m11-7-source-20261129/targeted-fix.trx` 19/19；最终工作树 Release `m11-7-source-20261129/results/release-source.trx` 1274/1274，0 失败、0 跳过。含只改 meta、旧快照保持原字节、重读拒绝旧双 SHA、两处真实重解析点、目录重叠且零残留等。功能链再用两个项目外的 E 盘合成来源验证：`m11-7-review-batch-20261129/75ebe9f6cb1b4870969a3cf10b433ed6/evidence/acceptance.json` 为 Unity 6.6 实写与独立回读；`7dff21fad872409ead226114d85d8b32/evidence/acceptance.json` 为未知引用拒绝。来源最后仍只有 Assets 目录和原两份文件，双摘要完全相同。上述相对证据根均为 `E:/AI/BDTools/M7TestArea`。本切片不签发 Preview 凭据、不处理用户 Confirm，未开放公共删除。
+### 跨进程预览凭据（内部 Provider 已验收）
+
+2026-11-29：`PrefabReviewReceipts.Preview` 对只读双文件快照调用与 Unity 相同的源码，核对默认 meta GUID 和三个持久 ID，记录真实候选摘要并给出人可核对的差异说明。256 位随机票据有效十分钟；签发记录绑定工程卷路径、资产、双 SHA、身份、操作版本及八份模板资源的有边界指纹。账本位于可信稳定的项目外目录；子目录使用当前运行账户私有、可继承的 Windows ACL，拒绝宽松的预建目录。不抵御同账户恶意进程或管理员；不自动回写、回滚或清理诊断记录。
+
+`Confirm` 仅接票据，重新获取工程卷路径，重读双文件并重算候选，校验时效。第一次实现用不覆盖 rename 表示消费，但八路并发实测出现两次成功，已否决（`m11-7-receipts-20261129/results/targeted.trx`）。最终实现以固定 `.used` 文件的 `FileMode.CreateNew` 作为唯一消费点，保留原签发记录；创建标记后任何失败都不自动重投。确认返回刚刚验证的同一份快照，尚不是生产执行器。
+
+实际证据（根 `E:/AI/BDTools/M7TestArea`）：
+
+- 工作树 Release 定向 `m11-7-receipts-20261129/results/targeted-marker.trx` 30/30，全量 `results/release-marker.trx` 1304/1304、无跳过。覆盖错身份、过期边界、换项目、只改 meta、损坏/超大记录、私有 ACL、并发和重放。
+- `tools/prefab-review/Test-ReceiptRace.ps1` 使用两个真实进程，12 轮各一胜一拒；例如 `m11-7-receipts-20261129/ec643c6131854fb6ac2c9cf5b3e221ae/race.json`。窄检查点独立导出的 Provider Release 构建 0 错误，原 Unity 守卫作为主机源码编译出现 10 个可空性警告；从该导出运行同一争用试验也通过（`e0d3028241df404fb181a70cfc51fa69/race.json`）。
+- `tools/prefab-review/Test-IsolatedReview.ps1 -Case Positive`：`m11-7-review-batch-20261129/b7ab512d4a554d5e92627baef446b70c/evidence/acceptance.json`。预览进程 17184，确认进程 60428；真实 `6000.6.0f1` 预热、实写、独立回读 exit 0，过期摘要和错误 ID 的内部 Editor 调用 exit 1。回读 SHA `020a241b4bf51764ee27b1b0c0ce8289a86e54884a14401b5b253aaefc2bddf1` 与主机预览相同；非目标持久文件无差异，合成来源无新增且双 SHA 不变。
+
+下一门槛：生产主机以受信任的 Editor 配置消费已确认快照，控制进程生命周期、清单、结果证据和来源复核；外部 Activity/Artifact 路由和公共 CLI/MCP 尚未验收，`unity.component.remove` 未注册、未发布。

@@ -822,7 +822,7 @@ M9.1 验收条件：
 
 M11.7 内部模板已验证：本地主机发布程序集展开固定工程，真实 Unity 6.6 在副本删除默认根 BoxCollider，第二个 Editor 独立回读；三种拒绝均未创建目标。见 [0024：隔离模板与双进程实写验收](../decisions/0024-bdtool-m11-component-remove-discovery.md#隔离模板与双进程实写验收内部)。尚缺应用 Preview/Confirm 的来源 CAS、主机执行及公共 CLI/MCP 验收；不代表公开交付。
 
-Windows 只读双文件快照及来源/审查目录隔离已接到内部验收链。仅 `.meta` 变化就会使旧双摘要失效；1274 项 Release 回归及新的 Unity 双进程正例通过。下一步用主机凭据把已验证的双摘要跨 Preview/Confirm 绑定，而不是让客户端自行回传预览状态。
+Windows 双文件只读快照和跨进程 Preview/Confirm 已在内部 Provider 验收。主机重验双 SHA、身份和真实候选，固定消费标记禁止重复投递；只改 `.meta` 也拒绝。30 项定向、1304 项 Release 回归、12 轮双进程争用和 Unity 6.6 隔离实写/独立回读通过，见 [0024 的凭据证据](../decisions/0024-bdtool-m11-component-remove-discovery.md#跨进程预览凭据内部-provider-已验收)。下一步是受控 Editor 执行器、项目外账本路由，以及 CLI/MCP 双入口验收；当前不能从公开入口执行删除。
 
 交付：
 
