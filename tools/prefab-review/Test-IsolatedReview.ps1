@@ -22,7 +22,18 @@ if ($Case -eq 'UnknownField') {
 [void][IO.Directory]::CreateDirectory($owned)
 if (!$ProviderAssembly) { $ProviderAssembly = Join-Path $repo 'src/BDTool.Provider.Local/bin/Release/net10.0/BDTool.Provider.Local.dll' }
 [void][Reflection.Assembly]::LoadFrom($ProviderAssembly)
-$run = [BDTool.Provider.Local.PrefabReview.PrefabReviewProject]::Stage($owned,$src,$meta,$prefabSha,$metaSha)
+# 独立的合成来源，不把审查工作区放在其内部或祖先，也不访问用户的 Unity 项目。
+$sourceProject = Join-Path $testArea ('m11-7-review-source-fixtures/' + [guid]::NewGuid().ToString('N'))
+$sourceAssets = Join-Path $sourceProject 'Assets'
+[void](New-Item -ItemType Directory -Path $sourceAssets -Force)
+$sourcePrefab = Join-Path $sourceAssets 'target.prefab'
+foreach ($member in @(@($sourcePrefab,$src),@("$sourcePrefab.meta",$meta))) {
+    $out = [IO.File]::Open($member[0],[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+    try { $out.Write($member[1],0,$member[1].Length) } finally { $out.Dispose() }
+}
+$snapshot = [BDTool.Provider.Local.PrefabReview.PrefabReviewSource]::Read($sourceProject,'Assets/target.prefab')
+$snapshot.RequireUnchanged($prefabSha,$metaSha)
+$run = $snapshot.Stage($owned)
 $proj = Join-Path $run 'UnityProject'
 $evidence = Join-Path $run 'evidence'
 $logs = Join-Path $run 'logs'
@@ -101,5 +112,8 @@ if ($Case -eq 'UnknownField') {
 }
 if ((Get-FileHash "$run/incoming/target.prefab").Hash -ne $prefabSha -or (Get-FileHash "$run/incoming/target.prefab.meta").Hash -ne $metaSha -or
     (Get-FileHash $sample).Hash -ne '93A8CD5FE119EA337F15CFEFA69D03A887382DA7301891EA462F4FD05CA3CAAC' -or (Get-FileHash "$sample.meta").Hash -ne $metaSha) { throw '输入或历史样本发生变化' }
-[IO.File]::WriteAllText("$evidence/acceptance.json",(@{case=$Case;status='passed';run=$run;source='isolated snapshot';prefabSha256=$prefabSha;metaSha256=$metaSha;publicCommand=$false} | ConvertTo-Json))
+$finalSource = [BDTool.Provider.Local.PrefabReview.PrefabReviewSource]::Read($sourceProject,'Assets/target.prefab')
+$finalSource.RequireUnchanged($snapshot.PrefabSha256,$snapshot.MetaSha256)
+if (@(Get-ChildItem -LiteralPath $sourceProject -Recurse -Force).Count -ne 3) { throw '合成来源出现非预期文件或目录' }
+[IO.File]::WriteAllText("$evidence/acceptance.json",(@{case=$Case;status='passed';run=$run;source=$sourceProject;prefabSha256=$prefabSha;metaSha256=$metaSha;publicCommand=$false} | ConvertTo-Json))
 Write-Output "通过：$evidence/acceptance.json"

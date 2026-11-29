@@ -84,3 +84,15 @@
 复验：使用 PowerShell 7.6 / .NET 10、Unity `6000.6.0f1`，在仓库先构建 Release Provider，再分别运行 `tools/prefab-review/Test-IsolatedReview.ps1 -Case Positive` 和 `-Case UnknownField`。用 `-ProviderAssembly` 可检查独立发布目录的受信任程序集。下一门槛是应用主机确认时对来源进行只读 CAS、由主机管理执行和证据、再分别验收公共 CLI 和 MCP。此检查不能证明来源无消费者，不能用于自动回写。
 
 回滚点另从临时 Git 索引导出到干净目录：首轮发现历史检查点漏收 Contracts 的 `ArtifactReference.cs`，补入这个构建依赖及三个实际 Unity 守卫和原 `.meta`，未合入其余工作区改动。第二轮 `checkpoint-source-v2` 独立构建 Provider（0 警告、0 错误）；该检出执行 `Test-Admission.ps1` 34/34，通过报告 `E:/AI/BDTools/M7TestArea/m11-7-admission-fce5e6b522104057bae7082993913860/report.json`；同一检出的真实正例（含 stale/错 ID）见 `bf6cf24c808b48fb805c0db51988e712/evidence/acceptance.json`。1255 项全量测试是当前工作树结果，并非对窄检查点完整产品的声明。
+
+## 公共主机接线门槛（设计，不是验收结果）
+
+1. 来源只读：主机绑定工程，用户只能提供规范 `Assets/...prefab` 和目标身份，不能提供 `.meta`、Editor、模板或审查目录路径。打开两份只读句柄后读取有界原始字节；主机以这两份字节计算双 SHA。只变 `.meta` 也是过期。重验通过后交给 Stage 的必须是同一份快照，不再按来源路径打开文件取执行输入。双句柄不是跨平台文件系统事务。
+2. Preview → Confirm 是两次可跨进程的请求。Preview 在来源之外签发不透明、短期的主机凭据，绑定规范项目和资产路径、双 SHA、预期 GUID/三个持久 ID、候选摘要、操作与模板版本。确认只从主机凭据取这些字段，不采信客户端重新提交的摘要。缺失、过期、其他项目或任一文件变化，在创建执行工程或启动 Editor 前拒绝。并发确认不得重复投递，启动以后不确定的执行不自动重试。回读完成再次检查来源双 SHA；若来源已变化，结果只能作为过期副本的记录。
+3. 宿主应有单独配置的本机可信 Editor 和项目外审查根；不在来源的 Assets、Packages、ProjectSettings 或 `.bdtool` 写审查数据。现有公共 Gateway 会写项目内 Activity；在接通前须为此操作路由到外部审查账本并保留可诊断性，不能仅靠目标文件 SHA 宣称来源工程零写入。生产运行器须区分超时、取消和子进程仍在运行，进程退出与成功证据缺一不可。以上全通过后再启用 catalog，CLI/MCP 共享同一 handler，不走活动 Editor。
+
+### 来源快照的实现和验证
+
+`PrefabReviewSource.Read` 首版只支持 Windows 的本机普通路径，拒绝设备/共享路径、重解析父链、非规范资产名。两份只读句柄都已取得后各读最多 4096 字节；`RequireUnchanged` 比较每份 SHA；`Stage` 使用私有快照，不按路径重取内容。工程根/审查根通过目录句柄的最终卷路径排除重叠，保留主机独占、父链和卷挂载稳定这一前提。两个句柄不是通用文件系统事务。没有在操作系统上制造 SUBST/映射驱动来测试这类别名，不将源码检查当实测。
+
+2026-11-29：第一次定向编译暴露测试调用了错误的重解析夹具；修正后 `m11-7-source-20261129/targeted-fix.trx` 19/19；最终工作树 Release `m11-7-source-20261129/results/release-source.trx` 1274/1274，0 失败、0 跳过。含只改 meta、旧快照保持原字节、重读拒绝旧双 SHA、两处真实重解析点、目录重叠且零残留等。功能链再用两个项目外的 E 盘合成来源验证：`m11-7-review-batch-20261129/75ebe9f6cb1b4870969a3cf10b433ed6/evidence/acceptance.json` 为 Unity 6.6 实写与独立回读；`7dff21fad872409ead226114d85d8b32/evidence/acceptance.json` 为未知引用拒绝。来源最后仍只有 Assets 目录和原两份文件，双摘要完全相同。上述相对证据根均为 `E:/AI/BDTools/M7TestArea`。本切片不签发 Preview 凭据、不处理用户 Confirm，未开放公共删除。
