@@ -52,7 +52,11 @@ public sealed class ActivityPayloadSummary
 public static class ActivityContentPolicy
 {
     /// <summary>对一段输入或输出生成可写入 Activity 的摘要。</summary>
-    public static ActivityPayloadSummary Summarize(string? payload, string payloadKind)
+    public static ActivityPayloadSummary Summarize(string? payload, string payloadKind) =>
+        Summarize(payload, payloadKind, null);
+
+    /// <summary>在生成预览或 Artifact 之前，按操作契约剔除只能在内存中传递的字段。</summary>
+    public static ActivityPayloadSummary Summarize(string? payload, string payloadKind, string? operationId)
     {
         var text = payload ?? string.Empty;
         if (text.Length == 0)
@@ -63,6 +67,25 @@ public static class ActivityContentPolicy
         var bytes = Encoding.UTF8.GetByteCount(text);
         var redacted = false;
         var redactedNode = TryRedactJson(text, ref redacted);
+        if (operationId == "project.console-get")
+        {
+            // 非对象/坏 JSON 不回退到明文。合法页仅删除续读凭据；保留级别和计数等审计信息。
+            if (redactedNode is not JsonObject root)
+            {
+                redactedNode = new JsonObject();
+                redacted = true;
+            }
+            else if (payloadKind == "input")
+            {
+                redacted |= root.Remove("since");
+                redacted |= root.Remove("sinceSession");
+            }
+            else if (payloadKind == "output" && root["data"] is JsonObject page)
+            {
+                redacted |= page.Remove("cursor");
+                redacted |= page.Remove("session");
+            }
+        }
         var normalized = redactedNode?.ToJsonString() ?? text;
         var artifactRequired = bytes > ActivityPolicy.LargeContentThresholdBytes;
 

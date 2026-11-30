@@ -25,7 +25,7 @@ public static class ActivityRecordFactory
 
         // 调用方可以复用已计算的摘要（例如网关需要据此写 Artifact），
         // 未传入时仍按同一策略现场计算，保持工厂的纯映射语义。
-        var input = inputSummary ?? ActivityContentPolicy.Summarize(request.InputJson, "input");
+        var input = inputSummary ?? ActivityContentPolicy.Summarize(request.InputJson, "input", request.OperationId);
         return new ActivityRecord
         {
             ActivityId = context.ActivityId,
@@ -63,7 +63,7 @@ public static class ActivityRecordFactory
         ArgumentNullException.ThrowIfNull(record);
         ArgumentNullException.ThrowIfNull(result);
 
-        var output = outputSummary ?? ActivityContentPolicy.Summarize(SerializeForPreview(result), "output");
+        var output = outputSummary ?? ActivityContentPolicy.Summarize(SerializeForPreview(result), "output", record.OperationId);
         record.FinishedAt = finishedAt;
         record.Status = result.Status;
         record.ExitCode = exitCode;

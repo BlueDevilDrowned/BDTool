@@ -141,7 +141,7 @@ public sealed class ApplicationGateway : IApplicationGateway
         // 其余操作仍在分发前建立记录，确保 unknown/unsupported 也留下审计轨迹；
         // ActivityId 与 TraceId 来自同一个调用上下文，全程保持一致。
         // 输入摘要只计算一次：Activity 预览与 Artifact 内容共用同一份脱敏结果。
-        var inputSummary = ActivityContentPolicy.Summarize(request.InputJson, "input");
+        var inputSummary = ActivityContentPolicy.Summarize(request.InputJson, "input", request.OperationId);
         var record = ActivityRecordFactory.CreateStarted(activity, request, DateTimeOffset.UtcNow, inputSummary);
 
         var dispatch = await DispatchAsync(request, cancellationToken).ConfigureAwait(false);
@@ -353,7 +353,7 @@ public sealed class ApplicationGateway : IApplicationGateway
         record.Input.Artifact = await TryWriteArtifactAsync(inputSummary, record, "input", result).ConfigureAwait(false);
         var outputSummary = ActivityContentPolicy.Summarize(
             ActivityRecordFactory.SerializeForPreview(result),
-            "output");
+            "output", record.OperationId);
 
         // 输出 Artifact 写入可能追加 Warning（写失败/校验不一致）。
         // 正常成功路径直接复用同一份摘要，保证 PreviewJson 的哈希与 Artifact 完全一致；
@@ -364,7 +364,7 @@ public sealed class ApplicationGateway : IApplicationGateway
             ? outputSummary
             : ActivityContentPolicy.Summarize(
                 ActivityRecordFactory.SerializeForPreview(result),
-                "output");
+                "output", record.OperationId);
         ActivityRecordFactory.Complete(
             record,
             result,

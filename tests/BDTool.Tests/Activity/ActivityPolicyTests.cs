@@ -108,6 +108,29 @@ public sealed class ActivityPolicyTests
         Assert.Equal(ActivityPolicy.LargeContentThresholdBytes + 1, artifact.OriginalBytes);
     }
 
+    /// <summary>跟随参数仅供调用方续读，短预览与大载荷 Artifact 都不得保留它们。</summary>
+    [Theory]
+    [InlineData("input", false)]
+    [InlineData("input", true)]
+    [InlineData("output", false)]
+    [InlineData("output", true)]
+    public void ConsoleFollow_OmitsContinuationFromAuditOnly(string kind, bool large)
+    {
+        var padding = large ? new string('x', ActivityPolicy.LargeContentThresholdBytes) : "x";
+        var payload = kind == "input"
+            ? $$"""{"since":9876543,"sinceSession":"sample-session","keep":"{{padding}}"}"""
+            : $$"""{"data":{"cursor":9876543,"session":"sample-session"},"keep":"{{padding}}"}""";
+        var summary = ActivityContentPolicy.Summarize(payload, kind, "project.console-get");
+        Assert.True(summary.Redacted);
+        Assert.Equal(large, summary.ArtifactRequired);
+        var content = large ? summary.ArtifactContent : summary.PreviewJson;
+        Assert.Contains("keep", content);
+        Assert.DoesNotContain("9876543", content);
+        Assert.DoesNotContain("sample-session", content);
+        var unrelated = ActivityContentPolicy.Summarize(payload, kind, "another.operation");
+        Assert.Contains("sample-session", large ? unrelated.ArtifactContent : unrelated.PreviewJson);
+    }
+
     [Fact]
     public void Summarize_ProducesValidJsonForPlainText()
     {
