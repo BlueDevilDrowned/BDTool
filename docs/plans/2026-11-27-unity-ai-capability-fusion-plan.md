@@ -725,6 +725,13 @@ BDTool.Orchestration
 
 执行约束：主代理遵循 `project-refactor-review`，负责最终差异、验收证据及 Git；子代理各有唯一写入范围，不得创建新对话、线程、下层代理或自行提交推送。测试项目、临时文件和日志只放 E 盘工作区，不读取或修改 `D:/UnityHub/Project/TitanFall2验证`。使用合成项目和显式路径；不将写操作枚举等同于执行，不记录票据、密钥或私有账本。保留用户改动，不做全树暂存；每次通过验收后在此卡记录实际命令/退出结果/限制，按职责提交并推送检查点，再核对远端 SHA。未通过保留具体缺口，不勾销、不发版。
 
+**B 的接手顺序（盘点，不是验收结果）：**
+
+1. 先验 `project.console-get`，不新造 `unity.console.entries` 别名。用隔离 Official Editor 产生可独立辨认的测试条目，CLI 读取后用 MCP 持同一会话和游标续读，核对级别、顺序、分页和脱敏；对照两份 Activity 的来源、实际 Provider 及项目持久文件前后清单。`src/BDTool.Provider.Official/ProjectConsoleProjection.cs` 目前允许上游缺失/非数组 `entries` 被映射为空页；先补这个反例，不能把畸形响应判为“无日志”。
+2. 状态复用 `project.context.data.editor` 与 `system.doctor`；摘要复用 `project.console-status`。场景、对象和项目浏览复用 M10（`docs/decisions/0017-bdtool-m10-unity-inspection.md`）：外层 `completed` 不代表 Editor 健康或每个子步骤成功。后续单独冻结编译中、失败、恢复、未知的语义及 `workflow.diagnose-editor`，只在实际证据支持时报告健康。
+3. `unity.asset.dependencies` 尚无公开入口，先界定正向直接/传递依赖、预算与索引新鲜度，不承诺反向引用。`project.asset-snapshot` 只覆盖一个 Prefab，不是项目级资产快照。
+4. 进入 M12 前区分调用审计、实际执行 Provider、跨调用 Job ID 与最终 Proof。单次 Activity 或取消请求均不能证明 Job 终态；原始测试 XML 不能抵扣公共 Job 查询验收。截图、测试 Job、取消和完整诊断工作流仍待独立验收。
+
 ### M9：能力目录和适配层（分阶段）
 
 交付：
