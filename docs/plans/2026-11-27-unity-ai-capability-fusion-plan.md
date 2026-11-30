@@ -720,12 +720,33 @@ BDTool.Orchestration
 
 | 顺序 | 完成条件 | 状态与接手位置 |
 | --- | --- | --- |
-| A：默认公共目录 | 同一构建运行 CLI 和 stdio MCP，动态对照所有默认公开操作的输入/输出 schema；以代表性成功/失败检查状态、错误和 Activity 来源。打包 Skill 通过真实 CLI 查询目录与 Provider 能力；固定命令示例逐条验证契约，绝不直接执行文档给出的写操作。 | 进行中；验收脚本归 `tools/catalog-review/`，本地证据归 `E:/AI/BDTools/M7TestArea/public-catalog-parity/`。 |
+| A：默认公共目录 | 同一构建运行 CLI 和 stdio MCP，动态对照所有默认公开操作的输入/输出 schema；以代表性成功/失败检查状态、错误和 Activity 来源。打包 Skill 通过真实 CLI 查询目录与 Provider 能力；固定命令示例逐条验证契约，绝不直接执行文档给出的写操作。 | 2026-11-30 已通过本切片；干净检出 `286241a`，见下方复跑步骤和[验收收据](./evidence/2026-11-30-public-catalog-parity.json)。 |
 | B：P1 诊断 | 盘点既有操作、Provider 支持和等价入口；以真实隔离 Editor 验收尚未覆盖的能力及 `workflow.diagnose-editor`，列出 Activity/错误/Proof 与 M12 的边界。 | 尚未验收；A 的成功不证明 B、M12、Desktop 或发布。 |
 
 执行约束：主代理遵循 `project-refactor-review`，负责最终差异、验收证据及 Git；子代理各有唯一写入范围，不得创建新对话、线程、下层代理或自行提交推送。测试项目、临时文件和日志只放 E 盘工作区，不读取或修改 `D:/UnityHub/Project/TitanFall2验证`。使用合成项目和显式路径；不将写操作枚举等同于执行，不记录票据、密钥或私有账本。保留用户改动，不做全树暂存；每次通过验收后在此卡记录实际命令/退出结果/限制，按职责提交并推送检查点，再核对远端 SHA。未通过保留具体缺口，不勾销、不发版。
 
-**B 的接手顺序（盘点，不是验收结果）：**
+**A 的验收与复跑。** `b6a12d6` 修复干净检出缺少 `ArtifactCatalog.cs` 的构建问题；`286241a` 是实际运行的源码与脚本版本。两个 Release build 各 0 错误、10 条既有编译警告；10 个共享产品程序集逐字节相同。两端各读随包目录，27 个 ID 的输入/结果 schema 一致。`workspace.read` 在两个进程分别成功和失败（缺文件：CLI 退出 2、MCP `isError=true`、两端 `NOT_FOUND`），4 条 Activity 的来源及落盘内容通过核对。真实安装 2 份 Skill，5 个文档的源码、包与安装副本一致。33 条固定命令中，24 条只读查询由 23 次实际调用覆盖（重复查询复用），7 条业务读取与 2 条写示例仅核对契约；落盘 23 条均为允许的查询。
+
+在 E 盘隔离检出 `286241a`，从仓库根运行（PowerShell 7.5+、.NET 10；每次使用新输出目录，任一进程非零即停止）：
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$out = (New-Item -ItemType Directory -Path (Join-Path 'E:/AI/BDTools/M7TestArea/public-catalog-parity' ([guid]::NewGuid().ToString('N')))).FullName
+$env:TEMP = $env:TMP = (New-Item -ItemType Directory -Path "$out/tmp").FullName
+foreach ($target in 'Cli','Mcp') {
+    dotnet build "src/BDTool.$target/BDTool.$target.csproj" -c Release -p:NuGetAudit=false --no-incremental
+}
+$cli = (Resolve-Path 'src/BDTool.Cli/bin/Release/net10.0/bdtool.dll').Path
+$mcp = (Resolve-Path 'src/BDTool.Mcp/bin/Release/net10.0/bdtool-mcp.dll').Path
+pwsh -NoProfile -File tools/catalog-review/Test-ParityBuildInputs.ps1 -CaseDirectory "$out/install"
+pwsh -NoProfile -File tools/catalog-review/Test-PublicCatalogParity.ps1 -CliDll $cli -McpDll $mcp -AreaRoot $out > "$out/transport.json"
+pwsh -NoProfile -File tools/catalog-review/Test-PackagedSkillExamples.ps1 -CliPath $cli -ScratchRoot $out > "$out/skills.json"
+```
+
+本地原始证据：`E:/AI/BDTools/M7TestArea/public-catalog-parity/final-286241a/`。Git 仅保存脱敏摘要与原始收据哈希。工具/资源本次各返回一页，不证明多页实测；Activity 是 CLI 查询与文件复核，不代表 MCP 有查询入口。安装和示例校验不代表 Codex 宿主实际加载；27 项 schema 对齐不代表逐项运行 Unity 业务。未测试真实 Editor、Desktop、发布包或 M12 Job/Proof。
+
+**下一次从 B1 开始：以下是 P1 的接手顺序，不是验收结果。**
 
 1. 先验 `project.console-get`，不新造 `unity.console.entries` 别名。用隔离 Official Editor 产生可独立辨认的测试条目，CLI 读取后用 MCP 持同一会话和游标续读，核对级别、顺序、分页和脱敏；对照两份 Activity 的来源、实际 Provider 及项目持久文件前后清单。`src/BDTool.Provider.Official/ProjectConsoleProjection.cs` 目前允许上游缺失/非数组 `entries` 被映射为空页；先补这个反例，不能把畸形响应判为“无日志”。
 2. 状态复用 `project.context.data.editor` 与 `system.doctor`；摘要复用 `project.console-status`。场景、对象和项目浏览复用 M10（`docs/decisions/0017-bdtool-m10-unity-inspection.md`）：外层 `completed` 不代表 Editor 健康或每个子步骤成功。后续单独冻结编译中、失败、恢复、未知的语义及 `workflow.diagnose-editor`，只在实际证据支持时报告健康。
