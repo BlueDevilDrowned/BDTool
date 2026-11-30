@@ -73,6 +73,7 @@ internal static class ProjectConsoleProjection
         return parameters;
     }
 
+    /// <summary>仅投影明确给出的日志数组；缺失或畸形页不能当作成功的空页。</summary>
     public static string NormalizeLogs(JsonElement result)
     {
         if (result.ValueKind != JsonValueKind.Object)
@@ -103,28 +104,27 @@ internal static class ProjectConsoleProjection
             data.CompilationFailed = failed.GetBoolean();
         }
 
-        if (result.TryGetProperty("entries", out var entries)
-            && entries.ValueKind == JsonValueKind.Array)
+        if (!result.TryGetProperty("entries", out var entries) || entries.ValueKind != JsonValueKind.Array)
+            throw new JsonException("Editor Console 日志响应缺少有效的 entries 数组。");
+
+        foreach (var entry in entries.EnumerateArray())
         {
-            foreach (var entry in entries.EnumerateArray())
+            if (entry.ValueKind != JsonValueKind.Object)
+                continue;
+            data.Entries.Add(new ProjectConsoleLogEntry
             {
-                if (entry.ValueKind != JsonValueKind.Object)
-                    continue;
-                data.Entries.Add(new ProjectConsoleLogEntry
-                {
-                    Sequence = ReadInt64(entry, "seq"),
-                    TimestampUtc = ReadDateTimeOffset(entry, "timestampUtc"),
-                    Level = ReadString(entry, "level"),
-                    LogType = ReadString(entry, "logType"),
-                    // Console 正文可能包含用户代码、路径或异常参数；这里只保留可计数的条目元数据，
-                    // 正文由后续受控 UI 查询单独决定是否展示，避免进入 Activity 或诊断输出。
-                    Message = string.Empty,
-                    HasStackTrace = entry.TryGetProperty("stackTrace", out var stack)
-                        && stack.ValueKind == JsonValueKind.String
-                        && !string.IsNullOrWhiteSpace(stack.GetString()),
-                    Seeded = ReadBoolean(entry, "seeded")
-                });
-            }
+                Sequence = ReadInt64(entry, "seq"),
+                TimestampUtc = ReadDateTimeOffset(entry, "timestampUtc"),
+                Level = ReadString(entry, "level"),
+                LogType = ReadString(entry, "logType"),
+                // Console 正文可能包含用户代码、路径或异常参数；这里只保留可计数的条目元数据，
+                // 正文由后续受控 UI 查询单独决定是否展示，避免进入 Activity 或诊断输出。
+                Message = string.Empty,
+                HasStackTrace = entry.TryGetProperty("stackTrace", out var stack)
+                    && stack.ValueKind == JsonValueKind.String
+                    && !string.IsNullOrWhiteSpace(stack.GetString()),
+                Seeded = ReadBoolean(entry, "seeded")
+            });
         }
 
         data.Returned = data.Entries.Count;

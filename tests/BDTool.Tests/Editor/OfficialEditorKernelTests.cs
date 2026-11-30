@@ -97,6 +97,34 @@ public sealed class OfficialEditorKernelTests : IDisposable
         Assert.Equal("Child", root.GetProperty("children")[0].GetProperty("name").GetString());
     }
 
+    /// <summary>上游必须明确给出 entries 数组；只有合法空数组才是一次成功的空页读取。</summary>
+    [Theory]
+    [InlineData("{}", false)]
+    [InlineData("{\"entries\":{}}", false)]
+    [InlineData("{\"entries\":[]}", true)]
+    public async Task ConsoleGet_DistinguishesMalformedResponseFromEmptyPage(string payload, bool valid)
+    {
+        var client = new FakePipelineClient();
+        client.Commands["console get"] = Json(payload);
+        using var kernel = CreateKernel(client);
+        var handle = await kernel.SubmitAsync(Request("project.console-get", "{}"), CancellationToken.None);
+        var result = await WaitForResultAsync(kernel, handle);
+
+        Assert.Equal("console get", Assert.Single(client.Calls).Command);
+        if (!valid)
+        {
+            Assert.Equal(OperationStatus.Failed, result.Status);
+            Assert.Equal(ErrorCodes.ExecutionFailed, Assert.Single(result.Errors).Code);
+            return;
+        }
+
+        Assert.Equal(OperationStatus.Completed, result.Status);
+        Assert.Empty(result.Errors);
+        var page = JsonSerializer.Deserialize<BDTool.Contracts.Projects.ProjectConsoleLogData>(result.OutputJson)!;
+        Assert.Empty(page.Entries);
+        Assert.Equal(0, page.Returned);
+    }
+
     [Fact]
     public async Task AssetSnapshot_UsesFixedScriptEvalAndReturnsTypedJson()
     {
