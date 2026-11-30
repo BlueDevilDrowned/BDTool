@@ -716,12 +716,12 @@ BDTool.Orchestration
 
 ### §11.2 接手卡：公共入口与诊断
 
-接手时先读此卡、§6 P0/P1 和本节引用的证据，再运行 `git status -sb` 与 `git log -5 --oneline`。开发工作树在 `E:/AI/BDTools/BDTool`；M11 检查点 `50de426` 不是完整客户端源码。此切片的分支是 `codex/public-catalog-parity`。不要从 `main` 的安装包或其他分支的测试结果推断本轮已经通过。
+接手时先读此卡、§6 P0/P1 和本节引用的证据，再运行 `git status -sb` 与 `git log -5 --oneline`。开发工作树在 `E:/AI/BDTools/BDTool`；M11 检查点 `50de426` 不是完整客户端源码。A 分支是 `codex/public-catalog-parity`；B1 在 `codex/b1-console-get` 独立验收。不要从 `main` 的安装包或其他分支的测试结果推断本轮已经通过。
 
 | 顺序 | 完成条件 | 状态与接手位置 |
 | --- | --- | --- |
 | A：默认公共目录 | 同一构建运行 CLI 和 stdio MCP，动态对照所有默认公开操作的输入/输出 schema；以代表性成功/失败检查状态、错误和 Activity 来源。打包 Skill 通过真实 CLI 查询目录与 Provider 能力；固定命令示例逐条验证契约，绝不直接执行文档给出的写操作。 | 2026-11-30 已通过本切片；干净检出 `286241a`，见下方复跑步骤和[验收收据](./evidence/2026-11-30-public-catalog-parity.json)。 |
-| B：P1 诊断 | 盘点既有操作、Provider 支持和等价入口；以真实隔离 Editor 验收尚未覆盖的能力及 `workflow.diagnose-editor`，列出 Activity/错误/Proof 与 M12 的边界。 | 尚未验收；A 的成功不证明 B、M12、Desktop 或发布。 |
+| B：P1 诊断 | 盘点既有操作、Provider 支持和等价入口；以真实隔离 Editor 验收尚未覆盖的能力及 `workflow.diagnose-editor`，列出 Activity/错误/Proof 与 M12 的边界。 | 仅 B1 通过（2026-11-30，见下）；其余 B 未验收，不代表 M12、Desktop 或发布。 |
 
 执行约束：主代理遵循 `project-refactor-review`，负责最终差异、验收证据及 Git；子代理各有唯一写入范围，不得创建新对话、线程、下层代理或自行提交推送。测试项目、临时文件和日志只放 E 盘工作区，不读取或修改 `D:/UnityHub/Project/TitanFall2验证`。使用合成项目和显式路径；不将写操作枚举等同于执行，不记录票据、密钥或私有账本。保留用户改动，不做全树暂存；每次通过验收后在此卡记录实际命令/退出结果/限制，按职责提交并推送检查点，再核对远端 SHA。未通过保留具体缺口，不勾销、不发版。
 
@@ -746,9 +746,43 @@ pwsh -NoProfile -File tools/catalog-review/Test-PackagedSkillExamples.ps1 -CliPa
 
 本地原始证据：`E:/AI/BDTools/M7TestArea/public-catalog-parity/final-286241a/`。Git 仅保存脱敏摘要与原始收据哈希。工具/资源本次各返回一页，不证明多页实测；Activity 是 CLI 查询与文件复核，不代表 MCP 有查询入口。安装和示例校验不代表 Codex 宿主实际加载；27 项 schema 对齐不代表逐项运行 Unity 业务。未测试真实 Editor、Desktop、发布包或 M12 Job/Proof。
 
-**下一次从 B1 开始：以下是 P1 的接手顺序，不是验收结果。**
+**B1 已验收：复用 `project.console-get`，没有新增别名。** 基线为 A 的远端检查点 `291d60c`（A 的实际构建仍是 `286241a`）。本轮从该点新建独立工作树和 `codex/b1-console-get`。`9164a0b` 修正畸形页；`b61d752` 是修复审计续读字段后实际构建和验收的干净源码。见[脱敏收据](./evidence/2026-11-30-official-console-follow.json)和[可复跑的真实 Editor 验收脚本](../../tools/catalog-review/Test-OfficialConsoleFollow.ps1)。
 
-1. 先验 `project.console-get`，不新造 `unity.console.entries` 别名。用隔离 Official Editor 产生可独立辨认的测试条目，CLI 读取后用 MCP 持同一会话和游标续读，核对级别、顺序、分页和脱敏；对照两份 Activity 的来源、实际 Provider 及项目持久文件前后清单。`src/BDTool.Provider.Official/ProjectConsoleProjection.cs` 目前允许上游缺失/非数组 `entries` 被映射为空页；先补这个反例，不能把畸形响应判为“无日志”。
+| 证据 | 实际结果与边界 |
+| --- | --- |
+| Provider 契约（模拟上游） | `OfficialEditorKernel` → `OfficialOperationExecutor` → 官方 `console get` → `ProjectConsoleProjection.NormalizeLogs`。在 A 基线上注入缺字段、`entries:{}`、`entries:[]`：红测退出 1，前两例实际误报 `Completed`；修复后前两例 `Failed/EXECUTION_FAILED`，合法空数组仍 `Completed`、0 条。Official 测试 14/14，最终定向测试 34/34，退出 0；这不是让真实 Editor 生成畸形包。 |
+| 真实绑定与输入 | 仅从 E 盘既有合成项目读取版本文件、模块版本及包缓存，另建 `b1-console-run/UnityProject`；不复制其 Assets、Library 状态、实例描述或账本。Unity 6 `6000.6.0f1` batchmode 加载 `com.unity.pipeline@0.10.0-exp.1`。每次操作前核对同一启动 PID、Unity.exe、`-projectPath`、本项目无重解析点的描述符、心跳、端口监听 PID。绑定成立后用官方 `console write` 生成两批随机标记，用官方原始 `console get` 对照标记、序号、级别、堆栈；此通道仅作夹具及对照，不算公共 CLI/MCP 调用。 |
+| 公共入口与脱敏 | 同一次 Release 构建，CLI 和 stdio MCP 的 10 个共享产品程序集哈希一致。CLI `tail=3,level=log` 在较早标记之后返回 17/18/19（log/warn/error）；后写入的 20 是 log。MCP 使用第一响应的 `since` 游标和 `sinceSession`，`tail=4,level=warn` 仅返回 21/22（warn/error）。两页均 `completed`，顺序严格递增、会话相同、无 reset/dropped；五条原始条目都有堆栈，公共条目正文为空，无堆栈正文，仅留 `hasStackTrace`。这是动态跟随，不是静态历史翻页或跨 Editor 会话恢复。 |
+| Activity 与持久文件 | 初次真实运行退出 1：业务页正确，但预览保存了续读参数。限定此操作，在生成预览及大内容 Artifact 前去掉输入 `since/sinceSession` 和输出 `cursor/session`；不改变业务结果。最终运行退出 0，新增恰好两份审计，对应序号、来源 `cli`/`mcp`、`providerId=official`、终态与脱敏检查通过；实际 Provider 还由双入口显式选择、监听进程和原始条目独立佐证。读取窗口内，除 `Library/Logs/Temp` 和单独核对的 `.bdtool` 外，项目中 **30 个文件**的相对路径和 SHA-256 全部相同；`.bdtool` 的旧文件未变。不是零磁盘写入，也不覆盖导入前或退出后状态。 |
+
+红测命令为 `dotnet test tests/BDTool.Tests -c Release -p:UseSharedCompilation=false -p:NuGetAudit=false --filter FullyQualifiedName~ConsoleGet_DistinguishesMalformedResponseFromEmptyPage`；补丁后用 `--no-restore --filter FullyQualifiedName~OfficialEditorKernelTests` 验证整个 Official 测试类。初次真实验收与最终验收均运行下列同一入口；初次因审计续读状态落盘而退出 1，不计作通过。
+
+**实际命令及复跑条件。** 本机 PowerShell 7.6、.NET 10.0.302；从本分支根目录运行。运行根 `E:/AI/BDTools/M7TestArea/b1-console-run` 不在 Git。原始日志和修复前的合成项目 Activity 仅保留于该测试区，不迁移旧记录、不入库。`logs/` 中的定向测试与验收输出哈希见收据。只给脚本传本次启动所得 PID，不能按进程名任选一个 Editor。保留的隔离工程可重复启动；首次构造时从隔离的 `m10-unity6-20261129` 取 `ProjectSettings/ProjectVersion.txt` 和 manifest 中的 `com.unity.modules.*`，另从其 PackageCache 复制 pipeline、nuget.mono-cecil、nuget.newtonsoft-json、ext.nunit、test-framework、ugui、inputsystem 七包到运行根 `deps/<包名>`，在新 manifest 用 `file:../../deps/<包名>` 引用。
+
+```powershell
+$out = 'E:/AI/BDTools/M7TestArea/b1-console-run'
+$project = "$out/UnityProject"
+$env:TEMP = $env:TMP = $env:NUGET_SCRATCH = "$out/tmp"
+$env:DOTNET_CLI_HOME = "$out/home"; $env:NUGET_HTTP_CACHE_PATH = "$out/nuget-http"
+$env:NUGET_PLUGINS_CACHE_PATH = "$out/plugins"; $env:MSBUILDDISABLENODEREUSE = '1'
+$filter = 'FullyQualifiedName~OfficialEditorKernelTests|FullyQualifiedName~ActivityPolicyTests|FullyQualifiedName~ActivityRecordFactoryTests'
+# 初次 restore 使用 -p:NuGetAudit=false；最终定向 test 同时构建两端 Release。
+dotnet test tests/BDTool.Tests -c Release --no-restore -p:UseSharedCompilation=false --filter $filter
+if ($LASTEXITCODE) { throw '定向测试失败' }
+$env:UPM_CACHE_ROOT = "$out/unity-cache"; $env:USERPROFILE = "$out/home"
+$env:APPDATA = "$out/appdata"; $env:LOCALAPPDATA = "$out/local"; $env:UNITY_LOG_FILE = "$out/logs/editor.log"
+$editor = Start-Process 'D:/Unity文件夹/6000.6.0f1/Editor/Unity.exe' -WorkingDirectory $project -WindowStyle Hidden -PassThru -ArgumentList @(
+    '-batchmode','-nographics','-projectPath',$project,'-logFile',"$out/logs/editor.log",'-upmLogFile',"$out/logs/upm.log",
+    '-crash-report-folder',"$out/logs/crash",'-disable-assembly-updater')
+# 等待首次导入、编译及当前进程描述符就绪；脚本门禁失败即停止，不向其他实例探测。
+pwsh -NoProfile -File tools/catalog-review/Test-OfficialConsoleFollow.ps1 -EditorProcessId $editor.Id
+if ($LASTEXITCODE) { throw '真实 Editor 未通过' }
+```
+
+真实 CLI 命令为 `dotnet <cli.dll> run project.console-get --project <隔离工程> --editor-provider official --json --input-json '{"tail":3,"level":"log"}'`；`dotnet <mcp.dll> serve --project <同一工程> --editor-provider official` 握手后发 `tools/call`，入参直接取 CLI 页。最终核对后向已复核绑定的自建进程发送 `editor quit {}`，确认进程退出。未在原始工程上运行任何命令。
+
+**剩余项（本轮未执行）：** B2 及后续仍须独立授权和验收；本轮不验其他 Provider、重启/跨会话、缓冲区丢失、Desktop、发布或 M12 Job/Proof。
+
 2. 状态复用 `project.context.data.editor` 与 `system.doctor`；摘要复用 `project.console-status`。场景、对象和项目浏览复用 M10（`docs/decisions/0017-bdtool-m10-unity-inspection.md`）：外层 `completed` 不代表 Editor 健康或每个子步骤成功。后续单独冻结编译中、失败、恢复、未知的语义及 `workflow.diagnose-editor`，只在实际证据支持时报告健康。
 3. `unity.asset.dependencies` 尚无公开入口，先界定正向直接/传递依赖、预算与索引新鲜度，不承诺反向引用。`project.asset-snapshot` 只覆盖一个 Prefab，不是项目级资产快照。
 4. 进入 M12 前区分调用审计、实际执行 Provider、跨调用 Job ID 与最终 Proof。单次 Activity 或取消请求均不能证明 Job 终态；原始测试 XML 不能抵扣公共 Job 查询验收。截图、测试 Job、取消和完整诊断工作流仍待独立验收。

@@ -1,0 +1,80 @@
+{
+  "slice": "11.2-B1",
+  "date": "2026-11-30",
+  "operation": "project.console-get",
+  "baseRevision": "291d60cad172336f5e06e1530d5966e696efb526",
+  "verifiedRevision": "b61d7520168d369a315fa4ee259f2f6e60d883f8",
+  "regression": {
+    "fake": "IOfficialPipelineClient",
+    "baselineExit": 1,
+    "baselineFailed": 2,
+    "baselinePassed": 1,
+    "fixedProviderTests": 14,
+    "finalTargetedTests": 34,
+    "finalExit": 0
+  },
+  "editor": {
+    "unityVersion": "6000.6.0f1",
+    "package": "com.unity.pipeline@0.10.0-exp.1",
+    "mode": "batchmode",
+    "bindingChecks": [
+      "explicit isolated project path in Unity process arguments",
+      "fresh project-local descriptor matched project, version and launched PID",
+      "listening port owned by launched PID"
+    ],
+    "upstreamOracle": "console write + console get, two uniquely tagged batches"
+  },
+  "firstLiveFailure": "Continuation fields were persisted in audit payloads before the scoped Activity fix.",
+  "finalLive": {
+    "inventoryBeforeSha256": "203c97481ed6f2ab0f4ddb717707325f19f4163afad6400b9766acb8460b6aef",
+    "inventoryAfterSha256": "203c97481ed6f2ab0f4ddb717707325f19f4163afad6400b9766acb8460b6aef",
+    "cliSequences": [
+      17,
+      18,
+      19
+    ],
+    "mcpSequences": [
+      21,
+      22
+    ],
+    "cliLevels": [
+      "log",
+      "warn",
+      "error"
+    ],
+    "mcpLevels": [
+      "warn",
+      "error"
+    ],
+    "comparedEntriesWithStack": 5,
+    "sharedAssemblies": 10,
+    "sameSession": true,
+    "followAdvanced": true,
+    "persistedFilesCompared": 30,
+    "activitySources": [
+      "cli",
+      "mcp"
+    ],
+    "provider": "official"
+  },
+  "finalExit": 0,
+  "assemblySha256": {
+    "cli": "2047030b0acbced37ec66c799c56c3da841296058325de22eae938797ad4ec62",
+    "mcp": "004352b2639de1da6cf9eac5171cc53e554a4b101f03701e3abbb857d96a9aa8",
+    "official": "07b152768e4bc59d53d720958e34a0400f2ebcec021fa3f31b9fc3804006156b"
+  },
+  "localEvidenceSha256": {
+    "red.txt": "4123232fc0943a523cc07719ac304cb353d60d73a0fe56b0cf3827ca80b0b563",
+    "green.txt": "0efbc9aa692ea42a3290e7a45cec685cc58f4093092725ac140e68b3e89c708f",
+    "live-initial.txt": "c9d635ccabb710ace4f2a9ac77440faf6b7773a06881a90c58dea497e44adbe8",
+    "final-tests.txt": "b4eb7447303767dc61b345f71b2ae8ae3acb80fc20afec1aeb849434dbdb7adf",
+    "final-live.json": "5e294626db160c981e50816aa23d44987033e059cff5fd16dffa06fcb254a876"
+  },
+  "notAccepted": [
+    "independent Unity sessions or cursor recovery",
+    "other providers",
+    "B2 or full P1",
+    "M12 Job/Proof",
+    "Desktop or release"
+  ]
+}
