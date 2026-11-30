@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Text;
 
 namespace BDTool.Provider.Akio;
 
@@ -9,6 +10,7 @@ namespace BDTool.Provider.Akio;
 /// </summary>
 public sealed class UnityCliProcessRunner : IUnityCliProcessRunner
 {
+    /// <summary>使用已选定的 CLI 运行项目操作，版本更新不属于该子进程的职责。</summary>
     public async Task<UnityCliProcessResult> RunAsync(
         UnityCliInvocation invocation,
         CancellationToken cancellationToken)
@@ -22,6 +24,9 @@ public sealed class UnityCliProcessRunner : IUnityCliProcessRunner
             UseShellExecute = false,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            // Unity CLI 在管道中输出 UTF-8。不能继承无控制台 MCP 宿主的 Windows 代码页。
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
             CreateNoWindow = true
         };
 
@@ -29,6 +34,10 @@ public sealed class UnityCliProcessRunner : IUnityCliProcessRunner
         {
             startInfo.ArgumentList.Add(argument);
         }
+
+        // Akio CLI 会在输出结果后等待后台自更新。产品调用应等待命令结果，
+        // 而不是被外网更新拖到超时，或隐式更换调用方选定的版本。
+        startInfo.Environment["UNITY_CLI_NO_AUTO_UPDATE"] = "1";
 
         if (!string.IsNullOrWhiteSpace(invocation.UnityEditorPath))
         {

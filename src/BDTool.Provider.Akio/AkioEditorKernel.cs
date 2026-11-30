@@ -30,6 +30,10 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             ["project.inspect"] = new("get_hierarchy", false),
             ["project.probe"] = new("bdtool_read_only_probe", false),
             ["project.asset-snapshot"] = new("bdtool_core_read", false),
+            [CapabilityIds.UnityPrefabInspect] = new(AkioPrefabInspectionProtocol.ToolName, false),
+            [CapabilityIds.UnityPrefabPatch] = new(AkioPrefabPatchProtocol.ToolName, true),
+            [CapabilityIds.UnityComponentModify] = new(AkioComponentModifyProtocol.ToolName, true),
+            [CapabilityIds.UnityComponentAdd] = new(AkioComponentAddProtocol.ToolName, true),
             [PrefabSetActiveOperationId] = new("bdtool_core_prefab_set_active", true)
         };
 
@@ -97,6 +101,10 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 [CapabilityIds.EditorStatus] = true,
                 [CapabilityIds.EditorToolRead] = true,
                 [CapabilityIds.EditorToolWrite] = true,
+                [CapabilityIds.UnityPrefabInspect] = true,
+                [CapabilityIds.UnityPrefabPatch] = true,
+                [CapabilityIds.UnityComponentModify] = true,
+                [CapabilityIds.UnityComponentAdd] = true,
                 [CapabilityIds.EditorJob] = true,
                 [CapabilityIds.EditorCancel] = true
             },
@@ -164,6 +172,45 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         var projectPath = ResolveRequestedProjectPath(request.ProjectPath);
         var inputJson = ValidateInputJson(request.InputJson);
         var inputDryRun = ValidateOperationRequest(request, operation, inputJson);
+        if (string.Equals(operationId, CapabilityIds.UnityPrefabInspect, StringComparison.Ordinal))
+        {
+            // 新 opt-in 字段只在请求开启时进入 wire，默认分支保持旧 Adapter 输入不变。
+            inputJson = AkioPrefabInspectionProtocol.NormalizeInput(inputJson);
+        }
+
+        if (string.Equals(operationId, CapabilityIds.UnityPrefabPatch, StringComparison.Ordinal))
+        {
+            // 专属 patch 输入必须收敛后再发送，且 Job 的写风险判断只能使用
+            // 与请求声明一致、已经过身份和范围绑定的规范化 dry-run 值。
+            inputJson = AkioPrefabPatchProtocol.NormalizeInput(
+                request,
+                inputJson,
+                out var patchDryRun);
+            inputDryRun = patchDryRun;
+        }
+
+        if (string.Equals(operationId, CapabilityIds.UnityComponentModify, StringComparison.Ordinal))
+        {
+            // 与 prefab patch 相同：组件修改输入必须先收敛并绑定写入目标，
+            // Job 的写风险只能取自已校验的 dry-run。
+            inputJson = AkioComponentModifyProtocol.NormalizeInput(
+                request,
+                inputJson,
+                out var componentDryRun);
+            inputDryRun = componentDryRun;
+        }
+
+        if (string.Equals(operationId, CapabilityIds.UnityComponentAdd, StringComparison.Ordinal))
+        {
+            // 应用层已展平七个字段；Provider 重新核对单资产范围、Prefab SHA
+            // 与外层 dry-run，避免失真标志进入 Editor 后扩大写入范围。
+            inputJson = AkioComponentAddProtocol.NormalizeInput(
+                request,
+                inputJson,
+                out var componentAddDryRun);
+            inputDryRun = componentAddDryRun;
+        }
+
         var timeoutMilliseconds = ResolveTimeoutMilliseconds(request.TimeoutSeconds);
 
         // 进程启动前完成项目身份、Editor 就绪状态与工具预期写入性检查。
@@ -368,8 +415,24 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             {
                 Handle = job.CreateHandle(OperationStatus.Completed),
                 Status = OperationStatus.Completed,
-                OutputJson = AkioCliProtocol.GetDataJson(document.RootElement, ToolCallStage)
+                OutputJson = job.ToolName switch
+                {
+                    AkioPrefabInspectionProtocol.ToolName =>
+                        AkioPrefabInspectionProtocol.Unwrap(document.RootElement, ToolCallStage),
+                    AkioPrefabPatchProtocol.ToolName =>
+                        AkioPrefabPatchProtocol.Unwrap(document.RootElement, ToolCallStage),
+                    AkioComponentModifyProtocol.ToolName =>
+                        AkioComponentModifyProtocol.Unwrap(document.RootElement, ToolCallStage),
+                    AkioComponentAddProtocol.ToolName =>
+                        AkioComponentAddProtocol.Unwrap(document.RootElement, ToolCallStage),
+                    _ => AkioCliProtocol.GetDataJson(document.RootElement, ToolCallStage)
+                }
             };
+        }
+        catch (EditorException exception) when (exception.Code == ErrorCodes.ExecutionUncertain)
+        {
+            // 上游明确报告结果不确定时必须保留该语义，不能降级为普通失败。
+            result = CreateErrorResult(job, OperationStatus.Uncertain, exception);
         }
         catch (OperationCanceledException exception)
         {
@@ -395,9 +458,22 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         }
         catch (Exception exception)
         {
-            result = CreateFailedResult(
-                job,
-                MapException(exception, ToolCallStage, job.CancellationToken, job.ToolName));
+            var mapped = MapException(
+                exception,
+                ToolCallStage,
+                job.CancellationToken,
+                job.ToolName);
+            // 组件修改/添加的写调用一旦发出，只有 INVALID_ARGUMENT / NOT_FOUND /
+            // PRECONDITION_FAILED / CAPABILITY_UNSUPPORTED 能证明目标未变化；
+            // 未知错误码、畸形信封或本地协议失败都必须保留 Uncertain，
+            // 不能伪装成“确认未写入”的普通失败。
+            // Prefab patch 的旧行为保持不变，避免改变既有调用方语义。
+            result = job.HasWriteRisk
+                && (job.ToolName == AkioComponentModifyProtocol.ToolName
+                    || job.ToolName == AkioComponentAddProtocol.ToolName)
+                && !IsConfirmedPreWriteRefusal(mapped)
+                    ? CreateUncertainWriteResult(job, mapped)
+                    : CreateFailedResult(job, mapped);
         }
 
         job.Complete(result);
@@ -573,6 +649,38 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             toolName);
         var processResult = await _runner.RunAsync(invocation, cancellationToken)
             .ConfigureAwait(false);
+        if (toolName == AkioPrefabInspectionProtocol.ToolName
+            && AkioPrefabInspectionProtocol.IsUnknownTool(processResult))
+        {
+            throw new EditorException(
+                ErrorCodes.CapabilityUnsupported,
+                "目标 Unity Editor 未注册 Prefab 只读检查工具。");
+        }
+
+        if (toolName == AkioPrefabPatchProtocol.ToolName
+            && AkioPrefabPatchProtocol.IsUnknownTool(processResult))
+        {
+            throw new EditorException(
+                ErrorCodes.CapabilityUnsupported,
+                "目标 Unity Editor 未注册 Prefab patch 工具。");
+        }
+
+        if (toolName == AkioComponentModifyProtocol.ToolName
+            && AkioComponentModifyProtocol.IsUnknownTool(processResult))
+        {
+            throw new EditorException(
+                ErrorCodes.CapabilityUnsupported,
+                "目标 Unity Editor 未注册组件修改工具。");
+        }
+
+        if (toolName == AkioComponentAddProtocol.ToolName
+            && AkioComponentAddProtocol.IsUnknownTool(processResult))
+        {
+            throw new EditorException(
+                ErrorCodes.CapabilityUnsupported,
+                "目标 Unity Editor 未注册组件添加工具。");
+        }
+
         using var document = AkioCliProtocol.ParseSuccess(processResult, ToolSchemaStage);
 
         if (!document.RootElement.TryGetProperty("data", out var data)
@@ -840,6 +948,25 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 });
         }
 
+        // 和 Official 一样把声明的写入范围绑定到真正发送给 Editor 的目标。
+        if (!input.TryGetProperty("assetPath", out var assetPath)
+            || assetPath.ValueKind != JsonValueKind.String
+            || request.WriteScope.Count != 1
+            || !string.Equals(request.WriteScope[0], assetPath.GetString(), StringComparison.Ordinal)
+            || (request.ExpectedFingerprint is not null
+                && !string.Equals(request.ExpectedFingerprint, expectedSha256.GetString(), StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new EditorException(
+                ErrorCodes.InvalidArgument,
+                "Prefab 请求的单资产写入范围或指纹与输入不一致。",
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["stage"] = "input",
+                    ["reason"] = "prefab_write_target_mismatch",
+                    ["operationId"] = request.OperationId
+                });
+        }
+
         return dryRun.GetBoolean();
     }
 
@@ -1002,6 +1129,37 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         EditorJob job,
         EditorException exception) =>
         CreateErrorResult(job, OperationStatus.Cancelled, exception);
+
+    /// <summary>只有明确的参数、目标或前置条件拒绝能证明写入尚未发生。</summary>
+    private static bool IsConfirmedPreWriteRefusal(EditorException exception) =>
+        exception.Code is ErrorCodes.InvalidArgument
+            or ErrorCodes.NotFound
+            or ErrorCodes.PreconditionFailed
+            or ErrorCodes.CapabilityUnsupported;
+
+    /// <summary>
+    /// 组件修改/添加的真实写调用已发出，但上游协议没有给出可核对结局。
+    /// 保留原始失败诊断，同时把状态收敛为 Uncertain，禁止调用方自动重试。
+    /// </summary>
+    private static EditorOperationResult CreateUncertainWriteResult(
+        EditorJob job,
+        EditorException exception)
+    {
+        var details = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var pair in exception.Details)
+        {
+            details[pair.Key] = pair.Value;
+        }
+
+        details["sideEffectRisk"] = "possible";
+        return CreateErrorResult(
+            job,
+            OperationStatus.Uncertain,
+            new EditorException(
+                ErrorCodes.ExecutionUncertain,
+                "组件写入已进入执行阶段，但未获得可核对的明确结局；禁止自动重试。",
+                details));
+    }
 
     /// <summary>
     /// 写调用一旦启动，取消/超时只能证明本地等待结束，不能证明 Unity 端没有

@@ -21,9 +21,8 @@ namespace BDTool.Operations.Projects;
 /// project.prefab-set-active：在 SHA-256 CAS 保护下通过 Editor Provider 修改单个
 /// Prefab 根对象的 activeSelf，把结果收敛为 PrefabActivationData。写入对象状态而不是
 /// 根对象名称，避免 Prefab 文件 stem 与结果校验耦合。
-/// Submit 之前必须用 Workspace 指纹确认 expectedSha256 与磁盘一致，CAS 失败绝不触达 Editor；
-/// 非 dry-run 的写操作在提交后超时、取消或无法回读验证时返回 Uncertain，
-/// 不能伪装成可安全重试的普通失败。Handler 不直接访问进程、Unity 或 Provider 私有类型。
+/// 持有单目标进程内租约完成提交前 CAS 和结果回读；冲突或 CAS 失败不提交 Editor。
+/// 提交后无法排除副作用时保留不确定性，预览成功也必须有磁盘未变的证据。
 /// </summary>
 public sealed class PrefabSetActiveHandler : IOperationHandler
 {
@@ -40,6 +39,7 @@ public sealed class PrefabSetActiveHandler : IOperationHandler
 
     public string OperationId => StableOperationId;
 
+    /// <summary>解析目标后锁定该 Prefab，将租约覆盖到最终结果回读。</summary>
     public async Task<OperationResult> ExecuteAsync(
         OperationRequest request,
         IOperationContext context,
@@ -73,13 +73,38 @@ public sealed class PrefabSetActiveHandler : IOperationHandler
                 OperationStatus.Cancelled);
         }
 
-        // CAS 在 Submit 之前完成：文件缺失或哈希不一致时不得创建 Editor Job。
+        string projectRoot;
+        try
+        {
+            projectRoot = PathPolicy.NormalizeProjectRoot(request.ProjectPath);
+            assetPath = PathPolicy.NormalizeRelativePath(assetPath);
+        }
+        catch (PathPolicyException exception)
+        {
+            return OperationResults.Failure<PrefabActivationData>(
+                ErrorCodes.InvalidArgument,
+                "input",
+                exception.Message);
+        }
+
+        // 预览使用同一个 mutating 端口，和真实写共享租约；冲突不能排队后静默提交。
+        using var lease = PrefabWriteLease.TryAcquire(projectRoot, assetPath);
+        if (lease is null)
+        {
+            return OperationResults.Failure<PrefabActivationData>(
+                ErrorCodes.PreconditionFailed,
+                "workspace",
+                "当前进程已有调用持有目标 Prefab 的写入租约，未提交 Editor。",
+                details: WriteDetails(assetPath, "write_lease_conflict"));
+        }
+
+        // CAS 在取得租约后、Submit 之前完成；失败不得创建 Editor Job。
         WorkspaceFileFingerprint? preFingerprint;
         try
         {
             preFingerprint = await ReadFingerprintAsync(
                     context.Workspace,
-                    request.ProjectPath,
+                    projectRoot,
                     assetPath,
                     cancellationToken)
                 .ConfigureAwait(false);
@@ -134,7 +159,7 @@ public sealed class PrefabSetActiveHandler : IOperationHandler
             handle = await context.Editor.SubmitAsync(
                 new EditorOperationRequest
                 {
-                    ProjectPath = request.ProjectPath,
+                    ProjectPath = projectRoot,
                     OperationId = StableOperationId,
                     InputJson = normalizedInput,
                     WriteScope = new List<string> { assetPath },
@@ -156,10 +181,10 @@ public sealed class PrefabSetActiveHandler : IOperationHandler
                 {
                     return await MapResultAsync(
                             request,
+                            projectRoot,
                             context,
                             result,
                             assetPath,
-                            expectedSha256,
                             requestedIsActive,
                             effectiveDryRun,
                             preFingerprint.Sha256,
@@ -170,14 +195,9 @@ public sealed class PrefabSetActiveHandler : IOperationHandler
                 if (DateTimeOffset.UtcNow >= deadline)
                 {
                     await TryCancelAsync(context.Editor, handle).ConfigureAwait(false);
-                    return effectiveDryRun
-                        ? OperationResults.Failure<PrefabActivationData>(
-                            ErrorCodes.Timeout,
-                            "editor",
-                            "project.prefab-set-active dryRun 超时；资产未被写入。")
-                        : Uncertain(
-                            "Editor 写入超时，资产可能已被修改；请重新读取资产快照确认状态。",
-                            WriteDetails(assetPath, "write_timeout"));
+                    return Uncertain(
+                        "Editor 请求已提交但超时，无法确认资产状态；请重新读取目标快照。",
+                        WriteDetails(assetPath, "write_timeout", preFingerprint.Sha256));
                 }
 
                 await Task.Delay(100, cancellationToken).ConfigureAwait(false);
@@ -188,23 +208,22 @@ public sealed class PrefabSetActiveHandler : IOperationHandler
             if (handle is not null)
             {
                 await TryCancelAsync(context.Editor, handle).ConfigureAwait(false);
+                return Uncertain(
+                    "Editor 请求在提交后取消，无法确认资产状态；禁止自动重试。",
+                    WriteDetails(assetPath, "write_cancelled", preFingerprint.Sha256));
             }
 
-            return effectiveDryRun
-                ? OperationResults.Failure<PrefabActivationData>(
-                    ErrorCodes.Cancelled,
-                    "editor",
-                    "project.prefab-set-active dryRun 已取消；资产未被写入。",
-                    OperationStatus.Cancelled)
-                : Uncertain(
-                    "Editor 写入在提交后取消，无法确认资产状态；禁止自动重试。",
-                    WriteDetails(assetPath, "write_cancelled"));
+            return OperationResults.Failure<PrefabActivationData>(
+                ErrorCodes.Cancelled,
+                "editor",
+                "project.prefab-set-active 在创建 Editor Job 前取消。",
+                OperationStatus.Cancelled);
         }
         catch (EditorException exception)
         {
             // 已取得 Job 句柄说明写入可能已经开始；此时不能把 Provider 异常
             // 折叠成普通失败，否则调用方可能误判为“没有副作用”并重试。
-            if (handle is not null && !effectiveDryRun)
+            if (handle is not null)
             {
                 var details = new Dictionary<string, string>(
                     exception.Details,
@@ -212,8 +231,13 @@ public sealed class PrefabSetActiveHandler : IOperationHandler
                 {
                     ["assetPath"] = assetPath,
                     ["reason"] = "write_submitted_editor_error",
-                    ["originalCode"] = exception.Code
+                    ["originalCode"] = exception.Code,
+                    ["providerMessage"] = exception.Message,
+                    ["inputFingerprint"] = preFingerprint.Sha256
                 };
+                await ObserveFingerprintAsync(
+                        context.Workspace, projectRoot, assetPath, details, cancellationToken)
+                    .ConfigureAwait(false);
                 return Uncertain(
                     "Editor 写入提交后发生错误，无法确认资产状态；禁止自动重试。",
                     details);
@@ -223,16 +247,26 @@ public sealed class PrefabSetActiveHandler : IOperationHandler
                 exception.Code,
                 "editor",
                 exception.Message,
+                status: exception.Code == ErrorCodes.Cancelled ? OperationStatus.Cancelled : OperationStatus.Failed,
                 details: new Dictionary<string, string>(
                     exception.Details,
                     StringComparer.Ordinal));
         }
-        catch (NotSupportedException)
+        catch (NotSupportedException) when (handle is null)
         {
             return OperationResults.Failure<PrefabActivationData>(
                 ErrorCodes.CapabilityUnsupported,
                 "editor",
                 "当前运行时未装配 Editor Provider。");
+        }
+        catch (Exception exception) when (handle is not null)
+        {
+            var details = WriteDetails(assetPath, "write_submitted_error", preFingerprint.Sha256);
+            details["exceptionType"] = exception.GetType().Name;
+            await ObserveFingerprintAsync(
+                    context.Workspace, projectRoot, assetPath, details, cancellationToken)
+                .ConfigureAwait(false);
+            return Uncertain("Editor 提交后未能确认结果；禁止自动重试。", details);
         }
     }
 
@@ -312,6 +346,7 @@ public sealed class PrefabSetActiveHandler : IOperationHandler
         return Encoding.UTF8.GetString(buffer.ToArray());
     }
 
+    /// <summary>只接受精确目标的一条指纹，不用其他文件的 SHA 充当证据。</summary>
     private static async Task<WorkspaceFileFingerprint?> ReadFingerprintAsync(
         IWorkspaceKernel workspace,
         string projectPath,
@@ -326,82 +361,170 @@ public sealed class PrefabSetActiveHandler : IOperationHandler
                 },
                 cancellationToken)
             .ConfigureAwait(false);
-        return result.Files.Count == 1 ? result.Files[0] : null;
+        return result.Files.Count == 1
+            && string.Equals(result.Files[0].RelativePath, assetPath, PathPolicy.PathComparison)
+            ? result.Files[0]
+            : null;
     }
 
+    /// <summary>提交后的只读取证；不可用或被取消的指纹不是未写入证明。</summary>
+    private static async Task<WorkspaceFileFingerprint?> ObserveFingerprintAsync(
+        IWorkspaceKernel workspace,
+        string projectRoot,
+        string assetPath,
+        Dictionary<string, string> details,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var observed = await ReadFingerprintAsync(workspace, projectRoot, assetPath, cancellationToken)
+                .ConfigureAwait(false);
+            if (observed is null)
+            {
+                details["postFingerprintError"] = "missing_target_fingerprint";
+            }
+            else
+            {
+                details["observedAssetExists"] = observed.Exists ? "true" : "false";
+                if (observed.Exists && !string.IsNullOrWhiteSpace(observed.Sha256))
+                {
+                    details["observedFingerprint"] = observed.Sha256;
+                }
+            }
+
+            return observed;
+        }
+        catch (Exception exception)
+        {
+            // 这里只记录稳定错误码或异常类型，避免回读错误覆盖提交后的原始状态。
+            details["postFingerprintError"] = exception is WorkspaceException workspaceError
+                ? workspaceError.Code
+                : exception.GetType().Name;
+            return null;
+        }
+    }
+
+    /// <summary>提交后的终止状态必须结合磁盘证据判定；普通失败不是未写入的证明。</summary>
+    private static async Task<OperationResult> MapTerminalFailureAsync(
+        IWorkspaceKernel workspace,
+        string projectRoot,
+        EditorOperationResult result,
+        string assetPath,
+        string preSha256,
+        CancellationToken cancellationToken)
+    {
+        var reason = result.Status == OperationStatus.Cancelled ? "write_cancelled" : "write_terminal_unconfirmed";
+        var details = WriteDetails(assetPath, reason, preSha256);
+        details["providerStatus"] = result.Status.ToString();
+        var first = result.Errors.Count > 0 ? result.Errors[0] : null;
+        for (var i = 0; i < result.Errors.Count; i++)
+        {
+            var error = result.Errors[i];
+            var prefix = i == 0 ? "provider" : $"providerError.{i}.";
+            details[prefix + "Code"] = error.Code;
+            details[prefix + "Message"] = error.Message;
+            foreach (var pair in error.Details)
+            {
+                details[prefix + "Detail." + pair.Key] = pair.Value;
+            }
+        }
+
+        var observed = await ObserveFingerprintAsync(workspace, projectRoot, assetPath, details, cancellationToken)
+            .ConfigureAwait(false);
+
+        // 只接受明确的前置拒绝：单一只读错误、没有未经识别的附带结果，并且磁盘仍是 pre SHA。
+        // 即使错误码看似安全，只要有其他证据或回读不可用，也不把它降为普通失败。
+        if (result.Status == OperationStatus.Failed
+            && result.Errors.Count == 1
+            && first is { Code: ErrorCodes.PreconditionFailed or ErrorCodes.NotFound }
+            && first.Details.Count == 0
+            && (string.IsNullOrWhiteSpace(result.OutputJson) || result.OutputJson.Trim() == "{}")
+            && observed is { Exists: true }
+            && string.Equals(observed.Sha256, preSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            details["reason"] = "write_preflight_rejected";
+            return OperationResults.Failure<PrefabActivationData>(first.Code, "editor", first.Message, details: details);
+        }
+
+        return Uncertain("Editor 提交后未能排除资产变动；请回读目标，禁止自动重试。", details);
+    }
+
+    /// <summary>分别核验预览无持久化变化和真实写回读，只有证据一致才构造成功 Proof。</summary>
     private static async Task<OperationResult> MapResultAsync(
         OperationRequest request,
+        string projectRoot,
         IOperationContext context,
         EditorOperationResult result,
         string assetPath,
-        string expectedSha256,
         bool requestedIsActive,
         bool effectiveDryRun,
         string preSha256,
         CancellationToken cancellationToken)
     {
-        if (result.Status == OperationStatus.Cancelled)
-        {
-            return effectiveDryRun
-                ? OperationResults.Failure<PrefabActivationData>(
-                    ErrorCodes.Cancelled,
-                    "editor",
-                    "project.prefab-set-active dryRun 已取消；资产未被写入。",
-                    OperationStatus.Cancelled)
-                : Uncertain(
-                    "Editor 写入在提交后取消，无法确认资产状态；禁止自动重试。",
-                    WriteDetails(assetPath, "write_cancelled"));
-        }
-
-        if (result.Status == OperationStatus.Uncertain)
-        {
-            var first = result.Errors.Count > 0 ? result.Errors[0] : null;
-            return Uncertain(
-                first?.Message ?? "Editor 返回 Uncertain，无法确认资产状态。",
-                first?.Details);
-        }
-
         if (result.Status != OperationStatus.Completed)
         {
-            var first = result.Errors.Count > 0 ? result.Errors[0] : null;
-            return OperationResults.Failure<PrefabActivationData>(
-                first?.Code ?? ErrorCodes.ExecutionFailed,
-                "editor",
-                first?.Message ?? "Editor 未返回完成结果。",
-                details: first?.Details);
+            return await MapTerminalFailureAsync(
+                    context.Workspace, projectRoot, result, assetPath, preSha256, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        var anomaly = WriteDetails(assetPath, "completed_result_inconsistent", preSha256);
+        var postFingerprint = await ObserveFingerprintAsync(
+                context.Workspace, projectRoot, assetPath, anomaly, cancellationToken)
+            .ConfigureAwait(false);
+        if (effectiveDryRun)
+        {
+            // 不能把 pre SHA 原样填为输出证明；预览也需要重新读取准确目标。
+            if (postFingerprint is null)
+            {
+                anomaly["reason"] = "preview_fingerprint_failed";
+                return Uncertain("dryRun 后无法读取目标指纹，未确认资产状态。", anomaly);
+            }
+
+            if (!postFingerprint.Exists
+                || !string.Equals(postFingerprint.Sha256, preSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                anomaly["reason"] = "preview_fingerprint_mismatch";
+                return Uncertain("dryRun 后目标缺失或指纹已变，不能确认预览无副作用。", anomaly);
+            }
         }
 
         if (!TryParseCompleted(result.OutputJson, out var fields, out var parseError))
         {
-            return CompletedAnomaly(effectiveDryRun, assetPath, parseError);
+            return Uncertain(parseError + " 无法确认资产状态。", anomaly);
         }
 
-        // Completed 结果必须与请求和被观察到的磁盘状态自洽；任何不一致
-        // 在非 dry-run 下都意味着写入结果不可确认。
-        if (!string.Equals(fields.AssetPath, assetPath, StringComparison.OrdinalIgnoreCase)
+        // Completed 的目标、模式和输入 SHA 必须与请求自洽。
+        if (!string.Equals(fields.AssetPath, assetPath, PathPolicy.PathComparison)
             || fields.DryRun != effectiveDryRun
             || !string.Equals(
                 fields.PreviousSha256,
-                expectedSha256,
+                preSha256,
                 StringComparison.OrdinalIgnoreCase))
         {
-            return CompletedAnomaly(
-                effectiveDryRun,
-                assetPath,
-                "Editor 返回的 assetPath、dryRun 或 previousSha256 与请求不一致。");
+            return Uncertain("Editor 返回的 assetPath、dryRun 或 previousSha256 与请求不一致。", anomaly);
         }
 
+        // Provider 结果是中间证据；即便与磁盘不一致，也不应在失败映射时丢掉它。
+        anomaly["providerNewSha256"] = fields.NewSha256;
+        anomaly["providerSaved"] = fields.Saved ? "true" : "false";
+        anomaly["providerVerified"] = fields.Verified ? "true" : "false";
         if (effectiveDryRun)
         {
-            // dry-run 不写盘：IsActive 是请求的目标预览，Changed 必须等价于
-            // “当前状态与目标状态不同”；Verified 在未保存时不可能为 true。
+            // 同一字节序列也可能被保存过；因此磁盘未变不能替代 Provider 的未保存证据。
+            if (fields.Saved || fields.Verified || fields.UndoGroup.Length != 0
+                || !string.Equals(fields.NewSha256, preSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                anomaly["reason"] = "preview_write_evidence";
+                anomaly["providerUndoGroup"] = fields.UndoGroup;
+                return Uncertain("Editor 的 dryRun 结果包含保存或指纹变化的证据。", anomaly);
+            }
+
+            // IsActive 是目标预览；Changed 只表示当前值与目标值是否不同。
             if (fields.IsActive != requestedIsActive
                 || fields.Changed != (fields.WasActive != fields.IsActive))
             {
-                return CompletedAnomaly(
-                    effectiveDryRun,
-                    assetPath,
-                    "Editor 返回的 isActive/changed 与 dryRun 预览语义不一致。");
+                return Uncertain("Editor 返回的 isActive/changed 与 dryRun 预览语义不一致。", anomaly);
             }
 
             var dryRunResult = new OperationResult<PrefabActivationData>
@@ -424,7 +547,7 @@ public sealed class PrefabSetActiveHandler : IOperationHandler
                 Proof = new ProofData
                 {
                     InputFingerprint = preSha256,
-                    OutputFingerprint = preSha256,
+                    OutputFingerprint = postFingerprint!.Sha256,
                     Evidence = new Dictionary<string, string>(StringComparer.Ordinal)
                     {
                         ["assetPath"] = fields.AssetPath,
@@ -439,7 +562,7 @@ public sealed class PrefabSetActiveHandler : IOperationHandler
             dryRunResult.Warnings.Add(new KernelWarning
             {
                 Code = "PREFAB_SET_ACTIVE_DRY_RUN",
-                Message = "dryRun 只校验并预览目标 activeSelf；未创建 Undo、未保存资产。"
+                Message = "dryRun 只预览目标 activeSelf；目标磁盘指纹未变，Editor 报告未保存。"
             });
             return dryRunResult;
         }
@@ -448,9 +571,10 @@ public sealed class PrefabSetActiveHandler : IOperationHandler
         // 无法用本次结果证明请求已被写入，交由调用方读取快照确认。
         if (!fields.Changed)
         {
+            anomaly["reason"] = "write_not_changed";
             return Uncertain(
                 "Editor 报告真实写未产生资产变化；真实写要求文件 SHA 发生变化，请读取资产快照确认当前状态。",
-                WriteDetails(assetPath, "write_not_changed"));
+                anomaly);
         }
 
         if (!fields.Saved
@@ -462,45 +586,32 @@ public sealed class PrefabSetActiveHandler : IOperationHandler
                 fields.PreviousSha256,
                 StringComparison.OrdinalIgnoreCase))
         {
+            anomaly["reason"] = "write_unverified";
             return Uncertain(
                 "Editor 报告资产已变化，但保存、回读或哈希验证不完整；无法确认写入结果。",
-                WriteDetails(assetPath, "write_unverified"));
+                anomaly);
         }
 
         // 以磁盘指纹作为最终证据：Unity 报告的新哈希必须与真实文件一致，
         // 否则说明保存/导入尚未完成或结果不可信。
-        WorkspaceFileFingerprint? postFingerprint;
-        try
+        if (postFingerprint is null)
         {
-            postFingerprint = await ReadFingerprintAsync(
-                    context.Workspace,
-                    request.ProjectPath,
-                    assetPath,
-                    cancellationToken)
-                .ConfigureAwait(false);
-        }
-        catch (WorkspaceException exception)
-        {
+            anomaly["reason"] = "post_fingerprint_failed";
             return Uncertain(
                 "写入后无法读取 Workspace 指纹，无法确认资产状态。",
-                new Dictionary<string, string>(StringComparer.Ordinal)
-                {
-                    ["assetPath"] = assetPath,
-                    ["reason"] = "post_fingerprint_failed",
-                    ["originalCode"] = exception.Code
-                });
+                anomaly);
         }
 
-        if (postFingerprint is null
-            || !postFingerprint.Exists
+        if (!postFingerprint.Exists
             || !string.Equals(
                 postFingerprint.Sha256,
                 fields.NewSha256,
                 StringComparison.OrdinalIgnoreCase))
         {
+            anomaly["reason"] = "post_fingerprint_mismatch";
             return Uncertain(
                 "写入后的磁盘 SHA-256 与 Editor 报告不一致，无法确认资产状态。",
-                WriteDetails(assetPath, "post_fingerprint_mismatch"));
+                anomaly);
         }
 
         var completed = new OperationResult<PrefabActivationData>
@@ -601,19 +712,6 @@ public sealed class PrefabSetActiveHandler : IOperationHandler
         }
     }
 
-    private static OperationResult CompletedAnomaly(
-        bool effectiveDryRun,
-        string assetPath,
-        string message) =>
-        effectiveDryRun
-            ? OperationResults.Failure<PrefabActivationData>(
-                ErrorCodes.ExecutionFailed,
-                "editor",
-                message)
-            : Uncertain(
-                message + " 写入结果无法确认。",
-                WriteDetails(assetPath, "completed_result_inconsistent"));
-
     private static OperationResult<PrefabActivationData> Uncertain(
         string message,
         IReadOnlyDictionary<string, string>? details = null) =>
@@ -624,12 +722,21 @@ public sealed class PrefabSetActiveHandler : IOperationHandler
             OperationStatus.Uncertain,
             details);
 
-    private static Dictionary<string, string> WriteDetails(string assetPath, string reason) =>
-        new(StringComparer.Ordinal)
+    /// <summary>在错误详情传递诊断指纹，不把它伪装成成功 Proof。</summary>
+    private static Dictionary<string, string> WriteDetails(string assetPath, string reason, string? preSha256 = null)
+    {
+        var details = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["assetPath"] = assetPath,
             ["reason"] = reason
         };
+        if (preSha256 is not null)
+        {
+            details["inputFingerprint"] = preSha256;
+        }
+
+        return details;
+    }
 
     private static bool TryReadString(
         JsonElement root,

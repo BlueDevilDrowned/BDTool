@@ -18,7 +18,10 @@ internal static class FormationRequestLedger
     /// </summary>
     public static string ComputePayloadSha256(object request)
     {
-        var element = JsonSerializer.SerializeToElement(request);
+        // 旧客户端没有审核轮次条件。保持原来的四个字段，使升级前的回执仍可重放。
+        var element = request is TaskCommandRequest { ExpectedReviewId: null } legacy
+            ? JsonSerializer.SerializeToElement(new { legacy.FormationId, legacy.TaskId, legacy.RequestId, legacy.ActorId })
+            : JsonSerializer.SerializeToElement(request);
         using var stream = new MemoryStream();
         using (var writer = new Utf8JsonWriter(stream))
         {

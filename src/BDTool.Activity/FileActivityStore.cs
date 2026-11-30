@@ -168,7 +168,9 @@ public sealed class FileActivityStore : IActivitySink, IActivityQuery, IActivity
         ArgumentNullException.ThrowIfNull(request);
 
         var interval = ClampPollInterval(request.PollIntervalMilliseconds);
-        var seen = new HashSet<string>(StringComparer.Ordinal);
+        // 只写终态时仍可能发生同 ID 的重写（例如测试、未来 Started 快照或修复记录）。
+        // 去重键包含可由摘要稳定比较的终态字段，而不是永久丢弃同 ID。
+        var observed = new Dictionary<string, string>(StringComparer.Ordinal);
 
         while (true)
         {
@@ -179,7 +181,11 @@ public sealed class FileActivityStore : IActivitySink, IActivityQuery, IActivity
             // 查询按 StartedAt 倒序返回，跟随按时间正序推送更符合阅读顺序。
             foreach (var summary in snapshot.Reverse())
             {
-                if (!seen.Add(summary.ActivityId))
+                var signature = summary.Status
+                    + "|" + summary.FinishedAt?.UtcTicks.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                    + "|" + summary.ErrorCode;
+                if (observed.TryGetValue(summary.ActivityId, out var previous)
+                    && string.Equals(previous, signature, StringComparison.Ordinal))
                 {
                     continue;
                 }
@@ -195,6 +201,7 @@ public sealed class FileActivityStore : IActivitySink, IActivityQuery, IActivity
                     continue;
                 }
 
+                observed[summary.ActivityId] = signature;
                 yield return record;
             }
 
@@ -342,7 +349,9 @@ public sealed class FileActivityStore : IActivitySink, IActivityQuery, IActivity
 
     private static bool Matches(ActivityRecord record, ActivityQuery query)
     {
-        if (query.FromUtc is { } from && record.StartedAt < from)
+        if (query.FromUtc is { } from
+            && record.StartedAt < from
+            && (record.FinishedAt is null || record.FinishedAt < from))
         {
             return false;
         }

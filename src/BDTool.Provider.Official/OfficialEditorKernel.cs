@@ -23,6 +23,9 @@ public sealed class OfficialEditorKernel : IEditorKernel, IDisposable
         new Dictionary<string, OperationSupport>(StringComparer.Ordinal)
         {
             ["project.inspect"] = new("scene get_hierarchy", ExpectedMutating: false),
+            ["unity.scene.inspect"] = new("scene get_hierarchy", ExpectedMutating: false),
+            ["project.console-status"] = new("console status", ExpectedMutating: false),
+            ["project.console-get"] = new("console get", ExpectedMutating: false),
             ["project.asset-snapshot"] = new("script eval", ExpectedMutating: false),
             ["project.prefab-set-active"] = new("script eval", ExpectedMutating: true)
         };
@@ -91,6 +94,9 @@ public sealed class OfficialEditorKernel : IEditorKernel, IDisposable
                 [CapabilityIds.EditorStatus] = true,
                 [CapabilityIds.EditorToolRead] = true,
                 [CapabilityIds.EditorToolWrite] = true,
+                [CapabilityIds.EditorConsoleStatus] = true,
+                [CapabilityIds.EditorConsoleGet] = true,
+                [CapabilityIds.UnitySceneInspect] = true,
                 [CapabilityIds.EditorJob] = true,
                 [CapabilityIds.EditorCancel] = true
             },

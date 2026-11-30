@@ -14,6 +14,17 @@ internal sealed class OfficialPipelineClient : IOfficialPipelineClient
 {
     private const string DescriptorRelativePath = "Library/Pipeline/.unity-pipeline-port";
     private static readonly TimeSpan MaxHeartbeatAge = TimeSpan.FromSeconds(60);
+
+    /// <summary>
+    /// 上游文档允许的最大嵌套深度。场景树每层节点同时增加 children 数组与节点对象两层，
+    /// 契约上限 32 层（33 层节点）约 68 层，STJ 默认 64 层会先于合法边界失败。
+    /// 256 仍是有界值，病态深层响应继续被拒绝。
+    /// </summary>
+    internal const int UpstreamMaximumJsonDepth = 256;
+
+    private static readonly JsonDocumentOptions UpstreamDocumentOptions =
+        new() { MaxDepth = UpstreamMaximumJsonDepth };
+
     private readonly HttpClient _httpClient;
 
     public OfficialPipelineClient(HttpClient? httpClient = null)
@@ -210,8 +221,7 @@ internal sealed class OfficialPipelineClient : IOfficialPipelineClient
         JsonElement element;
         try
         {
-            using var document = JsonDocument.Parse(string.IsNullOrWhiteSpace(text) ? "{}" : text);
-            element = document.RootElement.Clone();
+            element = ParseResponseBody(text);
         }
         catch (JsonException)
         {
@@ -227,6 +237,18 @@ internal sealed class OfficialPipelineClient : IOfficialPipelineClient
         }
 
         return element;
+    }
+
+    /// <summary>
+    /// 用 <see cref="UpstreamDocumentOptions"/> 解析 Pipeline 响应体。独立成方法便于测试直接覆盖
+    /// 深树解析边界；空响应仍按空对象处理。
+    /// </summary>
+    internal static JsonElement ParseResponseBody(string text)
+    {
+        using var document = JsonDocument.Parse(
+            string.IsNullOrWhiteSpace(text) ? "{}" : text,
+            UpstreamDocumentOptions);
+        return document.RootElement.Clone();
     }
 
     private static CancellationTokenSource CreateTimeout(

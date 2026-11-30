@@ -81,7 +81,7 @@ public static class McpEntrypoint
         writer.WriteLine("bdtool-mcp " + new BDToolCompositionOptions().AppVersion);
         writer.WriteLine();
         writer.WriteLine("用法:");
-        writer.WriteLine("  bdtool-mcp [--project <path>] [--catalog <file>]");
+        writer.WriteLine("  bdtool-mcp [--project <path>] [--catalog <file>] [--editor-provider akio|official]");
         writer.WriteLine("  bdtool-mcp serve [同上]");
         writer.WriteLine("  bdtool-mcp config [--project <path>] [--format json|codex]");
         writer.WriteLine("  bdtool-mcp --version | --help");

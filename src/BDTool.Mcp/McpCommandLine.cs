@@ -24,6 +24,8 @@ internal sealed class McpCommandLineOptions
     public McpConfigFormat Format { get; set; } = McpConfigFormat.Json;
     public string ProjectPath { get; set; } = string.Empty;
     public string? CatalogPath { get; set; }
+    /// <summary>显式指定 stdio 会话的 Editor Provider；不尝试跨 Provider 回退。</summary>
+    public string EditorProvider { get; set; } = "akio";
     public string Error { get; set; } = string.Empty;
 }
 
@@ -73,6 +75,7 @@ internal static class McpCommandLine
 
         var projectSeen = false;
         var catalogSeen = false;
+        var providerSeen = false;
         var formatSeen = false;
 
         for (; index < args.Length; index++)
@@ -97,6 +100,20 @@ internal static class McpCommandLine
 
                     catalogSeen = true;
                     result.CatalogPath = catalog;
+                    break;
+                case "--editor-provider" when result.Kind == McpCommandKind.Serve:
+                    if (providerSeen)
+                    {
+                        return Fail(result, "重复选项 --editor-provider。");
+                    }
+
+                    if (!TryReadValue(args, ref index, out var provider) || provider is not ("akio" or "official"))
+                    {
+                        return Fail(result, "--editor-provider 只支持 akio 或 official。");
+                    }
+
+                    providerSeen = true;
+                    result.EditorProvider = provider;
                     break;
                 case "--format" when result.Kind == McpCommandKind.Config:
                     if (formatSeen || !TryReadValue(args, ref index, out var format))

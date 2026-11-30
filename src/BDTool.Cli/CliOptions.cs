@@ -25,6 +25,9 @@ internal sealed class CliOptions
 
     public string? InputFile { get; set; }
     public string? InputJson { get; set; }
+
+    /// <summary>仅供诊断导出使用的显式输出文件。</summary>
+    public string? OutputPath { get; set; }
 }
 
 /// <summary>解析选项时保留“是否出现过”，用于拒绝重复关键选项而不是静默覆盖。</summary>
@@ -53,7 +56,8 @@ internal static class CliOptionParser
         int startIndex,
         bool allowOperationOptions,
         bool allowSkillOptions = false,
-        bool allowRuntimeOptions = true)
+        bool allowRuntimeOptions = true,
+        bool allowOutputOption = false)
     {
         var options = new CliOptions();
         var projectSeen = false;
@@ -200,6 +204,20 @@ internal static class CliOptionParser
 
                     dryRunSeen = true;
                     options.DryRun = true;
+                    break;
+                case "--output" when allowOutputOption:
+                    if (options.OutputPath is not null)
+                    {
+                        return OptionParseResult.Failure("重复选项 --output。");
+                    }
+
+                    if (!TryReadValue(args, ref index, "--output", out var outputPath)
+                        || string.IsNullOrWhiteSpace(outputPath))
+                    {
+                        return OptionParseResult.Failure("--output 需要一个文件路径。");
+                    }
+
+                    options.OutputPath = outputPath;
                     break;
                 case "--scope" when allowSkillOptions:
                     if (scopeSeen)

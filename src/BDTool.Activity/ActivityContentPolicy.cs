@@ -156,6 +156,15 @@ public static class ActivityContentPolicy
                                 ["$length"] = rawLength
                             };
                         }
+                        else if (string.Equals(property.Key, "entries", StringComparison.Ordinal)
+                            && property.Value is JsonArray consoleEntries)
+                        {
+                            // Console 日志正文只允许在当前 UI 请求内存中展示，不能进入
+                            // Activity 预览或 Artifact；保留条目结构与长度，便于诊断页
+                            // 判断返回数量，但不把 Message 写入任何持久化审计载荷。
+                            redacted = true;
+                            result[property.Key] = RedactConsoleEntries(consoleEntries);
+                        }
                         else
                         {
                             result[property.Key] = RedactNode(property.Value, ref redacted);
@@ -185,5 +194,41 @@ public static class ActivityContentPolicy
     {
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(text));
         return Convert.ToHexString(hash).ToLowerInvariant();
+    }
+
+    private static JsonArray RedactConsoleEntries(JsonArray entries)
+    {
+        var result = new JsonArray();
+        foreach (var item in entries)
+        {
+            if (item is not JsonObject entry)
+            {
+                result.Add(null);
+                continue;
+            }
+
+            var copy = new JsonObject();
+            foreach (var property in entry)
+            {
+                if (string.Equals(property.Key, "message", StringComparison.Ordinal)
+                    || string.Equals(property.Key, "stackTrace", StringComparison.Ordinal))
+                {
+                    var length = property.Value?.ToJsonString().Length ?? 0;
+                    copy[property.Key] = new JsonObject
+                    {
+                        ["$redacted"] = true,
+                        ["$length"] = length
+                    };
+                }
+                else
+                {
+                    copy[property.Key] = property.Value?.DeepClone();
+                }
+            }
+
+            result.Add(copy);
+        }
+
+        return result;
     }
 }

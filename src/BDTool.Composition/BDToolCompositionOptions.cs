@@ -13,6 +13,9 @@ public sealed class BDToolCompositionOptions
     /// <summary>操作目录文件路径；为空时使用输出目录下的 catalog/operations.json。</summary>
     public string? CatalogPath { get; init; }
 
+    /// <summary>本机已安装的 BDTool MCP 程序集绝对路径；为空则项目配置写入端口不装配。</summary>
+    public string? McpServerAssemblyPath { get; init; }
+
     /// <summary>应用版本，默认取 Core 中冻结的 BDTool 版本。</summary>
     public string AppVersion { get; init; } = BDToolIdentity.Version;
 

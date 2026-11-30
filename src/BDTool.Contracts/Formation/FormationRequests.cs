@@ -48,6 +48,9 @@ namespace BDTool.Contracts.Formation
         public string TaskId { get; set; } = string.Empty;
         public string RequestId { get; set; } = string.Empty;
         public string ActorId { get; set; } = "manual-user";
+
+        /// <summary>仅用于返工：在锁内校验用户确认的失败审核。null 保留旧客户端语义。</summary>
+        public string? ExpectedReviewId { get; set; }
     }
 
     public sealed class SubmitFormationTaskRequest

@@ -162,6 +162,84 @@
       "notes": "输入严格为 {operationId}；未知 ID 返回 NOT_FOUND，多余字段返回 INVALID_ARGUMENT。"
     },
     {
+      "id": "capabilities.list",
+      "description": "列出 BDTool 当前能力及其 Provider 状态；不执行 Unity 操作。",
+      "effect": "read",
+      "environment": ["workspace"],
+      "requiredCapabilities": [],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "domain": { "type": "string" },
+          "task": { "type": "string" },
+          "providerId": { "type": "string" },
+          "status": { "type": "string", "enum": ["available", "unverified", "unsupported", "planned"] }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["capabilities"],
+            "properties": { "capabilities": { "type": "array" } }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "M9.1",
+      "availability": "available",
+      "notes": "输入允许按 domain/task/providerId/status 筛选；只读取 BDTool 公开注册表，不读取宿主私有配置或调用 Provider。"
+    },
+    {
+      "id": "capabilities.describe",
+      "description": "读取单个能力的公共契约、Provider 绑定、限制和验证证据。",
+      "effect": "read",
+      "environment": ["workspace"],
+      "requiredCapabilities": [],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["capabilityId"],
+        "properties": { "capabilityId": { "type": "string" } }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["capability"],
+            "properties": { "capability": { "type": "object" } }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "M9.1",
+      "availability": "available",
+      "notes": "输入严格为 {capabilityId}；未知 ID 返回 NOT_FOUND；返回内容不含 Token、AgentId、SessionId 或 Provider 调用入口。"
+    },
+    {
       "id": "project.context",
       "description": "返回项目路径、存在性、Unity 版本、Editor 连接状态与 Provider 能力；Editor 仅在 ready 且项目匹配时才算连接。",
       "effect": "read",
@@ -204,6 +282,85 @@
       "milestone": "M1",
       "availability": "available",
       "notes": "无 Unity 仍成功并保持 not-connected；真实 Editor Provider 可用时返回其状态、ProviderId、UnityVersion 与 ProcessId，只有 ready 且项目匹配才 connected。超时映射为 timeout，Provider 错误映射为 error，均不改变外层 Completed。项目缺失返回 PROJECT_NOT_FOUND。"
+    },
+    {
+      "id": "project.console-status",
+      "description": "只读查询已连接 Unity Editor 的 Console 计数及编译失败状态，不返回日志正文。",
+      "effect": "read",
+      "environment": ["workspace", "editor"],
+      "requiredCapabilities": ["editor.status", "editor.console.status"],
+      "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data", "changedAssets", "warnings", "errors", "artifacts", "proof", "next"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": ["object", "null"],
+            "required": ["errors", "warnings", "logs", "compilationFailed"],
+            "properties": {
+              "errors": { "type": "integer", "minimum": 0 },
+              "warnings": { "type": "integer", "minimum": 0 },
+              "logs": { "type": "integer", "minimum": 0 },
+              "compilationFailed": { "type": ["boolean", "null"] }
+            }
+          },
+          "changedAssets": { "type": "array" }, "warnings": { "type": "array" }, "errors": { "type": "array" },
+          "artifacts": { "type": "array" }, "proof": { "type": "object" }, "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 10,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "M8.2",
+      "availability": "available",
+      "notes": "仅支持声明 editor.console.status 的 Provider。只映射缓冲区保留计数与可选编译失败标志，不返回原始日志、路径或堆栈。"
+    },
+    {
+      "id": "project.console-get",
+      "description": "只读读取已连接 Unity Editor 的一页脱敏 Console 日志，支持级别筛选和内存游标跟随。",
+      "effect": "read",
+      "environment": ["workspace", "editor"],
+      "requiredCapabilities": ["editor.status", "editor.console.get"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "tail": { "type": "integer", "minimum": 1, "maximum": 200 },
+          "level": { "type": "string", "enum": ["log", "warn", "error"] },
+          "since": { "type": "integer", "minimum": -1 },
+          "sinceSession": { "type": "string", "maxLength": 128 }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data", "changedAssets", "warnings", "errors", "artifacts", "proof", "next"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": ["object", "null"],
+            "required": ["entries", "cursor", "session", "returned", "dropped", "reset", "counts", "compilationFailed"],
+            "properties": {
+              "entries": { "type": "array" },
+              "cursor": { "type": "integer" },
+              "session": { "type": "string" },
+              "returned": { "type": "integer", "minimum": 0 },
+              "dropped": { "type": "boolean" },
+              "reset": { "type": "boolean" },
+              "counts": { "type": "object" },
+              "compilationFailed": { "type": ["boolean", "null"] }
+            }
+          },
+          "changedAssets": { "type": "array" }, "warnings": { "type": "array" }, "errors": { "type": "array" },
+          "artifacts": { "type": "array" }, "proof": { "type": "object" }, "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 10,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "M8.2",
+      "availability": "available",
+      "notes": "Provider 只返回级别、时间、消息和是否存在堆栈的摘要；堆栈正文、文件路径和上游私有字段永不进入公共结果。since/sinceSession 只应由当前内存页面继续使用，不写入 Activity 或配置。"
     },
     {
       "id": "project.inspect",
@@ -276,6 +433,244 @@
       "milestone": "M2",
       "availability": "available",
       "notes": "只读读取当前场景层级；Akio Provider 使用 get_hierarchy，Official Provider 使用官方 scene get_hierarchy，两者都收敛为同一 typed 层级，不返回上游原始响应。"
+    },
+    {
+      "id": "unity.scene.inspect",
+      "description": "检查当前活动场景、未保存状态与可回传对象引用，不打开或保存场景。",
+      "effect": "read",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.scene.inspect"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "maxDepth": { "type": "integer", "minimum": 0, "maximum": 32, "default": 8 },
+          "maxObjects": { "type": "integer", "minimum": 1, "maximum": 2000, "default": 500 }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "oneOf": [
+              { "maxProperties": 0 },
+              { "required": ["sceneName", "scenePath", "isDirty", "objectCount", "truncated", "hierarchy"] }
+            ],
+            "properties": {
+              "sceneName": { "type": "string" },
+              "scenePath": { "type": "string" },
+              "isDirty": { "type": "boolean" },
+              "objectCount": { "type": "integer" },
+              "truncated": { "type": "boolean" },
+              "hierarchy": { "type": "array", "items": { "$ref": "#/$defs/node" } }
+            }
+          }
+        },
+        "$defs": {
+          "node": {
+            "type": "object",
+            "required": ["name", "hierarchyPath", "activeSelf", "components", "reference", "children"],
+            "properties": {
+              "name": { "type": "string" },
+              "hierarchyPath": { "type": "string" },
+              "activeSelf": { "type": "boolean" },
+              "components": { "type": "array", "items": { "type": "string" } },
+              "reference": {
+                "type": ["object", "null"],
+                "required": ["scenePath", "instanceId", "editorProcessId"],
+                "properties": {
+                  "scenePath": { "type": "string" },
+                  "instanceId": { "type": "string" },
+                  "editorProcessId": { "type": "integer", "minimum": 1 }
+                }
+              },
+              "children": { "type": "array", "items": { "$ref": "#/$defs/node" } }
+            }
+          }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "M10",
+      "availability": "available",
+      "notes": "仅支持声明该能力的 Provider。预算限制输出；对象引用仅在当前已加载场景与 Editor 进程内可回读。"
+    },
+    {
+      "id": "unity.gameobject.inspect",
+      "description": "读取活动场景中的一个 GameObject；同名层级路径有歧义时拒绝猜测。",
+      "effect": "read",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.scene.inspect"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["target"],
+        "properties": {
+          "target": { "$ref": "#/$defs/target" }
+        },
+        "$defs": {
+          "target": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "hierarchyPath": { "type": "string", "pattern": "^/" },
+              "scenePath": { "type": "string" },
+              "instanceId": { "type": "string", "pattern": "^-?[1-9][0-9]{0,19}$" },
+              "editorProcessId": { "type": "integer", "minimum": 1 }
+            },
+            "oneOf": [
+              { "required": ["hierarchyPath"], "not": { "anyOf": [{ "required": ["instanceId"] }, { "required": ["editorProcessId"] }] } },
+              { "required": ["scenePath", "instanceId", "editorProcessId"], "not": { "required": ["hierarchyPath"] } }
+            ]
+          }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "oneOf": [
+              { "maxProperties": 0 },
+              { "required": ["sceneName", "scenePath", "isDirty", "objectCount", "truncated", "hierarchy"] }
+            ],
+            "properties": {
+              "sceneName": { "type": "string" },
+              "scenePath": { "type": "string" },
+              "isDirty": { "type": "boolean" },
+              "objectCount": { "type": "integer", "minimum": 0, "maximum": 1 },
+              "truncated": { "type": "boolean" },
+              "hierarchy": { "type": "array", "maxItems": 1 }
+            }
+          }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "M10",
+      "availability": "available",
+      "notes": "data 使用 unity.scene.inspect 的场景快照形状；hierarchy 只包含目标，不展开子节点。"
+    },
+    {
+      "id": "workflow.inspect-scene",
+      "description": "单次读取活动场景；可用精确目标选择器将结果收窄至一个对象的子树。",
+      "effect": "read",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.scene.inspect"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "maxDepth": { "type": "integer", "minimum": 0, "maximum": 32, "default": 8 },
+          "maxObjects": { "type": "integer", "minimum": 1, "maximum": 2000, "default": 500 },
+          "target": { "$ref": "#/$defs/target" }
+        },
+        "$defs": {
+          "target": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "hierarchyPath": { "type": "string", "pattern": "^/" },
+              "scenePath": { "type": "string" },
+              "instanceId": { "type": "string", "pattern": "^-?[1-9][0-9]{0,19}$" },
+              "editorProcessId": { "type": "integer", "minimum": 1 }
+            },
+            "oneOf": [
+              { "required": ["hierarchyPath"], "not": { "anyOf": [{ "required": ["instanceId"] }, { "required": ["editorProcessId"] }] } },
+              { "required": ["scenePath", "instanceId", "editorProcessId"], "not": { "required": ["hierarchyPath"] } }
+            ]
+          }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "oneOf": [
+              { "maxProperties": 0 },
+              { "required": ["sceneName", "scenePath", "isDirty", "objectCount", "truncated", "hierarchy"] }
+            ],
+            "properties": {
+              "sceneName": { "type": "string" },
+              "scenePath": { "type": "string" },
+              "isDirty": { "type": "boolean" },
+              "objectCount": { "type": "integer", "minimum": 0, "maximum": 2000 },
+              "truncated": { "type": "boolean" },
+              "hierarchy": { "type": "array" }
+            }
+          }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "M10",
+      "availability": "available",
+      "notes": "未指定目标时读取全场景的有界摘要；指定目标时先定位再应用预算。"
+    },
+    {
+      "id": "workflow.inspect-unity-project",
+      "description": "汇总项目、Editor、场景、Console 计数与编译失败状态；不可用步骤独立报告。",
+      "effect": "read",
+      "environment": ["workspace", "editor"],
+      "requiredCapabilities": ["workspace.read"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "includeScene": { "type": "boolean", "default": true },
+          "includeConsole": { "type": "boolean", "default": true },
+          "maxDepth": { "type": "integer", "minimum": 0, "maximum": 32, "default": 8 },
+          "maxObjects": { "type": "integer", "minimum": 1, "maximum": 2000, "default": 500 }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "oneOf": [
+              { "maxProperties": 0 },
+              { "required": ["context", "scene", "console", "steps"] }
+            ],
+            "properties": {
+              "context": { "type": ["object", "null"] },
+              "scene": { "type": ["object", "null"] },
+              "console": { "type": ["object", "null"] },
+              "steps": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["name", "status", "errors"],
+                  "properties": {
+                    "name": { "enum": ["context", "scene", "console"] },
+                    "status": { "type": "string" },
+                    "errors": { "type": "array" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "M10",
+      "availability": "available",
+      "notes": "离线或 Provider 能力不足时仍保留项目上下文，不输出伪造的空场景或编译通过状态；不读取 Console 正文。"
     },
     {
       "id": "project.probe",
@@ -368,6 +763,498 @@
       "milestone": "M3",
       "availability": "available",
       "notes": "输入严格为 {assetPath}；Akio 使用 bdtool_core_read，Official 使用官方 script eval 的固定只读脚本，两者都收敛为 typed 7 字段快照。只读，不修改资产；两个 Provider 均已在 Unity 6 fixture 上完成真实端到端验证。"
+    },
+    {
+      "id": "unity.prefab.inspect",
+      "description": "只读检查指定 Prefab 的层级和组件槽位；不读取组件的序列化值。",
+      "effect": "read",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.prefab.inspect"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["assetPath"],
+        "properties": {
+          "assetPath": { "type": "string" },
+          "maxDepth": { "type": "integer", "minimum": 0, "maximum": 32, "default": 8 },
+          "maxObjects": { "type": "integer", "minimum": 1, "maximum": 2000, "default": 500 },
+          "maxComponentSlots": { "type": "integer", "minimum": 0, "maximum": 5000, "default": 1500 },
+          "includeRootBoxColliderState": { "type": "boolean", "default": false, "description": "显式读取符合条件的根 BoxCollider 持久标识与 isTrigger；需要至少两个组件槽位预算。" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["assetPath", "sha256", "unityVersion", "nodes", "hierarchyTruncated", "componentsTruncated"],
+            "properties": {
+              "assetPath": { "type": "string" },
+              "sha256": { "type": "string" },
+              "unityVersion": { "type": "string" },
+              "rootIdentity": {
+                "type": ["object", "null"],
+                "additionalProperties": false,
+                "required": ["assetGuid", "localFileId"],
+                "properties": {
+                  "assetGuid": { "type": "string", "pattern": "^(?!0{32}$)[0-9a-f]{32}$" },
+                  "localFileId": { "type": "string", "pattern": "^-?[1-9][0-9]{0,18}$", "description": "规范的非零有符号 64 位十进制字符串。" }
+                }
+              },
+              "rootBoxCollider": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["componentLocalFileId", "isTrigger"],
+                "properties": {
+                  "componentLocalFileId": { "type": "string", "pattern": "^-?[1-9][0-9]{0,18}$" },
+                  "isTrigger": { "type": "boolean" }
+                }
+              },
+              "hierarchyTruncated": { "type": "boolean" },
+              "componentsTruncated": { "type": "boolean" },
+              "nodes": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["index", "parentIndex", "name", "activeSelf", "components"],
+                  "properties": {
+                    "index": { "type": "integer", "minimum": 0 },
+                    "parentIndex": { "type": ["integer", "null"], "minimum": 0 },
+                    "name": { "type": "string" },
+                    "activeSelf": { "type": "boolean" },
+                    "components": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": ["slotIndex", "missingScript"],
+                        "properties": {
+                          "slotIndex": { "type": "integer", "minimum": 0 },
+                          "missingScript": { "type": "boolean" },
+                          "typeFullName": { "type": ["string", "null"] },
+                          "assemblyName": { "type": ["string", "null"] }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "M11.2",
+      "availability": "available",
+      "notes": "需要 Akio 的 bdtool_prefab_inspect 只读工具；Official 不支持。节点和槽位索引不是写引用。可空的 rootIdentity 和显式选择后可能出现的 rootBoxCollider 是导入态身份与值，不表示具备写入资格。"
+    },
+    {
+      "id": "unity.prefab.validate",
+      "description": "只读检查指定 Prefab 是否有缺失脚本；覆盖不足不会报告检查通过。",
+      "effect": "read",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.prefab.inspect"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["assetPath"],
+        "properties": {
+          "assetPath": { "type": "string" },
+          "maxDepth": { "type": "integer", "minimum": 0, "maximum": 32, "default": 8 },
+          "maxObjects": { "type": "integer", "minimum": 1, "maximum": 2000, "default": 500 },
+          "maxComponentSlots": { "type": "integer", "minimum": 0, "maximum": 5000, "default": 1500 }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["assetPath", "sha256", "unityVersion", "ruleSet", "outcome", "coverage", "issues"],
+            "properties": {
+              "assetPath": { "type": "string" },
+              "sha256": { "type": "string" },
+              "unityVersion": { "type": "string" },
+              "ruleSet": { "const": "prefab-missing-script-v1" },
+              "outcome": { "enum": ["passed", "failed", "incomplete"] },
+              "coverage": {
+                "type": "object",
+                "required": ["hierarchy", "componentSlots"],
+                "properties": {
+                  "hierarchy": { "enum": ["complete", "truncated"] },
+                  "componentSlots": { "enum": ["complete", "truncated", "not-requested"] }
+                }
+              },
+              "issues": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["ruleId", "nodeIndex", "nodeName", "slotIndex"],
+                  "properties": {
+                    "ruleId": { "const": "missing-script" },
+                    "nodeIndex": { "type": "integer", "minimum": 0 },
+                    "nodeName": { "type": "string" },
+                    "slotIndex": { "type": "integer", "minimum": 0 }
+                  }
+                }
+              }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "M11.3",
+      "availability": "available",
+      "notes": "复用 unity.prefab.inspect 的专用只读 Provider 绑定。status=completed 只表示检查已执行；业务结论为 data.outcome。componentSlots 只描述已访问节点的槽位；不证明依赖、Variant 或整个项目有效。"
+    },
+    {
+      "id": "workflow.safe-edit-prefab",
+      "description": "检查并验证普通 Prefab，预览根 activeSelf 修改；实际写入后独立复查。",
+      "effect": "editor-write",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.prefab.inspect", "unity.prefab.patch"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["assetPath", "rootIdentity", "expectedSha256", "expectedActiveSelf", "desiredActiveSelf", "dryRun"],
+        "properties": {
+          "assetPath": { "type": "string" },
+          "rootIdentity": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["assetGuid", "localFileId"],
+            "properties": {
+              "assetGuid": { "type": "string", "pattern": "^(?!0{32}$)[0-9a-f]{32}$" },
+              "localFileId": { "type": "string", "pattern": "^-?[1-9][0-9]{0,18}$", "description": "规范的非零有符号 64 位十进制字符串。" }
+            }
+          },
+          "expectedSha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
+          "expectedActiveSelf": { "type": "boolean" },
+          "desiredActiveSelf": { "type": "boolean" },
+          "dryRun": { "type": "boolean" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": { "oneOf": [
+            { "type": "object", "maxProperties": 0 },
+            { "type": "object", "required": ["stage"], "properties": {
+              "stage": { "type": "string" },
+              "before": { "type": ["object", "null"] },
+              "plan": { "type": ["object", "null"] },
+              "applied": { "type": ["object", "null"] },
+              "after": { "type": ["object", "null"] },
+              "validation": { "type": ["object", "null"] }
+            } }
+          ] },
+          "changedAssets": { "type": "array" },
+          "proof": { "type": "object" },
+          "errors": { "type": "array" }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "M11.8",
+      "availability": "available",
+      "notes": "只编排既有检查和单目标补丁，不提供任意属性修改。实际保存后如无法核实，须重查而非重试。"
+    },
+    {
+      "id": "workflow.modify-component",
+      "description": "预览普通 Prefab 根上唯一 BoxCollider 的 isTrigger 修改；保存后独立复核身份、状态和资产指纹。",
+      "effect": "editor-write",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.prefab.inspect", "unity.component.modify"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["assetPath", "rootIdentity", "componentLocalFileId", "expectedSha256", "expectedIsTrigger", "desiredIsTrigger", "dryRun"],
+        "properties": {
+          "assetPath": { "type": "string" },
+          "rootIdentity": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["assetGuid", "localFileId"],
+            "properties": {
+              "assetGuid": { "type": "string", "pattern": "^(?!0{32}$)[0-9a-f]{32}$" },
+              "localFileId": { "type": "string", "pattern": "^-?[1-9][0-9]{0,18}$" }
+            }
+          },
+          "componentLocalFileId": { "type": "string", "pattern": "^-?[1-9][0-9]{0,18}$" },
+          "expectedSha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
+          "expectedIsTrigger": { "type": "boolean" },
+          "desiredIsTrigger": { "type": "boolean" },
+          "dryRun": { "type": "boolean" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": { "oneOf": [
+            { "type": "object", "maxProperties": 0 },
+            { "type": "object", "required": ["stage"], "properties": {
+              "stage": { "type": "string" },
+              "before": { "type": ["object", "null"] },
+              "plan": { "type": ["object", "null"] },
+              "applied": { "type": ["object", "null"] },
+              "after": { "type": ["object", "null"] },
+              "validation": { "type": ["object", "null"] }
+            } }
+          ] },
+          "changedAssets": { "type": "array" },
+          "proof": { "type": "object" },
+          "errors": { "type": "array" }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "M11.9",
+      "availability": "available",
+      "notes": "仅支持无子节点的普通 Prefab 根组件；写后证据不足时不得自动重试。"
+    },
+    {
+      "id": "unity.prefab.patch",
+      "description": "预览或更新一个受支持 Prefab 的根 activeSelf；实际保存需要导入资产根身份、旧值和 SHA-256 匹配。",
+      "effect": "editor-write",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.prefab.patch"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["assetPath", "rootIdentity", "expectedSha256", "expectedActiveSelf", "desiredActiveSelf", "dryRun"],
+        "properties": {
+          "assetPath": { "type": "string" },
+          "rootIdentity": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["assetGuid", "localFileId"],
+            "properties": {
+              "assetGuid": { "type": "string", "pattern": "^(?!0{32}$)[0-9a-f]{32}$" },
+              "localFileId": { "type": "string", "pattern": "^-?[1-9][0-9]{0,18}$", "description": "规范的非零有符号 64 位十进制字符串。" }
+            }
+          },
+          "expectedSha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
+          "expectedActiveSelf": { "type": "boolean" },
+          "desiredActiveSelf": { "type": "boolean" },
+          "dryRun": { "type": "boolean" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["assetPath", "rootIdentity", "previousSha256", "newSha256", "previousActiveSelf", "desiredActiveSelf", "observedActiveSelf", "wouldChange", "dryRun", "saved", "verified"],
+            "properties": {
+              "assetPath": { "type": "string" },
+              "rootIdentity": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["assetGuid", "localFileId"],
+                "properties": {
+                  "assetGuid": { "type": "string", "pattern": "^(?!0{32}$)[0-9a-f]{32}$" },
+                  "localFileId": { "type": "string", "pattern": "^-?[1-9][0-9]{0,18}$" }
+                }
+              },
+              "previousSha256": { "type": "string" },
+              "newSha256": { "type": "string" },
+              "previousActiveSelf": { "type": "boolean" },
+              "desiredActiveSelf": { "type": "boolean" },
+              "observedActiveSelf": { "type": "boolean" },
+              "wouldChange": { "type": "boolean" },
+              "dryRun": { "type": "boolean" },
+              "saved": { "type": "boolean" },
+              "verified": { "type": "boolean" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "M11.4",
+      "availability": "available",
+      "notes": "需要 Akio 的 bdtool_prefab_patch 专用工具；Official 不支持。只处理普通非嵌套 Prefab 的根状态；预览和已满足的变更不保存。EXECUTION_UNCERTAIN 时应重新检查当前资产，不自动重试。"
+    },
+    {
+      "id": "unity.component.modify",
+      "description": "预览或修改最小普通 Prefab 根上唯一 BoxCollider 的 isTrigger，绑定根与组件持久标识、旧值及资产 SHA-256。",
+      "effect": "editor-write",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.component.modify"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["assetPath", "rootIdentity", "componentLocalFileId", "expectedSha256", "expectedIsTrigger", "desiredIsTrigger", "dryRun"],
+        "properties": {
+          "assetPath": { "type": "string" },
+          "rootIdentity": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["assetGuid", "localFileId"],
+            "properties": {
+              "assetGuid": { "type": "string", "pattern": "^(?!0{32}$)[0-9a-f]{32}$" },
+              "localFileId": { "type": "string", "pattern": "^-?[1-9][0-9]{0,18}$" }
+            }
+          },
+          "componentLocalFileId": { "type": "string", "pattern": "^-?[1-9][0-9]{0,18}$" },
+          "expectedSha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
+          "expectedIsTrigger": { "type": "boolean" },
+          "desiredIsTrigger": { "type": "boolean" },
+          "dryRun": { "type": "boolean" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["assetPath", "rootIdentity", "componentLocalFileId", "previousSha256", "newSha256", "previousIsTrigger", "desiredIsTrigger", "observedIsTrigger", "wouldChange", "dryRun", "saved", "verified"],
+            "properties": {
+              "assetPath": { "type": "string" },
+              "rootIdentity": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["assetGuid", "localFileId"],
+                "properties": {
+                  "assetGuid": { "type": "string", "pattern": "^(?!0{32}$)[0-9a-f]{32}$" },
+                  "localFileId": { "type": "string", "pattern": "^-?[1-9][0-9]{0,18}$" }
+                }
+              },
+              "componentLocalFileId": { "type": "string", "pattern": "^-?[1-9][0-9]{0,18}$" },
+              "previousSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+              "newSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+              "previousIsTrigger": { "type": "boolean" },
+              "desiredIsTrigger": { "type": "boolean" },
+              "observedIsTrigger": { "type": "boolean" },
+              "wouldChange": { "type": "boolean" },
+              "dryRun": { "type": "boolean" },
+              "saved": { "type": "boolean" },
+              "verified": { "type": "boolean" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "M11.5",
+      "availability": "available",
+      "notes": "仅接入 Akio 的 bdtool_component_modify。限定普通无子节点 Prefab 根上的 Transform 和唯一 BoxCollider；可通过带 includeRootBoxColliderState 的 unity.prefab.inspect 读取旧值。实际写入必须证明磁盘仅有目标字段单字节差异；不确定时不自动重试。"
+    },
+    {
+      "id": "unity.component.add",
+      "description": "预览或向最小普通 Prefab 根添加一个默认 BoxCollider，绑定根身份、资产 SHA-256 与不变的 .meta 指纹。",
+      "effect": "editor-write",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.component.add"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["assetPath", "rootIdentity", "componentKind", "expectedSha256", "dryRun"],
+        "properties": {
+          "assetPath": { "type": "string" },
+          "rootIdentity": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["assetGuid", "localFileId"],
+            "properties": {
+              "assetGuid": { "type": "string", "pattern": "^(?!0{32}$)[0-9a-f]{32}$" },
+              "localFileId": { "type": "string", "pattern": "^-?[1-9][0-9]{0,18}$" }
+            }
+          },
+          "componentKind": { "type": "string", "enum": ["boxCollider"] },
+          "expectedSha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
+          "dryRun": { "type": "boolean" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["assetPath", "rootIdentity", "transformLocalFileId", "componentKind", "previousSha256", "newSha256", "metaSha256", "wouldChange", "dryRun", "saved", "verified"],
+            "properties": {
+              "assetPath": { "type": "string" },
+              "rootIdentity": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["assetGuid", "localFileId"],
+                "properties": {
+                  "assetGuid": { "type": "string", "pattern": "^(?!0{32}$)[0-9a-f]{32}$" },
+                  "localFileId": { "type": "string", "pattern": "^-?[1-9][0-9]{0,18}$" }
+                }
+              },
+              "transformLocalFileId": { "type": "string", "pattern": "^-?[1-9][0-9]{0,18}$" },
+              "componentKind": { "type": "string", "enum": ["boxCollider"] },
+              "previousSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+              "newSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+              "metaSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+              "wouldChange": { "type": "boolean" },
+              "dryRun": { "type": "boolean" },
+              "saved": { "type": "boolean" },
+              "verified": { "type": "boolean" },
+              "componentLocalFileId": { "type": "string", "pattern": "^-?[1-9][0-9]{0,18}$" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "M11.6",
+      "availability": "available",
+      "notes": "仅接入 Akio 的 bdtool_component_add；Official 与其他 Editor 版本明确 CAPABILITY_UNSUPPORTED。只支持普通非嵌套、无子节点、根仅有 Transform 的最小 Prefab 添加默认 BoxCollider；预览不加载、不保存、不导入、不写 Undo。公共结果信封始终包含 changedAssets，预览与失败为 []，只有 verified 真实验证成功才把唯一的单目标资产放入 changedAssets；预览仅省略 componentLocalFileId，该字段只在真实成功时返回。需要 .meta SHA 不变和保存后持久 ID 互证，不确定时不自动重试或删除。"
     },
     {
       "id": "project.prefab-set-active",

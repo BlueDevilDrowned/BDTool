@@ -20,7 +20,8 @@ internal static class McpServerHost
         var runtime = BDToolComposition.Create(new BDToolCompositionOptions
         {
             ProjectPath = command.ProjectPath,
-            CatalogPath = command.CatalogPath
+            CatalogPath = command.CatalogPath,
+            EditorProvider = command.EditorProvider
         });
         var invoker = new McpOperationInvoker(runtime.Gateway, runtime.ProjectPath);
         var resources = new McpResources(runtime.Catalog, invoker);
