@@ -714,6 +714,17 @@ BDTool.Orchestration
 
 版本控制：`codex/m11-acceptance-checkpoint` 从隔离删除基线 `5485087` 分出，保存本轮 Core 包基线、回滚测试、双入口拒绝脚本及 M11 验收记录。`0868a8b` 是新增回滚测试前的 Core 包；`c7fdeb7` 加入该用例。上述验收状态描述的是完整开发工作树；此分支不是全部 CLI/MCP/Desktop 源码快照，也不是安装包。原始日志与私有票据账本不入库；可用 SHA-256 核对本地原始证据：M11.6 EditMode XML `a89b522b6012dc2792e45b9b56ef1bd0f896417d333cf59e64c7e28b38dab5f0`，M11.7 四例拒绝收据 `35a3105f86aa061f085404c6d856144b0bdf1709d263414cb67f6c827c78201d`。
 
+### §11.2 接手卡：公共入口与诊断
+
+接手时先读此卡、§6 P0/P1 和本节引用的证据，再运行 `git status -sb` 与 `git log -5 --oneline`。开发工作树在 `E:/AI/BDTools/BDTool`；M11 检查点 `50de426` 不是完整客户端源码。此切片的分支是 `codex/public-catalog-parity`。不要从 `main` 的安装包或其他分支的测试结果推断本轮已经通过。
+
+| 顺序 | 完成条件 | 状态与接手位置 |
+| --- | --- | --- |
+| A：默认公共目录 | 同一构建运行 CLI 和 stdio MCP，动态对照所有默认公开操作的输入/输出 schema；以代表性成功/失败检查状态、错误和 Activity 来源。打包 Skill 通过真实 CLI 查询目录与 Provider 能力；固定命令示例逐条验证契约，绝不直接执行文档给出的写操作。 | 进行中；验收脚本归 `tools/catalog-review/`，本地证据归 `E:/AI/BDTools/M7TestArea/public-catalog-parity/`。 |
+| B：P1 诊断 | 盘点既有操作、Provider 支持和等价入口；以真实隔离 Editor 验收尚未覆盖的能力及 `workflow.diagnose-editor`，列出 Activity/错误/Proof 与 M12 的边界。 | 尚未验收；A 的成功不证明 B、M12、Desktop 或发布。 |
+
+执行约束：主代理遵循 `project-refactor-review`，负责最终差异、验收证据及 Git；子代理各有唯一写入范围，不得创建新对话、线程、下层代理或自行提交推送。测试项目、临时文件和日志只放 E 盘工作区，不读取或修改 `D:/UnityHub/Project/TitanFall2验证`。使用合成项目和显式路径；不将写操作枚举等同于执行，不记录票据、密钥或私有账本。保留用户改动，不做全树暂存；每次通过验收后在此卡记录实际命令/退出结果/限制，按职责提交并推送检查点，再核对远端 SHA。未通过保留具体缺口，不勾销、不发版。
+
 ### M9：能力目录和适配层（分阶段）
 
 交付：
