@@ -1,8 +1,8 @@
 # BDTool Unity AI 能力融合与后续优化计划
 
-- 文档版本：`1.4`
-- 日期：`2026-11-27`
-- 状态：`M8` 已完成并冻结；`M9.1` 已完成；`M10` 只读切片、`M11.1` 至 `M11.6` Prefab/组件安全编辑切片已通过源码集成验收（未发布）；`M11` 未完成
+- 文档版本：`1.5`
+- 制定日期：`2026-11-27`；本轮更新：`2026-11-30`
+- 状态：`M8` 实现基线已冻结；`M9.1` 已完成；`M10` 只读切片、`M11.1` 至 `M11.9` 的受限 Prefab/组件功能已通过各自的工作树验收（未发布）。后续公共入口、诊断及 M12 等计划项未据此勾销。
 - 适用项目：`E:\AI\BDTools\BDTool`
 - 关联方案：Akio `unity-cli`、Unity Official Pipeline/CLI、`unity-mcp`、BDTool 当前 Application/Gateway/Catalog/Provider/Activity/Formation/Desktop
 
@@ -15,7 +15,7 @@
 - M8 的实现与可执行证据已完成，验收记录见 `docs/decisions/0015-bdtool-m8-acceptance.md`。
 - M8 的 Git 回滚基线为 `8d6fc93dbb28e2c4ff825b9849ca9dba36fa4831`（`v1.3.0-m8.1`）；M8.2–M8.4 的实现、测试和文档仍保留在当前未提交工作树，不能假定已经推送到远端。
 - M8 的离屏视觉证据位于 `E:\AI\BDTools\M7TestArea\visual-m8`；真实 Unity 验证使用隔离目录，未修改 `D:\UnityHub\Project\TitanFall2验证`。
-- M8 基线有 14 个公共业务操作；M9.1 新增 2 个只读能力查询，M10 新增 4 个只读 Unity 检查，M11.2–M11.3 新增 2 个 Prefab 只读操作，M11.4–M11.5 新增 2 个受限 Prefab/组件写入，当前 `catalog/operations.json` 共 24 个操作。新增能力须通过受控 Catalog/Contracts 变更，不能把 Provider 的底层工具直接当作已验证公共能力。
+- `catalog/operations.json` 当前有 27 个默认操作：M8 基线 14 个，M9.1 查询 2 个，M10 检查 4 个，M11.2–M11.6 底层受限操作 5 个，M11.8–M11.9 编排工作流 2 个。M11.7 的隔离副本删除仅在可信宿主显式绑定时提供，不计入默认目录；Provider 的底层工具也不计入。
 - 已完成的 M8 能力包括 Activity 查询与跟随、Unity Console 元数据浏览、Codex 项目配置受控合并与备份、Formation 审核/返工、Settings 持久化、深浅主题、窄视口和离屏视觉回归基础。
 - 当前仍未完成或未实测的范围包括 Unity Test Runner、截图、真实运行 Job 查询/取消、Profiler、场景切换、Windows 原生真窗口交互、屏幕阅读器、系统 125%/150% 缩放，以及 Codex 宿主实际加载/信任状态；这些限制不能被 M8 的 UI 占位或离屏证据覆盖。
 
@@ -73,7 +73,7 @@ Activity + Artifact + Proof + 可审查结果
 
 ### 2.2 当前 Catalog
 
-当前 Catalog 有 24 个公共操作（M8 兼容业务操作 14 个、M9.1 能力查询 2 个、M10 检查操作 4 个、M11.2–M11.3 Prefab 只读操作 2 个、M11.4–M11.5 Prefab/组件写入 2 个）：
+当前默认 Catalog 有以下 27 个公共操作：
 
 ```text
 system.doctor
@@ -98,8 +98,11 @@ unity.prefab.inspect
 unity.prefab.validate
 unity.prefab.patch
 unity.component.modify
+unity.component.add
 workflow.inspect-scene
 workflow.inspect-unity-project
+workflow.safe-edit-prefab
+workflow.modify-component
 ```
 
 当前只暴露少量 Unity 能力，不能据此判断 Akio 或 Official 本身只有这些能力。
@@ -701,13 +704,15 @@ BDTool.Orchestration
 
 持续目标覆盖本计划的全部交付项，不在 M11 结束时停下。按以下顺序推进；每个切片先冻结契约和验收条件，再实施、由主代理审核并记录验证证据：
 
-1. 完成 M11 剩余组件添加、删除和两个工作流；删除须先解决反向引用与实例覆盖的判定，不用单个 Prefab SHA 代替该证明。
+1. M11.1–M11.9 的受限工作树验收已收尾，未发布。两种修改工作流已用同一最终构建复验；[ADR0023](../decisions/0023-bdtool-m11-component-add.md) 补记 Unity 人工回滚，[ADR0024](../decisions/0024-bdtool-m11-component-remove-discovery.md) 补记 CLI/MCP 两类拒绝共四例。隔离删除只产生供审查的差异，不授权回写来源。下一项是第 2 项公共入口与诊断，不属于这次验收。
 2. 闭合公共入口和诊断欠项：补验 CLI/MCP/Skill 同源 Catalog；按 §6 P1 验收还未覆盖的独立诊断能力及 `workflow.diagnose-editor`，对已有同等能力优先复用，不重复造入口。核实 Activity、错误/证明基础与 M12 的接口边界。
 3. 按 §6 P2–P3 依次补齐场景打开/保存、GameObject 创建/修改/删除、Prefab 创建和受限修改/实例应用/还原。分别定义脏状态、影响范围、确认和回读规则；不得把 M11.4 的根状态验证当作这些操作的证据。
 4. 顺序完成 M12 → M13 → M14 → M15。P4 的代码检查/编辑归入 M13 前置切片，视频取证归入 M12 截图与 Job 通过后的独立切片。M15 按实际任务定优先级，每个领域单独验收，不能以底层工具数量代替闭环。
 5. 逐项对照 §6、本节及 §15 审核全部里程碑，覆盖适用的 CLI、MCP、Desktop 和真实 Unity 隔离环境；补验 M8 剩余真窗口、无障碍、缩放、Codex 宿主加载与信任状态。既有证据仍适用则复用，发生变更则补测。
 
 本地通过不是发布完成。若某项验收需要尚未具备的环境、用户输入或另行授权，记录确切的缺口；未验收的任务不勾销，也不为启动下一切片而降低现有门槛。
+
+版本控制：`codex/m11-acceptance-checkpoint` 从隔离删除基线 `5485087` 分出，保存本轮 Core 包基线、回滚测试、双入口拒绝脚本及 M11 验收记录。`0868a8b` 是新增回滚测试前的 Core 包；`c7fdeb7` 加入该用例。上述验收状态描述的是完整开发工作树；此分支不是全部 CLI/MCP/Desktop 源码快照，也不是安装包。原始日志与私有票据账本不入库；可用 SHA-256 核对本地原始证据：M11.6 EditMode XML `a89b522b6012dc2792e45b9b56ef1bd0f896417d333cf59e64c7e28b38dab5f0`，M11.7 四例拒绝收据 `35a3105f86aa061f085404c6d856144b0bdf1709d263414cb67f6c827c78201d`。
 
 ### M9：能力目录和适配层（分阶段）
 
@@ -818,7 +823,11 @@ M9.1 验收条件：
 
 .NET Release 1231/1231，独立 Unity `6000.6.0f1` EditMode 64/64；公共 CLI 和 stdio MCP 各实写一次，516 个持久文件只变两份预定 Prefab，独立解析可逐字节重建两份原资产。详见 [0023](../decisions/0023-bdtool-m11-component-add.md)。
 
-**M11.7 组件删除已完成功能验收。** 可信宿主显式绑定后，CLI 和 stdio MCP 可以预览并确认移除隔离副本中的默认根 BoxCollider，得到可人工审查的差异。不会修改来源 Prefab，不支持任意组件删除，也未发布新版安装包。两个后续工作流不在本次验收范围。以下保留各阶段验证记录。
+**M11.7 组件删除已完成功能验收。** 可信宿主显式绑定后，CLI 和 stdio MCP 可以预览并确认移除隔离副本中的默认根 BoxCollider，得到可人工审查的差异。到期或来源改变的未消费票据，两个入口均拒绝确认，不创建隔离运行目录。不会修改来源 Prefab，不支持任意组件删除，也未发布新版安装包。以下保留各阶段验证记录。
+
+**M11.8 根状态工作流已通过工作树验收，尚未发布。** `workflow.safe-edit-prefab` 只编排普通 Prefab 的根 `activeSelf`。Release 1442/1442；隔离 Unity 6.6 真实 CLI/MCP 共 10 项，正反写只改目标、两端 stale 拒绝，最终 516 个文件回到基线。见 [0025：使用方法、证据与边界](../decisions/0025-bdtool-m11-safe-edit-prefab.md)。M11.9 提取共享编排后，旧入口 10 项已在新隔离实例再次通过。
+
+**M11.9 根组件工作流已通过工作树验收，尚未发布。** `workflow.modify-component` 只接受受支持普通 Prefab 根上唯一 BoxCollider 的 `isTrigger`，不开放任意属性。Release 1483/1483；隔离 Unity 6.6 CLI/MCP 12/12，正反写各仅变目标的一个字节，两端均拒绝错误组件 ID 和 stale SHA，最终 514 个文件回到基线。Official 公共 CLI 拒绝执行。见 [0026：用法、验收与证据](../decisions/0026-bdtool-m11-modify-component-workflow.md)。
 
 M11.7 内部模板已验证：本地主机发布程序集展开固定工程，真实 Unity 6.6 在副本删除默认根 BoxCollider，第二个 Editor 独立回读；三种拒绝均未创建目标。见 [0024：隔离模板与双进程实写验收](../decisions/0024-bdtool-m11-component-remove-discovery.md#隔离模板与双进程实写验收内部)。
 
@@ -961,7 +970,7 @@ start → poll → final status → artifact/proof
 4. 每个文件只允许一个明确写入负责人；保留当前用户未提交修改。
 5. 主代理审核真实 diff、调用链、测试命令和真实 Unity 证据，不仅采信总结。
 6. 未真实验证的 Provider 能力标记为 planned/unsupported，不写成 available。
-7. M10 只读检查与 M11.1–M11.6 Prefab/组件切片已通过源码验收；下一项为组件删除，随后才进入工作流。不将读取索引、活动状态或 `isTrigger` 写入泛化为任意组件或属性编辑。按 §11 后续顺序实施，不越阶段启动 Runtime Trace/Replay、批量迁移 Akio 工具或 Desktop 大改。
+7. M10 只读检查与 M11.9 组件 `isTrigger` 工作流已有真实验收。§11 第 1 项已收尾，下一项为公共入口和诊断核查。未实机注入 M11.2 读取中指纹突变，或 M11.8/.9 公共调用提交后的通信故障；不把已有的只读、反写还原和单元测试证据外推到这些场景。
 8. 任何真实 Unity 验证必须使用 `E:\AI\BDTools\M7TestArea` 下的隔离区域，不修改 `D:\UnityHub\Project\TitanFall2验证`。
 9. 用户已授权为本次变更推送可回滚的 Git 检查点。仅纳入已审核的本次文件，不批量暂存或连带推送工作树中的 M8 用户改动。检查点不是发布。
 
