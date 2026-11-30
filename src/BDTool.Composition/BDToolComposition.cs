@@ -6,6 +6,7 @@ using BDTool.Application;
 using BDTool.Application.Diagnostics;
 using BDTool.Application.Offline;
 using BDTool.Activity;
+using BDTool.Composition.PrefabReview;
 using BDTool.Contracts;
 using BDTool.Contracts.Agents;
 using BDTool.Contracts.Editor;
@@ -55,7 +56,10 @@ public static class BDToolComposition
             : Path.GetFullPath(options.ProjectPath);
         var catalogPath = ResolveCatalogPath(options.CatalogPath);
 
-        var catalog = OperationCatalogLoader.Load(catalogPath);
+        var baseCatalog = OperationCatalogLoader.Load(catalogPath);
+        // 宿主未完整配置时直接使用原目录；成功绑定时只给本次运行时追加专用命令。
+        var prefabReview = PrefabReviewHostBinding.TryCreate(options, projectPath, baseCatalog);
+        var catalog = prefabReview?.Catalog ?? baseCatalog;
 
         // 项目级存储负责原子写入与查询，网关只接触端口。
         var activityStore = new FileActivityStore(projectPath);
@@ -127,9 +131,10 @@ public static class BDToolComposition
         handlers.Register(new WorkspaceSearchHandler());
         handlers.Register(new WorkspaceFingerprintHandler());
         handlers.Register(new WorkspaceApplyHandler());
-        handlers.EnsureConsistent(catalog);
+        // 隔离移除不注册普通 Handler；目录、能力快照与网关共享同一专用路由。
+        handlers.EnsureConsistent(baseCatalog);
 
-        var capabilities = new CatalogCapabilityInspector(catalog, handlers, providers);
+        var capabilities = new CatalogCapabilityInspector(catalog, handlers, providers, prefabReview?.Route);
         var contextFactory = new OperationContextFactory(
             workspace,
             artifactStore,
@@ -145,7 +150,8 @@ public static class BDToolComposition
             appVersion: options.AppVersion,
             providers: providers,
             artifacts: artifactStore,
-            executionProviderId: workspaceProvider.Id);
+            executionProviderId: workspaceProvider.Id,
+            prefabRemovalRoute: prefabReview?.Route);
 
         var formation = new FileFormationService(projectPath);
         return new BDToolRuntime(

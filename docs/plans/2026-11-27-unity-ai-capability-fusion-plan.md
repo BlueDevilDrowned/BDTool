@@ -818,7 +818,7 @@ M9.1 验收条件：
 
 .NET Release 1231/1231，独立 Unity `6000.6.0f1` EditMode 64/64；公共 CLI 和 stdio MCP 各实写一次，516 个持久文件只变两份预定 Prefab，独立解析可逐字节重建两份原资产。详见 [0023](../decisions/0023-bdtool-m11-component-add.md)。
 
-**组件删除：首版仅写 BDTool 管理的隔离副本，未注册、未验收。** 保存目标 Prefab 可触发回调改写非目标文件，故首版不直接写活动工程，也不自动回写来源工程。用户获得经 Unity 重新导入、回读的副本差异，供人工审查；仅对副本作出的证明不延伸到来源工程。受控工程、过期拒绝、目标及非目标文件验证、CLI/MCP 真实写入门槛见 [0024](../decisions/0024-bdtool-m11-component-remove-discovery.md)。删除和两个工作流仍是待交付项。
+**M11.7 组件删除已完成功能验收。** 可信宿主显式绑定后，CLI 和 stdio MCP 可以预览并确认移除隔离副本中的默认根 BoxCollider，得到可人工审查的差异。不会修改来源 Prefab，不支持任意组件删除，也未发布新版安装包。两个后续工作流不在本次验收范围。以下保留各阶段验证记录。
 
 M11.7 内部模板已验证：本地主机发布程序集展开固定工程，真实 Unity 6.6 在副本删除默认根 BoxCollider，第二个 Editor 独立回读；三种拒绝均未创建目标。见 [0024：隔离模板与双进程实写验收](../decisions/0024-bdtool-m11-component-remove-discovery.md#隔离模板与双进程实写验收内部)。
 
@@ -828,9 +828,9 @@ Windows 双文件只读快照和跨进程 Preview/Confirm 已在内部 Provider 
 
 产品运行器已在隔离 Unity 6.6 通过正例、确认前来源变动、阶段超时、运行中取消、运行中来源变动五个场景，工作树 Release 1345/1345。见 [0024 运行器验收](../decisions/0024-bdtool-m11-component-remove-discovery.md#隔离运行器主审与验收)。
 
-公共网关的**拒绝路径**已在真实 CLI/MCP 验证：未注册的 `unity.component.remove` 不写来源 `.bdtool`，也不落盘调用凭据；其余操作仍走原审计。下一项是实现并配置项目外的审计/产物端口，接通 Preview/Confirm，最后验收两个公共入口的正、反例。当前无公共删除功能或新发行包。见 [0024 拒绝路径验收](../decisions/0024-bdtool-m11-component-remove-discovery.md#公共网关先拒绝再接线)。
+公共网关的**拒绝路径**已在真实 CLI/MCP 验证：未注册的 `unity.component.remove` 不写来源 `.bdtool`，也不落盘调用凭据；其余操作仍走原审计。见 [0024 拒绝路径验收](../decisions/0024-bdtool-m11-component-remove-discovery.md#公共网关先拒绝再接线)。
 
-**后续进度：项目外审计和专用 Preview/Confirm 路由已通过独立导出与真实 Unity 6.6 验证。** 详见 [0024 审计路由验收](../decisions/0024-bdtool-m11-component-remove-discovery.md#项目外审计路由验收非公共入口)。未配置公共宿主，不能从 CLI/MCP 成功调用。下一步为可信主机启用、发现与执行一致性、双入口跨进程验收；删除及两个工作流不记作已交付。
+项目外审计和专用路由的内部验证见 [0024 审计路由验收](../decisions/0024-bdtool-m11-component-remove-discovery.md#项目外审计路由验收非公共入口)。2026-11-30 工作树和独立导出树分别完成 CLI 预览 → 新 MCP 确认、MCP 预览 → 新 CLI 确认；重放均被拒绝，来源清单与摘要不变。复核入口见 [0024 公共入口验收](../decisions/0024-bdtool-m11-component-remove-discovery.md#公共入口验收证据)。
 
 交付：
 

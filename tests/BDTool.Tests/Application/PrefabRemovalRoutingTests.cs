@@ -17,6 +17,33 @@ public sealed class PrefabRemovalRoutingTests
     private const string Remove = "unity.component.remove";
     private const string Neighbor = "unity.component.remove-preview";
 
+    // 快照必须按网关的同一精确 ID 分流，不能把相似命令或普通 Handler 算作隔离入口。
+    [Theory]
+    [InlineData(Remove, true, true)]
+    [InlineData(Remove, false, false)]
+    [InlineData(Neighbor, true, false)]
+    public async Task CapabilityReflectsOnlyRegisteredIsolatedRoute(string id, bool bound, bool expected)
+    {
+        var probe = new Probe(id);
+        var inspector = new CatalogCapabilityInspector(probe.Catalog, probe.Handlers,
+            prefabRemovalRoute: bound ? new FakeRoute() : null);
+        var snapshot = await inspector.GetAsync(CancellationToken.None);
+        Assert.Equal(expected, snapshot.Capabilities[id]);
+        Assert.Equal(id != Remove, probe.Handlers.Lookups.Contains(id));
+    }
+
+    // 即使外层传入路由，未开放的描述符也不能报告可分发。
+    [Fact]
+    public async Task CapabilityDoesNotPromotePlannedDescriptor()
+    {
+        var probe = new Probe(Remove);
+        var descriptor = Assert.Single(probe.Catalog.GetAll());
+        descriptor.Implemented = false;
+        descriptor.Availability = OperationAvailability.Planned;
+        var inspector = new CatalogCapabilityInspector(probe.Catalog, probe.Handlers, prefabRemovalRoute: new FakeRoute());
+        Assert.False((await inspector.GetAsync(CancellationToken.None)).Capabilities[Remove]);
+    }
+
     [Theory]
     [InlineData(Remove, "../bad", "activity")]
     [InlineData("Unity.component.remove", "act-routing", "input")]

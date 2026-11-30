@@ -149,3 +149,31 @@
 主机绑定的 `IsolatedPrefabRemovalRoute` 在项目外、按物理工程分区创建独立审计。每次调用仅接受一种输入形态，先落 started；只有确认成功且核对同工程的运行报告、实际 diff 哈希与运行标识后，才发布差异并最后发布 finished。失败不回显输入，普通来源 Activity/Artifact 不参与。审计根和安装须由可信主机控制；不能防守同账户篡改。重复确认拒绝且不再启动 Unity，当前回报 `failed`，不据此自动重试。
 
 证据根 `E:/AI/BDTools/M7TestArea/m11-7-external-review-20261129`：工作树全量 Release `results/final.trx` 1420/1420；按检查点独立导出的两组测试 `results/export.trx` 65/65，均无跳过。`tools/prefab-review/Test-ExternalReviewRoute.ps1` 在工作树 `9fb3a66bf9c8424ab98a021abd7fb12f/acceptance.json` 与导出树 `aa0513e3448844f6bd2028b33ba32eb6/acceptance.json` 两次实际通过：新实例确认，Unity 6000.6.0f1 执行并回读，来源 Prefab/meta 哈希和条目未变；外部差异经 git apply --check，拒绝/取消/重投不发布产物，审计分区内没有票据或输入标记。不等价于跨宿主进程验证。尚未注册公共命令或发布发行包。
+
+### 公共 CLI / stdio MCP 的显式绑定（M11.7）
+
+`unity.component.remove` 不在静态目录中。运行 CLI 或 MCP 前，由可信宿主在**进程环境**同时设置以下四项；持久化的项目配置、请求 JSON 和 `--project` 都不能授予权限：
+
+| 环境变量 | 绑定内容 |
+| --- | --- |
+| `BDTOOL_PREFAB_REVIEW_PROJECT` | 与当前 `--project` 匹配的来源工程绝对路径 |
+| `BDTOOL_PREFAB_REVIEW_ROOT` | 已存在且由宿主控制的项目外私有根；两个进程须使用同一根 |
+| `BDTOOL_PREFAB_REVIEW_EDITOR` | 已批准的 Unity 6.6 `Unity.exe` 绝对路径 |
+| `BDTOOL_PREFAB_REVIEW_EDITOR_SHA256` | 预先核准的该文件 SHA-256，小写 64 位十六进制 |
+
+程序内调用也可提供四项 `PrefabReview*` 选项；只要选用了该组，就不以环境变量补缺。绑定有效时，目录仅新增这一个操作，能力快照与 Gateway 共用同一专用路由。无绑定、缺项、工程不符或指纹失配不暴露命令，猜名调用返回 `NOT_FOUND`。自定义静态目录抢占该 ID 时拒绝装配。CLI `operations describe unity.component.remove` 与 MCP `tools/list` 可查看两阶段输入契约。
+
+预览生成一次性票据；确认只在隔离副本移除符合约束的根 BoxCollider，绝不写回来源。收到不确定结果应查项目外审计，不自动重投。CLI 确认优先用 `--input` 提供私有短生命周期文件，避免把票据放入进程参数或终端历史。`diffPath` 是审查产物，不是自动写回授权。此验证不构成安装包发布。
+
+### 公共入口验收证据
+
+2026-11-30，使用 `tools/prefab-review/Test-PublicRemovalTransport.ps1` 和 Unity `6000.6.0f1`，在 `E:/AI/BDTools/M7TestArea/m11-7-public-20261130/` 的两组全新合成来源上完成真实验收：
+
+| 源码与构建 | 全量 Release 结果 | 双向公共验收（退出 0） |
+| --- | --- | --- |
+| 独立导出树 | `results/export-reviewed.trx`：707/707 | `m11-public-removal-20261130T101327Z-25ea1187/acceptance.json` |
+| 当前工作树 | `results/working-reviewed.trx`：1426/1426 | `m11-public-removal-20261130T102026Z-8258f13e/acceptance.json` |
+
+每组都检查两张不同的票据、两个独立的 Unity 运行目录和 `verified-copy` 报告。两方向均以新进程确认；无效、不存在和重放票据不增加运行，最终账本为 2 ready / 2 used。MCP 文本与结构化结果按 JSON 逐值相等。每组扫描 18 次子进程 stderr、20 个审计文件，未发现已签发票据，CLI 私有输入文件均已移除。
+
+来源基线取在正常 discovery 的 Activity 写入之后；两阶段操作前后，全部 8 个文件路径与 SHA-256、目录数量一致。两份验收记录副本一致；按确认审计 ID 独立找到四份项目外差异，核对 SHA-256 并在各自合成来源的 `Assets` 目录执行 `git apply --check` 全部通过，未实际应用补丁。单独的 `admission/denials.json` 记录了四种绑定拒绝，均为 `NOT_FOUND`。上述结果不涵盖活动 Editor、原始游戏工程或直接回写。

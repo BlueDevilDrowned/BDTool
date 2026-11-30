@@ -33,6 +33,22 @@ public sealed class BDToolCompositionOptions
     public int EditorTimeoutMilliseconds { get; init; } = 60_000;
 
     /// <summary>
+    /// 隔离 Prefab 审查绑定的工程根。与 RootPath、EditorPath、EditorSha256 必须同时配置；
+    /// 四项全空时整体读取 BDTOOL_PREFAB_REVIEW_PROJECT/ROOT/EDITOR/EDITOR_SHA256，
+    /// 选项与环境变量两组来源不混搭；任一组不完整时该能力保持关闭，不影响其他操作。
+    /// </summary>
+    public string? PrefabReviewProjectPath { get; init; }
+
+    /// <summary>隔离 Prefab 审查使用的项目外私有根；必须与工程根互不包含。</summary>
+    public string? PrefabReviewRootPath { get; init; }
+
+    /// <summary>可信主机预置的 Unity Editor 绝对路径，不从业务请求选择。</summary>
+    public string? PrefabReviewEditorPath { get; init; }
+
+    /// <summary>可信主机预置的 Unity Editor 小写 SHA-256，启动前仍需重新核验。</summary>
+    public string? PrefabReviewEditorSha256 { get; init; }
+
+    /// <summary>
     /// Editor Provider 选择。默认 akio 保持 M2–M5 行为；official 使用
     /// Unity 官方 Pipeline HTTP 协议。未知值在组合阶段明确拒绝。
     /// </summary>
