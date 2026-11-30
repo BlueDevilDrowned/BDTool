@@ -11,8 +11,13 @@
          MCP preview -> 新 CLI confirm），并断言无效票据、已消费票据重放、
          来源字节未变、隔离运行证据、账本 .used 标记与 stderr 不含票据。
     任一宿主进程的 stdout/stderr、票据值或完整响应都不打印；只输出步骤名、布尔值和状态。
+.PARAMETER Mode
+    Default 保留上述验收；Negative 独立验收到期和来源变化；Expired、SourceChanged 可拆开运行。
+    负例不主动执行成功确认，使用现成的 CLI/MCP 产物，且运行与证据目录须位于 M7TestArea。
+.PARAMETER ExpiryWaitTimeoutSeconds
+    一次自然到期等待的上限，默认 900 秒。只决定脚本等待多久，不修改票据有效期。
 .PARAMETER Build
-    先用 dotnet build 构建 CLI 与 MCP（Release 默认），再使用构建产物。
+    仅 Default 可用；先用 dotnet build 构建 CLI 与 MCP（Release 默认），再使用构建产物。
 .PARAMETER EvidenceDirectory
     证据目录；默认是本轮运行目录下的 evidence，验收记录固定为运行目录下 acceptance.json。
 .NOTES
@@ -31,11 +36,31 @@ param(
     [string]$EditorPath = 'D:/Unity文件夹/6000.6.0f1/Editor/Unity.exe',
     [string]$EditorSha256 = '748952e2be083672d36fca166483291a93a064eb898342492b7596723a917eb4',
     [int]$TimeoutSeconds = 1800,
-    [int]$ListTimeoutSeconds = 120
+    [int]$ListTimeoutSeconds = 120,
+    [ValidateSet('Default', 'Negative', 'Expired', 'SourceChanged')]
+    [string]$Mode = 'Default',
+    [ValidateRange(1, 86400)]
+    [int]$ExpiryWaitTimeoutSeconds = 900
 )
 
 $ErrorActionPreference = 'Stop'
 
+# 限定负例输出根；除检查路径段边界外，还拒绝已存在的重解析祖先，避免通过目录别名写到原始工程。
+function Assert-NegativeOutputPath([string]$Path) {
+    $root = [IO.Path]::GetFullPath('E:/AI/BDTools/M7TestArea')
+    $relative = [IO.Path]::GetRelativePath($root, $Path)
+    if ([IO.Path]::IsPathRooted($relative) -or $relative -eq '..' -or $relative.StartsWith('..\')) {
+        throw '负例的 AreaRoot 和 EvidenceDirectory 必须位于 E:/AI/BDTools/M7TestArea。'
+    }
+    for ($dir = [IO.DirectoryInfo]::new($Path); $null -ne $dir; $dir = $dir.Parent) {
+        if ([IO.Path]::Exists($dir.FullName) -and
+            ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw '负例输出路径不能经过重解析点。'
+        }
+    }
+}
+
+if ($Mode -ne 'Default' -and $Build) { throw '负例模式须使用既有 CLI/MCP 产物，不支持 -Build。' }
 if (!$RepositoryRoot) { $RepositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path }
 $RepositoryRoot = [IO.Path]::GetFullPath($RepositoryRoot)
 if (!(Test-Path -LiteralPath (Join-Path $RepositoryRoot 'src/BDTool.Cli/BDTool.Cli.csproj'))) {
@@ -68,6 +93,13 @@ $owned = [IO.Path]::GetFullPath((Join-Path $area 'owned'))
 $tempDir = [IO.Path]::GetFullPath((Join-Path $area 'temp'))
 if (!$EvidenceDirectory) { $EvidenceDirectory = Join-Path $area 'evidence' }
 $EvidenceDirectory = [IO.Path]::GetFullPath($EvidenceDirectory)
+if ($Mode -ne 'Default') {
+    Assert-NegativeOutputPath $area
+    Assert-NegativeOutputPath $EvidenceDirectory
+    foreach ($name in 'acceptance.json', 'stderr-index.json') {
+        if ([IO.Path]::Exists((Join-Path $EvidenceDirectory $name))) { throw '负例证据目录已有同名收据，请使用新目录。' }
+    }
+}
 foreach ($dir in (Join-Path $project 'Assets'), $owned, $tempDir, $EvidenceDirectory) {
     [void][IO.Directory]::CreateDirectory($dir)
 }
@@ -116,6 +148,7 @@ $script:BindingVariables = @(
 )
 $script:Evidence = [ordered]@{
     schemaVersion = 1
+    mode = $Mode
     startedAt = [DateTimeOffset]::UtcNow.ToString('o')
     area = $script:AreaDir
     project = $script:Project
@@ -192,9 +225,9 @@ function Invoke-CliJson {
     [void]$script:ChildStderr.Add([pscustomobject]@{ Name = $Name; Text = $stderr })
     $json = $null
     if (![string]::IsNullOrWhiteSpace($stdout)) {
-        try { $json = $stdout | ConvertFrom-Json } catch { $json = $null }
+        try { $json = $stdout | ConvertFrom-Json -DateKind Offset } catch { $json = $null }
     }
-    return [pscustomobject]@{ Name = $Name; Exit = $exitCode; TimedOut = !$finished; Json = $json }
+    return [pscustomobject]@{ Name = $Name; Exit = $exitCode; TimedOut = !$finished; Json = $json; RawJson = $stdout }
 }
 
 # 真实票据不进入命令行（避免被其他进程从命令行读出）：写入本轮 E 盘私有临时文件，调用后按精确路径删除。
@@ -216,7 +249,10 @@ function Invoke-CliSecretInput {
     }
 }
 
+# 比较目录名、文件名和文件字节，目录改名但数量不变也不能被忽略。
 function Get-SourceSnapshot {
+    $directories = @(Get-ChildItem -LiteralPath $script:Project -Recurse -Force -Directory | Sort-Object FullName |
+        ForEach-Object { [IO.Path]::GetRelativePath($script:Project, $_.FullName).Replace('\', '/') })
     $files = @(
         Get-ChildItem -LiteralPath $script:Project -Recurse -File -Force | Sort-Object FullName | ForEach-Object {
             [ordered]@{
@@ -226,18 +262,24 @@ function Get-SourceSnapshot {
         }
     )
     [pscustomobject]@{
-        DirectoryCount = @(Get-ChildItem -LiteralPath $script:Project -Recurse -Force -Directory).Count
+        DirectoryCount = $directories.Count
+        Directories = $directories
         Files = $files
     }
 }
 
+# 仅夹具故意变更时可指定一个预期的新摘要；确认调用前后始终逐字节对比，不使用例外。
 function Assert-SnapshotUnchanged {
-    param($Before, $After, [string]$Label)
+    param($Before, $After, [string]$Label, [string]$ChangedPath, [string]$ChangedSha)
     Assert-True ($After.DirectoryCount -eq $Before.DirectoryCount) "$Label 来源目录数量变化"
+    for ($index = 0; $index -lt $Before.DirectoryCount; $index++) {
+        Assert-True ($After.Directories[$index] -ceq $Before.Directories[$index]) "$Label 来源目录集合变化"
+    }
     Assert-True ($After.Files.Count -eq $Before.Files.Count) "$Label 来源文件数量变化"
     for ($index = 0; $index -lt $Before.Files.Count; $index++) {
         Assert-True ($After.Files[$index].path -ceq $Before.Files[$index].path) "$Label 来源文件集合变化"
-        Assert-True ($After.Files[$index].sha256 -ceq $Before.Files[$index].sha256) `
+        $expected = if ($After.Files[$index].path -ceq $ChangedPath) { $ChangedSha } else { $Before.Files[$index].sha256 }
+        Assert-True ($After.Files[$index].sha256 -ceq $expected) `
             "$Label 来源字节变化：$($Before.Files[$index].path)"
     }
 }
@@ -313,11 +355,11 @@ function Assert-PreviewEnvelope($Json, [string]$Label) {
     Assert-True ($Json.data.phase -ceq 'preview') "$Label phase 不是 preview"
     $receipt = [string]$Json.data.receiptId
     Assert-True ($receipt -cmatch '^[0-9a-f]{64}$') "$Label 票据不是 64 位小写十六进制"
+    [void]$script:IssuedReceipts.Add($receipt)
     Assert-True ([string]::IsNullOrEmpty([string]$Json.data.diffPath)) "$Label 预览不应返回差异路径"
     $candidate = [string]$Json.data.candidateSha256
     Assert-True ($candidate -cmatch '^[0-9a-f]{64}$') "$Label 预览候选摘要格式无效"
-    [void]$script:IssuedReceipts.Add($receipt)
-    return [pscustomobject]@{ Receipt = $receipt; Candidate = $candidate }
+    return [pscustomobject]@{ Receipt = $receipt; Candidate = $candidate; ExpiresAt = $Json.data.expiresAt }
 }
 
 function Assert-RunEvidence {
@@ -427,17 +469,20 @@ function Invoke-McpRequest {
     catch { $failure = $_.Exception.GetType().Name + ':' + $_.Exception.Message }
     finally {
         try { $process.StandardInput.Close() } catch { }
-        if (!$process.WaitForExit(5000)) {
+        $exitedCleanly = $process.WaitForExit(5000)
+        if (!$exitedCleanly) {
             try { $process.Kill($true) } catch { }
             [void]$process.WaitForExit(5000)
         }
         $stderr = $errTask.GetAwaiter().GetResult()
+        $exitCode = if ($exitedCleanly) { $process.ExitCode } else { -1 }
         [void]$script:ChildStderr.Add([pscustomobject]@{ Name = $Name; Text = $stderr })
         $process.Dispose()
     }
     if ($failure) { throw "MCP 会话失败（$Name）：$failure" }
     return [pscustomobject]@{
         Name = $Name
+        Exit = $exitCode
         Result = $frame.result
         RpcError = $rpcError
         RawJson = if ($null -ne $frame) { [string]$frame.__bdtoolRawJson } else { $null }
@@ -487,7 +532,7 @@ function Get-McpOperationJson($Response, [string]$Label) {
         "$Label 文本内容与 structuredContent 不同值"
 
     $json = $null
-    try { $json = $text | ConvertFrom-Json } catch { $json = $null }
+    try { $json = $text | ConvertFrom-Json -DateKind Offset } catch { $json = $null }
     Assert-True ($null -ne $json) "$Label 文本 JSON 无法转为对象"
     return $json
 }
@@ -536,8 +581,256 @@ function Get-McpDiscovery {
     }
 }
 
+# 变化用独立合成资产，避免动到同时等待过期的票据所绑定的任一字节。
+function New-ChangedFixture {
+    $path = 'Assets/source-changed.prefab'
+    $guid = [guid]::NewGuid().ToString('N')
+    $destination = Join-Path $script:Project $path
+    $encoding = [Text.Encoding]::Latin1
+    $meta = $encoding.GetString([IO.File]::ReadAllBytes((Join-Path $script:Project 'Assets/target.prefab.meta')))
+    [IO.File]::Copy((Join-Path $script:Project 'Assets/target.prefab'), $destination)
+    [IO.File]::WriteAllBytes("$destination.meta", $encoding.GetBytes($meta.Replace($fixtureGuid, $guid)))
+    [pscustomobject]@{ Asset = $path; Guid = $guid }
+}
+
+# 只读取本轮来源的双摘要，两种负例依赖不同的字节谓词，不能只凭相同的公共错误判断。
+function Get-NegativeAssetHashes([string]$Asset) {
+    [ordered]@{
+        prefabSha256 = Get-Sha256 (Join-Path $script:Project $Asset)
+        metaSha256 = Get-Sha256 (Join-Path $script:Project "$Asset.meta")
+    }
+}
+
+# 每次由另一个公共入口签发，随后只读核对真正落盘的 .ready；摘要和票据路径仅留内存。
+function New-NegativeOffer {
+    param([string]$Label, [string]$ConfirmVia, [string]$Asset, [string]$Guid, [hashtable]$Environment)
+    $inputValues = [ordered]@{
+        phase = 'preview'; assetPath = $Asset; guid = $Guid
+        rootId = '2866520659692507341'; transformId = '6267642279656454199'; colliderId = '3607925450391752611'
+    }
+    $source = Get-NegativeAssetHashes $Asset
+    $before = [DateTimeOffset]::UtcNow
+    if ($ConfirmVia -eq 'mcp') {
+        $previewVia = 'cli'
+        $response = Invoke-CliJson -Name "$Label-cli-preview" `
+            -Arguments @('run', 'unity.component.remove', '--project', $script:Project, '--input-json',
+                (ConvertTo-Json -InputObject $inputValues -Compress)) `
+            -Environment $Environment -TimeLimitSeconds $script:ListTimeout
+        $json = $response.Json
+    }
+    else {
+        $previewVia = 'mcp'
+        $response = Invoke-McpRequest -Name "$Label-mcp-preview" -Method 'tools/call' `
+            -Arguments @{ name = 'unity.component.remove'; arguments = $inputValues } `
+            -Environment $Environment -TimeLimitSeconds $script:ListTimeout
+        $json = Get-McpOperationJson $response "$Label MCP 预览"
+        Assert-McpSuccess $response "$Label MCP 预览"
+    }
+    $after = [DateTimeOffset]::UtcNow
+    $offer = Assert-PreviewEnvelope $json "$Label 预览"
+    Assert-True ($response.Exit -eq 0) "$Label 预览宿主退出码为 $($response.Exit)，预期 0"
+    Assert-True (@($script:IssuedReceipts | Where-Object { $_ -ceq $offer.Receipt }).Count -eq 1) "$Label 预览没有独立签发"
+
+    $ledger = Join-Path $script:Owned 'removal-receipts-v1'
+    $ready = Join-Path $ledger "$($offer.Receipt).ready"
+    $readyBytes = [IO.File]::ReadAllBytes($ready)
+    $entry = ConvertFrom-Json -InputObject ([Text.Encoding]::UTF8.GetString($readyBytes)) -DateKind Offset
+    Assert-True ($entry.Id -ceq $offer.Receipt -and $entry.Asset -ceq $Asset -and $entry.Guid -ceq $Guid -and
+        $entry.RootId -ceq $inputValues.rootId -and $entry.TransformId -ceq $inputValues.transformId -and
+        $entry.ColliderId -ceq $inputValues.colliderId -and $entry.Candidate -ceq $offer.Candidate -and
+        $entry.PrefabSha -ceq $source.prefabSha256 -and $entry.MetaSha -ceq $source.metaSha256) "$Label 账本与签发预览不一致"
+    Assert-True ($entry.Issued -is [DateTimeOffset] -and $entry.Expires -is [DateTimeOffset] -and
+        $offer.ExpiresAt -is [DateTimeOffset] -and $entry.Expires -eq $offer.ExpiresAt -and
+        $entry.Issued -ge $before -and $entry.Issued -le $after -and $after -lt $entry.Expires) "$Label 签发时间或公开截止时间不一致"
+
+    $info = [pscustomobject]@{
+        Label = $Label; Receipt = $offer.Receipt; Ready = $ready
+        ReadySha = [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($readyBytes))
+        IssuedAt = $entry.Issued; ExpiresAt = $entry.Expires; Asset = $Asset; Source = $source
+        PreviewVia = $previewVia; ConfirmVia = $ConfirmVia
+    }
+    [void]$script:NegativeOffers.Add($info)
+    return $info
+}
+
+# 拒绝必须发生在消费和 Stage 之前：检查账本无新增项或内容变化，owned 也没有运行根或其他产物。
+function Assert-NegativeStorage([string]$Label) {
+    [void](Assert-Ledger $script:NegativeOffers.Count 0 $Label)
+    [void](Assert-RunCount 0 $Label)
+    $entries = @(Get-ChildItem -LiteralPath (Join-Path $script:Owned 'removal-receipts-v1') -Force)
+    Assert-True ($entries.Count -eq $script:NegativeOffers.Count) "$Label 账本有额外条目"
+    foreach ($offer in $script:NegativeOffers) {
+        Assert-True ((Get-Sha256 $offer.Ready) -ceq $offer.ReadySha) "$Label .ready 内容变化"
+    }
+    $unexpected = @(Get-ChildItem -LiteralPath $script:Owned -Force | Where-Object {
+        !$_.PSIsContainer -or $_.Name -cnotin 'removal-receipts-v1', 'review-audit'
+    })
+    Assert-True ($unexpected.Count -eq 0) "$Label 审查根出现非账本或审计产物"
+}
+
+# 只接受本次调用新增且与公开 proof 对应的拒绝审计，目录内不能有差异、运行引用或其他执行文件。
+function Assert-NegativeAudit($Json, [string[]]$Previous, [string]$Label) {
+    $auditId = [string]$Json.proof.evidence.reviewAuditId
+    Assert-True ($auditId -cmatch '^[0-9a-f]{32}$') "$Label 公开结果缺少合法审计编号"
+    $added = @(Get-ChildItem -LiteralPath (Join-Path $script:Owned 'review-audit') -Recurse -File -Force -Filter 'finished.json' |
+        Where-Object { $_.FullName -cnotin $Previous })
+    Assert-True ($added.Count -eq 1 -and $added[0].Directory.Name -ceq $auditId) "$Label 未新增唯一匹配的审计终态"
+    $files = @(Get-ChildItem -LiteralPath $added[0].DirectoryName -Force)
+    Assert-True ($files.Count -eq 2 -and @($files | Where-Object {
+        $_.PSIsContainer -or $_.Name -cnotin 'started.json', 'finished.json'
+    }).Count -eq 0) "$Label 拒绝审计包含额外产物"
+    $started = Get-Content -LiteralPath (Join-Path $added[0].DirectoryName 'started.json') -Raw | ConvertFrom-Json
+    $finished = Get-Content -LiteralPath $added[0].FullName -Raw | ConvertFrom-Json
+    Assert-True ($started.auditId -ceq $auditId -and $started.status -ceq 'started' -and
+        $finished.auditId -ceq $auditId -and $finished.phase -ceq 'confirm' -and $finished.outcome -ceq 'rejected' -and
+        @($finished.PSObject.Properties).Count -eq 3) "$Label 审计不是无运行引用的 confirm/rejected"
+    return $auditId
+}
+
+# 公开信封刻意不区分底层原因；分别用时间窗口与双摘要排除另一个条件，并核对来源无额外写入。
+function Confirm-NegativeOffer {
+    param($Offer, [ValidateSet('expired', 'sourceChanged')][string]$Trigger, [hashtable]$Environment, $ExpectedSnapshot)
+    $label = $Offer.Label
+    Assert-NegativeStorage "$label-before"
+    Assert-SnapshotUnchanged $ExpectedSnapshot (Get-SourceSnapshot) "$label 确认前"
+    $source = Get-NegativeAssetHashes $Offer.Asset
+    Assert-True ($source.metaSha256 -ceq $Offer.Source.metaSha256) "$label .meta 与签发时不一致"
+    $priorAudits = @(Get-ChildItem -LiteralPath (Join-Path $script:Owned 'review-audit') -Recurse -File -Force -Filter 'finished.json' |
+        ForEach-Object { $_.FullName })
+    $inputValues = [ordered]@{ phase = 'confirm'; receiptId = $Offer.Receipt }
+    $before = [DateTimeOffset]::UtcNow
+    if ($Trigger -eq 'expired') {
+        Assert-True ($before -ge $Offer.ExpiresAt -and $source.prefabSha256 -ceq $Offer.Source.prefabSha256) `
+            "$label 到期对照不成立：尚未到期或来源字节已变化"
+    }
+    else {
+        Assert-True ($before -ge $Offer.IssuedAt -and $before -lt $Offer.ExpiresAt -and
+            $source.prefabSha256 -cne $Offer.Source.prefabSha256) "$label 来源变化对照不成立：票据不在有效期或 Prefab 未变化"
+    }
+    if ($Offer.ConfirmVia -eq 'cli') {
+        $response = Invoke-CliSecretInput -Name "$label-confirm" -InputJson (ConvertTo-Json -InputObject $inputValues -Compress) `
+            -Environment $Environment -TimeLimitSeconds $script:ListTimeout
+        $json = $response.Json
+        $expectedExit = 5
+    }
+    else {
+        $response = Invoke-McpRequest -Name "$label-confirm" -Method 'tools/call' `
+            -Arguments @{ name = 'unity.component.remove'; arguments = $inputValues } `
+            -Environment $Environment -TimeLimitSeconds $script:ListTimeout
+        $json = Get-McpOperationJson $response "$label 确认"
+        Assert-True ($response.Result.isError -is [bool] -and $response.Result.isError) "$label MCP 未返回 isError=true"
+        $expectedExit = 0
+    }
+    $after = [DateTimeOffset]::UtcNow
+    Assert-NegativeStorage "$label-after"
+    Assert-SnapshotUnchanged $ExpectedSnapshot (Get-SourceSnapshot) "$label 确认后"
+    Assert-True ($after -ge $before -and ($Trigger -eq 'expired' -or $after -lt $Offer.ExpiresAt)) "$label 确认时未能保持预期时间窗口"
+    Assert-True ($response.Exit -eq $expectedExit) "$label 确认宿主退出码为 $($response.Exit)，预期 $expectedExit"
+    Assert-True ($json.status -ceq 'failed' -and $json.data -is [pscustomobject] -and
+        @($json.data.PSObject.Properties).Count -eq 0 -and @($json.errors).Count -eq 1) "$label 失败信封或 data 形状不符"
+    $errorItem = $json.errors[0]
+    Assert-True ($errorItem.code -ceq 'PRECONDITION_FAILED' -and $errorItem.stage -ceq 'confirm' -and
+        $errorItem.message -ceq '来源、凭据或隔离证据未通过核验。' -and $errorItem.retryable -is [bool] -and
+        !$errorItem.retryable) "$label 不是预期的 PRECONDITION_FAILED/confirm 拒绝"
+    foreach ($receipt in $script:IssuedReceipts) {
+        Assert-True (!$response.RawJson.Contains($receipt, [StringComparison]::OrdinalIgnoreCase)) "$label 拒绝响应泄漏票据"
+    }
+    $auditId = Assert-NegativeAudit $json $priorAudits $label
+    # Runner 在 Stage 后才会启动 Editor；零消费、零运行且审计无产物是该执行顺序下的未启动证据。
+    $script:Evidence.negative[$label] = [ordered]@{
+        trigger = $Trigger; previewTransport = $Offer.PreviewVia; previewExitCode = 0
+        confirmTransport = $Offer.ConfirmVia; confirmExitCode = $response.Exit
+        mcpIsError = if ($Offer.ConfirmVia -eq 'mcp') { $true } else { $null }
+        status = 'failed'; code = 'PRECONDITION_FAILED'; stage = 'confirm'; retryable = $false
+        assetPath = $Offer.Asset; issuedAt = $Offer.IssuedAt.ToString('o'); expiresAt = $Offer.ExpiresAt.ToString('o')
+        confirmStartedAt = $before.ToString('o'); confirmReturnedAt = $after.ToString('o')
+        sourceAtIssue = $Offer.Source; sourceAtConfirm = $source; sourceUnchangedByConfirm = $true
+        readyUnchanged = $true; consumed = $false; isolatedRuns = 0; deletionNotStarted = $true
+        auditId = $auditId; auditOutcome = 'rejected'; responseReceiptLeak = $false
+    }
+    Write-Step $label ([ordered]@{ trigger = $Trigger; code = 'PRECONDITION_FAILED'; exitCode = $response.Exit; consumed = $false; runs = 0 })
+}
+
+# 两张到期票据共享同一等待，只看真实 expiresAt；用单调计时限制等待，避免系统钟回跳时无界等待。
+function Wait-NaturalExpiry([DateTimeOffset]$Deadline) {
+    $until = $Deadline.AddSeconds(1)
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    Write-Step 'expiry-wait' ([ordered]@{ untilUtc = $until.ToUniversalTime().ToString('o'); maxSeconds = $ExpiryWaitTimeoutSeconds })
+    while (($remaining = ($until - [DateTimeOffset]::UtcNow).TotalSeconds) -gt 0) {
+        $budget = $ExpiryWaitTimeoutSeconds - $timer.Elapsed.TotalSeconds
+        Assert-True ($remaining -le $budget) '自然到期等待超出预算；不能提前确认，可增大 -ExpiryWaitTimeoutSeconds。'
+        Start-Sleep -Seconds ([Math]::Min(5, $remaining))
+    }
+    $script:Evidence.expiryWait = [ordered]@{ deadline = $Deadline.ToString('o'); sleptSeconds = [Math]::Round($timer.Elapsed.TotalSeconds, 3) }
+}
+
+# 先给到期组发两张独立票据，同时计时；等待窗口内跑另一个资产的变化组，然后只等待剩余时长。
+function Invoke-NegativeAcceptance($Baseline, $ChangedFixture, [hashtable]$Environment) {
+    $script:NegativeOffers = [System.Collections.Generic.List[object]]::new()
+    $script:Evidence.negative = [ordered]@{}
+    $expected = $Baseline
+    $expiring = @()
+    if ($Mode -in 'Negative', 'Expired') {
+        $expiring = @(foreach ($via in 'cli', 'mcp') {
+            New-NegativeOffer -Label "expired-$via" -ConfirmVia $via -Asset 'Assets/target.prefab' `
+                -Guid $fixtureGuid -Environment $Environment
+        })
+        Assert-SnapshotUnchanged $Baseline (Get-SourceSnapshot) '到期组签发后'
+        Assert-NegativeStorage 'expired-issued'
+    }
+    if ($null -ne $ChangedFixture) {
+        $changing = @(foreach ($via in 'cli', 'mcp') {
+            New-NegativeOffer -Label "source-changed-$via" -ConfirmVia $via -Asset $ChangedFixture.Asset `
+                -Guid $ChangedFixture.Guid -Environment $Environment
+        })
+        Assert-SnapshotUnchanged $Baseline (Get-SourceSnapshot) '来源变化组签发后'
+        Assert-NegativeStorage 'source-changed-issued'
+
+        # 只替换一个合法 YAML 简名，身份、结构、换行、其他字节及 .meta 都保持不变。
+        $path = Join-Path $script:Project $ChangedFixture.Asset
+        $encoding = [Text.Encoding]::Latin1
+        $original = $encoding.GetString([IO.File]::ReadAllBytes($path))
+        $oldName = '  m_Name: ClosedSnapshotTarget'
+        $pattern = '(?m)^' + [regex]::Escape($oldName) + '(?=\r?$)'
+        Assert-True ([regex]::Matches($original, $pattern).Count -eq 1) '合成来源改名锚点不唯一'
+        $changedBytes = $encoding.GetBytes([regex]::Replace($original, $pattern, '  m_Name: ChangedSnapshotTarget'))
+        [IO.File]::WriteAllBytes($path, $changedBytes)
+        $expected = Get-SourceSnapshot
+        $changedSha = [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($changedBytes))
+        Assert-SnapshotUnchanged $Baseline $expected '故意变更后' -ChangedPath $ChangedFixture.Asset -ChangedSha $changedSha
+        foreach ($offer in $changing) { Confirm-NegativeOffer $offer 'sourceChanged' $Environment $expected }
+    }
+    if ($expiring.Count -gt 0) {
+        $latest = $expiring | Sort-Object ExpiresAt | Select-Object -Last 1
+        Wait-NaturalExpiry $latest.ExpiresAt
+        foreach ($offer in $expiring) { Confirm-NegativeOffer $offer 'expired' $Environment $expected }
+    }
+    Assert-SnapshotUnchanged $expected (Get-SourceSnapshot) '负例结束'
+    $script:Evidence.source.intentionalChange = if ($null -ne $ChangedFixture) { $ChangedFixture.Asset } else { $null }
+    $script:Evidence.source.final = $expected
+    Assert-SecretInputsRemoved '负例结束'
+    Assert-AuditReceiptFree '负例结束'
+    Save-StderrIndex
+    return [pscustomobject]@{ Status = 'passed'; ExitCode = 0; Reason = '所选 CLI/MCP 负例均以预期条件被拒绝，票据未消费，来源无额外变化。' }
+}
+
+# stderr 泄漏扫描共用于两种验收；只把由脚本生成的步骤名、长度与布尔值交给证据写入。
+function Save-StderrIndex {
+    $details = @(foreach ($entry in $script:ChildStderr) {
+        $leak = $false
+        foreach ($receipt in $script:IssuedReceipts) {
+            if ($entry.Text.Contains($receipt, [StringComparison]::OrdinalIgnoreCase)) { $leak = $true }
+        }
+        [ordered]@{ name = $entry.Name; length = $entry.Text.Length; receiptLeak = $leak }
+    })
+    $script:Evidence.stderr = $details
+    $leakNames = @($details | Where-Object { $_.receiptLeak } | ForEach-Object { $_.name })
+    Assert-True ($leakNames.Count -eq 0) ('票据出现在子进程 stderr：' + ($leakNames -join ','))
+}
+
 # 主验收：默认关闭 -> 部分配置关闭 -> 四项齐全发现 -> 双向真实流程 -> 拒绝/重放/来源/stderr。
 function Invoke-Acceptance {
+    $changedFixture = if ($Mode -in 'Negative', 'SourceChanged') { New-ChangedFixture } else { $null }
     $previewJson = '{"phase":"preview","assetPath":"Assets/target.prefab",' +
         '"guid":"2c74643b8be559f409388f08da147582","rootId":"2866520659692507341",' +
         '"transformId":"6267642279656454199","colliderId":"3607925450391752611"}'
@@ -595,6 +888,10 @@ function Invoke-Acceptance {
     $script:Evidence.source.files = @($baseline.Files)
     $runsBefore = Assert-RunCount 0 '起始'
     [void](Assert-Ledger 0 0 '起始')
+    if ($Mode -ne 'Default') {
+        $script:Evidence.source.directories = @($baseline.Directories)
+        return Invoke-NegativeAcceptance $baseline $changedFixture $fullEnvironment
+    }
     $cliPreview = Invoke-CliJson -Name 'flowA-cli-preview' `
         -Arguments @('run', 'unity.component.remove', '--project', $script:Project, '--input-json', $previewJson) `
         -Environment $fullEnvironment -TimeLimitSeconds $script:ToolTimeout
@@ -703,19 +1000,7 @@ function Invoke-Acceptance {
     Assert-SecretInputsRemoved '结束'
     Assert-AuditReceiptFree '结束'
 
-    # stderr 泄漏扫描：任何子进程的 stderr 出现票据即失败；验收记录只保存长度与布尔值。
-    $stderrDetails = @()
-    $leakNames = @()
-    foreach ($entry in $script:ChildStderr) {
-        $leak = $false
-        foreach ($receipt in $script:IssuedReceipts) {
-            if ($entry.Text.Contains($receipt, [StringComparison]::OrdinalIgnoreCase)) { $leak = $true }
-        }
-        $stderrDetails += [ordered]@{ name = $entry.Name; length = $entry.Text.Length; receiptLeak = $leak }
-        if ($leak) { $leakNames += $entry.Name }
-    }
-    Assert-True ($leakNames.Count -eq 0) ("票据出现在子进程 stderr：" + ($leakNames -join ','))
-    $script:Evidence.stderr = @($stderrDetails)
+    Save-StderrIndex
 
     $final = Get-SourceSnapshot
     Assert-SnapshotUnchanged -Before $baseline -After $final -Label '结束'
@@ -748,6 +1033,7 @@ foreach ($receipt in $script:IssuedReceipts) {
 
 $script:Evidence.finishedAt = [DateTimeOffset]::UtcNow.ToString('o')
 $script:Evidence.status = $outcome.Status
+$script:Evidence.exitCode = $outcome.ExitCode
 $script:Evidence.reason = $outcome.Reason
 $acceptancePath = Join-Path $script:AreaDir 'acceptance.json'
 $text = ConvertTo-Json -InputObject $script:Evidence -Depth 14
@@ -762,7 +1048,7 @@ if ($receiptLeak) {
         Reason = '验收记录检测到票据，已阻止写入详细证据。'
     }
     $text = ConvertTo-Json -InputObject ([ordered]@{
-        schemaVersion = 1; status = 'failed'; reason = $outcome.Reason; area = $script:AreaDir
+        schemaVersion = 1; mode = $Mode; status = 'failed'; exitCode = 4; reason = $outcome.Reason; area = $script:AreaDir
     }) -Depth 4
 }
 [IO.File]::WriteAllText($acceptancePath, $text)

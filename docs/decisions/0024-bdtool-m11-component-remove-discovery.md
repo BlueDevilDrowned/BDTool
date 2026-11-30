@@ -1,6 +1,6 @@
 # 0024 · M11：组件删除安全性勘察
 
-状态：仅写隔离副本的内部模板已通过 Unity 6.6 双进程验收；活动 Editor 直写不支持。公共 `unity.component.remove` 未注册、未验收、未发布。
+状态（2026-11-30 复核）：`unity.component.remove` 默认不注册，可信宿主显式绑定后，公共 CLI/MCP 已验证在隔离副本确认及重放拒绝。活动 Editor 直写不支持，未发布。公共入口的特定负例仍缺收据，见文末。
 
 ## 已有证据
 
@@ -177,3 +177,18 @@
 每组都检查两张不同的票据、两个独立的 Unity 运行目录和 `verified-copy` 报告。两方向均以新进程确认；无效、不存在和重放票据不增加运行，最终账本为 2 ready / 2 used。MCP 文本与结构化结果按 JSON 逐值相等。每组扫描 18 次子进程 stderr、20 个审计文件，未发现已签发票据，CLI 私有输入文件均已移除。
 
 来源基线取在正常 discovery 的 Activity 写入之后；两阶段操作前后，全部 8 个文件路径与 SHA-256、目录数量一致。两份验收记录副本一致；按确认审计 ID 独立找到四份项目外差异，核对 SHA-256 并在各自合成来源的 `Assets` 目录执行 `git apply --check` 全部通过，未实际应用补丁。单独的 `admission/denials.json` 记录了四种绑定拒绝，均为 `NOT_FOUND`。上述结果不涵盖活动 Editor、原始游戏工程或直接回写。
+
+2026-11-30 首次顺序核对 M11 时，当时的公共负例收据尚不能证明：真实签发且尚未消费的票据，在到期或来源变化后经 CLI/MCP 确认会被拒绝。内部运行器的来源 `.meta` 变化用例及 .NET 时钟用例不能代替公共入口。这是当时的验收缺证，并非已发现功能缺陷；下述四项公共拒绝补齐了该范围。
+
+同日用 M11.9 全量回归对应的 Release 构建复跑 M11.7 正例，作为早期对照。`Test-PublicRemovalTransport.ps1 -AreaRoot E:/AI/BDTools/M7TestArea/m11-7-final-control` 退出 0。[早期双向公共入口收据](E:/AI/BDTools/M7TestArea/m11-7-final-control/m11-public-removal-20261130T121359Z-ee95963f/acceptance.json)记录两次 `verified-copy`；来源未变，两个项目外 `isolated-only.diff` 的 SHA-256 均为 `197c916b5f018bb34887338da91bc5377d6c1635a755a4423f99a70bcee31389`，分别在合成来源的 `Assets` 下通过 `git apply --check`（未应用）。这组正例和重放本身没有覆盖未消费票据的拒绝。
+
+[最终四拒绝收据](E:/AI/BDTools/M7TestArea/m11-7-final-denials/m11-public-removal-20261130T122032Z-ee0662ef/acceptance.json)（`Negative`，`passed`，脚本退出 0）：先签发两张到期组票据，再签发两张来源变化组票据；四次确认前后账本均为 4 ready / 0 used。公共错误刻意统一为 `PRECONDITION_FAILED/confirm`，不可重试；拒绝原因按下列独立对照区分，而非从错误文案推断：
+
+| 条件与独立对照 | MCP 预览 → CLI 确认 | CLI 预览 → stdio MCP 确认 |
+| --- | --- | --- |
+| 到期：两次确认均在有效期届满后开始，`Assets/target.prefab` 及其 `.meta` 从签发至确认的 SHA-256 均未变；两张票据共用一次等待（599.012 秒） | `expired-cli`：退出 5 | `expired-mcp`：进程退出 0，工具 `isError=true` |
+| 来源变化：两次确认均在到期前返回，只有 `Assets/source-changed.prefab` 的字节摘要改变，其 `.meta` 摘要未变 | `source-changed-cli`：退出 5 | `source-changed-mcp`：进程退出 0，工具 `isError=true` |
+
+四次预览均退出 0；每次确认均有 `rejected` 审计，票据未消费，确认未额外改变来源，隔离运行数为 0，删除未启动。四份拒绝响应、17 次子进程 stderr 和扫描的 16 个审计文件均未检出已签发票据。
+
+[最终成功对照收据](E:/AI/BDTools/M7TestArea/m11-7-final-control-after-harness/m11-public-removal-20261130T122159Z-c4fe8e9f/acceptance.json)（`Default`，`passed`，脚本退出 0）：使用另一合成来源，CLI、MCP 和 Editor 的 SHA-256 分别与拒绝组一致。CLI 预览 → MCP 确认和 MCP 预览 → CLI 确认均成功，记录了两个不同的隔离运行目录；两份差异的 SHA-256 均为 `197c916b5f018bb34887338da91bc5377d6c1635a755a4423f99a70bcee31389`。最终账本为 2 ready / 2 used；来源前后 8 个文件的路径和 SHA-256 相同，目录数均为 5。结论限于这两组合成来源上的公共入口与隔离副本，不代表对原始工程、活动 Editor 或来源回写的验收。
