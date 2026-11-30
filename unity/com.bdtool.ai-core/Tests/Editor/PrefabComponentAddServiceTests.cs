@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
@@ -26,6 +27,7 @@ namespace BDTool.UnityCore.Tests
         private const string ComponentEntryPrefix = "  - component: {fileID: ";
 
         private TestAssetFixture _fixture;
+        private bool _retainManualRollbackFixture;
         private PrefabComponentAddService _service;
         private string _assetPath;
         private string _assetGuid;
@@ -52,6 +54,7 @@ namespace BDTool.UnityCore.Tests
         [SetUp]
         public void SetUp()
         {
+            _retainManualRollbackFixture = false;
             _fixture = new TestAssetFixture();
             _service = new PrefabComponentAddService();
             _assetPath = _fixture.CreatePrefab(AssetFileName, RootObjectName, 0);
@@ -82,7 +85,8 @@ namespace BDTool.UnityCore.Tests
         [TearDown]
         public void TearDown()
         {
-            if (_fixture != null)
+            // 人工回滚用例只有在全部验证并记录证据后才放行常规清理；中途失败则保留现场。
+            if (_fixture != null && !_retainManualRollbackFixture)
             {
                 _fixture.Dispose();
             }
@@ -124,6 +128,12 @@ namespace BDTool.UnityCore.Tests
 
         [Test]
         public void Add_WritesUniqueDefaultBoxColliderWithProvenIdentityAndByteReversibleDelta()
+        {
+            AddAndAssertVerifiedPostimage();
+        }
+
+        /// <summary>执行真实 Add，用独立磁盘差分、导入身份和二次同步导入核实成功结果；本身不回滚。</summary>
+        private PrefabComponentAddResult AddAndAssertVerifiedPostimage()
         {
             PrefabComponentAddResult result = _service.Add(
                 _assetPath,
@@ -239,6 +249,91 @@ namespace BDTool.UnityCore.Tests
             Assert.That(inspection.RootBoxCollider, Is.Not.Null);
             Assert.That(inspection.RootBoxCollider.ComponentLocalFileId, Is.EqualTo(colliderLocalFileId));
             Assert.That(inspection.RootBoxCollider.IsTrigger, Is.False);
+            return result;
+        }
+
+        /// <summary>
+        /// 仅在本次新建的合成 Case 内演练人工回滚：用已确认的写后双摘要把关，只写回该 Prefab 的真实前像。
+        /// 不改 meta、不调用删除接口；若 Add、写后证明或摘要核对失败，立即停止并保留现场，不重试、不兜底恢复。
+        /// </summary>
+        [Test]
+        public void Add_ManuallyRestoresExactPreimageOnlyAfterVerifiedPostimage()
+        {
+            _retainManualRollbackFixture = true;
+            _fixture.CreatePrefab("Untouched.prefab", "Untouched", 1);
+            Dictionary<string, string> neighbours = SnapshotNonTargetEntries();
+            AssertPrefabAndMetaUnchanged();
+            Assert.That(ReadBoxColliderCount(_assetPath), Is.Zero);
+
+            PrefabComponentAddResult result = AddAndAssertVerifiedPostimage();
+            Assert.That(SnapshotNonTargetEntries(), Is.EqualTo(neighbours), "Add 不得影响同一 Case 内的非目标条目。");
+            RestoreFixturePreimage(result);
+            AssetDatabase.ImportAsset(_assetPath, ImportAssetOptions.ForceUpdate | ImportAssetOptions.ForceSynchronousImport);
+
+            // 导入后重新加载主资产及其组件，不用写后缓存对象或服务的 result 证明恢复后的身份。
+            ReadRootIdentity(_assetPath, out string rootGuid, out string rootId);
+            ReadTransformIdentity(_assetPath, out string transformGuid, out string transformId);
+            Assert.That(rootGuid, Is.EqualTo(_assetGuid));
+            Assert.That(rootId, Is.EqualTo(_rootLocalFileId));
+            Assert.That(transformGuid, Is.EqualTo(_assetGuid));
+            Assert.That(transformId, Is.EqualTo(_transformLocalFileId));
+            GameObject restored = AssetDatabase.LoadAssetAtPath<GameObject>(_assetPath);
+            Assert.That(restored, Is.Not.Null);
+            Assert.That(restored.GetComponents<Component>(), Is.EqualTo(new Component[] { restored.transform }));
+            Assert.That(restored.GetComponentsInChildren<BoxCollider>(true), Is.Empty);
+            string restoredSha256 = AssertPrefabAndMetaUnchanged();
+            Assert.That(SnapshotNonTargetEntries(), Is.EqualTo(neighbours), "恢复并导入后，非目标条目必须保持原样。");
+
+            // 仅将已核实的摘要和身份匹配结论交给 NUnit；不输出路径、原始身份或资产内容。
+            TestContext.Out.WriteLine($"beforeSha256={_beforeSha256} postSha256={result.NewSha256} " +
+                $"restoredSha256={restoredSha256} metaSha256={_beforeMetaSha256} " +
+                "rootIdentityMatched=true transformIdentityMatched=true");
+            _retainManualRollbackFixture = false;
+        }
+
+        /// <summary>记录本用例目录本身的 meta、所有子目录名及非目标文件的路径和 SHA；目标 meta 与旁证资产均在比较内。</summary>
+        private Dictionary<string, string> SnapshotNonTargetEntries()
+        {
+            string folder = TestAssetFixture.ToAbsolutePath(_fixture.AssetFolderPath);
+            string target = TestAssetFixture.ToAbsolutePath(_assetPath);
+            var entries = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                [folder + ".meta"] = TestAssetFixture.ComputeFileSha256(_fixture.AssetFolderPath + ".meta")
+            };
+            foreach (string path in Directory.GetFileSystemEntries(folder, "*", SearchOption.AllDirectories))
+            {
+                if (string.Equals(path, target, StringComparison.Ordinal)) continue;
+                entries.Add(path, Directory.Exists(path) ? "directory" : TestAssetFixture.ComputeSha256(File.ReadAllBytes(path)));
+            }
+            return entries;
+        }
+
+        /// <summary>只开既有测试文件；从同一独占目标句柄复验 post SHA 后才覆写，meta 只读并在整个覆写窗口禁止写入。</summary>
+        private void RestoreFixturePreimage(PrefabComponentAddResult result)
+        {
+            string target = TestAssetFixture.ToAbsolutePath(_assetPath);
+            Assert.That(result.PreviousSha256, Is.EqualTo(TestAssetFixture.ComputeSha256(_beforeBytes)));
+            Assert.That(result.MetaSha256, Is.EqualTo(_beforeMetaSha256));
+            using (var meta = new FileStream(target + ".meta", FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var prefab = new FileStream(target, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Assert.That(HashOpenFixtureFile(meta), Is.EqualTo(result.MetaSha256), "meta 已偏离已确认结果；禁止回写。");
+                Assert.That(HashOpenFixtureFile(prefab), Is.EqualTo(result.NewSha256), "目标已偏离已确认后像；禁止回写。");
+                prefab.Position = 0;
+                prefab.Write(_beforeBytes, 0, _beforeBytes.Length);
+                prefab.SetLength(_beforeBytes.Length);
+                prefab.Flush();
+            }
+        }
+
+        /// <summary>从刚打开的夹具句柄读取字节计算摘要，不另按路径打开文件，保留核验至写入之间的共享约束。</summary>
+        private static string HashOpenFixtureFile(FileStream file)
+        {
+            using (var bytes = new MemoryStream())
+            {
+                file.CopyTo(bytes);
+                return TestAssetFixture.ComputeSha256(bytes.ToArray());
+            }
         }
 
         [Test]
@@ -561,15 +656,16 @@ namespace BDTool.UnityCore.Tests
             throw new ArgumentOutOfRangeException(nameof(shape), shape, "未知的不支持形态测试夹具。");
         }
 
-        /// <summary>只使用测试侧保存的原始字节、SHA 与 meta 字节，证明拒绝或预览没有副作用。</summary>
-        private void AssertPrefabAndMetaUnchanged()
+        /// <summary>独立核对 Prefab 与 meta 的字节及摘要，返回刚从磁盘核实的 Prefab SHA 供收据使用。</summary>
+        private string AssertPrefabAndMetaUnchanged()
         {
             Assert.That(
                 File.ReadAllBytes(TestAssetFixture.ToAbsolutePath(_assetPath)),
                 Is.EqualTo(_beforeBytes),
                 "Prefab 字节必须保持写前原样。");
+            string actualSha256 = TestAssetFixture.ComputeFileSha256(_assetPath);
             Assert.That(
-                TestAssetFixture.ComputeFileSha256(_assetPath),
+                actualSha256,
                 Is.EqualTo(_beforeSha256),
                 "Prefab SHA 必须保持写前原样。");
             Assert.That(
@@ -580,6 +676,7 @@ namespace BDTool.UnityCore.Tests
                 TestAssetFixture.ComputeFileSha256(_assetPath + ".meta"),
                 Is.EqualTo(_beforeMetaSha256),
                 "meta SHA 必须保持写前原样。");
+            return actualSha256;
         }
 
         private static void AssertRejected(
