@@ -9,7 +9,7 @@ namespace BDTool.UnityCore
     /// <summary>
     /// 在 SHA-256 CAS 保护下修改 Prefab 根对象的 activeSelf。
     /// 写入对象状态而非名称，避免 Prefab 根名与文件 stem 耦合影响结果。
-    /// 所有步骤同步执行；CAS 校验先于 Undo 和保存，陈旧前置条件不会触达资产写入路径。
+    /// 所有步骤同步执行；加载隔离内容后再次检查 CAS，陈旧前置条件不会触达 Undo 或保存。
     /// </summary>
     public sealed class PrefabActivationService
     {
@@ -105,6 +105,15 @@ namespace BDTool.UnityCore
                         "无法加载 Prefab 内容以修改 activeSelf：" + normalizedAssetPath);
                 }
 
+                // 加载的对象应与初读状态对应，且文件在加载期间不能被外部改写。
+                if (prefabContents.activeSelf != wasActive
+                    || !string.Equals(AssetFileFingerprint.ComputeSha256(fullPath), previousSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new UnityCoreException(
+                        UnityCoreErrorCode.PreconditionFailed,
+                        "已加载的 Prefab 状态或文件指纹与初读证据不一致，拒绝写入：" + normalizedAssetPath);
+                }
+
                 // Undo 组在 CAS 校验通过后才创建；失败前置条件不会留下空组。
                 Undo.IncrementCurrentGroup();
                 undoGroupIndex = Undo.GetCurrentGroup();
@@ -141,7 +150,7 @@ namespace BDTool.UnityCore
 
             try
             {
-                AssetDatabase.SaveAssets();
+                // SaveAsPrefabAsset 已写入目标；全局 SaveAssets 可能提交用户的其他脏资产。
                 AssetDatabase.ImportAsset(
                     normalizedAssetPath,
                     ImportAssetOptions.ForceSynchronousImport);
@@ -150,7 +159,7 @@ namespace BDTool.UnityCore
             {
                 throw new UnityCoreException(
                     UnityCoreErrorCode.WriteFailed,
-                    "Prefab 已保存，但同步导入或资产数据库提交失败：" + normalizedAssetPath,
+                    "Prefab 已保存，但目标资产同步导入失败：" + normalizedAssetPath,
                     exception);
             }
 
