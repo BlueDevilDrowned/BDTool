@@ -11,7 +11,7 @@ description: 用于用户明确要求通过 BDTool 检查或修改 Unity 项目�
 
 - 用户已给出项目路径与目标，例如场景、Prefab 或资源配置。
 - 写入前必须获得用户对“项目 + 目标资产 + 预期变更”的明确授权；一次授权只覆盖当次目标。
-- 先读后写。当前只支持单资产 Prefab 根对象 activeSelf 写入；场景写入、批量或多资产修改不在能力范围内。
+- 先读后写。本页的单 Prefab 根对象 activeSelf 流程只说明这个示例的边界，不是 BDTool 的能力上限。其他任务先查实时目录和能力，再走对应契约。
 
 ## 工作流
 
@@ -20,9 +20,11 @@ description: 用于用户明确要求通过 BDTool 检查或修改 Unity 项目�
 ```powershell
 bdtool doctor --json
 bdtool context --json
+bdtool operations list --json
+bdtool run capabilities.list --input-json '{}'
 ```
 
-只有项目匹配、Editor 就绪且所需能力可用时继续；否则停止并报告缺口，不要猜测后端。
+用上下文的 `data.providers`、`data.capabilities.capabilities` 和 `data.editor` 核对实际装配的 Provider、能力与连接状态。操作必须已登记且可用，并满足其 `environment` 和 `requiredCapabilities`；需要 Editor 的操作还要确认目标项目匹配且 Editor 就绪。能力注册表不是当前 Editor 状态的替代。缺条件时报告缺口，不要猜测后端。
 
 ### 2. 读取操作契约
 
@@ -31,7 +33,7 @@ bdtool operations describe project.asset-snapshot --json
 bdtool operations describe project.prefab-set-active --json
 ```
 
-以返回的 `inputSchemaJson` 和 `resultSchemaJson` 为准，不凭记忆拼字段。
+以目标操作返回的 `inputSchemaJson` 和 `resultSchemaJson` 为准，不凭记忆拼字段。下面以这两个操作为例；示例路径和全零 SHA 只是样值，执行前分别替换为已授权的资产路径和本次写前快照的 SHA。
 
 ### 3. 写前快照
 
@@ -46,10 +48,10 @@ bdtool run project.asset-snapshot --input-json '{"assetPath":"Assets/Prefabs/Exa
 在真实写入前必须执行，并核对结果：
 
 ```powershell
-bdtool run project.prefab-set-active --input-json '{"assetPath":"Assets/Prefabs/Example.prefab","expectedSha256":"<写前 sha256>","isActive":false,"dryRun":true}'
+bdtool run project.prefab-set-active --input-json '{"assetPath":"Assets/Prefabs/Example.prefab","expectedSha256":"0000000000000000000000000000000000000000000000000000000000000000","isActive":false,"dryRun":true}'
 ```
 
-确认 `dryRun=true`、`saved=false`、`verified=false`，允许 `changed=true`，但目标文件 SHA 必须未变化。dry-run 失败或前置条件不满足时停止，不进入真实写入。
+确认 `dryRun=true`、`saved=false`、`verified=false`，目标文件 SHA 必须未变化。`changed=true` 只表示有待执行差异；没有差异则不需要写入。dry-run 失败或前置条件不满足时停止，不进入真实写入。
 
 ### 5. 限定写范围并执行
 
@@ -58,7 +60,7 @@ bdtool run project.prefab-set-active --input-json '{"assetPath":"Assets/Prefabs/
 - 仅在用户授权且 dry-run 通过后执行真实写入：
 
 ```powershell
-bdtool run project.prefab-set-active --input-json '{"assetPath":"Assets/Prefabs/Example.prefab","expectedSha256":"<写前 sha256>","isActive":false}'
+bdtool run project.prefab-set-active --input-json '{"assetPath":"Assets/Prefabs/Example.prefab","expectedSha256":"0000000000000000000000000000000000000000000000000000000000000000","isActive":false}'
 ```
 
 ### 6. 回读与验证
@@ -74,7 +76,7 @@ bdtool run workspace.fingerprint --input-json '{"relativePaths":["Assets/Prefabs
 
 报告必须包含：
 
-- `changedAssets`：实际变化的资产路径；为空或与授权目标不符时视为未完成。
+- `changedAssets`：实际变化的资产路径；只有匹配授权目标才可报告已写入。若目标原本就是期望状态，单独报告无需写入。
 - `proof`：输入指纹、输出指纹和关键证据字段。
 - 未验证项：未能检查的场景、批量资产、Editor 内实际表现或其他环境限制。
 - 失败时附退出码与 `errors[].code`；`EXECUTION_UNCERTAIN` 不能描述为成功或普通失败。
@@ -82,7 +84,7 @@ bdtool run workspace.fingerprint --input-json '{"relativePaths":["Assets/Prefabs
 ## 边界
 
 - 不直接调用底层编辑器、桥接或 Provider 命令；所有动作只经 `bdtool` 完成。
-- 不支持场景写入、批量或多资产修改、播放模式控制；用户要求这些内容时说明当前能力缺口。
+- 不把本页流程外推到其他操作；找不到匹配的公开契约或当前项目不满足门禁时，说明具体缺口。
 - 超时、取消或结果不确定时先回读目标状态，不盲目重试。
 
 ## 参考
