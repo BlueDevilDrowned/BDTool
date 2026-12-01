@@ -939,6 +939,11 @@ pwsh -NoProfile -NonInteractive -File tools/catalog-review/Test-PackagedSkillExa
 - 同构建重跑审计外置载荷：`activity-readback-b1e1ef2e1c364c3395b19ad1f8956bf9`、收据 SHA-256 `49011b5005886b3d046808059894b7f2317d9570865e45708353a06d2387d0d8`。公共目录对齐 **29/29**，核四条来源与状态；随包 Skill 示例 24 个只读查询示例、7 个读契约、2 个写契约（未执行写操作）。仓外 `transport.json`/`skills.json` SHA-256 分别为 `9cdb00a911f3adc45c24c234b7ffca9674a00ac7789c99655aa6344b4a87faef` / `378c838b5debf9cbaef724776823a830cc5803370b58b3145b14f4869f32cf5a`。没有对本构建重验 Codex 宿主实际加载/信任、真实 Unity 或 Desktop。
 - 后续门槛：MCP 客户端本身还没有历史查询；在定义同工程可见范围、脱敏字段、损坏与缺失的区别以前，不直接开放原始 Activity/Artifact。Desktop 回读须先有可审核的页面实现；不得用占位页补证。§11.2 现场诊断仍须连续证明唯一 Editor；本次不推进 P2/P3 或 M12。
 
+**诊断关联与目录回归（2026-12-01，后续测试切片）。**
+
+- `87ae1bb` 把同一套响应编号校验接入真实诊断收据。先独立运行 `pwsh -NoProfile -NonInteractive -File tools/catalog-review/Test-IsolatedInvocationLink.ps1`，run `invocation-link-5182624439ec45628eecdc95a8d3993b`、退出 0；再执行 `pwsh -NoProfile -NonInteractive -File tools/catalog-review/Invoke-IsolatedEditorDiagnosis.ps1 -OfflineOnly`，留存 run `diagnosis-offline-d8cac8b882ee4aa19fa45249d7101812`，退出 0，组合指纹仍为 `afb8f804…`。CLI / MCP 均返回 `partial/not-found`，两条 local Activity 的历史输出与首错均匹配；**MCP 本次响应 ID 与新增的那条记录相同**（`responseIdMatched:true`），CLI 无即时编号，该项为 `null`。两端都没有尝试 Console 采样，持久清单仍是同一文件、前后均为 `7cbfe483…`；仓外诊断收据 SHA-256 `dded50ece1c8d04c7bc32790cd7eca9c2a560ad1fc0d0d76a8c305447687eb7e`。不是在线证据。
+- `cc4ef53` 修正一项确实失败的 SDK stdio 测试：旧夹具把工具与资源条数都写死为 12。以 `dotnet test tests/BDTool.Tests -c Release --no-build --no-restore --disable-build-servers --filter 'FullyQualifiedName~StdioServer_DiscoversToolsAndResourcesAndExecutesProjectContext'` 复现预期 12、实得 29、退出 1。新夹具分别比对打包目录的全部 ID 和可调用 ID 的精确集合，并保留项目上下文与两条 Activity 的断言；子进程固定无 Editor 工具，清空可选的隔离移除绑定。用上述 E 盘环境、明确缺失的 Akio 路径，清空本次进程的可选 `BDTOOL_PREFAB_REVIEW_*` 后，执行 `dotnet test tests/BDTool.Tests -c Release --no-restore --disable-build-servers --filter 'FullyQualifiedName~McpProtocolTests.StdioServer_|FullyQualifiedName~McpProtocolTests.CliAndMcp_ReturnSameWorkspaceResultEnvelope'`，使用该启动器的 **3/3** 通过、退出 0。两次 TRX SHA-256 分别 `e3ffeda190597c466f08c833c2134c0acbe7c11564fed08169e984890dce1bdf`、`6c6008952895e2f1184a3c15eb419a5d8bc00c342956818deaa32b35e41b1f23`。这是新的定向测试构建，不把它写成对全部产品能力或旧现场见证的重验。
+
 ### M9：能力目录和适配层（分阶段）
 
 交付：
