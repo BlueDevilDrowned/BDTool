@@ -18,6 +18,7 @@ namespace BDTool.Tests.Mcp;
 /// </summary>
 public sealed class McpProtocolTests
 {
+    /// <summary>用同一构建的打包目录分别核对工具和完整资源，再验证隔离工程的上下文及审计。</summary>
     [Fact]
     public async Task StdioServer_DiscoversToolsAndResourcesAndExecutesProjectContext()
     {
@@ -25,8 +26,17 @@ public sealed class McpProtocolTests
         using var stderr = new StringWriter();
         await using var client = await CreateClientAsync(project.ProjectPath, stderr);
 
+        // 直接读取发布输入作为独立预期，不从被测 tools/list 或 catalog resource 反推。
+        var catalogPath = Path.Combine(AppContext.BaseDirectory, "catalog", "operations.json");
+        using var packagedCatalog = JsonDocument.Parse(File.ReadAllText(catalogPath));
+        var operations = packagedCatalog.RootElement.GetProperty("operations").EnumerateArray().ToArray();
+        var allIds = operations.Select(op => op.GetProperty("id").GetString()!);
+        var callableIds = operations.Where(op => op.GetProperty("implemented").GetBoolean()
+                && op.GetProperty("availability").GetString() == "available")
+            .Select(op => op.GetProperty("id").GetString()!);
+
         var tools = await client.ListToolsAsync();
-        Assert.Equal(12, tools.Count);
+        AssertSameUniqueIds(callableIds, tools.Select(tool => tool.Name));
         Assert.Contains(tools, tool => tool.Name == "project.context");
         Assert.DoesNotContain(
             tools,
@@ -40,7 +50,9 @@ public sealed class McpProtocolTests
         var catalogText = Assert.IsType<TextResourceContents>(Assert.Single(catalogResult.Contents)).Text;
         using (var catalog = JsonDocument.Parse(catalogText))
         {
-            Assert.Equal(12, catalog.RootElement.GetProperty("operations").GetArrayLength());
+            var resourceIds = catalog.RootElement.GetProperty("operations").EnumerateArray()
+                .Select(op => op.GetProperty("id").GetString()!);
+            AssertSameUniqueIds(allIds, resourceIds);
         }
 
         var contextResult = await client.CallToolAsync(
@@ -50,6 +62,9 @@ public sealed class McpProtocolTests
         using (var context = JsonDocument.Parse(contextText))
         {
             Assert.False(contextResult.IsError);
+            var editor = context.RootElement.GetProperty("data").GetProperty("editor");
+            Assert.False(editor.GetProperty("connected").GetBoolean());
+            Assert.Equal(string.Empty, editor.GetProperty("providerId").GetString());
             Assert.Equal("completed", context.RootElement.GetProperty("status").GetString());
             Assert.Equal(
                 Path.GetFullPath(project.ProjectPath),
@@ -240,6 +255,17 @@ public sealed class McpProtocolTests
         Assert.Contains("bdtool-mcp 1.3.0", stdout.ToString(), StringComparison.Ordinal);
     }
 
+    /// <summary>忽略返回顺序，但不先去重，以免漏项被相同数量的重复项掩盖。</summary>
+    private static void AssertSameUniqueIds(IEnumerable<string> expectedIds, IEnumerable<string> actualIds)
+    {
+        var expected = expectedIds.Order(StringComparer.Ordinal).ToArray();
+        var actual = actualIds.Order(StringComparer.Ordinal).ToArray();
+        Assert.Distinct(expected, StringComparer.Ordinal);
+        Assert.Distinct(actual, StringComparer.Ordinal);
+        Assert.Equal(expected, actual);
+    }
+
+    /// <summary>只对临时工程启动 stdio 宿主；让 Akio 装配在缺失的显式路径处停止，不发现本机 Editor。</summary>
     private static async Task<McpClient> CreateClientAsync(
         string projectPath,
         TextWriter stderr)
@@ -247,11 +273,23 @@ public sealed class McpProtocolTests
         var serverPath = Path.Combine(AppContext.BaseDirectory, "bdtool-mcp.dll");
         Assert.True(File.Exists(serverPath), "测试输出中缺少 bdtool-mcp.dll：" + serverPath);
         var dotnetHost = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH");
+        var missingCli = Path.Combine(projectPath, "missing-unity-cli.exe");
+        Assert.False(Path.Exists(missingCli), "隔离用的 unity-cli 路径必须不存在。");
 
         var transport = new StdioClientTransport(new StdioClientTransportOptions
         {
             Command = string.IsNullOrWhiteSpace(dotnetHost) ? "dotnet" : dotnetHost,
-            Arguments = new[] { serverPath, "--project", projectPath },
+            Arguments = new[] { serverPath, "serve", "--project", projectPath, "--editor-provider", "akio" },
+            // serve 不接受 --unity-cli；只覆盖子进程环境，避免影响并行测试。
+            EnvironmentVariables = new Dictionary<string, string?>
+            {
+                ["BDTOOL_UNITY_CLI_PATH"] = missingCli,
+                // 隔离工程不继承宿主的可选 Prefab 审核绑定。
+                ["BDTOOL_PREFAB_REVIEW_PROJECT"] = string.Empty,
+                ["BDTOOL_PREFAB_REVIEW_ROOT"] = string.Empty,
+                ["BDTOOL_PREFAB_REVIEW_EDITOR"] = string.Empty,
+                ["BDTOOL_PREFAB_REVIEW_EDITOR_SHA256"] = string.Empty,
+            },
             WorkingDirectory = projectPath,
             ShutdownTimeout = TimeSpan.FromSeconds(10),
             StandardErrorLines = line => stderr.WriteLine(line)
