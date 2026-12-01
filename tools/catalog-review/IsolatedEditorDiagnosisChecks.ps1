@@ -92,6 +92,7 @@ function Assert-DiagnosisActivity([string]$Project, [hashtable]$Before, [string]
         $record['changedAssets'] -isnot [array] -or $record['changedAssets'].Count -or
         $record['artifacts'] -isnot [array] -or $record['artifacts'].Count) { throw 'Activity 身份、来源、local、状态或副作用不符' }
     Assert-DiagnosisAuditOutput $record $Result
+    return $record['activityId']
 }
 
 # MCP 同时暴露结构化结果和 JSON text 镜像；两条通道必须完全一致才能共享安全字段断言。
@@ -129,8 +130,14 @@ function Test-IsolatedEditorDiagnosis([string]$Scenario, [string]$Project, [stri
                 ($source -ceq 'cli' -and $call.exit -ne $expectedExit)) { throw "$Scenario/$source 诊断外层状态或退出不符" }
             if ($source -ceq 'mcp') { Assert-DiagnosisMcpWire $call.wire ($status -cne 'completed') }
             $observation=Assert-DiagnosisPublicResult $Scenario $call.result
-            Assert-DiagnosisActivity $Project $previous $source $status $expectedExit $call.result
-            [ordered]@{source=$source; status=$status; hostExit=$call.exit; activityProvider='local'; auditOutputMatched=$true; observation=$observation}
+            $activityId=Assert-DiagnosisActivity $Project $previous $source $status $expectedExit $call.result
+            # CLI 没有即时编号，不以差集伪造其关联证据；MCP 须另外匹配本次响应的编号。
+            $matched=$null
+            if ($source -ceq 'mcp') {
+                if ((Get-IsolatedMcpInvocationId $call.wire) -cne $activityId) { throw '诊断 MCP 编号与实际落盘记录不符' }
+                $matched=$true
+            }
+            [ordered]@{source=$source; status=$status; hostExit=$call.exit; activityProvider='local'; auditOutputMatched=$true; responseIdMatched=$matched; observation=$observation}
         })
     } finally {
         $after=@(Get-ProjectInventory $Project | Sort-Object -CaseSensitive)

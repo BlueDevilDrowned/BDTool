@@ -44,6 +44,14 @@ function Invoke-IsolatedMcpFrame($Process, [hashtable]$Message, [scriptblock]$As
     $frame['result']
 }
 
+# 从已解析的工具响应中只取服务端关联 ID；形状合法不表示记录存在，仍须与实际历史比对。
+function Get-IsolatedMcpInvocationId($Wire) {
+    $meta=$Wire['_meta']; $key='bdtool/invocationId'
+    if ($meta -isnot [System.Collections.IDictionary] -or $meta.Count -ne 1 -or $key -cnotin @($meta.Keys) -or
+        $meta[$key] -isnot [string] -or $meta[$key] -cnotmatch '\A[0-9a-f]{32}\z') { throw 'MCP 响应关联元数据不符' }
+    $meta[$key]
+}
+
 # CLI 和 stdio MCP 共用启动、进程收尾和每步绑定断言；业务成功/Partial 由调用方判定。
 function Invoke-IsolatedPublicOperation([string]$Source, [string]$Dll, [string]$Operation,
     [string]$Provider, [string]$Project, [string]$RunDirectory, [hashtable]$Query,

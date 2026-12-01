@@ -11,9 +11,8 @@ function Invoke-SampleRead([string]$Project,[string]$Leaf,[bool]$Exists,[bool]$A
     $relative="Assets/$Leaf"
     $call=Invoke-IsolatedPublicOperation mcp $build.mcp 'workspace.read' akio $Project $run @{relativePath=$relative} $hostEnv $guard
     Assert-DiagnosisMcpWire $call.wire (!$Exists)
-    $meta=$call.wire['_meta']; $key='bdtool/invocationId'
-    if ($meta -isnot [System.Collections.IDictionary] -or $meta.Count -ne 1 -or
-        $meta[$key] -isnot [string] -or $meta[$key] -cnotmatch '\A[0-9a-f]{32}\z' -or !$ids.Add($meta[$key])) { throw '响应缺少唯一的服务端关联 ID 或含额外元数据' }
+    $id=Get-IsolatedMcpInvocationId $call.wire
+    if (!$ids.Add($id)) { throw '不同调用收到重复服务端 ID' }
     $r=$call.result
     if ($Exists) {
         if ($r.status -cne 'completed' -or $r.errors.Count -or $r.data.content -cne 'synthetic' -or $r.data.relativePath -cne $relative) { throw '未返回预期的本地文件' }
@@ -21,7 +20,7 @@ function Invoke-SampleRead([string]$Project,[string]$Leaf,[bool]$Exists,[bool]$A
     if ($AuditFailure) {
         if ($r.warnings.Count -ne 1 -or $r.warnings[0].code -cne 'ACTIVITY_WRITE_FAILED') { throw '写失败未报告唯一预期警告' }
     } elseif ($r.warnings.Count) { throw '普通读取出现警告' }
-    @{id=$meta[$key]; relative=$relative; result=$r}
+    @{id=$id; relative=$relative; result=$r}
 }
 
 $area='E:\AI\BDTools\M7TestArea'; Assert-IsolatedProbePath $area
