@@ -4,7 +4,9 @@
 param(
     [Parameter(Mandatory)][int]$TargetProcessId,
     [Parameter(Mandatory)][long]$TargetStartTicks,
-    [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{32}\z')][string]$ActivityId
+    [Parameter(Mandatory)][ValidatePattern('(?-i:\A[0-9a-f]{32}\z)')][string]$ActivityId,
+    [Parameter(Mandatory)][ValidatePattern('(?-i:\A[0-9a-f]{32}\z)')][string]$FailedId,
+    [Parameter(Mandatory)][ValidatePattern('(?-i:\A[0-9a-f]{32}\z)')][string]$MissingId
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -36,9 +38,41 @@ function Wait-VisibleCondition([scriptblock]$Probe, [string]$Failure) {
     throw $Failure
 }
 
-$stage = 'interactive-desktop-required'
+# 换号后必须等固定提示和结果区同时复位；即使旧控件显示空字符串，也不当成已隐藏。
+function Test-ActivityFieldsHidden {
+    foreach ($key in $fieldPatterns.Keys) {
+        if ($null -ne (Find-VisibleControl $window "ActivityLookup$key")) { return $false }
+    }
+    return $true
+}
+
+# 始终检查初次绑定的窗口、导航和输入区；页面重建或切页时不换目标继续探测。
+function Test-ActivityLookupView([switch]$WithMessage) {
+    if ($process.MainWindowHandle -ne $windowHandle -or $window.Current.IsOffscreen) { throw 'activity-controls-changed' }
+    if (!$selection.Current.IsSelected) { return $false }
+    foreach ($anchor in $anchors.GetEnumerator()) {
+        # 读取成功时解释为空，UIA 可能不再把该 TextBlock 报为可见。
+        if (!$WithMessage -and $anchor.Key -ceq 'ActivityLookupStateMessage') { continue }
+        $visible = Find-VisibleControl $window $anchor.Key
+        if ($null -eq $visible) { return $false }
+        if (!$anchor.Value.Equals($visible)) { throw 'activity-controls-changed' }
+    }
+    return $true
+}
+
+$fieldPatterns = [ordered]@{
+    ActivityId = '[0-9a-f]{32}'
+    OperationId = '[a-z.]{1,64}'
+    Source = 'mcp|cli'
+    Status = '[A-Za-z]{1,32}'
+    ExitCode = '-?[0-9]{1,10}'
+}
+
+$stage = 'activity-ids-not-distinct'
 $process = $null
 try {
+    if ($ActivityId -ceq $FailedId -or $ActivityId -ceq $MissingId -or $FailedId -ceq $MissingId) { throw $stage }
+    $stage = 'interactive-desktop-required'
     $sessionId = (Get-Process -Id $PID).SessionId
     if (![Environment]::UserInteractive -or $sessionId -eq 0) { throw $stage }
     $stage = 'uia-unavailable'
@@ -61,38 +95,83 @@ try {
         $nav = Find-VisibleControl $window 'ModuleNavigation'
         if ($null -ne $nav) { Find-VisibleControl $nav 'activity' }
     } $stage
-    $item.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    $windowHandle = [IntPtr]$window.Current.NativeWindowHandle
+    $selection = $item.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+    $selection.Select()
 
     $stage = 'activity-input-unavailable'
     $inputBox = Wait-VisibleCondition { Find-VisibleControl $window 'ActivityLookupId' } $stage
-    $inputBox.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($ActivityId)
+    $inputValue = $inputBox.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
     $stage = 'activity-submit-unavailable'
-    $submit = Wait-VisibleCondition {
-        $button = Find-VisibleControl $window 'ActivityLookupSubmit'
-        if ($null -ne $button -and $button.Current.IsEnabled) { $button }
-    } $stage
-    $submit.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $submit = Wait-VisibleCondition { Find-VisibleControl $window 'ActivityLookupSubmit' } $stage
+    $invoke = $submit.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+    $stage = 'activity-state-unavailable'
+    $title = Wait-VisibleCondition { Find-VisibleControl $window 'ActivityLookupStateTitle' } $stage
+    $message = Wait-VisibleCondition { Find-VisibleControl $window 'ActivityLookupStateMessage' } $stage
+    $anchors = [ordered]@{
+        ActivityLookupId = $inputBox
+        ActivityLookupSubmit = $submit
+        ActivityLookupStateTitle = $title
+        ActivityLookupStateMessage = $message
+    }
 
-    $stage = 'activity-result-incomplete'
-    $fields = Wait-VisibleCondition {
-        $title = Find-VisibleControl $window 'ActivityLookupStateTitle'
-        if ($null -eq $title) { return }
-        if ($title.Current.Name -cin @('未找到 Activity','无法读取 Activity','无法显示 Activity','Activity 查询不可用')) {
-            throw 'activity-lookup-rejected'
-        }
-        if ($title.Current.Name -cne '已读取 Activity') { return }
-        $out = [ordered]@{}
-        foreach ($entry in ([ordered]@{ ActivityId='[0-9a-f]{32}'; OperationId='[a-z.]{1,64}'; Source='mcp|cli'; Status='[A-Za-z]{1,32}'; ExitCode='-?[0-9]{1,10}' }).GetEnumerator()) {
-            $element = Find-VisibleControl $window "ActivityLookup$($entry.Key)"
-            if ($null -eq $element -or $element.Current.Name -cnotmatch "\A(?:$($entry.Value))\z") { return }
-            $out[$entry.Key] = $element.Current.Name
-        }
-        $out
-    } $stage
-    [Console]::WriteLine((ConvertTo-Json -InputObject @{state='read'; fields=$fields} -Compress))
+    $reply = [ordered]@{state='read'}
+    foreach ($lookup in @(
+        @{ Id=$ActivityId; Status='completed' }
+        @{ Id=$FailedId; Status='failed' }
+        @{ Id=$MissingId; Status=$null }
+    )) {
+        $stage = 'activity-reset-incomplete'
+        if (!(Test-ActivityLookupView)) { throw 'activity-controls-changed' }
+        $inputValue.SetValue($lookup.Id)
+        $null = Wait-VisibleCondition {
+            if ((Test-ActivityLookupView -WithMessage) -and $inputValue.Current.Value -ceq $lookup.Id -and
+                $title.Current.Name -ceq '按关联号查找 Activity' -and
+                $message.Current.Name -ceq '输入 32 位小写关联号后执行查询。' -and
+                (Test-ActivityFieldsHidden) -and $submit.Current.IsEnabled -and
+                $inputValue.Current.Value -ceq $lookup.Id) { $true }
+        } $stage
+        $stage = 'activity-submit-unavailable'
+        $invoke.Invoke()
+
+        $isMissing = $null -eq $lookup.Status
+        $stage = if ($isMissing) { 'activity-missing-incomplete' } else { 'activity-result-incomplete' }
+        $observed = Wait-VisibleCondition {
+            if (!(Test-ActivityLookupView -WithMessage:$isMissing) -or $inputValue.Current.Value -cne $lookup.Id) { return }
+            $caption = $title.Current.Name
+            if ($caption -cin @('无法读取 Activity','无法显示 Activity','Activity 查询不可用')) {
+                throw 'activity-lookup-rejected'
+            }
+            if ($isMissing) {
+                if ($caption -ceq '未找到 Activity' -and
+                    $message.Current.Name -ceq '当前工程中没有此关联号对应的记录。' -and
+                    (Test-ActivityFieldsHidden) -and $inputValue.Current.Value -ceq $lookup.Id -and
+                    $title.Current.Name -ceq '未找到 Activity') { $true }
+                return
+            }
+            if ($caption -ceq '未找到 Activity') { throw 'activity-lookup-rejected' }
+            # 操作失败也应读取成功；只返回从当前控件读到、且与当前关联号匹配的五字段。
+            if ($caption -cne '已读取 Activity') { return }
+            $fields = [ordered]@{}
+            foreach ($entry in $fieldPatterns.GetEnumerator()) {
+                $element = Find-VisibleControl $window "ActivityLookup$($entry.Key)"
+                if ($null -eq $element) { return }
+                $name = $element.Current.Name
+                if ($name -cnotmatch "\A(?:$($entry.Value))\z") { return }
+                $fields[$entry.Key] = $name
+            }
+            if ($fields['ActivityId'] -ceq $lookup.Id -and $fields['Status'] -ceq $lookup.Status -and
+                $inputValue.Current.Value -ceq $lookup.Id -and $title.Current.Name -ceq '已读取 Activity') { $fields }
+        } $stage
+        if ($isMissing) { $reply['missingCleared'] = $observed }
+        else { $reply[$lookup.Status] = $observed }
+    }
+    [Console]::WriteLine((ConvertTo-Json -InputObject $reply -Compress))
     exit 0
 } catch {
-    if ($_.Exception.Message -cin @('activity-lookup-rejected','ambiguous-control','desktop-exited')) { $stage = $_.Exception.Message }
+    if ($_.Exception.Message -cin @('activity-lookup-rejected','ambiguous-control','desktop-exited','activity-controls-changed')) {
+        $stage = $_.Exception.Message
+    }
     [Console]::WriteLine((ConvertTo-Json -InputObject @{state=$stage} -Compress))
     exit 2
 } finally {

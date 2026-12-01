@@ -1,7 +1,7 @@
 #requires -Version 7.5
 <#
 .SYNOPSIS
-    在真实交互桌面核对同一条 MCP Activity 的五字段；不构建、不打开 Unity、不改系统设置。
+    在同一真实窗口核对成功、失败 Activity 的五字段和未找到状态；不构建、不打开 Unity、不改系统设置。
 .DESCRIPTION
     先在此工作树构建同一份 Release CLI、MCP、Desktop（.NET 10 Windows Desktop）。
     从已登录且未锁屏的 Windows 桌面执行 pwsh -NoProfile -File <此脚本>；不会使用离屏/模型替代。
@@ -106,7 +106,8 @@ function Assert-OnlyDesktopLookupAudit($Before, $After, [string]$Id) {
     $file = $matches[0]
     $expected = $Before.Clone()
     foreach ($folder in '.bdtool','.bdtool/state','.bdtool/state/activity',$file.Substring(0,$file.LastIndexOf('/'))) {
-        $expected.Add($folder, 'directory')
+        if ($expected.ContainsKey($folder)) { Confirm-Session ($expected[$folder] -ceq 'directory') '审计父路径并非目录' }
+        else { $expected.Add($folder, 'directory') }
     }
     $expected.Add($file, $After[$file])
     Assert-DesktopLookupInventory $expected $After 'workspace.read 只写业务审计'
@@ -151,18 +152,18 @@ function New-DesktopLookupStart([string]$Program, [switch]$Visible) {
 }
 
 # UIA 在单独无窗口的 MTA worker 内运行；即使系统 UIA 阻塞也能限时，只回收本轮子进程。
-function Invoke-DesktopLookupUia($Desktop, [string]$Id) {
+function Invoke-DesktopLookupUia($Desktop, [string]$Id, [string]$FailedId, [string]$MissingId) {
     Assert-IsolatedProbePath $uiaHelper -File
     $info = New-DesktopLookupStart $windowsPowerShell
     foreach ($arg in @('-NoLogo','-NoProfile','-MTA','-NonInteractive','-File',$uiaHelper,
-        '-TargetProcessId',[string]$Desktop.Id,'-TargetStartTicks',[string]$Desktop.StartTime.ToUniversalTime().Ticks,'-ActivityId',$Id)) {
+        '-TargetProcessId',[string]$Desktop.Id,'-TargetStartTicks',[string]$Desktop.StartTime.ToUniversalTime().Ticks,'-ActivityId',$Id,'-FailedId',$FailedId,'-MissingId',$MissingId)) {
         $info.ArgumentList.Add($arg)
     }
     $worker = [Diagnostics.Process]::Start($info)
     try {
         $stdout = $worker.StandardOutput.ReadToEndAsync()
         $stderr = $worker.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
-        Confirm-Session ($worker.WaitForExit(80000)) 'UI Automation 工作进程超时'
+        Confirm-Session ($worker.WaitForExit(120000)) 'UI Automation 工作进程超时'
         try {
             $null = $stderr.WaitAsync($ioTimeout).GetAwaiter().GetResult()
             $reply = Read-JsonObject ($stdout.WaitAsync($ioTimeout).GetAwaiter().GetResult())
@@ -175,13 +176,19 @@ function Invoke-DesktopLookupUia($Desktop, [string]$Id) {
                 'activity-submit-unavailable' { 'Activity 查找按钮不可用；检查工程绑定' }
                 'activity-lookup-rejected' { 'WPF 页面显示查找失败状态' }
                 'activity-result-incomplete' { 'WPF 页面未呈现完整的五字段' }
+                'activity-reset-incomplete' { '提交前没有呈现新编号对应的初始空态' }
+                'activity-missing-incomplete' { '不存在编号未得到无旧字段的固定未找到状态' }
+                'activity-controls-changed' { '验收中窗口或页面控件被替换' }
                 'ambiguous-control' { '出现多个同 ID 的可见控件' }
                 'desktop-exited' { 'Desktop 在 UIA 验收期间退出' }
                 default { '无法在同一交互会话内使用 UI Automation 驱动本轮窗口' }
             }
             throw $failure
         }
-        $reply['fields']
+        Confirm-Session ($reply.Count -eq 4 -and $reply['completed'] -is [System.Collections.IDictionary] -and
+            $reply['failed'] -is [System.Collections.IDictionary] -and $reply['missingCleared'] -is [bool] -and
+            $reply['missingCleared']) '窗口未完成三态验收'
+        $reply
     } finally { Stop-SessionHost $worker }
 }
 
@@ -220,30 +227,55 @@ $fixtureText = 'Synthetic Desktop Activity fixture.'
 $before = Get-DesktopLookupInventory
 Confirm-Session ($before.Count -eq 2 -and $before.ContainsKey('Assets') -and $before.ContainsKey($relativePath)) '新造工程包含预期以外的条目'
 
-$mcp = Start-SessionMcp $fixtureProject
-try {
-    Assert-DesktopLookupInventory $before (Get-DesktopLookupInventory) 'MCP 握手'
-    $wire = Get-SessionRpcResult (Invoke-SessionRpc $mcp 'tools/call' @{
-        name='workspace.read'; arguments=@{relativePath=$relativePath}
+# 用服务端实际签发的关联号串起业务响应、项目审计及同连接资源，不从文件名倒推。
+function Invoke-DesktopBusinessCase($Session, $Previous, [string]$Path, [bool]$Fails) {
+    $wire = Get-SessionRpcResult (Invoke-SessionRpc $Session 'tools/call' @{
+        name='workspace.read'; arguments=@{relativePath=$Path}
     }) 'workspace.read'
-    Assert-DiagnosisMcpWire $wire $false
+    Assert-DiagnosisMcpWire $wire $Fails
     $id = Get-IsolatedMcpInvocationId $wire
     $result = $wire['structuredContent']
-    Confirm-Session ($result['status'] -ceq 'completed' -and $result['data']['relativePath'] -ceq $relativePath -and
-        $result['data']['content'] -ceq $fixtureText -and $result['warnings'].Count -eq 0 -and
-        $result['errors'].Count -eq 0 -and $result['changedAssets'].Count -eq 0 -and $result['artifacts'].Count -eq 0) '本地 workspace.read 结果与合成数据不符'
-    $afterAudit = Get-DesktopLookupInventory
-    Assert-OnlyDesktopLookupAudit $before $afterAudit $id
-
+    $status = if ($Fails) { 'failed' } else { 'completed' }
+    $exit = if ($Fails) { 2 } else { 0 }
+    Confirm-Session ($result['status'] -ceq $status -and $result['warnings'].Count -eq 0 -and
+        $result['changedAssets'].Count -eq 0 -and $result['artifacts'].Count -eq 0) '业务结果或副作用不符'
+    if ($Fails) {
+        Confirm-Session ($result['errors'].Count -eq 1 -and $result['errors'][0]['code'] -ceq 'NOT_FOUND') '缺文件未产生预期业务错误'
+    } else {
+        Confirm-Session ($result['errors'].Count -eq 0 -and $result['data']['relativePath'] -ceq $Path -and
+            $result['data']['content'] -ceq $fixtureText) '成功响应与合成数据不符'
+    }
+    $after = Get-DesktopLookupInventory
+    Assert-OnlyDesktopLookupAudit $Previous $after $id
     $history = Invoke-SessionCli $fixtureProject @('activity','show',$id,'--editor-provider','akio')
     Confirm-Session ($history['activityId'] -ceq $id -and $history['traceId'] -ceq $id -and
         $history['operationId'] -ceq 'workspace.read' -and $history['source'] -ceq 'mcp' -and
-        $history['providerId'] -ceq 'local' -and $history['status'] -ceq 'completed' -and
-        $history['exitCode'] -is [long] -and $history['exitCode'] -eq 0) 'CLI show 的身份、Provider 或终态不符'
+        $history['providerId'] -ceq 'local' -and $history['status'] -ceq $status -and
+        $history['exitCode'] -is [long] -and $history['exitCode'] -eq $exit) 'CLI 查到的业务身份或终态不符'
     Assert-DiagnosisAuditOutput $history $result
-    Assert-DesktopLookupInventory $afterAudit (Get-DesktopLookupInventory) 'CLI 回读'
-    $summary = Read-DesktopLookupSummary $mcp $id $history
-    Assert-DesktopLookupInventory $afterAudit (Get-DesktopLookupInventory) '同连接 MCP 回读'
+    Assert-DesktopLookupInventory $after (Get-DesktopLookupInventory) 'CLI 回读'
+    $summary = Read-DesktopLookupSummary $Session $id $history
+    Assert-DesktopLookupInventory $after (Get-DesktopLookupInventory) '同连接 MCP 回读'
+    @{summary=$summary; inventory=$after}
+}
+
+$mcp = Start-SessionMcp $fixtureProject
+try {
+    Assert-DesktopLookupInventory $before (Get-DesktopLookupInventory) 'MCP 握手'
+    $success = Invoke-DesktopBusinessCase $mcp $before $relativePath $false
+    $failure = Invoke-DesktopBusinessCase $mcp $success.inventory 'Assets/missing.txt' $true
+    $afterAudit = $failure.inventory
+    $missingId = [guid]::NewGuid().ToString('N')
+    $ids = @($success.summary.activityId,$failure.summary.activityId,$missingId)
+    Confirm-Session (@($ids | Sort-Object -Unique).Count -eq 3) '三态编号不独立'
+    $missing = Invoke-SessionCli $fixtureProject @('activity','show',$missingId,'--editor-provider','akio') 2
+    Confirm-Session ($missing['status'] -ceq 'failed' -and $missing['errors'].Count -eq 1 -and
+        $missing['errors'][0]['code'] -ceq 'NOT_FOUND') '无记录编号未被 CLI 拒绝'
+    Assert-DesktopLookupInventory $afterAudit (Get-DesktopLookupInventory) 'CLI 未找到'
+    $uri = "bdtool://activity/$missingId"
+    $missingCode = Get-SessionRpcError (Invoke-SessionRpc $mcp 'resources/read' @{uri=$uri}) $uri '不存在的关联号'
+    Confirm-Session ($missingCode -eq -32602) '未知编号未返回预期的 MCP 错误码'
+    Assert-DesktopLookupInventory $afterAudit (Get-DesktopLookupInventory) 'MCP 未找到'
     Complete-SessionMcp $mcp
 } finally { Stop-SessionHost $mcp.Process }
 
@@ -252,12 +284,18 @@ $desktop = [Diagnostics.Process]::Start((New-DesktopLookupStart $build.desktop -
 try {
     $stdout = $desktop.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
     $stderr = $desktop.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
-    $observed = Invoke-DesktopLookupUia $desktop $id
-    # 状态与协议逐字一致；只有 UI 的 invariant 文本退出码需要从协议整数转换。
-    Confirm-Session ($observed.Count -eq 5 -and $observed['ActivityId'] -ceq $summary['activityId'] -and
-        $observed['OperationId'] -ceq $summary['operationId'] -and $observed['Source'] -ceq $summary['source'] -and
-        [string]::Equals($observed['Status'], $summary['status'], [StringComparison]::Ordinal) -and
-        $observed['ExitCode'] -ceq $summary['exitCode'].ToString([Globalization.CultureInfo]::InvariantCulture)) '真实窗口展示与同号资源/CLI 不符'
+    $observed = Invoke-DesktopLookupUia $desktop $ids[0] $ids[1] $ids[2]
+    foreach ($case in $success,$failure) {
+        $summary = $case.summary
+        $fields = $observed[$summary.status]
+        $keys = @('ActivityId','OperationId','Source','Status','ExitCode')
+        Confirm-Session ($fields.Count -eq 5 -and @($fields.Keys | Where-Object { $_ -cnotin $keys }).Count -eq 0) 'UIA 未返回精确五字段'
+        foreach ($key in $keys) {
+            $jsonKey = [char]::ToLowerInvariant($key[0]) + $key.Substring(1)
+            $expected = if ($key -ceq 'ExitCode') { $summary.exitCode.ToString([Globalization.CultureInfo]::InvariantCulture) } else { $summary[$jsonKey] }
+            Confirm-Session ($fields[$key] -is [string] -and $fields[$key] -ceq $expected) "真实窗口与同号资源/CLI 的 $key 不符"
+        }
+    }
     Assert-DesktopLookupInventory $afterAudit (Get-DesktopLookupInventory) 'Desktop 窗口回读后'
     Confirm-Session ($desktop.CloseMainWindow() -and $desktop.WaitForExit(10000) -and $desktop.ExitCode -eq 0) '未能正常关闭本轮 Desktop 窗口'
     $null = $stdout.WaitAsync($ioTimeout).GetAwaiter().GetResult()
@@ -270,9 +308,15 @@ $finalBuild = Get-DesktopLookupBuild
 Confirm-Session ($build.sha256 -ceq $finalBuild.sha256 -and $build.desktopSha256 -ceq $finalBuild.desktopSha256) '宿主构建在验收期间改变'
 [ordered]@{
     buildSha256=$build.sha256; desktopSha256=$build.desktopSha256; sharedAssemblies=$build.shared
-    operation='workspace.read'; source='mcp'; provider='local'; status='completed'; exitCode=0
-    runName=[IO.Path]::GetFileName($run); desktopStatus=$observed['Status']; transport='real stdio + CLI + visible WPF/UIA'; matchedFields=5
+    operation='workspace.read'; source='mcp'; provider='local'; runName=[IO.Path]::GetFileName($run)
+    transport='real stdio + CLI + visible WPF/UIA'; sameWindow=$true; matchedFieldsPerRecord=5
+    records=@(foreach ($case in $success,$failure) {
+        $fields=$observed[$case.summary.status]
+        [ordered]@{resourceStatus=$case.summary.status; resourceExitCode=$case.summary.exitCode; desktopStatus=$fields.Status; desktopExitCode=$fields.ExitCode}
+    })
+    missingCliError=$missing['errors'][0]['code']; missingRpcError=$missingCode; missingCleared=$observed['missingCleared']
     initialManifest=(Get-DiagnosisDigest @($before.GetEnumerator() | ForEach-Object { "$($_.Key)|$($_.Value)" } | Sort-Object -CaseSensitive))
+    afterBusinessManifest=(Get-DiagnosisDigest @($afterAudit.GetEnumerator() | ForEach-Object { "$($_.Key)|$($_.Value)" } | Sort-Object -CaseSensitive))
     finalManifest=(Get-DiagnosisDigest @($final.GetEnumerator() | ForEach-Object { "$($_.Key)|$($_.Value)" } | Sort-Object -CaseSensitive))
-    businessAuditFilesAdded=1; readbackFileChanges=0; editorUsed=$false
-} | ConvertTo-Json -Compress
+    businessAuditFilesAdded=2; readbackFileChanges=0; editorUsed=$false
+} | ConvertTo-Json -Compress -Depth 4
