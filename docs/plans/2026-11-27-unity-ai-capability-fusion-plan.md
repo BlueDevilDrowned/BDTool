@@ -121,6 +121,8 @@ workflow.modify-component
 | Prefab 根对象 activeSelf | `bdtool_core_prefab_set_active` | 脚本评估生成 | `project.prefab-set-active` 已接入 |
 | 按持久标识 patch Prefab 根 activeSelf | `bdtool_prefab_patch` | 不支持 | `unity.prefab.patch`，不回退到旧 set-active |
 | Console | 当前未声明完整能力 | 官方公共 API | `project.console-*` 仅支持声明能力的 Provider |
+| 正向资产依赖 | 原生只读直接/传递查询 | 不支持 | `unity.asset.dependencies` 有独立工程 CLI/MCP 收据，不支持反向引用 |
+| Editor 诊断工作流 | 未声明 Console 摘要能力 | 有连接与摘要端口 | `workflow.diagnose-editor` 重用端口；本分支真实宿主的离线分支已验，两个 Provider 的在线工作流仍未验 |
 | 其余 Akio 约 100 个工具 | 底层已有 | 通常无等价公共能力 | 尚未上移为 BDTool 公共操作 |
 
 ### 2.4 当前限制必须保留
@@ -898,6 +900,10 @@ Official 在发送任何 HTTP 前校验描述符自报的绝对工程身份，�
 当前构建的[诊断脱敏收据](./evidence/2026-12-01-editor-diagnosis-boundaries.json)分别记录离线双入口、Official 双阶段和 Akio 门禁；`requestsSent: null` 表示未证明，不等于 0。
 
 **P1 可独立前进的证据项。** 沿既有只读调用的 Activity ID，用 CLI `activity list/show` 回查 CLI、MCP 各自的记录（两次调用不共用一个 TraceId）；审计大载荷从 `output.artifact` 比对完整字节的长度与历史 SHA，不把外置文件的完整性当业务 Proof。MCP 的即时结果和 Desktop 的占位页不是历史回读入口。暂不扩公共操作目录；真实 Editor 阻塞、§15 跨入口关联、P2/P3 提交后果和 M12 Job 各自保留门禁。
+
+**审计载荷基础回归，非跨入口验收。** 本次用既有 Release 测试包执行 `dotnet test tests/BDTool.Tests -c Release --no-build --no-restore --disable-build-servers --filter 'FullyQualifiedName~ApplicationGatewayTests.LargeInputAndOutput_WriteVerifiableArtifactsWithoutSecrets|FullyQualifiedName~ApplicationGatewayTests.ArtifactWriteFailure|FullyQualifiedName~ApplicationGatewayTests.ArtifactVerifyMismatch|FullyQualifiedName~FileArtifactStoreTests.ReadAsync_RecomputesHashFromDisk|FullyQualifiedName~FileArtifactStoreTests.ReadAsync_MissingArtifactThrowsFileNotFound'`，5/5、退出 0；TRX SHA-256 `1551766cf3cb593b3e98754849cd1b08b6fa457cbf7ef6b4983343ce006db6e1`。这是合成 Handler/本地 Store 对结构化敏感键脱敏、写失败/写时校验不符、读时重算和缺失的回归；不是对用户文件任意文本的脱敏承诺。
+
+**CLI 历史回读（真实宿主，无 Editor）。** 从本工作树运行 `pwsh -NoProfile -NonInteractive -File tools/catalog-review/Test-IsolatedActivityReadback.ps1`，主审独立复跑 `activity-readback-c88c1ed4ea744bd682eff22932c0a81c`，退出 0；起止构建指纹均为 `385d5cfa…`。`workspace.read`：CLI 读合成文件成功，MCP 读缺失文件返回 `NOT_FOUND`（业务退出 2，stdio 宿主正常退出 0）。CLI `activity list/show` 按新增 ID 分别找到一条 `cli` 和一条 `mcp` 来源的 local Activity；各自 `traceId=activityId`，两次 ID 不同。`activity export` 聚合总数 2、失败 1，回查未新增记录。从成功记录 `output.artifact` 匹配全部 86,732 字节及历史 SHA-256 `f089359442b451ece38b00ad653c24019f43a9fd38c5aa3e3bb7bbfc066b621a`；同一引用在新副本缺失为 missing，同长度更改一字节为 sha-mismatch，原件仍匹配。仓外 `receipt.json` SHA-256 `023457335a3a78d8e1e54a055f7ff1a37d23482d132858d87dfbb583470a8c0f`。副本反例是测试脚本的比较，不是产品自动校验、MCP 历史回读、Desktop 或业务提交 Proof。下一项仍是 §11.2 的真实 Editor 稳定绑定与非阻塞状态采样；未将 §15 或 M12 标为通过。
 
 ### M9：能力目录和适配层（分阶段）
 
