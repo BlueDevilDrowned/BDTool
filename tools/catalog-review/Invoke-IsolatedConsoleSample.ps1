@@ -1,8 +1,9 @@
 #requires -Version 7.5
-# 默认验收样本年龄；-VerifyDiagnosis 复用同一启动隔离，不投递编译夹具命令。
+# 默认验收样本年龄；-Preimport 仅为诊断增加一次预导入退出对照。
 [CmdletBinding()]
-param([switch]$VerifyDiagnosis)
+param([switch]$VerifyDiagnosis, [switch]$Preimport)
 $ErrorActionPreference='Stop'; Set-StrictMode -Version Latest
+if ($Preimport -and !$VerifyDiagnosis) { throw '-Preimport 仅可与 -VerifyDiagnosis 一起使用' }
 . "$PSScriptRoot/IsolatedProbePaths.ps1"
 if ($VerifyDiagnosis) {
     . "$PSScriptRoot/IsolatedEditorDiagnosisChecks.ps1"
@@ -42,16 +43,20 @@ if ($VerifyDiagnosis) {
 } else {
     $si=[Diagnostics.ProcessStartInfo]::new($editor); $si.UseShellExecute=$false;$si.CreateNoWindow=$true;$si.WindowStyle='Hidden';$si.WorkingDirectory=$project
 }
-foreach($entry in @{TEMP='tmp';TMP='tmp';APPDATA='appdata';LOCALAPPDATA='local';USERPROFILE='home';HOME='home';UPM_CACHE_ROOT='upm'}.GetEnumerator()){$si.Environment[$entry.Key]="$out/$($entry.Value)"}
+$unityEnvironmentDirectories=@{TEMP='tmp';TMP='tmp';APPDATA='appdata';LOCALAPPDATA='local';USERPROFILE='home';HOME='home';UPM_CACHE_ROOT='upm'}
+foreach($entry in $unityEnvironmentDirectories.GetEnumerator()){$si.Environment[$entry.Key]="$out/$($entry.Value)"}
 $si.Environment['BDTOOL_B2_WITNESS_ROOT']=$project; $si.Environment['BDTOOL_P1_SAMPLE_RUN']='1'; $si.Environment['UNITY_LOG_FILE']="$out/logs/editor.log"
 foreach($arg in @('-batchmode','-nographics','-projectPath',$project,'-logFile',"$out/logs/editor.log",'-upmLogFile',"$out/logs/upm.log",'-crash-report-folder',"$out/logs/crash",'-giCustomCacheLocation',"$out/gi",'-disable-assembly-updater')){$si.ArgumentList.Add($arg)}
 if ($VerifyDiagnosis) {
     # 导入限定在 Editor 进程；不保留空闲 worker。是否唯一仍由运行时门禁核验。
-    foreach ($arg in @('-refreshImportMode','InProcess','-desiredWorkerCount','1',
-                        '-standbyWorkerCount','0','-idleWorkerShutdownDelay','1000')) {
-        $si.ArgumentList.Add($arg)
-    }
+    $diagnosisImportArguments=@('-refreshImportMode','InProcess','-desiredWorkerCount','1',
+                               '-standbyWorkerCount','0','-idleWorkerShutdownDelay','1000')
+    foreach ($arg in $diagnosisImportArguments) { $si.ArgumentList.Add($arg) }
     Initialize-IsolatedDiagnosisUserSettings $project
+    if ($Preimport) {
+        . "$PSScriptRoot/Invoke-OfficialPreimport.ps1"
+        Invoke-OfficialPreimport $editor $project $out $unityEnvironmentDirectories $diagnosisImportArguments
+    }
     Assert-NoUnexpectedUnity
     Assert-IsolatedProbePath $project
 }

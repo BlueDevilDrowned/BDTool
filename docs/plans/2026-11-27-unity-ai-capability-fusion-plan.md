@@ -890,7 +890,13 @@ Official 在发送任何 HTTP 前校验描述符自报的绝对工程身份，�
 `dotnet test tests/BDTool.Tests -c Debug --no-restore --disable-build-servers --filter 'FullyQualifiedName~ProjectInspectionConsistencyTests'` 通过 5/5。Release 复用上面的诊断定向过滤并追加 `|FullyQualifiedName~ProjectInspectionConsistencyTests`，通过 256/256、退出 0，TRX SHA-256 `fc866e383f65e3165ead83f4ab72b3f9a9b4183724b44f097d05f9feeeec4179`。`Test-ParityBuildInputs.ps1 -CaseDirectory <E 盘新目录>` 通过（10 公共程序集、5 安装文件）。最初目录验收漏给必填宿主参数，未执行；改用 `Test-PublicCatalogParity.ps1 -CliDll <本工作树 Release bdtool.dll> -McpDll <本工作树 Release bdtool-mcp.dll>`，默认目录 29 对 schema、退出 0，run `catalog-parity-1ea90a24b5194f76a9e557f591c9032b`。不把目录枚举或内存端口当作对场景变更的实机验证。
 
 **当前目录与现场进度（2026-12-01）。** 从上述 `Test-PublicCatalogParity.ps1` 成功收据取 `catalogOperations`，与 §2.2 代码块逐行排序执行 `Compare-Object`，29 对 29、差集为空。A 的 27 项是历史构建，不作为当前数值。独立执行 `pwsh -NoProfile -File tools/catalog-review/Invoke-IsolatedAkioDependencyProbe.ps1 -VerifyDiagnosis`（run `1421edd2b4dd44ada53b6cc02c5fe647`）：E 工程产生 GI 绑定见证，但 240 秒后仍有一个额外 Unity PID，运行器退出 1，收尾后无 Unity 进程。没有向 Editor 发诊断、没有在线 DTO、Activity 对或在线文件清单可验；不得以离线收据补足此项。
+
 **清理边界与同构建复核。** 共享诊断清理改为只对本次启动返回的主进程对象调用无参数 `Kill()`；父子关系不是额外 Unity PID 的工程证明。未就绪分支用模拟 Process 检查无树标志并释放句柄；不是现场退出证明，旧非诊断模式也不在这次清理修改内。最新 Release（顺序标记已包含）的 `Get-DiagnosisBuild` 指纹为 `385d5cfa720384ed0625120083ec87bda233e815d478f237cd81bf2f8d24629c`；在全机无 Unity 时，独立执行 `Test-IsolatedEditorDiagnosis offline`，run `diagnosis-offline-00c4bd7c43fd424d9270e8c15f086118`，退出 0。CLI/MCP 各一条 local Activity，均为 partial，两步错误 `EDITOR_NOT_FOUND` / `PRECONDITION_FAILED`，无 Console 采样，1 文件清单前后 SHA-256 均为 `7cbfe48354c226e368fab84ed3750b98195b155df099fa3f7407b7ff0a24eb84`。不与旧构建的在线或离线结果拼成六次验收。
+
+**Official 冷导入后重开（2026-12-01，真实 Editor，在线未验收）。** 用上述 `385d5cfa…` 构建执行 `pwsh -NoProfile -NonInteractive -File tools/catalog-review/Invoke-IsolatedConsoleSample.ps1 -VerifyDiagnosis -Preimport`，run `0236261a1a974a0986bde164d963c086`。首阶段在本次 E 工程实读实际路径、Unity 版本与 GI 缓存；`-executeMethod OfficialPreimportWitness.Run` 查到了本域 `Assembly-CSharp` 的 `B2Subject` 类型并写固定见证，主进程退出 0，全机无 Unity、无旧在线见证或描述符才允许重开。第二阶段同路径复用 Library，产生新的 `gi-verified`、`loaded` 及描述符，但运行器退出 1，报无法证明唯一已知实例。项目未见 Activity 目录，未取得 CLI/MCP 业务收据；最终异常没有标出具体是哪次身份复核，不能从 Activity 缺失推导零 HTTP 请求。收尾后单独枚举 Unity 为 0。结论：预导入可完成，不能保证重开后各请求前后的唯一性；不再重复等待或放宽绑定。后续如有可维持唯一实例的环境，再串行复验双 Provider；CLI 与 MCP 仍分别验绑定、DTO、Activity 和持久文件。
+
+**P1 可独立前进的证据项。** 沿既有只读调用的 Activity ID，用 CLI `activity list/show` 回查 CLI、MCP 各自的记录（两次调用不共用一个 TraceId）；审计大载荷从 `output.artifact` 比对完整字节的长度与历史 SHA，不把外置文件的完整性当业务 Proof。MCP 的即时结果和 Desktop 的占位页不是历史回读入口。暂不扩公共操作目录；真实 Editor 阻塞、§15 跨入口关联、P2/P3 提交后果和 M12 Job 各自保留门禁。
+
 ### M9：能力目录和适配层（分阶段）
 
 交付：
