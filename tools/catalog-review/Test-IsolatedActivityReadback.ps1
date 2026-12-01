@@ -8,19 +8,9 @@ $ErrorActionPreference='Stop'
 # 没有满足契约就终止，错误只包含固定标签，不输出历史载荷。
 function Confirm-Check([bool]$OK, [string]$Label) { if (!$OK) { throw "验收失败：$Label" } }
 
-# 不借用业务路由回查，避免验收工具本身制造 Activity；子进程输出只在内存解析。
-function Read-CliAudit([string[]]$Arguments, [int]$ExpectedExit=0) {
-    & $guard
-    $si=New-IsolatedHostStart $dotnet $project $run $hostEnv
-    $si.RedirectStandardOutput=$true; $si.RedirectStandardError=$true
-    foreach ($v in (@($cli,'activity')+$Arguments+@('--project',$project,'--json'))) { $si.ArgumentList.Add($v) }
-    $proc=[Diagnostics.Process]::Start($si)
-    try {
-        $stdout=$proc.StandardOutput.ReadToEndAsync(); $stderr=$proc.StandardError.ReadToEndAsync()
-        Confirm-Check ($proc.WaitForExit(60000) -and $proc.ExitCode -eq $ExpectedExit) "activity $($Arguments[0]) 退出码"
-        $null=$stderr.GetAwaiter().GetResult(); Read-JsonObject ($stdout.GetAwaiter().GetResult())
-    } finally { if (!$proc.HasExited) { $proc.Kill(); [void]$proc.WaitForExit(5000) }; $proc.Dispose() }
-}
+. "$PSScriptRoot/IsolatedCliAudit.ps1"
+# 当前隔离工程的固定启动参数由所有历史查询共用。
+function Read-CliAudit([string[]]$Arguments) { Invoke-IsolatedCliAudit $cli $project $run $hostEnv $guard $Arguments }
 
 # 以 ID 差集而非列表次序认领调用；损坏列表、重复 ID 或非终态一律不通过。
 function Get-AuditIndex([int]$Expected) {
@@ -59,7 +49,6 @@ function Test-CopiedReference($Ref) {
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/../.."); $area='E:\AI\BDTools\M7TestArea'
 Assert-IsolatedProbePath $root # 允许在 E 盘测试区的独立检出复跑，不把分支目录名当成构建证明。
 $build=Get-DiagnosisBuild; $cli=$build.cli; $mcp=$build.mcp
-$dotnet=(Get-Command dotnet -CommandType Application | Select-Object -First 1).Source
 Assert-IsolatedProbePath $area
 $run=(New-Item -ItemType Directory -Path (Join-Path $area ('activity-readback-'+[guid]::NewGuid().ToString('N')))).FullName
 Write-Output "隔离案例：$run"
