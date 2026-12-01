@@ -993,6 +993,11 @@ pwsh -NoProfile -NonInteractive -File tools/catalog-review/Test-DesktopActivityL
 
 **剩余条件：** 三端已对照的是一次成功调用的五字段摘要。失败在真实窗口的呈现、Artifact 引用与实际内容对应、Proof 语义尚未由此证明；优先验证真实失败记录和缺失编号不会残留上次成功结果，再对已存在的 Artifact 引用定义可见范围与完整性检查。不能以本次 UIA 代替无障碍/缩放验收、实时跟随、在线 Editor 验证或 §15 全项验收；不启动 B2、P2/P3 或 M12 的新工作。
 
+**2026-12-01 后续实测：同一可见窗口的成功、失败和未找到。** 从 `7bbffbcb717e4b142b246c8e07b77dcffe2c89c4` 分别执行 `dotnet build src/BDTool.{Cli,Mcp,Desktop}/BDTool.{Cli,Mcp,Desktop}.csproj -c Release --no-restore --disable-build-servers -v:q`（逐个同名项目，无构建错误）；复用上列定向 `dotnet test` 命令，47 通过、0 失败、0 跳过。`pwsh -NoProfile -NonInteractive -File tools/catalog-review/Test-DesktopActivityLookup.ps1` 退出 0。脱敏收据：`evidence/2026-12-01-desktop-activity-transitions.json`，原始单行收据 SHA-256 `b1a19faf5053ee7d0fe5866d493c737a6b386b34aa497bfd1d96933c4406d055`。
+
+- 同一 MCP stdio 连接对 E 盘合成文件实施真实 `workspace.read` 成功和缺文件失败，各以回包编号查 CLI 历史与本连接资源。两条实际 Provider 均为 `local`、来源 `mcp`；真实 WPF 同窗复用同一输入与按钮，五字段分别对齐 `completed/0`、`failed/2`。第二条是**成功查到业务失败的记录**。第三个从未签发的编号在 CLI 为 `NOT_FOUND`（退出 2）、MCP 为 `-32602`，窗口显示固定未找到解释；每次换号、未找到终态均无旧五字段可见。不是截图或像素差异测试。
+- 两次业务仅各新增一条审计；各读点比较整个合成工程的目录、类型和文件字节哈希，读前与退窗后清单相同。未开启 Unity。五字段不包含 Artifact：下一步以一次产生 `output.artifact` 的 MCP 业务读取，分开核对 CLI 所见引用、同号三端摘要、受控全文件校验和副本反例。`FileArtifactStore.ReadAsync` 会计算当前字节的哈希，不会自动与旧引用比较；预览和 Activity 自身的写入凭据亦不是附件完整性或业务 Proof。
+
 ### M9：能力目录和适配层（分阶段）
 
 交付：
@@ -1288,7 +1293,7 @@ M9.1-D：现有 14 操作迁移和契约测试
 - 真实 Unity 隔离项目和自动化契约测试均有证据；
 - 未实现能力明确标注为 unsupported/planned，而不是以占位功能掩盖。
 
-**跨入口证据现状（2026-12-01）：** §11.2 已在同构建 CLI、MCP、可见 Desktop 窗口比对同一条 Activity 的五字段摘要。Artifact 与 Proof 尚未完成三端关联；此项和本节整体仍未完成。
+**跨入口证据现状（2026-12-01）：** §11.2 已在同构建 CLI、MCP、可见 Desktop 窗口分别比对成功与失败 Activity 的五字段摘要，并验证同窗查无此号不残留。Artifact 与 Proof 尚未完成三端关联；此项和本节整体仍未完成。
 
 ### 15.1 M9.1 完成定义
 
