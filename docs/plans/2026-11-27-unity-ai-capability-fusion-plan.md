@@ -883,6 +883,10 @@ Official 在发送任何 HTTP 前校验描述符自报的绝对工程身份，�
 
 第五轮 `07b88351942540e1abee9f23f2b361ea` 在新工程初始化限定 worker 数；核对 `EditorUserSettings.asset` 三项值确为 `1/0/1000`（desired/standby/idle-ms）。240 秒后仍多一个 PID，运行器退出 1。未向 Editor 发诊断；Official 在线与后续 Akio 对照两项仍无这次的运行结果。只提交可复跑的门禁与投影断言，不提交 Editor 日志、描述符、凭据或工程内容；上述每轮均已结束，不终止未知实例。不再以更改默认参数后重复等待替代实例绑定证据。
 
+**顺序巡检：已实现，反例为自动化回归。** `workflow.inspect-unity-project` 在原有 typed `data` 中返回恒定 `observationMode: "sequential"`，不额外读工程、不生成修订或证明。无业务 DTO 的失败仍是 `data: {}`。原操作名、输入和顺序不变；Catalog 输出 schema 和项目级 Skill 同步说明。有状态的内存 Editor 端口在 scene 返回后、console 取值前制造 A→B 与 A→B→A；三个步骤仍可全部成功。另测 Partial、入参失败和空业务 DTO。**不是**真实 Editor 切场、全项目原子快照或事务提交证明。
+
+`dotnet test tests/BDTool.Tests -c Debug --no-restore --disable-build-servers --filter 'FullyQualifiedName~ProjectInspectionConsistencyTests'` 通过 5/5。Release 复用上面的诊断定向过滤并追加 `|FullyQualifiedName~ProjectInspectionConsistencyTests`，通过 256/256、退出 0，TRX SHA-256 `fc866e383f65e3165ead83f4ab72b3f9a9b4183724b44f097d05f9feeeec4179`。`Test-ParityBuildInputs.ps1 -CaseDirectory <E 盘新目录>` 通过（10 公共程序集、5 安装文件）。最初目录验收漏给必填宿主参数，未执行；改用 `Test-PublicCatalogParity.ps1 -CliDll <本工作树 Release bdtool.dll> -McpDll <本工作树 Release bdtool-mcp.dll>`，默认目录 29 对 schema、退出 0，run `catalog-parity-1ea90a24b5194f76a9e557f591c9032b`。不把目录枚举或内存端口当作对场景变更的实机验证。
+
 ### M9：能力目录和适配层（分阶段）
 
 交付：

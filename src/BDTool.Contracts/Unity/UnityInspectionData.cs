@@ -60,6 +60,9 @@ namespace BDTool.Contracts.Unity
     /// <summary>一次项目诊断汇总；场景和 Console 缺失时由步骤结果区分未请求与失败。</summary>
     public sealed class UnityProjectInspectionData
     {
+        /// <summary>仅描述按步骤顺序读取的方式，不提供项目修订号，也不保证各项来自同一时点。</summary>
+        public string ObservationMode => "sequential";
+
         public ProjectContextData? Context { get; set; }
         public UnitySceneInspectionData? Scene { get; set; }
         public ProjectConsoleStatusData? Console { get; set; }

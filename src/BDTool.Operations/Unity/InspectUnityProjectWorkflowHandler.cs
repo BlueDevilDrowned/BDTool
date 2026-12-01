@@ -16,10 +16,10 @@ using BDTool.Operations.Projects;
 namespace BDTool.Operations.Unity;
 
 /// <summary>
-/// workflow.inspect-unity-project：一次汇总项目上下文、场景快照和 Console 状态。
-/// 工作流直接调用现有 Handler，不递归 Gateway；每个请求步骤独立记录状态，
-/// 任一请求步骤失败返回 Partial 并保留分步错误，未请求步骤不执行也不出现在 Steps。
-/// Console 不可用只表示该步骤 Unsupported，不能据此声称编译通过。
+/// workflow.inspect-unity-project：按 context → scene → console 顺序独立读取，不递归调用 Gateway。
+/// Completed 仅表示已请求的步骤完成，不保证各步属于同一时点或同一项目修订。
+/// 上下文失败时保留原状态；可选步骤失败或不支持时返回 Partial 和分步错误，不补造数据。
+/// 未请求的步骤不执行也不列入 Steps；Console 缺失不能作为编译通过的证据。
 /// </summary>
 public sealed class InspectUnityProjectWorkflowHandler : IOperationHandler
 {

@@ -675,7 +675,7 @@
     },
     {
       "id": "workflow.inspect-unity-project",
-      "description": "汇总项目、Editor、场景、Console 计数与编译失败状态；不可用步骤独立报告。",
+      "description": "顺序读取项目、Editor、场景与 Console 状态；各步骤独立报告，不提供同一时刻的快照。",
       "effect": "read",
       "environment": ["workspace", "editor"],
       "requiredCapabilities": ["workspace.read"],
@@ -698,9 +698,10 @@
             "type": "object",
             "oneOf": [
               { "maxProperties": 0 },
-              { "required": ["context", "scene", "console", "steps"] }
+              { "required": ["observationMode", "context", "scene", "console", "steps"] }
             ],
             "properties": {
+              "observationMode": { "type": "string", "const": "sequential" },
               "context": { "type": ["object", "null"] },
               "scene": { "type": ["object", "null"] },
               "console": { "type": ["object", "null"] },
