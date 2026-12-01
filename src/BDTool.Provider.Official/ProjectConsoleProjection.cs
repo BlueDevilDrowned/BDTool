@@ -7,6 +7,7 @@ namespace BDTool.Provider.Official;
 /// <summary>只映射官方 Console 状态中的固定计数和编译标志，不让原始上游日志进入 Activity。</summary>
 internal static class ProjectConsoleProjection
 {
+    /// <summary>将缓冲计数与可选编译采样分别投影，不将缺失或错型值视为编译状态。</summary>
     public static string Normalize(JsonElement result)
     {
         if (result.ValueKind != JsonValueKind.Object
@@ -21,15 +22,26 @@ internal static class ProjectConsoleProjection
             Warnings = ReadCount(counts, "warn"),
             Logs = ReadCount(counts, "log")
         };
-        if (result.TryGetProperty("groundTruth", out var sample) && sample.ValueKind == JsonValueKind.Object
-            && sample.TryGetProperty("compilationFailed", out var failed)
-            && failed.ValueKind is JsonValueKind.True or JsonValueKind.False)
+        if (result.TryGetProperty("groundTruth", out var sample) && sample.ValueKind == JsonValueKind.Object)
         {
-            status.CompilationFailed = failed.GetBoolean();
+            status.CompilationFailed = ReadSampleBoolean(sample, "compilationFailed");
+            status.Compiling = ReadSampleBoolean(sample, "compiling");
+            if (sample.TryGetProperty("ageMs", out var age) && age.ValueKind == JsonValueKind.Number
+                && age.TryGetInt64(out var ageMs) && ageMs >= 0)
+            {
+                status.SampleAgeMs = ageMs;
+            }
         }
 
+        // Handler 用默认大小写敏感的反序列化读取内部结果，保持 DTO 的 PascalCase。
         return JsonSerializer.Serialize(status);
     }
+
+    /// <summary>只接受协议中的布尔值，保留未知与 false 的区别。</summary>
+    private static bool? ReadSampleBoolean(JsonElement sample, string name) =>
+        sample.TryGetProperty(name, out var value) && value.ValueKind is JsonValueKind.True or JsonValueKind.False
+            ? value.GetBoolean()
+            : null;
 
     public static void ValidateGetInput(JsonElement input)
     {

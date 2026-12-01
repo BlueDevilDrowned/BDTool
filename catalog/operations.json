@@ -285,7 +285,7 @@
     },
     {
       "id": "project.console-status",
-      "description": "只读查询已连接 Unity Editor 的 Console 计数及编译失败状态，不返回日志正文。",
+      "description": "只读查询已连接 Unity Editor 的 Console 计数、最近编译采样及样本年龄；不推断当前健康或恢复，不返回日志正文。",
       "effect": "read",
       "environment": ["workspace", "editor"],
       "requiredCapabilities": ["editor.status", "editor.console.status"],
@@ -302,7 +302,9 @@
               "errors": { "type": "integer", "minimum": 0 },
               "warnings": { "type": "integer", "minimum": 0 },
               "logs": { "type": "integer", "minimum": 0 },
-              "compilationFailed": { "type": ["boolean", "null"] }
+              "compilationFailed": { "type": ["boolean", "null"] },
+              "compiling": { "type": ["boolean", "null"], "description": "上次主线程采样时是否正在编译；无有效值时省略，表示未知，不保证响应时仍相同。" },
+              "sampleAgeMs": { "type": ["integer", "null"], "minimum": 0, "description": "上游提供的样本年龄（毫秒）；缺失表示未知，不是请求耗时或最后编译时间。" }
             }
           },
           "changedAssets": { "type": "array" }, "warnings": { "type": "array" }, "errors": { "type": "array" },
