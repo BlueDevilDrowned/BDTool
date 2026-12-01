@@ -16,7 +16,7 @@
 - M8 的 Git 回滚基线为 `8d6fc93dbb28e2c4ff825b9849ca9dba36fa4831`（`v1.3.0-m8.1`）；历史计划将 M8.2–M8.4 记录为开发工作树中的未提交改动；此处不以隔离分支推断原树或其远端现状。
 - M8 的离屏视觉证据位于 `E:\AI\BDTools\M7TestArea\visual-m8`；真实 Unity 验证使用隔离目录，未修改 `D:\UnityHub\Project\TitanFall2验证`。
 - 截至 2026-12-01，`codex/fusion-plan` 随包默认目录为 29 个操作：A 的 27 个包括 M8 基线 14 个，M9.1 查询 2 个，M10 检查 4 个，M11.2–M11.6 底层受限操作 5 个，M11.8–M11.9 编排工作流 2 个；其后加入正向资产依赖和 Editor 诊断各 1 个。目录存在不等于两种 Provider 都已现场验收。M11.7 的隔离副本删除仅在可信宿主显式绑定时提供，不计入默认目录；Provider 的底层工具也不计入。
-- 已完成的 M8 能力包括 Activity 查询与跟随、Unity Console 元数据浏览、Codex 项目配置受控合并与备份、Formation 审核/返工、Settings 持久化、深浅主题、窄视口和离屏视觉回归基础。
+- 历史 M8 记录的能力包括 Activity 查询与跟随、Unity Console 元数据浏览、Codex 项目配置受控合并与备份、Formation 审核/返工、Settings 持久化、深浅主题、窄视口和离屏视觉回归基础。就本隔离分支而言，Desktop 的 Activity/Artifacts 模块仍构造占位页；不能以历史清单证明这里能按 ID 回读。
 - 当前仍未完成或未实测的范围包括 Unity Test Runner、截图、真实运行 Job 查询/取消、Profiler、场景切换、Windows 原生真窗口交互、屏幕阅读器、系统 125%/150% 缩放，以及 Codex 宿主实际加载/信任状态；这些限制不能被 M8 的 UI 占位或离屏证据覆盖。
 
 本节是现状记录，不等价于对后续能力的实现授权。
@@ -919,6 +919,26 @@ Official 在发送任何 HTTP 前校验描述符自报的绝对工程身份，�
 - `c98c96e` 为每次诊断新增一项收据检查：从该次新增 Activity 中读取内联 `output.previewJson` 和独立的首个 `error`，按 JSON 结构与本次已校验的宿主结果比对。`pwsh -NoProfile -NonInteractive -File tools/catalog-review/Test-DiagnosisAuditOutput.ps1`：2 个正例、5 个反例通过，覆盖值替换、错误顺序或首错误配、重复字段、非内联载荷。不把检查等同于防篡改签名或业务 Proof。
 - 同一 E 盘环境中实际执行 `pwsh -NoProfile -NonInteractive -File tools/catalog-review/Invoke-IsolatedEditorDiagnosis.ps1 -OfflineOnly`，run `diagnosis-offline-3db0eda88bb949419faebed528055aa0`、退出 0。CLI/MCP 均 `partial/not-found`、均未读 Console，各一条来源正确的 local Activity；**两端的历史输出和首错均与各自即时结果相符**。CLI 退出 5，MCP 宿主退出 0，1 个持久文件的清单 SHA-256 前后相同（`7cbfe483…`）。本次两个 Release 宿主和 10 个共享程序集的组合指纹 `af0e837a9f03a265e2f6e860c83436e8292b123209db7c0000cb6ba8efc94786`，不与旧构建在线证据拼接。仓外收据 SHA-256 `c317422d587ba5ab3ab0a46cf14a067bc4ff0d4a1add8aa046c8651be11375e3`。现场唯一性、Online 双 Provider、MCP 自身历史查询、Desktop、§15 仍未验收。
 
+**§11.2 服务端调用编号 → CLI 历史回读（§15 的一部分）。** 旧验收通过单一隔离工程的记录差集归属调用，不能作为多调用客户端的关联协议。本切片约定：每个到达 Gateway 并返回业务信封的 MCP `tools/call`，由宿主在 `result._meta["bdtool/invocationId"]` 给出传入该次 Gateway 的 Activity ID；一次分配、一次分派。不接受客户端自报的编号，不往统一业务信封、Catalog 或 Resource 加字段。`activity show <id> --project <同一工程> --json` 查到并匹配输入/来源/终态，才表明有该条项目内历史记录。编号不证明审计成功、不授权读历史、不是隔离移除的 `reviewAuditId`、不是业务 Proof。协议级拒绝不承诺编号。验收须覆盖同名调用不串线、实际写审计失败仍返回业务结果但按 ID 查无记录；产品入口使用真实 stdio 和 CLI，不需要 Unity。
+
+- 实现 `ef6f5c8`，真实宿主验收脚本 `b5fdd27`。在 E 盘隔离输出环境运行下列命令；`$d` 是本次新建的 E 盘验收输出目录，两个宿主由第一条测试工程的项目引用一起编译。当前构建组合指纹 `afb8f8040d1df262ce264217d3d6baf5b2bbe1e982dbf6e8a318ae8d285440f2`，含 10 个共同程序集，两端目录字节一致。旧构建真实宿主已先跑同一关联脚本，run `invocation-link-40457b53084446d089b6c819085b3265`，因缺响应 ID 退出 1。
+
+```powershell
+. E:/AI/BDTools/M7TestArea/fusion-build/enter-run.ps1
+$env:BDTOOL_UNITY_CLI_PATH = "$out/explicitly-absent.exe" # 确认不存在，只验隔离本地调用
+$d = (New-Item -ItemType Directory -Path "$out/invocation-review-$([guid]::NewGuid().ToString('N'))").FullName
+dotnet test tests/BDTool.Tests -c Release --no-restore --disable-build-servers --filter 'FullyQualifiedName~McpInvocationIdTests|FullyQualifiedName~ActivitySinkFailure_OnlyAddsWarning|FullyQualifiedName~MissingProject_SkipsAuditWithoutCreatingDirectory|FullyQualifiedName~UnregisteredRemovalTransportTests|FullyQualifiedName~CliAndMcp_ReturnSameWorkspaceResultEnvelope' --results-directory $d --logger 'trx;LogFileName=review.trx'
+pwsh -NoProfile -NonInteractive -File tools/catalog-review/Test-IsolatedInvocationLink.ps1
+pwsh -NoProfile -NonInteractive -File tools/catalog-review/Test-IsolatedActivityReadback.ps1
+pwsh -NoProfile -File tools/catalog-review/Test-PublicCatalogParity.ps1 -CliDll src/BDTool.Cli/bin/Release/net10.0/bdtool.dll -McpDll src/BDTool.Mcp/bin/Release/net10.0/bdtool-mcp.dll -AreaRoot $d > "$d/transport.json"
+pwsh -NoProfile -NonInteractive -File tools/catalog-review/Test-PackagedSkillExamples.ps1 -CliPath src/BDTool.Cli/bin/Release/net10.0/bdtool.dll -ScratchRoot $d > "$d/skills.json"
+```
+
+- 最终上述五项均退出 0。定向测试 **13/13**（含 9 个 invoker 回归）；主审 TRX SHA-256 `3e9391d2ff2c492e0f0373055e0b7109753cc64b598a0787502da4848a7409b9`。其中测试替身用于证明不信任入站 ID、只分派一次、保留业务结果、资源不附加工具元数据；不等于真实审计写入。
+- 真实 stdio/CLI：`invocation-link-7c1f8c5b14bb44fab143a5a204ca688d` 在不同连接复用相同 JSON-RPC 帧号。两个同名 `workspace.read` 分别完成、缺文件失败；**两个结果均在调用全部结束后**按各自响应 ID 从 CLI `activity show` 回查，逐项匹配来源 `mcp`、实际 Provider `local`、输入、输出与首错。正常工程仅两条记录、合成资产未改。独立失败夹具以普通文件占住审计目录，业务仍 `completed`、带 `ACTIVITY_WRITE_FAILED`，第三个 ID 回查退出 2、`NOT_FOUND`。仅顺序调用，不声称并发压力验收。仓外收据 SHA-256 `97cb5262a3e96fee248163bd7a06e528fa55c250758142e07d5e89ed409b5c65`。
+- 同构建重跑审计外置载荷：`activity-readback-b1e1ef2e1c364c3395b19ad1f8956bf9`、收据 SHA-256 `49011b5005886b3d046808059894b7f2317d9570865e45708353a06d2387d0d8`。公共目录对齐 **29/29**，核四条来源与状态；随包 Skill 示例 24 个只读查询示例、7 个读契约、2 个写契约（未执行写操作）。仓外 `transport.json`/`skills.json` SHA-256 分别为 `9cdb00a911f3adc45c24c234b7ffca9674a00ac7789c99655aa6344b4a87faef` / `378c838b5debf9cbaef724776823a830cc5803370b58b3145b14f4869f32cf5a`。没有对本构建重验 Codex 宿主实际加载/信任、真实 Unity 或 Desktop。
+- 后续门槛：MCP 客户端本身还没有历史查询；在定义同工程可见范围、脱敏字段、损坏与缺失的区别以前，不直接开放原始 Activity/Artifact。Desktop 回读须先有可审核的页面实现；不得用占位页补证。§11.2 现场诊断仍须连续证明唯一 Editor；本次不推进 P2/P3 或 M12。
+
 ### M9：能力目录和适配层（分阶段）
 
 交付：
@@ -1198,7 +1218,7 @@ M9.1-C：capabilities.list/describe
 M9.1-D：现有 14 操作迁移和契约测试
 ```
 
-`M9.1-A` 至 `M9.1-D` 已完成，见 §11 与决策 0016。完整 Prefab/Scene 编辑不属于 M9.1；CLI/MCP/Skill 同源 Catalog 的整体补验仍由 §11 追踪。
+`M9.1-A` 至 `M9.1-D` 已完成，见 §11 与决策 0016。完整 Prefab/Scene 编辑不属于 M9.1；CLI/MCP/Skill 同源 Catalog 的 A 切片已在当时的 27 项构建验收；后续构建的目录数量和实测范围分别见 §0、§11.2，旧证据不随目录增长自动升级。
 
 ## 15. 完成定义
 
