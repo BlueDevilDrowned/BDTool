@@ -132,7 +132,7 @@ workflow.modify-component
 - AI 不能直接绕过 Gateway 调用 Provider；
 - 写操作必须有明确目标、风险级别、验证和 Activity；
 - Prefab、场景、脚本等资产的并发写入必须受范围和租约控制；
-- M8 已完成并冻结；Console 日志元数据浏览、Codex 配置合并/备份、Formation 审核/返工、Settings 接入和视觉回归基础均已有实现与可执行证据。M9 不得把以下未完成范围写成 available：Unity Test Runner、截图、真实运行 Job 查询/取消、Profiler、场景切换、Windows 原生真窗口交互、屏幕阅读器、系统 125%/150% 缩放和 Codex 宿主实际加载/信任。
+- M8 实现基线已冻结；Console 日志元数据浏览、Codex 配置合并/备份、Formation 审核/返工、Settings 接入和视觉回归基础均已有实现与可执行证据。M9 不得把以下未完成范围写成 available：Unity Test Runner、截图、真实运行 Job 查询/取消、Profiler、场景切换、Windows 原生真窗口交互、屏幕阅读器、系统 125%/150% 缩放和 Codex 宿主实际加载/信任。
 
 ## 3. 目标和非目标
 
@@ -894,6 +894,8 @@ Official 在发送任何 HTTP 前校验描述符自报的绝对工程身份，�
 **清理边界与同构建复核。** 共享诊断清理改为只对本次启动返回的主进程对象调用无参数 `Kill()`；父子关系不是额外 Unity PID 的工程证明。未就绪分支用模拟 Process 检查无树标志并释放句柄；不是现场退出证明，旧非诊断模式也不在这次清理修改内。最新 Release（顺序标记已包含）的 `Get-DiagnosisBuild` 指纹为 `385d5cfa720384ed0625120083ec87bda233e815d478f237cd81bf2f8d24629c`；在全机无 Unity 时，独立执行 `Test-IsolatedEditorDiagnosis offline`，run `diagnosis-offline-00c4bd7c43fd424d9270e8c15f086118`，退出 0。CLI/MCP 各一条 local Activity，均为 partial，两步错误 `EDITOR_NOT_FOUND` / `PRECONDITION_FAILED`，无 Console 采样，1 文件清单前后 SHA-256 均为 `7cbfe48354c226e368fab84ed3750b98195b155df099fa3f7407b7ff0a24eb84`。不与旧构建的在线或离线结果拼成六次验收。
 
 **Official 冷导入后重开（2026-12-01，真实 Editor，在线未验收）。** 用上述 `385d5cfa…` 构建执行 `pwsh -NoProfile -NonInteractive -File tools/catalog-review/Invoke-IsolatedConsoleSample.ps1 -VerifyDiagnosis -Preimport`，run `0236261a1a974a0986bde164d963c086`。首阶段在本次 E 工程实读实际路径、Unity 版本与 GI 缓存；`-executeMethod OfficialPreimportWitness.Run` 查到了本域 `Assembly-CSharp` 的 `B2Subject` 类型并写固定见证，主进程退出 0，全机无 Unity、无旧在线见证或描述符才允许重开。第二阶段同路径复用 Library，产生新的 `gi-verified`、`loaded` 及描述符，但运行器退出 1，报无法证明唯一已知实例。项目未见 Activity 目录，未取得 CLI/MCP 业务收据；最终异常没有标出具体是哪次身份复核，不能从 Activity 缺失推导零 HTTP 请求。收尾后单独枚举 Unity 为 0。结论：预导入可完成，不能保证重开后各请求前后的唯一性；不再重复等待或放宽绑定。后续如有可维持唯一实例的环境，再串行复验双 Provider；CLI 与 MCP 仍分别验绑定、DTO、Activity 和持久文件。
+
+当前构建的[诊断脱敏收据](./evidence/2026-12-01-editor-diagnosis-boundaries.json)分别记录离线双入口、Official 双阶段和 Akio 门禁；`requestsSent: null` 表示未证明，不等于 0。
 
 **P1 可独立前进的证据项。** 沿既有只读调用的 Activity ID，用 CLI `activity list/show` 回查 CLI、MCP 各自的记录（两次调用不共用一个 TraceId）；审计大载荷从 `output.artifact` 比对完整字节的长度与历史 SHA，不把外置文件的完整性当业务 Proof。MCP 的即时结果和 Desktop 的占位页不是历史回读入口。暂不扩公共操作目录；真实 Editor 阻塞、§15 跨入口关联、P2/P3 提交后果和 M12 Job 各自保留门禁。
 
