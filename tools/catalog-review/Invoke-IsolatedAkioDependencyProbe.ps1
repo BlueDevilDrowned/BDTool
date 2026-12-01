@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param([Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{32}\z')][string]$NativeRun,
       [string]$Editor='D:/Unity文件夹/6000.6.0f1/Editor/Unity.exe',
-      [string]$UnityCli='E:/AI/BDTools/BDTool/.tools/unity-cli/win-x64/unity-cli.exe')
+      [string]$UnityCli='E:/AI/BDTools/BDTool/.tools/unity-cli/win-x64/unity-cli.exe',
+      [switch]$VerifyPublic)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 # 此启动器仅供已具备 ADR0027 隔离夹具与相应本机版本的复跑环境；只复制合成链及其 GUID。
@@ -26,10 +27,15 @@ function Assert-PlainPackage([string]$Path) {
 }
 # 仅比较已启动并完成导入后、读取前后的持久工程内容，不把 Library 或临时输出算作工程改动。
 function Get-ProjectInventory([string]$Project) {
-    foreach($root in 'Assets','Packages','ProjectSettings'){
-        $dir=Join-Path $Project $root; Assert-PlainPackage $dir
-        foreach($file in Get-ChildItem -LiteralPath $dir -Recurse -Force -File){
-            [IO.Path]::GetRelativePath($Project,$file.FullName) + '|' + (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash
+    $stack=[Collections.Generic.Stack[string]]::new(); $stack.Push($Project)
+    while($stack.Count){
+        foreach($item in [IO.DirectoryInfo]::new($stack.Pop()).EnumerateFileSystemInfos()){
+            $relative=[IO.Path]::GetRelativePath($Project,$item.FullName).Replace('\','/')
+            # Unity/ 是本机批处理启动后生成的缓存/许可目录，不读取其中私有内容。
+            if($relative -cin @('Library','Temp','Logs','Unity','.bdtool/state/activity')){continue}
+            if($item.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Unexpected link in project inventory'}
+            if($item -is [IO.DirectoryInfo]){$stack.Push($item.FullName);continue}
+            $relative + '|' + (Get-FileHash -Algorithm SHA256 -LiteralPath $item.FullName).Hash
         }
     }
 }
@@ -80,7 +86,7 @@ try {
         $bound=(Test-Path $log) -and (Select-String -LiteralPath $log -Pattern '^P1_AKIO_BOUND gi=verified$' -Quiet)
     } until($bound -and (Get-NetTCPConnection -State Listen -LocalAddress 127.0.0.1 -LocalPort $port -OwningProcess $process.Id -ErrorAction SilentlyContinue))
     $before=@(Get-ProjectInventory $project | Sort-Object -CaseSensitive)
-    & "$PSScriptRoot/Test-AkioForwardDependency.ps1" -UnityCli $UnityCli -Project $project -EditorProcessId $process.Id -Port $port
+    & "$PSScriptRoot/Test-AkioForwardDependency.ps1" -UnityCli $UnityCli -Project $project -EditorProcessId $process.Id -Port $port -VerifyPublic:$VerifyPublic
     $after=@(Get-ProjectInventory $project | Sort-Object -CaseSensitive)
     if(Compare-Object -ReferenceObject $before -DifferenceObject $after -CaseSensitive){throw 'Persistent project inventory changed during reads'}
     "P1_AKIO_INVENTORY files=$($after.Count) changed=0 run=$run"

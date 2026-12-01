@@ -840,6 +840,13 @@ Official 类 20/20（含 6 个 B2 模拟摘要用例），不是全套测试绿�
 
 **Akio 0.19.1 实例验收（Provider 原生 CLI，不经 BDTool）。** 运行 `pwsh -NoProfile -File tools/catalog-review/Invoke-IsolatedAkioDependencyProbe.ps1 -NativeRun 28672cf634dc4ea196ee48c4284381ad`，启动器和 Unity 均退出 0。启动器只从前次原生夹具复制白名单资产到新工程；Unity 自报实际工程与 GI 缓存，读取端逐次检查项目参数、同 PID 的本轮注册信息及 IPv4 回环监听。已核对二进制的 CLI schema 明确声明 `analyze_asset_dependencies` 是内建远程只读工具，只发送 `action=get_dependencies`。直接依赖集合 `{Middle}`、传递集合 `{End,Middle}`、合法叶子 `[]`；缺失资产为退出 6、外层失败 `OPERATION_FAILED`，不是空页。工具启动前后 `Assets/Packages/ProjectSettings` 三目录合计 36 个文件的相对路径及 SHA-256 相同；不含 Library、退出阶段、外部包或全盘 I/O。仓库外 `p1-akio-dependency/f00159770205498eb49edaa8523a1763/logs/editor.log` SHA-256 `6f0833d831dd2276e9d65ab8e3a6c4c05b452b69abc37619aa5a41b76e9019a1`。这不是 BDTool CLI/MCP、Activity 或公共预算/排序验收。下一步实现专属正向映射和公开验证；不暴露反查、扫描或脚本回退。
 
+**BDTool 正向资产依赖：公共只读切片已通过（2026-12-01）。** 新增 `unity.asset.dependencies`，CLI/MCP 使用同一 Handler、相同 Catalog 和 Akio 专属映射；Official 不支持，无脚本或反查回退。`assetPath` 检查磁盘边界并不代表已导入。Akio 请求逐次校验项目身份、0.19.1 内建只读 schema 和嵌套成功信封；Handler 再核验公开字段、顺序、总数和裁剪的一致性。
+
+- Release：`dotnet test tests/BDTool.Tests -c Release --no-build --filter 'FullyQualifiedName~AssetDependenc'` 为 **143/143**；测试程序集由实际工作树构建，无临时 MSBuild 导入。`dotnet build src/BDTool.Cli -c Release --no-restore --disable-build-servers` 成功。将 `AkioEditorKernelTests` 一并纳入当次测试为 **175/179**，不能声称整个旧套件全绿。
+- 同包检查：在 E 盘新案例运行 `tools/catalog-review/Test-ParityBuildInputs.ps1 -CaseDirectory <新目录>`、`tools/catalog-review/Test-PublicCatalogParity.ps1 -CliDll <本树 Release CLI> -McpDll <本树 Release MCP>`，均退出 0。10 个共享程序集、5 份 Skill 安装文件一致；28 个公开项（含本操作）的 schema 同构。不是 28 项逐一真机业务验证。
+- 真机：`pwsh -NoProfile -File tools/catalog-review/Invoke-IsolatedAkioDependencyProbe.ps1 -NativeRun 28672cf634dc4ea196ee48c4284381ad -VerifyPublic`。启动器、Unity `6000.6.0f1` 退出 0；除了原生四例，公共 CLI `Root/direct` 返回 Middle；MCP `Root/transitive,limit=1` 返回 End、总数 2、truncated=true；CLI 已导入叶子返回 `[]`，CLI 缺文件返回 `NOT_FOUND` / 2。逐次检查新 Activity（3 CLI、1 MCP，选择 akio、类型/状态/退出码符合、无变更资产）；缺文件在 Handler 预检终止，绝非第四次 Provider 成功。真实测试证明有向合成链和可加载子集，不证明大型工程索引完整、请求原子性、磁盘最新或查询开销有界。
+- 核对的是所有**纳入清单**文件的相对路径与 SHA-256：进程已就绪至读取结束时 39 个均未变。排除 Library、Temp、Logs、Unity 缓存及另验的新 Activity；不是从工程创建至退出的全盘 I/O。仓库外 run `79d3b866f6024c83b103276565452f72`，Editor 日志 SHA-256 `3e1a97c128b35835f33301cec6f5a1dc3add7a0df062a67977a1a9a0d8499403`。首次测试驱动过早关闭 MCP stdin，未计通过；最终按序握手并等业务响应后关闭。
+- 继续 P1 编译样本新鲜度、诊断工作流、快照用途和 Activity/Proof 边界。此处只更新本能力的状态，不改写历史 A/B 收据，不解除 M12 及以后门禁。
 ### M9：能力目录和适配层（分阶段）
 
 交付：

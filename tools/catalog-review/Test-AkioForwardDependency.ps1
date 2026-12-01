@@ -4,7 +4,7 @@
 在已启动的 E 盘隔离 Unity 6 工程验证 Akio 正向依赖的最小只读契约。
 .DESCRIPTION
 启动者必须显式将 Editor 的 UNITY_CLI_EDITORS_DIR 设为本轮 home/.unity-cli/editors，
-并准备已导入的合成夹具。脚本不管理 Editor 生命周期、不写文件、不调用 BDTool。
+并准备已导入的合成夹具。脚本不管理 Editor 生命周期、默认不写文件、不调用 BDTool；-VerifyPublic 另行核验 BDTool 及其 Activity。
 仅支持已核对 Windows 路由的 Akio 0.19.1 CLI；不接受未知构建或其他桥接版本。
 #>
 [CmdletBinding()]
@@ -12,7 +12,8 @@ param(
     [Parameter(Mandatory)][string]$UnityCli,
     [Parameter(Mandatory)][string]$Project,
     [Parameter(Mandatory)][ValidateRange(1, [int]::MaxValue)][int]$EditorProcessId,
-    [Parameter(Mandatory)][ValidateRange(1, 65535)][int]$Port
+    [Parameter(Mandatory)][ValidateRange(1, 65535)][int]$Port,
+    [switch]$VerifyPublic
 )
 
 $ErrorActionPreference = 'Stop'
@@ -318,4 +319,8 @@ try {
         binding = 'isolated_unity6_akio_0.19.1_ipv4_loopback'
         coverage = 'provider_loadable_dependencies_only'; cases = @($observations)
     } | ConvertTo-Json -Depth 6
+    if ($VerifyPublic) {
+        . "$PSScriptRoot/PublicAssetDependencyChecks.ps1"
+        Test-PublicAssetDependencies
+    }
 } finally { $cliFile.Dispose() }
