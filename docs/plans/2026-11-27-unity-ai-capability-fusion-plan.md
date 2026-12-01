@@ -16,7 +16,7 @@
 - M8 的 Git 回滚基线为 `8d6fc93dbb28e2c4ff825b9849ca9dba36fa4831`（`v1.3.0-m8.1`）；历史计划将 M8.2–M8.4 记录为开发工作树中的未提交改动；此处不以隔离分支推断原树或其远端现状。
 - M8 的离屏视觉证据位于 `E:\AI\BDTools\M7TestArea\visual-m8`；真实 Unity 验证使用隔离目录，未修改 `D:\UnityHub\Project\TitanFall2验证`。
 - 截至 2026-12-01，`codex/fusion-plan` 随包默认目录为 29 个操作：A 的 27 个包括 M8 基线 14 个，M9.1 查询 2 个，M10 检查 4 个，M11.2–M11.6 底层受限操作 5 个，M11.8–M11.9 编排工作流 2 个；其后加入正向资产依赖和 Editor 诊断各 1 个。目录存在不等于两种 Provider 都已现场验收。M11.7 的隔离副本删除仅在可信宿主显式绑定时提供，不计入默认目录；Provider 的底层工具也不计入。
-- 历史 M8 记录的能力包括 Activity 查询与跟随、Unity Console 元数据浏览、Codex 项目配置受控合并与备份、Formation 审核/返工、Settings 持久化、深浅主题、窄视口和离屏视觉回归基础。就本隔离分支而言，Desktop 的 Activity/Artifacts 模块仍构造占位页；不能以历史清单证明这里能按 ID 回读。
+- 历史 M8 记录的能力包括 Activity 查询与跟随、Unity Console 元数据浏览、Codex 项目配置受控合并与备份、Formation 审核/返工、Settings 持久化、深浅主题、窄视口和离屏视觉回归基础。本隔离分支的 Activity 页面已能按调用编号回读五字段摘要（§11.2 有真实窗口收据）；Artifacts 仍是占位页。历史 M8 清单不作为本分支的实测结果。
 - 当前仍未完成或未实测的范围包括 Unity Test Runner、截图、真实运行 Job 查询/取消、Profiler、场景切换、Windows 原生真窗口交互、屏幕阅读器、系统 125%/150% 缩放，以及 Codex 宿主实际加载/信任状态；这些限制不能被 M8 的 UI 占位或离屏证据覆盖。
 
 本节是现状记录，不等价于对后续能力的实现授权。
@@ -977,6 +977,22 @@ pwsh -NoProfile -NonInteractive -File tools/catalog-review/Invoke-IsolatedEditor
 
 **接手顺序：** B1 既有 Official Console 收据仍单列，不把本轮视为重验。在线诊断须先能持续证明 E 盘工程、唯一 PID、命令行项目路径、描述符与独占监听均匹配，再发业务请求；证据不足不重试。Desktop 关联查看须有实际页面可审查并与同一条 Activity 对照。以上均不由 stdio 摘要代验；P1、§15、M12 未完成，不自动开启后续写入阶段。
 
+**Desktop 同号回读（2026-12-01；真实窗口，不依赖 Editor）。** 源码 `9765eae0b4f1c34ece7ebf11ed5a76995ad92adc`；见[脱敏收据](./evidence/2026-12-01-desktop-activity-lookup.json)。先检查本地可达 Git 历史：没有可复用的 M8.2 页面提交，但 `BDToolRuntime.ActivityQuery` 已有查询端口。本次只将该端口接到显式选定项目的 Activity 页面，不新增操作、不另造存储。空闲不读；已知目录 ID、匹配的 ActivityId/TraceId、CLI/MCP 来源及合法状态才可显示。窗口不显示记录正文或路径错误。**这是本地操作者对可信项目的历史查询，不是跨进程继承 MCP 凭据**；`GetAsync` 读完整记录后投影，不保证防御恶意工程、别日同号冲突或审计原件篡改。
+
+- **模型与编译：** 47/47 项定向测试通过、跳过 0；包括无绑定、空闲、过期结果、后台读取、失败状态及模块架构。不把假端口测试计作窗口验收。Release Desktop 构建 0 错误、10 个既有 Local Provider 可空性警告。TRX SHA-256 `47b8c7f1709d616c663324e72833b6a981a30e3f1bd1f39bba54eca90475c1e3`。
+- **真实运行：** `desktop-activity-e1aa1accc6e74d448170298e08a33044`。在新建的 E 盘合成目录发一次真实 stdio `workspace.read`，从响应取 ID；同一连接读摘要、CLI `activity show` 读原记录；随后以非工程工作目录启动明确绑定该项目的 Desktop。系统 UI Automation 在其可见窗口选择 Activity、输入该号并点击读取，取出 `activityId / operationId / source / status / exitCode` 与前两端逐一核对；来源 `mcp`、实际 Provider `local`、状态 `completed`、退出码 `0`。CLI/MCP 和 Desktop 的 10 个共享程序集及目录一致。业务只新增一条审计和父目录；握手、回读、正常关闭均无额外文件变更。完整指纹在收据；不提交原始日志、TRX 或工程。
+- **复跑：** 在 E 盘使用上段 `enter-run.ps1`、缺失 CLI 路径与清除绑定的环境；在已登录且可显示窗口的 Windows 会话执行下列命令。三端必须从同一源码构建，最后的脚本不会自行构建或启动 Editor。最终 build/test/窗口脚本均退出 0。
+
+```powershell
+dotnet restore src/BDTool.Desktop/BDTool.Desktop.csproj --source $env:NUGET_PACKAGES -p:NuGetAudit=false --disable-build-servers
+dotnet build src/BDTool.Desktop/BDTool.Desktop.csproj -c Release --no-restore --disable-build-servers -v:q
+$d=(New-Item -ItemType Directory "$out/desktop-final-$([guid]::NewGuid().ToString('N'))").FullName
+dotnet test tests/BDTool.Tests -c Release --no-restore --disable-build-servers --filter 'FullyQualifiedName~PresentationTests|FullyQualifiedName~ActivityLookupTests|FullyQualifiedName~Desktop_|FullyQualifiedName~Presentation_Depends' --results-directory $d --logger 'trx;LogFileName=review.trx' -v:q
+pwsh -NoProfile -NonInteractive -File tools/catalog-review/Test-DesktopActivityLookup.ps1
+```
+
+**剩余条件：** 三端已对照的是一次成功调用的五字段摘要。失败在真实窗口的呈现、Artifact 引用与实际内容对应、Proof 语义尚未由此证明；优先验证真实失败记录和缺失编号不会残留上次成功结果，再对已存在的 Artifact 引用定义可见范围与完整性检查。不能以本次 UIA 代替无障碍/缩放验收、实时跟随、在线 Editor 验证或 §15 全项验收；不启动 B2、P2/P3 或 M12 的新工作。
+
 ### M9：能力目录和适配层（分阶段）
 
 交付：
@@ -1271,6 +1287,8 @@ M9.1-D：现有 14 操作迁移和契约测试
 - Runtime Trace/Replay 可配置监听输入、状态、时间窗和采样限制；
 - 真实 Unity 隔离项目和自动化契约测试均有证据；
 - 未实现能力明确标注为 unsupported/planned，而不是以占位功能掩盖。
+
+**跨入口证据现状（2026-12-01）：** §11.2 已在同构建 CLI、MCP、可见 Desktop 窗口比对同一条 Activity 的五字段摘要。Artifact 与 Proof 尚未完成三端关联；此项和本节整体仍未完成。
 
 ### 15.1 M9.1 完成定义
 

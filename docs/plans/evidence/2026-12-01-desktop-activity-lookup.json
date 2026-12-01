@@ -1,0 +1,23 @@
+{
+  "sourceCommit": "9765eae0b4f1c34ece7ebf11ed5a76995ad92adc",
+  "sourceReceiptSha256": "a86b3583145ec694ca1a47aa8ac49cbb00ee9b1ac0cbff85a5480402f3664ea2",
+  "result": {
+    "buildSha256": "ffd418ca7f5c0107404252a11b9c90aac696c3f04584f12bacf53109729bdbb8",
+    "desktopSha256": "8ec1832d77921a23134fb9ab9ab7d5cb8f7700363ed93ff4c4a189866775c538",
+    "sharedAssemblies": 10,
+    "operation": "workspace.read",
+    "source": "mcp",
+    "provider": "local",
+    "status": "completed",
+    "exitCode": 0,
+    "runName": "desktop-activity-e1aa1accc6e74d448170298e08a33044",
+    "desktopStatus": "completed",
+    "transport": "real stdio + CLI + visible WPF/UIA",
+    "matchedFields": 5,
+    "initialManifest": "837aa6d711342653e2f0bb5258bc010147e68432b7b8096da1dae4cb61bca0f9",
+    "finalManifest": "b0b92b7477465ce4b4d30e1c5bd65598a34e8cb90786015b4131f03af7a3f00c",
+    "businessAuditFilesAdded": 1,
+    "readbackFileChanges": 0,
+    "editorUsed": false
+  }
+}
