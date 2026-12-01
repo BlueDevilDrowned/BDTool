@@ -861,6 +861,9 @@ Official 类 20/20（含 6 个 B2 模拟摘要用例），不是全套测试绿�
 | 无描述符的对照工程 | 无摘要 | 无摘要 | — | `EDITOR_NOT_FOUND` / 退出 4 |
 
 四个在线窗口加离线对照，各自核验 context、doctor、摘要的 CLI Activity。仓库外 run `8bb565e7485448a1946508a44066cd57`，Editor log SHA-256 `f8d90669c9461c6a48976f7d8b126601dbc7605db1ecbe00821d666948769f28`。首次试跑遇域重载中的不完整描述符，未计通过；最终只在自己的工程内等待完整心跳，再重验 PID/路径/端口，未回退到其他工程。仅在本合成夹具用编译事件及源指纹证实恢复；公共单样本不能断言恢复。没有实测 `compiling=true` 的公共样本（协议回归涵盖 true）、MCP 现场编译窗口或直接 `GET /api/editor_status`。接下来 `workflow.diagnose-editor` 应区分连接、可用能力、最后采样与未知；不得将缓冲历史错误或就绪状态折叠为整体健康。
+**下一实施包：`workflow.diagnose-editor`（契约决策，尚未发布）。** 用 `{}` 作为唯一业务输入，项目和 Provider 仍由宿主绑定。复用 context 的 Editor 状态与现有 console-status，不再跑一次 doctor、场景检查或 Console 条目。返回连接观察、可选 Console 采样和两步状态/错误；不返回笼统的 `healthy`、`recovered` 或原始 Provider 消息。先核对 Provider、工程匹配和能力，未确认目标时决不取摘要；`ready` 但工程不符、超时、无 Provider 与明确 `not-found` 必须能区分。可从同一结果说明缺证的是哪一步，但不把“选择了 Provider”说成该步已执行。
+
+完成判据：连接和摘要均读取成功为 `Completed`（即使上一样本记录编译失败）；已有上下文但无法取得摘要为 `Partial`，缺专属能力的步骤为 `Unsupported`，不伪造空计数；调用取消保留取消语义。工作流仅一条 `local` Activity，源为实际 CLI 或 MCP。先用模拟端口断言错绑/超时不发第二次请求，再用同一构建的 CLI 和 stdio MCP 对照已绑定的 Official 正例、已绑定的 Akio 缺能力以及无描述符反例。无真实编译事件或足够时间序列，不宣称恢复。此契约不是实现或验收证据。
 ### M9：能力目录和适配层（分阶段）
 
 交付：
