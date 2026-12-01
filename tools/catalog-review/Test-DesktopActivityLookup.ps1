@@ -5,14 +5,17 @@
 .DESCRIPTION
     先在此工作树构建同一份 Release CLI、MCP、Desktop（.NET 10 Windows Desktop）。
     从已登录且未锁屏的 Windows 桌面执行 pwsh -NoProfile -File <此脚本>；不会使用离屏/模型替代。
-    仅创建 E 盘测试区的一次性合成目录，不复制已有工程。输出指纹及结论，不输出编号或原始响应。
+    仅创建 E 盘测试区的一次性合成目录，不复制已有工程。输出指纹及结论，不输出业务关联号或原始响应。
+.PARAMETER ExternalOutput
+    使成功调用生成外置审计输出。在受控工程比较历史引用与文件全量字节，不改变 MCP/Desktop 的可见字段。
 #>
 [CmdletBinding()]
-param([string]$DotnetRoot = 'C:\Program Files\dotnet')
+param([string]$DotnetRoot = 'C:\Program Files\dotnet', [switch]$ExternalOutput)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/IsolatedEditorDiagnosisChecks.ps1"
 . "$PSScriptRoot/SessionActivityWire.ps1"
+. "$PSScriptRoot/DesktopActivityExternalOutput.ps1"
 
 # SessionActivityWire 的回调；仅输出固定步骤标签，不回显应用响应或私有路径。
 function Confirm-Session([bool]$Ok, [string]$Label) {
@@ -99,7 +102,7 @@ function Assert-DesktopLookupInventory($Expected, $Actual, [string]$Stage) {
 }
 
 # 不允许业务读取附带其他写入。只认从 MCP tool _meta 取得的 ID，不从磁盘倒推。
-function Assert-OnlyDesktopLookupAudit($Before, $After, [string]$Id) {
+function Assert-DesktopBusinessWrites($Before, $After, [string]$Id, [bool]$WithOutput) {
     $matches = @($After.Keys | Where-Object { $_ -cmatch "\A\.bdtool/state/activity/[0-9]{8}/$Id\.json\z" })
     Confirm-Session ($matches.Count -eq 1 -and !$Before.ContainsKey($matches[0]) -and
         $After[$matches[0]].StartsWith('file|', [StringComparison]::Ordinal)) '业务调用缺少唯一同号 Activity 文件'
@@ -109,8 +112,15 @@ function Assert-OnlyDesktopLookupAudit($Before, $After, [string]$Id) {
         if ($expected.ContainsKey($folder)) { Confirm-Session ($expected[$folder] -ceq 'directory') '审计父路径并非目录' }
         else { $expected.Add($folder, 'directory') }
     }
+    # 仅大载荷成功案例可新增该号的固定输出文件；审核清单不采用 CLI 返回的自由路径。
+    if ($WithOutput) {
+        $artifact = ".bdtool/artifacts/$Id-output.json"
+        Confirm-Session (!$Before.ContainsKey($artifact) -and !$Before.ContainsKey('.bdtool/artifacts') -and
+            $After.ContainsKey($artifact) -and $After[$artifact].StartsWith('file|',[StringComparison]::Ordinal)) '缺少唯一同号外置文件'
+        $expected.Add('.bdtool/artifacts','directory'); $expected.Add($artifact,$After[$artifact])
+    }
     $expected.Add($file, $After[$file])
-    Assert-DesktopLookupInventory $expected $After 'workspace.read 只写业务审计'
+    Assert-DesktopLookupInventory $expected $After 'workspace.read 仅写该号审计与预期附件'
 }
 
 # 先验证资源外壳，再逐项比较同连接资源/CLI 的四个字符串、一个整数及精确字段集合。
@@ -222,7 +232,7 @@ $assets = Join-Path $fixtureProject 'Assets'
 foreach ($directory in $assets,$tempDir,$privateHome) { [void][IO.Directory]::CreateDirectory($directory) }
 Assert-SessionTarget $fixtureProject
 $relativePath = 'Assets/sample.txt'
-$fixtureText = 'Synthetic Desktop Activity fixture.'
+$fixtureText = if ($ExternalOutput) { 'p1-synthetic-line;' * 4800 } else { 'Synthetic Desktop Activity fixture.' }
 [IO.File]::WriteAllText((Join-Path $fixtureProject $relativePath), $fixtureText)
 $before = Get-DesktopLookupInventory
 Confirm-Session ($before.Count -eq 2 -and $before.ContainsKey('Assets') -and $before.ContainsKey($relativePath)) '新造工程包含预期以外的条目'
@@ -246,17 +256,29 @@ function Invoke-DesktopBusinessCase($Session, $Previous, [string]$Path, [bool]$F
             $result['data']['content'] -ceq $fixtureText) '成功响应与合成数据不符'
     }
     $after = Get-DesktopLookupInventory
-    Assert-OnlyDesktopLookupAudit $Previous $after $id
+    $withOutput = $ExternalOutput -and !$Fails
+    Assert-DesktopBusinessWrites $Previous $after $id $withOutput
     $history = Invoke-SessionCli $fixtureProject @('activity','show',$id,'--editor-provider','akio')
     Confirm-Session ($history['activityId'] -ceq $id -and $history['traceId'] -ceq $id -and
         $history['operationId'] -ceq 'workspace.read' -and $history['source'] -ceq 'mcp' -and
         $history['providerId'] -ceq 'local' -and $history['status'] -ceq $status -and
         $history['exitCode'] -is [long] -and $history['exitCode'] -eq $exit) 'CLI 查到的业务身份或终态不符'
-    Assert-DiagnosisAuditOutput $history $result
+    $external = $null
+    if ($withOutput) {
+        Confirm-Session ($history.Contains('error') -and $null -eq $history['error']) '成功的外置输出历史却记录错误'
+        $external = Assert-DesktopExternalOutput $fixtureProject $run $id $history $result
+        Confirm-Session ($external -is [System.Collections.IDictionary] -and $external.Count -eq 4 -and
+            $external['bytes'] -gt 65536 -and $external['bytes'] -le 1MB) '外置校验未产生预期收据'
+        foreach ($key in 'match','missingCopy','sameLengthMismatch') {
+            Confirm-Session ($external[$key] -is [bool] -and $external[$key]) '外置正反例未全部验证'
+        }
+    } else {
+        Assert-DiagnosisAuditOutput $history $result
+    }
     Assert-DesktopLookupInventory $after (Get-DesktopLookupInventory) 'CLI 回读'
     $summary = Read-DesktopLookupSummary $Session $id $history
     Assert-DesktopLookupInventory $after (Get-DesktopLookupInventory) '同连接 MCP 回读'
-    @{summary=$summary; inventory=$after}
+    @{summary=$summary; inventory=$after; external=$external}
 }
 
 $mcp = Start-SessionMcp $fixtureProject
@@ -318,5 +340,6 @@ Confirm-Session ($build.sha256 -ceq $finalBuild.sha256 -and $build.desktopSha256
     initialManifest=(Get-DiagnosisDigest @($before.GetEnumerator() | ForEach-Object { "$($_.Key)|$($_.Value)" } | Sort-Object -CaseSensitive))
     afterBusinessManifest=(Get-DiagnosisDigest @($afterAudit.GetEnumerator() | ForEach-Object { "$($_.Key)|$($_.Value)" } | Sort-Object -CaseSensitive))
     finalManifest=(Get-DiagnosisDigest @($final.GetEnumerator() | ForEach-Object { "$($_.Key)|$($_.Value)" } | Sort-Object -CaseSensitive))
+    externalOutput=$success.external; businessArtifactFilesAdded=[int]$ExternalOutput.IsPresent
     businessAuditFilesAdded=2; readbackFileChanges=0; editorUsed=$false
 } | ConvertTo-Json -Compress -Depth 4
