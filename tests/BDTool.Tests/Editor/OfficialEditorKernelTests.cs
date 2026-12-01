@@ -97,6 +97,38 @@ public sealed class OfficialEditorKernelTests : IDisposable
         Assert.Equal("Child", root.GetProperty("children")[0].GetProperty("name").GetString());
     }
 
+    /// <summary>缺少可信编译采样不等于编译成功；计数必须逐项可信，不能按零填充。</summary>
+    [Theory]
+    [InlineData("{}", null, false)]
+    [InlineData("{\"counts\":{\"error\":0,\"warn\":-1,\"log\":0}}", null, false)]
+    [InlineData("{\"counts\":{\"error\":0,\"warn\":2,\"log\":3}}", null, true)]
+    [InlineData("{\"counts\":{\"error\":0,\"warn\":2,\"log\":3},\"groundTruth\":{\"compilationFailed\":\"false\"}}", null, true)]
+    [InlineData("{\"counts\":{\"error\":0,\"warn\":2,\"log\":3},\"groundTruth\":{\"compilationFailed\":true}}", true, true)]
+    [InlineData("{\"counts\":{\"error\":0,\"warn\":2,\"log\":3},\"groundTruth\":{\"compilationFailed\":false}}", false, true)]
+    public async Task ConsoleStatus_SeparatesBufferedCountsFromCompileSample(string payload, bool? failed, bool valid)
+    {
+        var client = new FakePipelineClient();
+        client.Commands["console status"] = Json(payload);
+        using var kernel = CreateKernel(client);
+        var handle = await kernel.SubmitAsync(Request("project.console-status", "{}"), CancellationToken.None);
+        var result = await WaitForResultAsync(kernel, handle);
+        Assert.Equal("console status", Assert.Single(client.Calls).Command);
+        if (!valid)
+        {
+            Assert.Equal(OperationStatus.Failed, result.Status);
+            Assert.Equal(ErrorCodes.ExecutionFailed, Assert.Single(result.Errors).Code);
+            return;
+        }
+
+        Assert.Equal(OperationStatus.Completed, result.Status);
+        using var json = JsonDocument.Parse(result.OutputJson);
+        var data = json.RootElement;
+        Assert.Equal(0, data.GetProperty("Errors").GetInt32());
+        Assert.Equal(2, data.GetProperty("Warnings").GetInt32());
+        Assert.Equal(3, data.GetProperty("Logs").GetInt32());
+        Assert.Equal(failed, data.GetProperty("CompilationFailed").Deserialize<bool?>());
+    }
+
     /// <summary>上游必须明确给出 entries 数组；只有合法空数组才是一次成功的空页读取。</summary>
     [Theory]
     [InlineData("{}", false)]
