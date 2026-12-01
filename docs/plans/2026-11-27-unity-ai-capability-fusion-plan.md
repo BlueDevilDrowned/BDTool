@@ -1,7 +1,7 @@
 # BDTool Unity AI 能力融合与后续优化计划
 
-- 文档版本：`1.5`
-- 制定日期：`2026-11-27`；本轮更新：`2026-11-30`
+- 文档版本：`1.6`
+- 制定日期：`2026-11-27`；本轮更新：`2026-12-01`
 - 状态：`M8` 实现基线已冻结；`M9.1` 已完成；`M10` 只读切片、`M11.1` 至 `M11.9` 的受限 Prefab/组件功能已通过各自的工作树验收（未发布）。后续公共入口、诊断及 M12 等计划项未据此勾销。
 - 适用项目：`E:\AI\BDTools\BDTool`
 - 关联方案：Akio `unity-cli`、Unity Official Pipeline/CLI、`unity-mcp`、BDTool 当前 Application/Gateway/Catalog/Provider/Activity/Formation/Desktop
@@ -12,10 +12,10 @@
 
 本版本计划以以下事实为准：
 
-- M8 的实现与可执行证据已完成，验收记录见 `docs/decisions/0015-bdtool-m8-acceptance.md`。
-- M8 的 Git 回滚基线为 `8d6fc93dbb28e2c4ff825b9849ca9dba36fa4831`（`v1.3.0-m8.1`）；M8.2–M8.4 的实现、测试和文档仍保留在当前未提交工作树，不能假定已经推送到远端。
+- M8 的实现基线已冻结；历史计划引用的 `docs/decisions/0015-bdtool-m8-acceptance.md` 不随本隔离分支检出，不能作为本轮复验。原生窗口、辅助功能、系统缩放及宿主实际加载仍按下列未验项跟踪。
+- M8 的 Git 回滚基线为 `8d6fc93dbb28e2c4ff825b9849ca9dba36fa4831`（`v1.3.0-m8.1`）；历史计划将 M8.2–M8.4 记录为开发工作树中的未提交改动；此处不以隔离分支推断原树或其远端现状。
 - M8 的离屏视觉证据位于 `E:\AI\BDTools\M7TestArea\visual-m8`；真实 Unity 验证使用隔离目录，未修改 `D:\UnityHub\Project\TitanFall2验证`。
-- `catalog/operations.json` 当前有 27 个默认操作：M8 基线 14 个，M9.1 查询 2 个，M10 检查 4 个，M11.2–M11.6 底层受限操作 5 个，M11.8–M11.9 编排工作流 2 个。M11.7 的隔离副本删除仅在可信宿主显式绑定时提供，不计入默认目录；Provider 的底层工具也不计入。
+- 截至 2026-12-01，`codex/fusion-plan` 随包默认目录为 29 个操作：A 的 27 个包括 M8 基线 14 个，M9.1 查询 2 个，M10 检查 4 个，M11.2–M11.6 底层受限操作 5 个，M11.8–M11.9 编排工作流 2 个；其后加入正向资产依赖和 Editor 诊断各 1 个。目录存在不等于两种 Provider 都已现场验收。M11.7 的隔离副本删除仅在可信宿主显式绑定时提供，不计入默认目录；Provider 的底层工具也不计入。
 - 已完成的 M8 能力包括 Activity 查询与跟随、Unity Console 元数据浏览、Codex 项目配置受控合并与备份、Formation 审核/返工、Settings 持久化、深浅主题、窄视口和离屏视觉回归基础。
 - 当前仍未完成或未实测的范围包括 Unity Test Runner、截图、真实运行 Job 查询/取消、Profiler、场景切换、Windows 原生真窗口交互、屏幕阅读器、系统 125%/150% 缩放，以及 Codex 宿主实际加载/信任状态；这些限制不能被 M8 的 UI 占位或离屏证据覆盖。
 
@@ -73,7 +73,7 @@ Activity + Artifact + Proof + 可审查结果
 
 ### 2.2 当前 Catalog
 
-当前默认 Catalog 有以下 27 个公共操作：
+本隔离分支默认 Catalog 有以下 29 个公共操作（来源：§11.2 中两套 Release 宿主的随包目录回读，不改写 A 的 27 项历史收据）：
 
 ```text
 system.doctor
@@ -92,6 +92,7 @@ workspace.read
 workspace.search
 workspace.fingerprint
 workspace.apply
+unity.asset.dependencies
 unity.scene.inspect
 unity.gameobject.inspect
 unity.prefab.inspect
@@ -99,6 +100,7 @@ unity.prefab.validate
 unity.prefab.patch
 unity.component.modify
 unity.component.add
+workflow.diagnose-editor
 workflow.inspect-scene
 workflow.inspect-unity-project
 workflow.safe-edit-prefab
@@ -887,6 +889,7 @@ Official 在发送任何 HTTP 前校验描述符自报的绝对工程身份，�
 
 `dotnet test tests/BDTool.Tests -c Debug --no-restore --disable-build-servers --filter 'FullyQualifiedName~ProjectInspectionConsistencyTests'` 通过 5/5。Release 复用上面的诊断定向过滤并追加 `|FullyQualifiedName~ProjectInspectionConsistencyTests`，通过 256/256、退出 0，TRX SHA-256 `fc866e383f65e3165ead83f4ab72b3f9a9b4183724b44f097d05f9feeeec4179`。`Test-ParityBuildInputs.ps1 -CaseDirectory <E 盘新目录>` 通过（10 公共程序集、5 安装文件）。最初目录验收漏给必填宿主参数，未执行；改用 `Test-PublicCatalogParity.ps1 -CliDll <本工作树 Release bdtool.dll> -McpDll <本工作树 Release bdtool-mcp.dll>`，默认目录 29 对 schema、退出 0，run `catalog-parity-1ea90a24b5194f76a9e557f591c9032b`。不把目录枚举或内存端口当作对场景变更的实机验证。
 
+**当前目录与现场进度（2026-12-01）。** 从上述 `Test-PublicCatalogParity.ps1` 成功收据取 `catalogOperations`，与 §2.2 代码块逐行排序执行 `Compare-Object`，29 对 29、差集为空。A 的 27 项是历史构建，不作为当前数值。独立执行 `pwsh -NoProfile -File tools/catalog-review/Invoke-IsolatedAkioDependencyProbe.ps1 -VerifyDiagnosis`（run `1421edd2b4dd44ada53b6cc02c5fe647`）：E 工程产生 GI 绑定见证，但 240 秒后仍有一个额外 Unity PID，运行器退出 1，收尾后无 Unity 进程。没有向 Editor 发诊断、没有在线 DTO、Activity 对或在线文件清单可验；不得以离线收据补足此项。
 ### M9：能力目录和适配层（分阶段）
 
 交付：
@@ -1137,7 +1140,7 @@ start → poll → final status → artifact/proof
 
 ## 13. 开发执行规则
 
-1. M8 已完成并冻结；从 M9.1-A 的 Contracts 和能力状态语义开始，不重复把已完成的 M8 事项列为前置阻塞。
+1. M8 冻结的是实现基线，不是所有环境的现场验收。执行从 §11.2 最新接手卡的未证项继续；M9.1-A 是历史起点，不要求重做。
 2. 每个里程碑先更新决策记录，再实现代码。
 3. 先冻结 Contracts 和错误语义，再并行实现 Provider Adapter、Operation、Workflow、Skill 和测试。
 4. 每个文件只允许一个明确写入负责人；保留当前用户未提交修改。
