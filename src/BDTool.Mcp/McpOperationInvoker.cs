@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using BDTool.Application.Serialization;
 using BDTool.Contracts;
 using BDTool.Contracts.Activity;
@@ -28,6 +29,7 @@ internal sealed class McpOperationInvoker
         _projectPath = projectPath ?? throw new ArgumentNullException(nameof(projectPath));
     }
 
+    /// <summary>只在工具响应元数据中回传关联 ID；不采用入站元数据或 JSON-RPC 编号。</summary>
     public async ValueTask<CallToolResult> InvokeAsync(
         CallToolRequestParams parameters,
         CancellationToken cancellationToken)
@@ -41,7 +43,8 @@ internal sealed class McpOperationInvoker
         var inputJson = parameters.Arguments is null
             ? "{}"
             : JsonSerializer.Serialize(parameters.Arguments, s_inputOptions);
-        var result = await ExecuteAsync(parameters.Name, inputJson, cancellationToken).ConfigureAwait(false);
+        var (result, invocationId) = await ExecuteWithActivityAsync(parameters.Name, inputJson, cancellationToken)
+            .ConfigureAwait(false);
         var text = OperationResultJsonSerializer.Serialize(result);
         return new CallToolResult
         {
@@ -50,11 +53,25 @@ internal sealed class McpOperationInvoker
                 new TextContentBlock { Text = text }
             },
             StructuredContent = OperationResultJsonSerializer.SerializeToElement(result),
-            IsError = result.Status != OperationStatus.Completed
+            IsError = result.Status != OperationStatus.Completed,
+            // ID 只关联这次调用，不保证 Activity 已落盘。
+            Meta = new JsonObject { ["bdtool/invocationId"] = invocationId }
         };
     }
 
+    /// <summary>资源仍只返回原业务结果，不暴露工具调用元数据。</summary>
     public async Task<OperationResult> ExecuteAsync(
+        string operationId,
+        string inputJson,
+        CancellationToken cancellationToken)
+    {
+        var (result, _) = await ExecuteWithActivityAsync(operationId, inputJson, cancellationToken)
+            .ConfigureAwait(false);
+        return result;
+    }
+
+    /// <summary>每次只分派一次，返回本次传给 Gateway 的同一个 Activity ID。</summary>
+    private async Task<(OperationResult Result, string InvocationId)> ExecuteWithActivityAsync(
         string operationId,
         string inputJson,
         CancellationToken cancellationToken)
@@ -79,6 +96,7 @@ internal sealed class McpOperationInvoker
             }
         };
 
-        return await _gateway.ExecuteAsync(request, activity, cancellationToken).ConfigureAwait(false);
+        var result = await _gateway.ExecuteAsync(request, activity, cancellationToken).ConfigureAwait(false);
+        return (result, activityId);
     }
 }
