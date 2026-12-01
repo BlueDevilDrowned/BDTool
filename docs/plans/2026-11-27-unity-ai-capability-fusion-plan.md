@@ -721,7 +721,7 @@ BDTool.Orchestration
 | 顺序 | 完成条件 | 状态与接手位置 |
 | --- | --- | --- |
 | A：默认公共目录 | 同一构建运行 CLI 和 stdio MCP，动态对照所有默认公开操作的输入/输出 schema；以代表性成功/失败检查状态、错误和 Activity 来源。打包 Skill 通过真实 CLI 查询目录与 Provider 能力；固定命令示例逐条验证契约，绝不直接执行文档给出的写操作。 | 2026-11-30 已通过本切片；干净检出 `286241a`，见下方复跑步骤和[验收收据](./evidence/2026-11-30-public-catalog-parity.json)。 |
-| B：P1 诊断 | 盘点既有操作、Provider 支持和等价入口；以真实隔离 Editor 验收尚未覆盖的能力及 `workflow.diagnose-editor`，列出 Activity/错误/Proof 与 M12 的边界。 | B1 已通过；B2 已验收三个既有入口及其能力边界（见下），不是完整编译健康判定；其余 B 未验收，不代表 M12、Desktop 或发布。 |
+| B：P1 诊断 | 盘点既有操作、Provider 支持和等价入口；以真实隔离 Editor 验收尚未覆盖的能力及 `workflow.diagnose-editor`，列出 Activity/错误/Proof 与 M12 的边界。 | B1 已通过；B2 已验收三个既有入口及其能力边界（见下），不是完整编译健康判定；正向依赖有隔离实机证据；诊断工作流已过定向回归，现场结果单列。项目级快照一致性、Desktop 证据关联与 §15 不能据此判定完成。 |
 
 执行约束：主代理遵循 `project-refactor-review`，负责最终差异、验收证据及 Git；子代理各有唯一写入范围，不得创建新对话、线程、下层代理或自行提交推送。测试项目、临时文件和日志只放 E 盘工作区，不读取或修改 `D:/UnityHub/Project/TitanFall2验证`。使用合成项目和显式路径；不将写操作枚举等同于执行，不记录票据、密钥或私有账本。保留用户改动，不做全树暂存；每次通过验收后在此卡记录实际命令/退出结果/限制，按职责提交并推送检查点，再核对远端 SHA。未通过保留具体缺口，不勾销、不发版。
 
@@ -847,7 +847,7 @@ Official 类 20/20（含 6 个 B2 模拟摘要用例），不是全套测试绿�
 - 真机：`pwsh -NoProfile -File tools/catalog-review/Invoke-IsolatedAkioDependencyProbe.ps1 -NativeRun 28672cf634dc4ea196ee48c4284381ad -VerifyPublic`。启动器、Unity `6000.6.0f1` 退出 0；除了原生四例，公共 CLI `Root/direct` 返回 Middle；MCP `Root/transitive,limit=1` 返回 End、总数 2、truncated=true；CLI 已导入叶子返回 `[]`，CLI 缺文件返回 `NOT_FOUND` / 2。逐次检查新 Activity（3 CLI、1 MCP，选择 akio、类型/状态/退出码符合、无变更资产）；缺文件在 Handler 预检终止，绝非第四次 Provider 成功。真实测试证明有向合成链和可加载子集，不证明大型工程索引完整、请求原子性、磁盘最新或查询开销有界。
 - 核对的是所有**纳入清单**文件的相对路径与 SHA-256：进程已就绪至读取结束时 39 个均未变。排除 Library、Temp、Logs、Unity 缓存及另验的新 Activity；不是从工程创建至退出的全盘 I/O。仓库外 run `79d3b866f6024c83b103276565452f72`，Editor 日志 SHA-256 `3e1a97c128b35835f33301cec6f5a1dc3add7a0df062a67977a1a9a0d8499403`。首次测试驱动过早关闭 MCP stdin，未计通过；最终按序握手并等业务响应后关闭。
 - 继续 P1 编译样本新鲜度、诊断工作流、快照用途和 Activity/Proof 边界。此处只更新本能力的状态，不改写历史 A/B 收据，不解除 M12 及以后门禁。
-**项目快照与证据回读门禁（静态审核，不算实机通过）。** `InspectUnityProjectWorkflowHandler` 顺序汇总 `context → scene → console`，可选步骤不支持时保留上下文并返回 `Partial`。P1 诊断复用这个汇总，不为其新建「快照」别名。要承诺同一时点，须先定义覆盖范围、一致性标记，并用步骤间状态确实变化的反例验收；单 Prefab 指纹不代表整个项目。`ApplicationGateway → ActivityRecordFactory → FileArtifactStore` 保存调用审计/超阈值载荷；字节哈希不等于业务 Proof，空 Proof 也不代表成功。CLI 已有 `activity list/show/export`，MCP 尚未提供 Activity/Artifact 回读资源，Desktop 对应页仍是占位。§15 要求同一业务指纹、稳定引用、来源与终态在三端可关联，还须测引用缺失、内容改变、预览与实际提交区分；当前不据此开启 M12。
+**项目快照与证据回读门禁（静态审核，不算实机通过）。** `InspectUnityProjectWorkflowHandler` 顺序汇总 `context → scene → console`，可选步骤不支持时保留上下文并返回 `Partial`。这个汇总可用于项目巡检，但不是一次原子读取；连接诊断只取其所需的状态与 Console 摘要，不再运行整个巡检，也不新建「快照」别名。要承诺同一时点，须先定义覆盖范围、一致性标记，并用步骤间状态确实变化的反例验收；单 Prefab 指纹不代表整个项目。`ApplicationGateway → ActivityRecordFactory → FileArtifactStore` 保存调用审计/超阈值载荷；字节哈希不等于业务 Proof，空 Proof 也不代表成功。CLI 已有 `activity list/show/export`，MCP 尚未提供 Activity/Artifact 回读资源，Desktop 对应页仍是占位。§15 要求同一业务指纹、稳定引用、来源与终态在三端可关联，还须测引用缺失、内容改变、预览与实际提交区分；当前不据此开启 M12。
 **既有 `project.console-status` 的样本新鲜度（2026-12-01，Official）。** 未新增编译状态别名。只采用 `console status.groundTruth` 的上游布尔 `compiling` 及非负 Int64 `ageMs`；分别映射为可选 `compiling` / `sampleAgeMs`，无有效值时省略，不从本地响应时间补算。先用 `dotnet test tests/BDTool.Tests -c Release --no-restore --disable-build-servers --filter 'FullyQualifiedName~OfficialConsoleSampleTests|FullyQualifiedName~OfficialEditorKernelTests'` 验证 37/37（包含模拟协议、错误类型、部分字段缺失和合法零值）。CLI、MCP Release 构建成功；重新核对默认目录 28 项、10 个共享程序集、5 个安装文件。目录一致不等于 MCP 已真机执行此操作。
 
 `pwsh -NoProfile -File tools/catalog-review/Invoke-IsolatedConsoleSample.ps1` 在全新 E 盘合成工程、已证明实际 GI 和同一 Official Editor 绑定后执行；启动器、Unity 均退出 0。下列是 **CLI** 摘要值，不是延迟基准。主线程暂停采样时，在摘要读取前后核对上游 `sampledUtc` 相同，公共年龄落在两次上游年龄之间。
@@ -861,12 +861,23 @@ Official 类 20/20（含 6 个 B2 模拟摘要用例），不是全套测试绿�
 | 无描述符的对照工程 | 无摘要 | 无摘要 | — | `EDITOR_NOT_FOUND` / 退出 4 |
 
 四个在线窗口加离线对照，各自核验 context、doctor、摘要的 CLI Activity。仓库外 run `8bb565e7485448a1946508a44066cd57`，Editor log SHA-256 `f8d90669c9461c6a48976f7d8b126601dbc7605db1ecbe00821d666948769f28`。首次试跑遇域重载中的不完整描述符，未计通过；最终只在自己的工程内等待完整心跳，再重验 PID/路径/端口，未回退到其他工程。仅在本合成夹具用编译事件及源指纹证实恢复；公共单样本不能断言恢复。没有实测 `compiling=true` 的公共样本（协议回归涵盖 true）、MCP 现场编译窗口或直接 `GET /api/editor_status`。接下来 `workflow.diagnose-editor` 应区分连接、可用能力、最后采样与未知；不得将缓冲历史错误或就绪状态折叠为整体健康。
-**下一实施包：`workflow.diagnose-editor`（契约决策，尚未发布）。** 用 `{}` 作为唯一业务输入，项目和 Provider 仍由宿主绑定。复用 context 的 Editor 状态与现有 console-status，不再跑一次 doctor、场景检查或 Console 条目。返回连接观察、可选 Console 采样和两步状态/错误；不返回笼统的 `healthy`、`recovered` 或原始 Provider 消息。先核对 Provider、工程匹配和能力，未确认目标时决不取摘要；`ready` 但工程不符、超时、无 Provider 与明确 `not-found` 必须能区分。可从同一结果说明缺证的是哪一步，但不把“选择了 Provider”说成该步已执行。
+**`workflow.diagnose-editor` 验收契约（保留实现前的决策）。** 用 `{}` 作为唯一业务输入，项目和 Provider 仍由宿主绑定。复用 context 的 Editor 状态与现有 console-status，不再跑一次 doctor、场景检查或 Console 条目。返回连接观察、可选 Console 采样和两步状态/错误；不返回笼统的 `healthy`、`recovered` 或原始 Provider 消息。先核对 Provider、工程匹配和能力，未确认目标时决不取摘要；`ready` 但工程不符、超时、无 Provider 与明确 `not-found` 必须能区分。可从同一结果说明缺证的是哪一步，但不把“选择了 Provider”说成该步已执行。
 
 完成判据：连接和摘要均读取成功为 `Completed`（即使上一样本记录编译失败）；已有上下文但无法取得摘要为 `Partial`，缺专属能力的步骤为 `Unsupported`，不伪造空计数；调用取消保留取消语义。工作流仅一条 `local` Activity，源为实际 CLI 或 MCP。先用模拟端口断言错绑/超时不发第二次请求，再用同一构建的 CLI 和 stdio MCP 对照已绑定的 Official 正例、已绑定的 Akio 缺能力以及无描述符反例。无真实编译事件或足够时间序列，不宣称恢复。此契约不是实现或验收证据。
 **诊断工作流实现与回归（2026-12-01，不等于现场通过）。** 已在 `codex/fusion-plan` 接入 `workflow.diagnose-editor`。外层只需 `workspace.read`；直接读取已绑定 Editor 端口的描述和状态，复用 context 的工程比较与 `project.console-status` Handler，不递归 Gateway。直接读端口是为了保留「没有描述／没有尝试／取得负面观察」的区别，避免从聚合 capability 或 `project.context` 的自然语言消息推测。结果为 `connection`、可空 `console`、有序两步 `steps`。`attempted` 指发起该步端口调用；`resultObtained` 也可指得到明确的未找到状态，不代表成功连接或 HTTP 命令已执行。身份未证、超时均不调用摘要；`Partial` 不是恢复建议。
 
 Official 在发送任何 HTTP 前校验描述符自报的绝对工程身份，状态只接受 2xx；路由 404 不冒充工程离线，内部状态超时不冒充调用者取消。Akio 不再接受相对的上游工程身份；身份实际比对成功后保留既有请求路径的大小写表示。Console Job 必须显式给出三个非负计数；不以空对象填零。`dotnet test tests/BDTool.Tests -c Release --no-restore --disable-build-servers --filter 'FullyQualifiedName~DiagnoseEditorWorkflowTests|FullyQualifiedName~OfficialPipelineClientTests|FullyQualifiedName~OfficialEditorKernelTests|FullyQualifiedName~OfficialConsoleSampleTests|FullyQualifiedName~AkioEditorKernelTests.GetStatus|FullyQualifiedName~AssetDependenc'` 最终 251/251、退出 0。首轮 250/251 暴露 UNC 路径大小写兼容性退化，已修复并复测。该组为内存端口/合成描述符等回归，不是 251 次真实 Editor 请求。CLI/MCP 的 Release 构建均退出 0，`Test-ParityBuildInputs.ps1` 核实 10 个共享程序集、5 份安装文件；`Test-PublicCatalogParity.ps1` 核对 29 项默认目录与 schema，退出 0，仓外 run `catalog-parity-1e483daf33d345d697a2e728d1f7bbfd`。真实三场景、Activity 及持久文件另验；没有确认 `unity.project.snapshot` 的同一时点语义、M12 或 §15 全部完成。
+
+**现场门禁试跑（2026-12-01，未取得业务结果）。** `pwsh -NoProfile -File tools/catalog-review/Invoke-IsolatedEditorDiagnosis.ps1`：第一次运行 `1d0143968f2647598270e488e4bd29b8` 在启动时发现额外 Unity 进程；调整为只被动等待后，第二次 `cc64ae5f47104fa1b4dda2875bdc1b9f` 虽已在 E 盘夹具看到 `gi-verified` 和 `loaded`，240 秒后仍有两个额外 Unity PID，未发诊断。两次均不是产品失败，不能用父子进程关系、夹具见证或启动选项替代请求前的唯一 PID、工程身份与回环监听核验。
+
+**快照与“上一步生效”的范围修订（静态审查，非本次实机）。** `workflow.inspect-unity-project` 分别取 context、可选 scene 和 console；`Completed` 只说明已请求的步骤完成，并不表示来自同一时刻。Akio 的 `project.probe` 已能读取活动场景、dirty、根数与 `observedAtUtc` 等八项；后者是上游字符串，不是修订号。Official 未实现同一 probe。`project.asset-snapshot` 的单 Prefab 指纹及 `unity.gameobject.inspect` 的作用域引用都是已有的目标回读手段，不是整个工程的版本。历史支持范围见 [M2](../decisions/0005-bdtool-m2-akio-editor.md) 和 [M10](../decisions/0017-bdtool-m10-unity-inspection.md)。
+
+- 先让现有巡检明确报告顺序观测、不保证原子性；验收包括所有步骤成功但 scene 和 console 之间发生状态切换，以及 A→B→A 的反例。不可用相同 PID、相同首尾路径或相近时间戳推导一致性。若确有跨字段同一时点需求，单独列出覆盖的字段、采样窗口与可检出变化的修订来源；提供方不能证明时返回未知/不支持，不建别名。
+- “当前已满足”与“本次提交造成”分开：预览、投递未知或本来就满足预期，即使之后回读相符也不是提交证明。后续 P2/P3 按写操作关联前态、明确提交终态及同一目标的新鲜回读，区分内存状态与已保存内容；此处不提前放行写操作或 M12。
+
+**直接编译状态路由的测试设计（尚未实测）。** 在本地 `com.unity.pipeline@0.10.0-exp.1` 源码中，`GET /api/editor_status` 普通成功返回 200 和顶层状态；编译位对应主线程执行读取时，不对应客户端发出请求时。当前 B2 的 `begin:True` 夹具最多阻塞 40 秒，不能用它验收服务端 60 秒 dispatcher 超时。区分三类：实际响应 200；客户端 deadline 先到、无响应；服务端确实返回该路由的 400 及预期 dispatcher 超时签名。不得以任意 400、断连或请求放行后才返回的 `false` 代替。要声称真实读到 `compiling:true`，须在不阻塞主线程的同一轮编译开始/结束见证之间取得对应 200/true；未命中就报告未覆盖。该项只审计候选路由，不增设公共操作。
+
+**独立离线对照（真实宿主、无 Editor）。** 产品检查点 `579dbb1a3cec10e74cd98601b7b03f0c30b12a04` 已推送并以 `git ls-remote` 核验。全机无 Unity、新 E 工程仅含 `ProjectSettings/ProjectVersion.txt`，运行 `Test-IsolatedEditorDiagnosis offline`（run `diagnosis-offline-61cb11820910469f97043726300f50e8`）。CLI 与 stdio MCP 同构建 `6273b3eee71a506af837004006a961cdcfac8d0a818948e2f3122f2aaacc72fb`，均得到 `partial/not-found`；两步错误为 `EDITOR_NOT_FOUND`、`PRECONDITION_FAILED`，未取摘要。CLI 退出 5；MCP 返回 `isError=true` 并正常退出 0；每次仅一条对应来源的 local Activity，1 个持久文件哈希前后一致。这是离线公共入口证据，不代替 Official/Akio 在线对照。
 
 ### M9：能力目录和适配层（分阶段）
 
