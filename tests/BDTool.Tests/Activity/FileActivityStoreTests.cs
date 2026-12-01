@@ -289,6 +289,7 @@ public sealed class FileActivityStoreTests
         Assert.Equal(new[] { "first", "second" }, received);
     }
 
+    /// <summary>跟随流重发同 ID 的签名变更，但不会重发签名不变的记录。</summary>
     [Fact]
     public async Task WatchAsync_FollowEmitsNewRecordsAndDeduplicates()
     {
@@ -298,46 +299,30 @@ public sealed class FileActivityStoreTests
         await store.RecordAsync(CreateRecord("r1", day.AddMinutes(1)), CancellationToken.None);
 
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-        var received = new List<string>();
-        var secondWritten = false;
-        var thirdWritten = false;
+        await using var watch = store.WatchAsync(
+            new ActivityWatchRequest { PollIntervalMilliseconds = 50, Follow = true },
+            cancellation.Token).GetAsyncEnumerator();
 
-        try
-        {
-            await foreach (var record in store.WatchAsync(
-                new ActivityWatchRequest { PollIntervalMilliseconds = 50, Follow = true },
-                cancellation.Token))
-            {
-                received.Add(record.ActivityId);
+        Assert.True(await watch.MoveNextAsync());
+        Assert.Equal(("r1", OperationStatus.Completed), (watch.Current.ActivityId, watch.Current.Status));
 
-                if (!secondWritten)
-                {
-                    secondWritten = true;
-                    await store.RecordAsync(CreateRecord("r2", day.AddMinutes(2)), CancellationToken.None);
+        // 枚举器停在首条记录处；两次写入都发生在下一次轮询之前。
+        var partial = CreateRecord("r1", day.AddMinutes(1), status: OperationStatus.Partial);
+        await store.RecordAsync(partial, cancellation.Token);
+        await store.RecordAsync(CreateRecord("r2", day.AddMinutes(2)), cancellation.Token);
 
-                    // 重写同一个 ActivityId，用于验证跟随流不会重复推送。
-                    await store.RecordAsync(
-                        CreateRecord("r1", day.AddMinutes(1), status: OperationStatus.Partial),
-                        CancellationToken.None);
-                }
-                else if (!thirdWritten)
-                {
-                    thirdWritten = true;
-                    await store.RecordAsync(CreateRecord("r3", day.AddMinutes(3)), CancellationToken.None);
-                }
+        Assert.True(await watch.MoveNextAsync());
+        Assert.Equal(("r1", OperationStatus.Partial), (watch.Current.ActivityId, watch.Current.Status));
+        Assert.True(await watch.MoveNextAsync());
+        Assert.Equal(("r2", OperationStatus.Completed), (watch.Current.ActivityId, watch.Current.Status));
 
-                if (received.Count >= 3)
-                {
-                    cancellation.Cancel();
-                }
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // 取消是跟随流的正常结束方式。
-        }
+        // 只改签名之外的字段，并在同一轮轮询前写入 r3；若 r1 被重发，它会排在 r3 前面。
+        partial.TraceId = "trace-r1-rewritten";
+        await store.RecordAsync(partial, cancellation.Token);
+        await store.RecordAsync(CreateRecord("r3", day.AddMinutes(3)), cancellation.Token);
 
-        Assert.Equal(new[] { "r1", "r2", "r3" }, received);
+        Assert.True(await watch.MoveNextAsync());
+        Assert.Equal(("r3", OperationStatus.Completed), (watch.Current.ActivityId, watch.Current.Status));
     }
 
     private static ActivityRecord CreateRecord(
