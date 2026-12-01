@@ -910,7 +910,7 @@ Official 在发送任何 HTTP 前校验描述符自报的绝对工程身份，�
 
 使用命令：`pwsh -NoProfile -NonInteractive -File tools/catalog-review/Invoke-IsolatedConsoleSample.ps1 -DirectStatusSample -Preimport`（运行前以 `. E:/AI/BDTools/M7TestArea/fusion-build/enter-run.ps1` 设置 E 盘运行环境）。run=`a4a716e274084a6fba92e0e7c3198ded`，退出码 1；在 `startup` 阶段 240 秒仍有 1 个额外 `Unity.exe`，未达到只含本轮 PID=20792 的身份门禁，因而**没有调用 GET、没有发布 `Temp/p1-direct-request`、没有产生 `Temp/p1-direct-events`，也没有向 Editor 投递编译请求**。随后独立枚举已归零，但不能把事后归零倒推为现场唯一性。预导入部分的 E 盘证据是退出码 0、`preimport/ready`、`Assembly-CSharp-Editor.dll` 含 `P1DirectCompilationWitness` 类型，GI/loaded 见证存在；这只证明夹具实际编译及装载准备，不是在线状态或业务结果。`Temp/b2-events` 仅有 `gi-verified`/`loaded`，不能证明本切片的请求数量。
 
-本切片实现与回归已提交 `397c72d`，仍需单独推送后核验远端。现场验收保持未通过：在能连续证明 E 盘隔离工程唯一 Official PID、描述符和独占回环监听的环境前，不重试、不放宽门禁、不把本次失败写成 `GET`/编译健康证明。双 Provider 在线诊断、Activity/Proof 跨入口关联、Desktop 历史回读、P2/P3 写操作和 M12 仍是后续独立门禁。
+本切片实现与回归已提交 `397c72d`，仍需单独推送后核验远端。现场验收保持未通过：在能连续证明 E 盘隔离工程唯一 Official PID、描述符和独占回环监听的环境前，不重试、不放宽门禁、不把本次失败写成 `GET`/编译健康证明。不能把随后在同一隔离工程上做 Desktop 空闲 Smoke 当作本切片的替代；该 Smoke 仍需单独按 M8 门禁验收。双 Provider 在线诊断、Activity/Proof 跨入口关联、Desktop 历史回读、P2/P3 写操作和 M12 仍是后续独立门禁。
 
 ### M9：能力目录和适配层（分阶段）
 
