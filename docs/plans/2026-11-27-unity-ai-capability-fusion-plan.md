@@ -838,6 +838,8 @@ Official 类 20/20（含 6 个 B2 模拟摘要用例），不是全套测试绿�
 
 **正向依赖原生索引实测（不经 Provider）。** 在本分支运行 `pwsh -NoProfile -File tools/catalog-review/Test-ForwardDependencyIndex.ps1`，脚本及 Unity `6000.6.0f1` 均退出 0。`Root → Middle → End` 的一跳和传递集合分别是 `{Middle}`、`{End, Middle}`；从 End 不会返回引用它的 prefab。递归原生结果含目标自身，投影显式去掉。独立已导入的文本叶子有 GUID、可加载、确实零依赖；另一个仅写到磁盘的文件没有 GUID、主资产或 `.meta`，不能当成同一种空结果。读的是 Unity 索引，不是反向扫描。前两次试跑没有足够证据确认实际 GI 缓存位置，均不计；最终在生成夹具前从该版本 Editor 只读核对真实生效目录为本轮 E 盘 `gi`。仓库外原始 `p1-dependency-index/28672cf634dc4ea196ee48c4284381ad/logs/editor.log` SHA-256：`435f2c998dce7ef277eb8e3d9b09cff07a227cefbd9907a9bf166e0cbcba6b90`。这是合成夹具写入与原生 API 验证，不是公开只读命令的持久文件审计。下一步先在绑定的 Akio 上核对 schema 的只读声明与实际结果，不因原生通过而发布 operation。
 
+**Akio 0.19.1 实例验收（Provider 原生 CLI，不经 BDTool）。** 运行 `pwsh -NoProfile -File tools/catalog-review/Invoke-IsolatedAkioDependencyProbe.ps1 -NativeRun 28672cf634dc4ea196ee48c4284381ad`，启动器和 Unity 均退出 0。启动器只从前次原生夹具复制白名单资产到新工程；Unity 自报实际工程与 GI 缓存，读取端逐次检查项目参数、同 PID 的本轮注册信息及 IPv4 回环监听。已核对二进制的 CLI schema 明确声明 `analyze_asset_dependencies` 是内建远程只读工具，只发送 `action=get_dependencies`。直接依赖集合 `{Middle}`、传递集合 `{End,Middle}`、合法叶子 `[]`；缺失资产为退出 6、外层失败 `OPERATION_FAILED`，不是空页。工具启动前后 `Assets/Packages/ProjectSettings` 三目录合计 36 个文件的相对路径及 SHA-256 相同；不含 Library、退出阶段、外部包或全盘 I/O。仓库外 `p1-akio-dependency/f00159770205498eb49edaa8523a1763/logs/editor.log` SHA-256 `6f0833d831dd2276e9d65ab8e3a6c4c05b452b69abc37619aa5a41b76e9019a1`。这不是 BDTool CLI/MCP、Activity 或公共预算/排序验收。下一步实现专属正向映射和公开验证；不暴露反查、扫描或脚本回退。
+
 ### M9：能力目录和适配层（分阶段）
 
 交付：
