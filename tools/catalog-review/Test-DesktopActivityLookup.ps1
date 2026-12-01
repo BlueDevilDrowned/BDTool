@@ -1,0 +1,278 @@
+#requires -Version 7.5
+<#
+.SYNOPSIS
+    在真实交互桌面核对同一条 MCP Activity 的五字段；不构建、不打开 Unity、不改系统设置。
+.DESCRIPTION
+    先在此工作树构建同一份 Release CLI、MCP、Desktop（.NET 10 Windows Desktop）。
+    从已登录且未锁屏的 Windows 桌面执行 pwsh -NoProfile -File <此脚本>；不会使用离屏/模型替代。
+    仅创建 E 盘测试区的一次性合成目录，不复制已有工程。输出指纹及结论，不输出编号或原始响应。
+#>
+[CmdletBinding()]
+param([string]$DotnetRoot = 'C:\Program Files\dotnet')
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/IsolatedEditorDiagnosisChecks.ps1"
+. "$PSScriptRoot/SessionActivityWire.ps1"
+
+# SessionActivityWire 的回调；仅输出固定步骤标签，不回显应用响应或私有路径。
+function Confirm-Session([bool]$Ok, [string]$Label) {
+    if (!$Ok) { throw "Desktop Activity 验收失败：$Label" }
+}
+
+# 除 E 盘隔离区外，只接受 C 盘的系统组件；在打开文件前逐级检查，不经过链接。
+function Assert-DesktopSystemPath([string]$Path, [switch]$File) {
+    $full = [IO.Path]::GetFullPath($Path)
+    Confirm-Session ($full -ieq $Path.Replace('/', '\') -and $full.StartsWith('C:\', [StringComparison]::OrdinalIgnoreCase)) '系统组件路径不在 C 盘'
+    $current = 'C:\'
+    $parts = $full.Substring(3).Split('\')
+    for ($index = -1; $index -lt $parts.Count; $index++) {
+        if ($index -ge 0) { $current = [IO.Path]::Combine($current, $parts[$index]) }
+        $attr = [IO.File]::GetAttributes($current)
+        $directory = [bool]($attr -band [IO.FileAttributes]::Directory)
+        Confirm-Session (!(($attr -band [IO.FileAttributes]::ReparsePoint)) -and
+            $directory -eq !($File -and $index -eq $parts.Count - 1)) '系统组件路径含链接或类型不符'
+    }
+}
+
+# 复用 CLI/MCP 的 Release 布局、catalog 与哈希校验，再要求 Desktop 加载相同共享程序集。
+function Get-DesktopLookupBuild {
+    $pair = Get-DiagnosisBuild
+    $desktop = [IO.Path]::GetFullPath("$PSScriptRoot/../../src/BDTool.Desktop/bin/Release/net10.0-windows")
+    Assert-IsolatedProbePath $desktop
+    Assert-PlainPackage $desktop # 加载目录、设计资源及其子项也不能将读操作带到其他卷。
+    $cliDirectory = [IO.Path]::GetDirectoryName($pair.cli)
+    $shared = @(Get-ChildItem -LiteralPath $cliDirectory -Filter 'BDTool.*.dll' -File | ForEach-Object Name | Sort-Object -CaseSensitive)
+    $rows = @(foreach ($name in $shared + @('catalog/operations.json')) {
+        $source = Join-Path $cliDirectory $name; $target = Join-Path $desktop $name
+        Assert-IsolatedProbePath $target -File
+        $hash = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash
+        Confirm-Session ($hash -ceq (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash) 'Desktop 与 CLI/MCP 的公共程序集或目录不同构建'
+        "$name|$hash"
+    })
+    foreach ($name in 'BDTool.Desktop.exe','BDTool.Desktop.dll','BDTool.Desktop.deps.json','BDTool.Desktop.runtimeconfig.json','BDTool.Presentation.dll') {
+        $target = Join-Path $desktop $name
+        Assert-IsolatedProbePath $target -File
+        $rows += "$name|$((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash)"
+    }
+    $pair.desktop = Join-Path $desktop 'BDTool.Desktop.exe'
+    $pair.desktopSha256 = Get-DiagnosisDigest $rows
+    $pair
+}
+
+# 所有宿主启动与 MCP 发帧前均验证显式绑定、无 Editor/描述符，以及项目、HOME/TEMP 都在 E 盘。
+function Assert-SessionTarget([string]$Project) {
+    Confirm-Session ($Project -ceq $fixtureProject) '拒绝非本轮生成的工程'
+    foreach ($directory in $run,$Project,(Join-Path $Project 'Assets'),$privateHome,$tempDir) { Assert-IsolatedProbePath $directory }
+    Confirm-Session (!(Test-Path -LiteralPath $noEditor)) '隔离用 Akio 可执行文件已经存在'
+    foreach ($entry in [IO.DirectoryInfo]::new($Project).EnumerateFileSystemInfos()) {
+        Confirm-Session ($entry -is [IO.DirectoryInfo] -and $entry.Name -cin @('Assets','.bdtool') -and
+            !(($entry.Attributes -band [IO.FileAttributes]::ReparsePoint))) '出现未知工程根条目，可能存在 Editor 描述符或缓存'
+    }
+}
+
+# 清单计入所有目录和文件（包括 .bdtool），并在遍历或哈希前拒绝每一个重解析点。
+function Get-DesktopLookupInventory {
+    Assert-SessionTarget $fixtureProject
+    $inventory = [hashtable]::new([StringComparer]::Ordinal)
+    $pending = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
+    $pending.Push([IO.DirectoryInfo]::new($fixtureProject))
+    while ($pending.Count) {
+        foreach ($item in $pending.Pop().EnumerateFileSystemInfos()) {
+            Confirm-Session (!(($item.Attributes -band [IO.FileAttributes]::ReparsePoint))) '工程清单存在重解析点'
+            $key = [IO.Path]::GetRelativePath($fixtureProject, $item.FullName).Replace('\','/')
+            if ($item -is [IO.DirectoryInfo]) {
+                $inventory.Add($key, 'directory'); $pending.Push($item)
+            } else {
+                $inventory.Add($key, "file|$($item.Length)|$((Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash)")
+            }
+        }
+    }
+    $inventory
+}
+
+# 截面都使用全量路径/类型/字节摘要，不能用条数相同替代字节不变。
+function Assert-DesktopLookupInventory($Expected, $Actual, [string]$Stage) {
+    Confirm-Session ($Expected.Count -eq $Actual.Count) "${Stage}：目录或文件数量变化"
+    foreach ($key in $Expected.Keys) {
+        Confirm-Session ($Actual.ContainsKey($key) -and $Actual[$key] -ceq $Expected[$key]) "${Stage}：目录或文件变化"
+    }
+}
+
+# 不允许业务读取附带其他写入。只认从 MCP tool _meta 取得的 ID，不从磁盘倒推。
+function Assert-OnlyDesktopLookupAudit($Before, $After, [string]$Id) {
+    $matches = @($After.Keys | Where-Object { $_ -cmatch "\A\.bdtool/state/activity/[0-9]{8}/$Id\.json\z" })
+    Confirm-Session ($matches.Count -eq 1 -and !$Before.ContainsKey($matches[0]) -and
+        $After[$matches[0]].StartsWith('file|', [StringComparison]::Ordinal)) '业务调用缺少唯一同号 Activity 文件'
+    $file = $matches[0]
+    $expected = $Before.Clone()
+    foreach ($folder in '.bdtool','.bdtool/state','.bdtool/state/activity',$file.Substring(0,$file.LastIndexOf('/'))) {
+        $expected.Add($folder, 'directory')
+    }
+    $expected.Add($file, $After[$file])
+    Assert-DesktopLookupInventory $expected $After 'workspace.read 只写业务审计'
+}
+
+# 先验证资源外壳，再逐项比较同连接资源/CLI 的四个字符串、一个整数及精确字段集合。
+function Read-DesktopLookupSummary($Session, [string]$Id, $History) {
+    $uri = "bdtool://activity/$Id"
+    $resource = Get-SessionRpcResult (Invoke-SessionRpc $Session 'resources/read' @{uri=$uri}) 'resources/read'
+    $contents = $resource['contents']
+    Confirm-Session ($contents -is [array] -and $contents.Count -eq 1 -and
+        $contents[0]['uri'] -ceq $uri -and $contents[0]['mimeType'] -ceq 'application/json' -and
+        $contents[0]['text'] -is [string] -and !$resource.Contains('_meta')) '回读资源外壳不符'
+    try { $summary = Read-JsonObject $contents[0]['text'] } catch { throw '资源正文不是唯一 JSON 对象' }
+    $keys = @('activityId','operationId','source','status','exitCode')
+    Confirm-Session ($summary.Count -eq $keys.Count -and @($summary.Keys | Where-Object { $_ -cnotin $keys }).Count -eq 0) '资源未精确投影五字段'
+    foreach ($key in $keys) {
+        $type = if ($key -ceq 'exitCode') { [long] } else { [string] }
+        Confirm-Session ($summary[$key] -is $type -and $History[$key] -is $type -and
+            $summary[$key] -ceq $History[$key]) "同连接资源与 CLI 的 $key 不符"
+    }
+    $summary
+}
+
+# 重用会话启动器的清空环境规则；用非项目工作目录证明 Desktop 没有依赖当前目录兜底。
+function New-DesktopLookupStart([string]$Program, [switch]$Visible) {
+    $info = New-SessionHostStart $build.desktop $fixtureProject @() $false
+    $info.FileName = $Program
+    $info.ArgumentList.Clear()
+    $info.WorkingDirectory = $run
+    $info.Environment['DOTNET_ROOT'] = $DotnetRoot
+    $info.Environment['DOTNET_DISABLE_GUI_ERRORS'] = '1'
+    if ($Visible) {
+        $info.CreateNoWindow = $false; $info.WindowStyle = [Diagnostics.ProcessWindowStyle]::Normal
+        $info.Environment['BDTOOL_PROJECT_PATH'] = $fixtureProject
+        $info.Environment['BDTOOL_UNITY_EDITOR_PATH'] = ''
+        $info.Environment['UNITY_EDITOR_PATH'] = ''
+    } else {
+        $info.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
+    }
+    $info
+}
+
+# UIA 在单独无窗口的 MTA worker 内运行；即使系统 UIA 阻塞也能限时，只回收本轮子进程。
+function Invoke-DesktopLookupUia($Desktop, [string]$Id) {
+    Assert-IsolatedProbePath $uiaHelper -File
+    $info = New-DesktopLookupStart $windowsPowerShell
+    foreach ($arg in @('-NoLogo','-NoProfile','-MTA','-NonInteractive','-File',$uiaHelper,
+        '-TargetProcessId',[string]$Desktop.Id,'-TargetStartTicks',[string]$Desktop.StartTime.ToUniversalTime().Ticks,'-ActivityId',$Id)) {
+        $info.ArgumentList.Add($arg)
+    }
+    $worker = [Diagnostics.Process]::Start($info)
+    try {
+        $stdout = $worker.StandardOutput.ReadToEndAsync()
+        $stderr = $worker.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        Confirm-Session ($worker.WaitForExit(80000)) 'UI Automation 工作进程超时'
+        try {
+            $null = $stderr.WaitAsync($ioTimeout).GetAwaiter().GetResult()
+            $reply = Read-JsonObject ($stdout.WaitAsync($ioTimeout).GetAwaiter().GetResult())
+        } catch { throw 'UI Automation 未返回有效状态（检查交互会话及 Windows PowerShell 脚本策略）' }
+        if ($worker.ExitCode -ne 0 -or $reply['state'] -cne 'read') {
+            $failure = switch -CaseSensitive ($reply['state']) {
+                'visible-window-not-found' { '未找到脚本启动的可见 WPF 窗口；检查交互桌面及 .NET Desktop Runtime' }
+                'activity-navigation-unavailable' { '可见 Activity 导航 ModuleNavigation/activity 不可用' }
+                'activity-input-unavailable' { 'Activity 输入框不可用' }
+                'activity-submit-unavailable' { 'Activity 查找按钮不可用；检查工程绑定' }
+                'activity-lookup-rejected' { 'WPF 页面显示查找失败状态' }
+                'activity-result-incomplete' { 'WPF 页面未呈现完整的五字段' }
+                'ambiguous-control' { '出现多个同 ID 的可见控件' }
+                'desktop-exited' { 'Desktop 在 UIA 验收期间退出' }
+                default { '无法在同一交互会话内使用 UI Automation 驱动本轮窗口' }
+            }
+            throw $failure
+        }
+        $reply['fields']
+    } finally { Stop-SessionHost $worker }
+}
+
+Confirm-Session ($IsWindows -and [Environment]::UserInteractive -and (Get-Process -Id $PID).SessionId -ne 0) '没有交互 Windows 桌面；未执行真实窗口验收'
+$area = 'E:\AI\BDTools\M7TestArea'
+Assert-IsolatedProbePath $area
+Assert-IsolatedProbePath $PSScriptRoot
+Confirm-Session ([IO.DriveInfo]::new('E').DriveType -eq [IO.DriveType]::Fixed) 'E 盘不是本地固定卷'
+$build = Get-DesktopLookupBuild
+$dotnet = [IO.Path]::Combine($DotnetRoot, 'dotnet.exe')
+if ($DotnetRoot -ieq 'C:\Program Files\dotnet') { Assert-DesktopSystemPath $dotnet -File }
+else { Assert-IsolatedProbePath $dotnet -File }
+# 主机只从选中的安装目录解析运行时；先拒绝运行时树中的重解析点。
+foreach ($folder in 'host','shared') { Assert-PlainPackage (Join-Path $DotnetRoot $folder) }
+$windowsDirectory = [IO.Path]::GetDirectoryName([Environment]::SystemDirectory)
+foreach ($value in $env:SystemRoot,$env:WINDIR) {
+    Confirm-Session (!$value -or $value -ieq $windowsDirectory) '宿主 Windows 系统目录环境不一致'
+}
+$windowsPowerShell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell/v1.0/powershell.exe'
+Assert-DesktopSystemPath $windowsPowerShell -File
+$uiaHelper = Join-Path $PSScriptRoot 'DesktopActivityLookupUia.ps1'
+Assert-IsolatedProbePath $uiaHelper -File
+
+$ioTimeout = [TimeSpan]::FromSeconds(30)
+$run = (New-Item -ItemType Directory -Path (Join-Path $area ('desktop-activity-' + [guid]::NewGuid().ToString('N')))).FullName
+Assert-IsolatedProbePath $run
+$fixtureProject = Join-Path $run 'project'
+$tempDir = Join-Path $run 'tmp'; $privateHome = Join-Path $run 'home'
+$noEditor = Join-Path $run 'absent-unity-cli.exe'
+$assets = Join-Path $fixtureProject 'Assets'
+foreach ($directory in $assets,$tempDir,$privateHome) { [void][IO.Directory]::CreateDirectory($directory) }
+Assert-SessionTarget $fixtureProject
+$relativePath = 'Assets/sample.txt'
+$fixtureText = 'Synthetic Desktop Activity fixture.'
+[IO.File]::WriteAllText((Join-Path $fixtureProject $relativePath), $fixtureText)
+$before = Get-DesktopLookupInventory
+Confirm-Session ($before.Count -eq 2 -and $before.ContainsKey('Assets') -and $before.ContainsKey($relativePath)) '新造工程包含预期以外的条目'
+
+$mcp = Start-SessionMcp $fixtureProject
+try {
+    Assert-DesktopLookupInventory $before (Get-DesktopLookupInventory) 'MCP 握手'
+    $wire = Get-SessionRpcResult (Invoke-SessionRpc $mcp 'tools/call' @{
+        name='workspace.read'; arguments=@{relativePath=$relativePath}
+    }) 'workspace.read'
+    Assert-DiagnosisMcpWire $wire $false
+    $id = Get-IsolatedMcpInvocationId $wire
+    $result = $wire['structuredContent']
+    Confirm-Session ($result['status'] -ceq 'completed' -and $result['data']['relativePath'] -ceq $relativePath -and
+        $result['data']['content'] -ceq $fixtureText -and $result['warnings'].Count -eq 0 -and
+        $result['errors'].Count -eq 0 -and $result['changedAssets'].Count -eq 0 -and $result['artifacts'].Count -eq 0) '本地 workspace.read 结果与合成数据不符'
+    $afterAudit = Get-DesktopLookupInventory
+    Assert-OnlyDesktopLookupAudit $before $afterAudit $id
+
+    $history = Invoke-SessionCli $fixtureProject @('activity','show',$id,'--editor-provider','akio')
+    Confirm-Session ($history['activityId'] -ceq $id -and $history['traceId'] -ceq $id -and
+        $history['operationId'] -ceq 'workspace.read' -and $history['source'] -ceq 'mcp' -and
+        $history['providerId'] -ceq 'local' -and $history['status'] -ceq 'completed' -and
+        $history['exitCode'] -is [long] -and $history['exitCode'] -eq 0) 'CLI show 的身份、Provider 或终态不符'
+    Assert-DiagnosisAuditOutput $history $result
+    Assert-DesktopLookupInventory $afterAudit (Get-DesktopLookupInventory) 'CLI 回读'
+    $summary = Read-DesktopLookupSummary $mcp $id $history
+    Assert-DesktopLookupInventory $afterAudit (Get-DesktopLookupInventory) '同连接 MCP 回读'
+    Complete-SessionMcp $mcp
+} finally { Stop-SessionHost $mcp.Process }
+
+Assert-DesktopLookupInventory $afterAudit (Get-DesktopLookupInventory) 'Desktop 启动前'
+$desktop = [Diagnostics.Process]::Start((New-DesktopLookupStart $build.desktop -Visible))
+try {
+    $stdout = $desktop.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
+    $stderr = $desktop.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+    $observed = Invoke-DesktopLookupUia $desktop $id
+    # 状态与协议逐字一致；只有 UI 的 invariant 文本退出码需要从协议整数转换。
+    Confirm-Session ($observed.Count -eq 5 -and $observed['ActivityId'] -ceq $summary['activityId'] -and
+        $observed['OperationId'] -ceq $summary['operationId'] -and $observed['Source'] -ceq $summary['source'] -and
+        [string]::Equals($observed['Status'], $summary['status'], [StringComparison]::Ordinal) -and
+        $observed['ExitCode'] -ceq $summary['exitCode'].ToString([Globalization.CultureInfo]::InvariantCulture)) '真实窗口展示与同号资源/CLI 不符'
+    Assert-DesktopLookupInventory $afterAudit (Get-DesktopLookupInventory) 'Desktop 窗口回读后'
+    Confirm-Session ($desktop.CloseMainWindow() -and $desktop.WaitForExit(10000) -and $desktop.ExitCode -eq 0) '未能正常关闭本轮 Desktop 窗口'
+    $null = $stdout.WaitAsync($ioTimeout).GetAwaiter().GetResult()
+    $null = $stderr.WaitAsync($ioTimeout).GetAwaiter().GetResult()
+} finally { Stop-SessionHost $desktop }
+
+$final = Get-DesktopLookupInventory
+Assert-DesktopLookupInventory $afterAudit $final 'Desktop 退出后'
+$finalBuild = Get-DesktopLookupBuild
+Confirm-Session ($build.sha256 -ceq $finalBuild.sha256 -and $build.desktopSha256 -ceq $finalBuild.desktopSha256) '宿主构建在验收期间改变'
+[ordered]@{
+    buildSha256=$build.sha256; desktopSha256=$build.desktopSha256; sharedAssemblies=$build.shared
+    operation='workspace.read'; source='mcp'; provider='local'; status='completed'; exitCode=0
+    runName=[IO.Path]::GetFileName($run); desktopStatus=$observed['Status']; transport='real stdio + CLI + visible WPF/UIA'; matchedFields=5
+    initialManifest=(Get-DiagnosisDigest @($before.GetEnumerator() | ForEach-Object { "$($_.Key)|$($_.Value)" } | Sort-Object -CaseSensitive))
+    finalManifest=(Get-DiagnosisDigest @($final.GetEnumerator() | ForEach-Object { "$($_.Key)|$($_.Value)" } | Sort-Object -CaseSensitive))
+    businessAuditFilesAdded=1; readbackFileChanges=0; editorUsed=$false
+} | ConvertTo-Json -Compress

@@ -1,0 +1,46 @@
+<UserControl x:Class="BDTool.Desktop.Views.ActivityLookupPageView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="clr-namespace:BDTool.Desktop.Controls">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="24,20">
+            <controls:PageHeader Title="{Binding Title}" Subtitle="{Binding Subtitle}" />
+            <Label Target="{Binding ElementName=IdInput}" Content="调用关联号" Margin="0,12,0,2" Padding="0" Foreground="{StaticResource brush.text.primary}" />
+            <DockPanel>
+                <Button DockPanel.Dock="Right" Margin="10,0,0,0" AutomationProperties.AutomationId="ActivityLookupSubmit"
+                    Command="{Binding LookupCommand}" Content="读取摘要" />
+                <TextBox x:Name="IdInput" AutomationProperties.AutomationId="ActivityLookupId" AutomationProperties.Name="调用关联号"
+                    Text="{Binding InvocationId, UpdateSourceTrigger=PropertyChanged}" />
+            </DockPanel>
+            <TextBlock Margin="0,14,0,2" Style="{StaticResource SectionTitleText}" AutomationProperties.AutomationId="ActivityLookupStateTitle" Text="{Binding StateTitle}" />
+            <TextBlock Margin="0,0,0,8" Style="{StaticResource SecondaryText}" AutomationProperties.AutomationId="ActivityLookupStateMessage" Text="{Binding StateMessage}" TextWrapping="Wrap" />
+            <Grid>
+                <Grid.Style>
+                    <Style TargetType="Grid">
+                        <Setter Property="Visibility" Value="Collapsed" />
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding State}" Value="Ready">
+                                <Setter Property="Visibility" Value="Visible" />
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </Grid.Style>
+                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <TextBlock Grid.Row="0" Margin="0,3,14,3" Style="{StaticResource SecondaryText}" Text="关联号" />
+                <TextBlock Grid.Row="0" Grid.Column="1" Margin="0,3" AutomationProperties.AutomationId="ActivityLookupActivityId" Text="{Binding ActivityId}" TextWrapping="Wrap" />
+                <TextBlock Grid.Row="1" Margin="0,3,14,3" Style="{StaticResource SecondaryText}" Text="操作" />
+                <TextBlock Grid.Row="1" Grid.Column="1" Margin="0,3" AutomationProperties.AutomationId="ActivityLookupOperationId" Text="{Binding OperationId}" TextWrapping="Wrap" />
+                <TextBlock Grid.Row="2" Margin="0,3,14,3" Style="{StaticResource SecondaryText}" Text="来源" />
+                <TextBlock Grid.Row="2" Grid.Column="1" Margin="0,3" AutomationProperties.AutomationId="ActivityLookupSource" Text="{Binding Source}" TextWrapping="Wrap" />
+                <TextBlock Grid.Row="3" Margin="0,3,14,3" Style="{StaticResource SecondaryText}" Text="状态" />
+                <TextBlock Grid.Row="3" Grid.Column="1" Margin="0,3" AutomationProperties.AutomationId="ActivityLookupStatus" Text="{Binding Status}" TextWrapping="Wrap" />
+                <TextBlock Grid.Row="4" Margin="0,3,14,3" Style="{StaticResource SecondaryText}" Text="退出码" />
+                <TextBlock Grid.Row="4" Grid.Column="1" Margin="0,3" AutomationProperties.AutomationId="ActivityLookupExitCode" Text="{Binding ExitCode}" TextWrapping="Wrap" />
+            </Grid>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

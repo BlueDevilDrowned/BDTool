@@ -24,6 +24,9 @@
         <DataTemplate DataType="{x:Type vm:PlaceholderPageViewModel}">
             <views:PlaceholderPageView />
         </DataTemplate>
+        <DataTemplate DataType="{x:Type vm:ActivityLookupPageViewModel}">
+            <views:ActivityLookupPageView />
+        </DataTemplate>
     </Window.Resources>
     <Grid>
         <Grid.RowDefinitions>
@@ -98,9 +101,16 @@
                         Style="{StaticResource CaptionText}"
                         Text="工作区" />
                     <ListBox
+                        AutomationProperties.AutomationId="ModuleNavigation"
                         DisplayMemberPath="Title"
                         ItemsSource="{Binding NavigationItems}"
-                        SelectedItem="{Binding SelectedNavigation}" />
+                        SelectedItem="{Binding SelectedNavigation}">
+                        <ListBox.ItemContainerStyle>
+                            <Style TargetType="ListBoxItem" BasedOn="{StaticResource {x:Type ListBoxItem}}">
+                                <Setter Property="AutomationProperties.AutomationId" Value="{Binding Id}" />
+                            </Style>
+                        </ListBox.ItemContainerStyle>
+                    </ListBox>
                 </DockPanel>
             </Border>
 
@@ -138,7 +148,7 @@
                     <TextBlock
                         Margin="0,20,0,0"
                         Style="{StaticResource SecondaryText}"
-                        Text="M8.1 已建立统一 Shell、模块注册、状态语义与主题 Token。Unity、Activity、Codex 和 Formation 的真实数据将在后续阶段接入。"
+                        Text="Activity 页可按编号读取当前项目的审计摘要。实时跟随和证据产物尚未接入。"
                         TextWrapping="Wrap" />
                 </StackPanel>
             </Border>
@@ -201,9 +211,16 @@
                         ToolTip="搜索模块和命令" />
                     <ListBox
                         MaxHeight="360"
+                        AutomationProperties.AutomationId="ModuleNavigation"
                         DisplayMemberPath="Title"
                         ItemsSource="{Binding NavigationItems}"
-                        SelectedItem="{Binding SelectedNavigation}" />
+                        SelectedItem="{Binding SelectedNavigation}">
+                        <ListBox.ItemContainerStyle>
+                            <Style TargetType="ListBoxItem" BasedOn="{StaticResource {x:Type ListBoxItem}}">
+                                <Setter Property="AutomationProperties.AutomationId" Value="{Binding Id}" />
+                            </Style>
+                        </ListBox.ItemContainerStyle>
+                    </ListBox>
                     <TextBlock
                         Margin="0,8,0,0"
                         Style="{StaticResource CaptionText}"
