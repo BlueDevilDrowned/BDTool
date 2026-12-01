@@ -10,48 +10,15 @@ function Assert-PublicBinding {
     }
 }
 
-# 两个真实宿主使用独立子进程环境；MCP 没有 --unity-cli 参数，显式路径经 Composition 环境选项传入。
+. "$PSScriptRoot/IsolatedPublicOperation.ps1"
+
+# 依赖验收沿用原有 Akio 路由约束和预期退出；与诊断共用进程/MCP 握手而不共享业务断言。
 function Invoke-PublicDependency([string]$Source,[hashtable]$Query,[int]$ExpectedExit) {
-    $mcp = $Source -ceq 'mcp'
-    $si = [Diagnostics.ProcessStartInfo]::new((Get-Command dotnet -CommandType Application | Select-Object -First 1).Source)
-    $si.UseShellExecute=$false; $si.CreateNoWindow=$true; $si.WorkingDirectory=$projectPath
-    $si.RedirectStandardOutput=$true; $si.RedirectStandardError=$true; $si.RedirectStandardInput=$mcp
-    foreach ($key in @($si.Environment.Keys)) {
-        if ($key -match '^(?:BDTOOL_|UNITY_|RUST_|(?:HTTP|HTTPS|ALL|NO)_PROXY$)') { [void]$si.Environment.Remove($key) }
-    }
-    foreach ($key in 'TEMP','TMP','USERPROFILE','HOME','LOCALAPPDATA','APPDATA','DOTNET_CLI_HOME'){ $si.Environment[$key]=$runDirectory }
-    foreach ($kv in @{UNITY_CLI_NO_AUTO_UPDATE='1';UNITY_CLI_UNITYD_PORT='0';UNITY_CLI_CACHE_ROOT=$cliPath;UNITY_CLI_TOOLS_ROOT=$cliPath;UNITY_CLI_HOST='127.0.0.1';UNITY_CLI_PORT=[string]$Port;UNITY_CLI_EDITORS_DIR=$authDirectory;UNITY_CLI_AUTH_TOKEN_FILE=$authFile;BDTOOL_UNITY_CLI_PATH=$cliPath}.GetEnumerator()) { $si.Environment[$kv.Key]=$kv.Value }
-    $argsList=if($mcp){@($mcpDll,'serve')}else{@($cliDll,'run',$operation,'--json','--input-json',($Query|ConvertTo-Json -Compress))}
-    foreach ($v in ($argsList+@('--project',$projectPath,'--editor-provider','akio'))){ $si.ArgumentList.Add($v) }
-    Assert-PublicBinding
-    $proc=[Diagnostics.Process]::Start($si)
-    try {
-        $stderr=$proc.StandardError.ReadToEndAsync()
-        if($mcp){
-            # 在收到 initialize 响应后才发通知和调用，并等业务帧后关闭 stdin，避免 EOF 取消在途请求。
-            foreach ($msg in @(@{id=1;method='initialize';params=@{protocolVersion='2025-11-25';capabilities=@{};clientInfo=@{name='p1';version='1'}}},@{method='notifications/initialized';params=@{}},@{id=2;method='tools/call';params=@{name=$operation;arguments=$Query}})){
-                $msg.jsonrpc='2.0'; $proc.StandardInput.WriteLine(($msg|ConvertTo-Json -Depth 8 -Compress)); $proc.StandardInput.Flush()
-                if(!$msg.ContainsKey('id')){continue}
-                do {
-                    $line=$proc.StandardOutput.ReadLineAsync().WaitAsync([TimeSpan]::FromSeconds(50)).GetAwaiter().GetResult()
-                    if(!$line){throw 'MCP 响应缺失'}; $frame=Read-JsonObject $line
-                }until($frame.Contains('id'))
-                if($frame.jsonrpc -cne '2.0' -or $frame.id -ne $msg.id -or $frame.Contains('error')){throw 'MCP 响应身份或状态不符'}
-                if($msg.id -eq 1 -and $frame.result.protocolVersion -cne '2025-11-25'){throw 'MCP 协议不匹配'}
-            }
-            $proc.StandardInput.Close()
-            if(!$proc.WaitForExit(6500) -or $proc.ExitCode -ne 0 -or $frame.result.isError){throw 'MCP 业务或退出失败'}
-            Assert-PublicBinding
-            return $frame.result.structuredContent
-        }
-        $stdout=$proc.StandardOutput.ReadToEndAsync()
-        if(!$proc.WaitForExit(65000)){throw '公共入口进程超时'}
-        $text=$stdout.GetAwaiter().GetResult(); $null=$stderr.GetAwaiter().GetResult()
-        Assert-PublicBinding
-        $packet=Read-JsonObject $text
-        if($proc.ExitCode -ne $ExpectedExit){throw "CLI 退出不符：exit=$($proc.ExitCode) code=$($packet.errors.code -join ',')"}
-        return $packet
-    } finally {if(!$proc.HasExited){$proc.Kill($true)}; $proc.Dispose()}
+    $environment=New-IsolatedAkioEnvironment $cliPath $Port $authDirectory $authFile
+    $dll=if ($Source -ceq 'mcp') { $mcpDll } else { $cliDll }
+    $call=Invoke-IsolatedPublicOperation $Source $dll $operation 'akio' $projectPath $runDirectory $Query $environment { Assert-PublicBinding }
+    if ($call.exit -ne $ExpectedExit -or ($Source -ceq 'mcp' -and $call.wire['isError'])) { throw '公共依赖入口业务或退出失败' }
+    $call.result
 }
 
 # 每次只允许产生自己的审计记录；未找到文件是 Handler 预检，不用记录上的 Provider 选择冒充执行证据。

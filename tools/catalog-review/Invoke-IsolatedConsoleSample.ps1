@@ -1,30 +1,106 @@
 #requires -Version 7.5
-# 从白名单本地依赖新建一个合成工程。验证现场采样年龄，不重用 B2 工程、描述符或其编译事件。
+# 默认验收样本年龄；-VerifyDiagnosis 复用同一启动隔离，不投递编译夹具命令。
+[CmdletBinding()]
+param([switch]$VerifyDiagnosis)
 $ErrorActionPreference='Stop'; Set-StrictMode -Version Latest
 . "$PSScriptRoot/IsolatedProbePaths.ps1"
+if ($VerifyDiagnosis) {
+    . "$PSScriptRoot/IsolatedEditorDiagnosisChecks.ps1"
+    Assert-NoUnexpectedUnity
+    $null=Get-DiagnosisBuild
+}
 $area='E:/AI/BDTools/M7TestArea'; $run=[guid]::NewGuid().ToString('N'); $out="$area/p1-console-sample/$run"
-Assert-PlainPath $area; [void][IO.Directory]::CreateDirectory("$area/p1-console-sample"); Assert-PlainPath "$area/p1-console-sample"
+if ($VerifyDiagnosis) { Assert-IsolatedProbePath $area } else { Assert-PlainPath $area }
+[void][IO.Directory]::CreateDirectory("$area/p1-console-sample")
+if ($VerifyDiagnosis) { Assert-IsolatedProbePath "$area/p1-console-sample" } else { Assert-PlainPath "$area/p1-console-sample" }
 if(Test-Path $out){throw '需要全新工程'}
 $project=[IO.Path]::GetFullPath("$out/UnityProject"); $events="$project/Temp/b2-events"
 foreach($dir in 'UnityProject/Assets/Editor','UnityProject/ProjectSettings','UnityProject/Packages','logs','gi','tmp','upm','home','local','appdata'){[void][IO.Directory]::CreateDirectory("$out/$dir")}
-$manifest="$area/b2-editor-run/UnityProject/Packages/manifest.json"; Assert-PlainPath $manifest
+$manifest="$area/b2-editor-run/UnityProject/Packages/manifest.json"; if ($VerifyDiagnosis) { Assert-IsolatedProbePath $manifest -File } else { Assert-PlainPath $manifest }
 $m=Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json -AsHashtable
+if ($VerifyDiagnosis) {
+    if ($m.Keys.Count -ne 1 -or !$m.Contains('dependencies') -or $m.dependencies['com.unity.pipeline'] -cnotlike 'file:*') {
+        throw 'Official 启动模板须只包含 dependencies，并使用本地 Pipeline 包'
+    }
+}
 foreach($name in @($m.dependencies.Keys)){
     if($name -cnotmatch '\Acom\.unity\.[a-z0-9.-]+\z'){throw '未识别的包'}
     if($m.dependencies[$name] -like 'file:*'){
-        $dir="$area/b1-console-run/deps/$name"; Assert-PlainPackage $dir
+        $dir="$area/b1-console-run/deps/$name"; if ($VerifyDiagnosis) { Assert-IsolatedProbePath $dir }; Assert-PlainPackage $dir
         $m.dependencies[$name]='file:'+([IO.Path]::GetRelativePath("$project/Packages",$dir).Replace('\','/'))
     }elseif($m.dependencies[$name] -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+\z'){throw '不接受外部包来源'}
 }
 [IO.File]::WriteAllText("$project/Packages/manifest.json",($m | ConvertTo-Json -Depth 5))
 [IO.File]::WriteAllText("$project/ProjectSettings/ProjectVersion.txt","m_EditorVersion: 6000.6.0f1`n")
 [IO.File]::WriteAllText("$project/Assets/B2Subject.cs","internal class B2Subject {}`n")
+if ($VerifyDiagnosis) { Assert-IsolatedProbePath "$PSScriptRoot/fixtures/B2CompilationWitness.cs" -File }
 Copy-Item -LiteralPath "$PSScriptRoot/fixtures/B2CompilationWitness.cs" -Destination "$project/Assets/Editor/"
-$si=[Diagnostics.ProcessStartInfo]::new('D:/Unity文件夹/6000.6.0f1/Editor/Unity.exe'); $si.UseShellExecute=$false;$si.CreateNoWindow=$true;$si.WindowStyle='Hidden';$si.WorkingDirectory=$project
+$editor='D:/Unity文件夹/6000.6.0f1/Editor/Unity.exe'
+if ($VerifyDiagnosis) {
+    $editor=[IO.Path]::GetFullPath($editor)
+    $si=New-IsolatedHostStart $editor $project $out
+} else {
+    $si=[Diagnostics.ProcessStartInfo]::new($editor); $si.UseShellExecute=$false;$si.CreateNoWindow=$true;$si.WindowStyle='Hidden';$si.WorkingDirectory=$project
+}
 foreach($entry in @{TEMP='tmp';TMP='tmp';APPDATA='appdata';LOCALAPPDATA='local';USERPROFILE='home';HOME='home';UPM_CACHE_ROOT='upm'}.GetEnumerator()){$si.Environment[$entry.Key]="$out/$($entry.Value)"}
 $si.Environment['BDTOOL_B2_WITNESS_ROOT']=$project; $si.Environment['BDTOOL_P1_SAMPLE_RUN']='1'; $si.Environment['UNITY_LOG_FILE']="$out/logs/editor.log"
 foreach($arg in @('-batchmode','-nographics','-projectPath',$project,'-logFile',"$out/logs/editor.log",'-upmLogFile',"$out/logs/upm.log",'-crash-report-folder',"$out/logs/crash",'-giCustomCacheLocation',"$out/gi",'-disable-assembly-updater')){$si.ArgumentList.Add($arg)}
+if ($VerifyDiagnosis) {
+    # 导入限定在 Editor 进程；不保留空闲 worker。是否唯一仍由运行时门禁核验。
+    foreach ($arg in @('-refreshImportMode','InProcess','-desiredWorkerCount','1',
+                        '-standbyWorkerCount','0','-idleWorkerShutdownDelay','1000')) {
+        $si.ArgumentList.Add($arg)
+    }
+    Initialize-IsolatedDiagnosisUserSettings $project
+    Assert-NoUnexpectedUnity
+    Assert-IsolatedProbePath $project
+}
 $proc=[Diagnostics.Process]::Start($si)
+if ($VerifyDiagnosis) {
+    # 目标回调跨越 dotnet 宿主与 MCP 帧作用域，固定为启动器自己的 Editor 进程和绑定参数。
+    $officialEditorProcess=$proc
+    $officialEditorProject=$project
+    $officialEditorExecutable=$editor
+    $ready=$false
+    try {
+        $officialEditorBinding=Wait-IsolatedDiagnosisStartup $officialEditorProcess $officialEditorProject $out 'Official' $run {
+            if (!(Test-IsolatedDiagnosisEvidenceFile $events) -or
+                !(Select-String -LiteralPath $events -Pattern ' gi-verified$' -Quiet) -or
+                (Get-Content -LiteralPath $events -Tail 1) -notmatch ' loaded$') {
+                return @{evidence=$null; pending='未见本轮 Official E 盘夹具的 GI/loaded 见证'}
+            }
+            $descriptor="$officialEditorProject/Library/Pipeline/.unity-pipeline-port"
+            if (!(Test-IsolatedDiagnosisEvidenceFile $descriptor)) {
+                return @{evidence=$null; pending='未见本轮 Official 工程描述符'}
+            }
+            try {
+                @{evidence=(Get-VerifiedOfficialBinding $officialEditorProject $officialEditorProcess.Id $officialEditorExecutable); pending=$null}
+            } catch {
+                @{evidence=$null; pending='Official 描述符、PID 或独占回环监听尚未通过绑定核验'}
+            }
+        }
+        Assert-OwnedDiagnosisEditor $officialEditorProcess $officialEditorProject $officialEditorExecutable
+        $ready=$true
+        $official=Test-IsolatedEditorDiagnosis 'official' $officialEditorProject $out @{} {
+            if ($officialEditorProcess.HasExited -or (Get-VerifiedOfficialBinding $officialEditorProject $officialEditorProcess.Id $officialEditorExecutable) -cne $officialEditorBinding) { throw 'Official 绑定已改变' }
+        }
+    } finally {
+        Stop-OwnedDiagnosisEditor $officialEditorProcess $officialEditorProject $officialEditorExecutable $out $ready
+    }
+    Assert-NoUnexpectedUnity
+    Assert-IsolatedProbePath $out
+    $offlinePath="$out/OfflineProject"
+    if (Test-Path -LiteralPath $offlinePath) { throw '离线对照目录必须是新建的' }
+    [void][IO.Directory]::CreateDirectory("$offlinePath/ProjectSettings")
+    Assert-IsolatedProbePath "$offlinePath/ProjectSettings"
+    [IO.File]::WriteAllText("$offlinePath/ProjectSettings/ProjectVersion.txt","m_EditorVersion: 6000.6.0f1`n")
+    $offline=Test-IsolatedEditorDiagnosis 'offline' $offlinePath $out @{} {
+        Assert-OfflineDiagnosisTarget $out $offlinePath
+    }
+    if ($official.buildSha256 -cne $offline.buildSha256) { throw 'Official 在线和离线对照构建不同' }
+    [ordered]@{official=$official;offline=$offline} | ConvertTo-Json -Depth 12
+    return
+}
 try{
     $clock=[Diagnostics.Stopwatch]::StartNew()
     do{

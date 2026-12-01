@@ -879,6 +879,10 @@ Official 在发送任何 HTTP 前校验描述符自报的绝对工程身份，�
 
 **独立离线对照（真实宿主、无 Editor）。** 产品检查点 `579dbb1a3cec10e74cd98601b7b03f0c30b12a04` 已推送并以 `git ls-remote` 核验。全机无 Unity、新 E 工程仅含 `ProjectSettings/ProjectVersion.txt`，运行 `Test-IsolatedEditorDiagnosis offline`（run `diagnosis-offline-61cb11820910469f97043726300f50e8`）。CLI 与 stdio MCP 同构建 `6273b3eee71a506af837004006a961cdcfac8d0a818948e2f3122f2aaacc72fb`，均得到 `partial/not-found`；两步错误为 `EDITOR_NOT_FOUND`、`PRECONDITION_FAILED`，未取摘要。CLI 退出 5；MCP 返回 `isError=true` 并正常退出 0；每次仅一条对应来源的 local Activity，1 个持久文件哈希前后一致。这是离线公共入口证据，不代替 Official/Akio 在线对照。
 
+**隔离启动复测。** 同一产品构建、每轮全新 E 工程：`804e41d209114ff9bcedc88d31548e9d` 实际启动参数已含进程内导入、standby=0 和 idle=1000，240 秒后仍有两个额外 Unity PID；`762efdd8b4b0428693eabe4750f63dd7` 在启动前禁用本工程 Search 索引，实读设置为 false，240 秒后仍有一个额外 PID。两轮均在发送产品请求前退出 1。启动参数或本工程索引文件不能证明另一 PID 的身份。
+
+第五轮 `07b88351942540e1abee9f23f2b361ea` 在新工程初始化限定 worker 数；核对 `EditorUserSettings.asset` 三项值确为 `1/0/1000`（desired/standby/idle-ms）。240 秒后仍多一个 PID，运行器退出 1。未向 Editor 发诊断；Official 在线与后续 Akio 对照两项仍无这次的运行结果。只提交可复跑的门禁与投影断言，不提交 Editor 日志、描述符、凭据或工程内容；上述每轮均已结束，不终止未知实例。不再以更改默认参数后重复等待替代实例绑定证据。
+
 ### M9：能力目录和适配层（分阶段）
 
 交付：

@@ -13,7 +13,8 @@ param(
     [Parameter(Mandatory)][string]$Project,
     [Parameter(Mandatory)][ValidateRange(1, [int]::MaxValue)][int]$EditorProcessId,
     [Parameter(Mandatory)][ValidateRange(1, 65535)][int]$Port,
-    [switch]$VerifyPublic
+    [switch]$VerifyPublic,
+    [switch]$VerifyDiagnosis
 )
 
 $ErrorActionPreference = 'Stop'
@@ -35,54 +36,7 @@ function Assert-PlainPath([string]$Path, [switch]$File) {
     }
 }
 
-# 只接受启动器使用的普通 Windows 参数形式；不用子串查找，也不猜测转义或拼接引号。
-function Read-EditorArguments([string]$CommandLine) {
-    if ([string]::IsNullOrWhiteSpace($CommandLine) -or $CommandLine.Length -ge 32766 -or
-        $CommandLine -match '[\x00-\x08\x0a-\x1f\x7f]') {
-        throw '无法证明 Editor 绑定：Win32_Process 命令行缺失、疑似截断或格式异常。'
-    }
-    $tokens = [regex]::new('\G[ \t]*(?:"(?<quoted>[^"\r\n]*)(?<!\\)"|(?<plain>[^ \t"\r\n]+))(?=[ \t]|\z)')
-    $offset = 0
-    $previous = $null
-    while ($offset -lt $CommandLine.Length) {
-        if ($CommandLine.Substring($offset) -match '\A[ \t]+\z') { break }
-        $token = $tokens.Match($CommandLine, $offset)
-        if (-not $token.Success) { throw '无法证明 Editor 绑定：存在截断、未闭合引号或歧义参数。' }
-        $offset += $token.Length
-        $arg = $token.Groups['quoted']
-        if (-not $arg.Success -and $offset -eq $CommandLine.Length -and $previous -ieq '-projectPath') {
-            throw '无法证明 Editor 绑定：末尾未引号包裹的 -projectPath 值没有 token 终止符。'
-        }
-        $previous = if ($arg.Success) { $arg.Value } else { $token.Groups['plain'].Value }
-        $previous
-    }
-}
-
-# 拒绝重复/拼接的目标开关，并比较完整参数值。绝不将观测到的其他工程路径用于 I/O。
-function Assert-EditorProject([string[]]$LaunchArguments, [string]$EditorExecutable, [string]$ExpectedProject) {
-    if ($LaunchArguments.Count -lt 3 -or $LaunchArguments[0].Replace('/', '\') -ine $EditorExecutable) {
-        throw '无法证明 Editor 绑定：启动参数中的可执行文件与 Win32_Process 不符。'
-    }
-    $index = -1
-    for ($i = 1; $i -lt $LaunchArguments.Count; $i++) {
-        if ($LaunchArguments[$i] -ieq '-projectPath' -and $index -eq -1) { $index = $i; continue }
-        if ($LaunchArguments[$i] -match '\A[-/]+(?:project[-_]?path|createProject|openfile)') {
-            throw '无法证明 Editor 绑定：存在重复、非标准或冲突的工程参数。'
-        }
-    }
-    if ($index -lt 0 -or $index + 1 -ge $LaunchArguments.Count -or
-        $LaunchArguments[$index + 1].Replace('/', '\') -ine $ExpectedProject) {
-        throw '无法证明 Editor 绑定：-projectPath 缺失、截断或不等于本轮隔离工程。'
-    }
-}
-
-# 先拒绝重复字段，且保留 JSON 字符串/布尔/数组的实际类型，避免 PowerShell 隐式转换或拆空数组。
-function Read-JsonObject([string]$Text) {
-    $settings = [Newtonsoft.Json.Linq.JsonLoadSettings]::new()
-    $settings.DuplicatePropertyNameHandling = [Newtonsoft.Json.Linq.DuplicatePropertyNameHandling]::Error
-    [void][Newtonsoft.Json.Linq.JObject]::Parse($Text, $settings)
-    ConvertFrom-Json -InputObject $Text -AsHashtable -NoEnumerate -Depth 64 -DateKind String
-}
+. "$PSScriptRoot/IsolatedEditorIdentity.ps1"
 
 # 校验本轮 Editor 自报的实际工程与 TCP 监听。创建时间固定 PID 身份；注册凭据不进入输出。
 function Get-VerifiedEditorBinding {
@@ -278,6 +232,22 @@ try {
     $knownCliSha256 = 'A5AC6DD4D285907D5A331975AB3CCA0BEF9FB6440345067E4290A3D569F9C142'
     if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($cliFile)) -cne $knownCliSha256) {
         throw '拒绝执行：CLI SHA-256 未获本门禁认可，无法排除其他路由或自更新。'
+    }
+    if ($VerifyDiagnosis) {
+        if ($VerifyPublic) { throw '不得混合依赖与诊断验收模式' }
+        . "$PSScriptRoot/IsolatedEditorDiagnosisChecks.ps1"
+        Assert-NoUnexpectedUnity $EditorProcessId
+        Assert-IsolatedProbePath "$runDirectory/logs/editor.log" -File
+        if (!(Select-String -LiteralPath "$runDirectory/logs/editor.log" -Pattern '^P1_AKIO_BOUND gi=verified$' -Quiet)) {
+            throw 'Akio 夹具未确认实际 E 盘工程与 GI 缓存'
+        }
+        $editorIdentity=Get-VerifiedEditorBinding
+        $routing=New-IsolatedAkioEnvironment $cliPath $Port $authDirectory $authFile
+        Test-IsolatedEditorDiagnosis 'akio' $projectPath $runDirectory $routing {
+            Assert-NoUnexpectedUnity $EditorProcessId
+            if ((Get-VerifiedEditorBinding) -ne $editorIdentity) { throw 'Akio 绑定已改变' }
+        } | ConvertTo-Json -Depth 12
+        return
     }
     $editorIdentity = Get-VerifiedEditorBinding
     foreach ($file in 'Root.prefab', 'Middle.prefab', 'End.prefab', 'IndependentLeaf.txt') {
