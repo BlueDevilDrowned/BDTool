@@ -57,8 +57,25 @@ function Get-DiagnosisActivities([string]$Project) {
     $records
 }
 
+# 已验安全字段的诊断信封是小型内联结果。逐项比对历史输出与同一次宿主响应，
+# 不能仅凭相同操作名、来源或 partial 判为同一次观察；不回显不匹配的正文。
+function Assert-DiagnosisAuditOutput($Record, $Result) {
+    if ($Record['output'] -isnot [System.Collections.IDictionary] -or $null -ne $Record['output']['artifact'] -or
+        $Record['output']['previewJson'] -isnot [string] -or !$Record.Contains('error')) { throw '诊断 Activity 缺少可比对的内联审计输出或错误字段' }
+    try {
+        $preview=$Record['output']['previewJson']
+        $null=Read-JsonObject $preview # 拒绝含重复属性的历史摘要，而不是静默取末值。
+        $archived=[Text.Json.Nodes.JsonNode]::Parse($preview)
+        $observed=[Text.Json.Nodes.JsonNode]::Parse((ConvertTo-Json -InputObject $Result -Depth 32 -Compress))
+        $first=$null; if ($Result['errors'].Count) { $first=$observed['errors'][0] }
+        $errorNode=[Text.Json.Nodes.JsonNode]::Parse((ConvertTo-Json -InputObject $Record['error'] -Depth 32 -Compress))
+        $matches=[Text.Json.Nodes.JsonNode]::DeepEquals($archived,$observed) -and [Text.Json.Nodes.JsonNode]::DeepEquals($first,$errorNode)
+    } catch { throw '诊断 Activity 无法与已验宿主信封作结构比较' }
+    if (!$matches) { throw '诊断 Activity 的输出或首个错误与同次宿主结果不一致' }
+}
+
 # 每个调用只新增一条外层 Activity；来源、结果和映射后的退出码须与该次调用一致。
-function Assert-DiagnosisActivity([string]$Project, [hashtable]$Before, [string]$Source, [string]$Status, [int]$ExpectedExit) {
+function Assert-DiagnosisActivity([string]$Project, [hashtable]$Before, [string]$Source, [string]$Status, [int]$ExpectedExit, $Result) {
     $after=Get-DiagnosisActivities $Project
     $added=@($after.Keys | Where-Object { !$Before.ContainsKey($_) })
     if ($added.Count -ne 1 -or $after.Count -ne $Before.Count+1) { throw '每个诊断调用必须仅新增一条外层 Activity' }
@@ -74,6 +91,7 @@ function Assert-DiagnosisActivity([string]$Project, [hashtable]$Before, [string]
         $record['exitCode'] -isnot [long] -or $record['exitCode'] -ne $ExpectedExit -or
         $record['changedAssets'] -isnot [array] -or $record['changedAssets'].Count -or
         $record['artifacts'] -isnot [array] -or $record['artifacts'].Count) { throw 'Activity 身份、来源、local、状态或副作用不符' }
+    Assert-DiagnosisAuditOutput $record $Result
 }
 
 # MCP 同时暴露结构化结果和 JSON text 镜像；两条通道必须完全一致才能共享安全字段断言。
@@ -111,8 +129,8 @@ function Test-IsolatedEditorDiagnosis([string]$Scenario, [string]$Project, [stri
                 ($source -ceq 'cli' -and $call.exit -ne $expectedExit)) { throw "$Scenario/$source 诊断外层状态或退出不符" }
             if ($source -ceq 'mcp') { Assert-DiagnosisMcpWire $call.wire ($status -cne 'completed') }
             $observation=Assert-DiagnosisPublicResult $Scenario $call.result
-            Assert-DiagnosisActivity $Project $previous $source $status $expectedExit
-            [ordered]@{source=$source; status=$status; hostExit=$call.exit; activityProvider='local'; observation=$observation}
+            Assert-DiagnosisActivity $Project $previous $source $status $expectedExit $call.result
+            [ordered]@{source=$source; status=$status; hostExit=$call.exit; activityProvider='local'; auditOutputMatched=$true; observation=$observation}
         })
     } finally {
         $after=@(Get-ProjectInventory $Project | Sort-Object -CaseSensitive)

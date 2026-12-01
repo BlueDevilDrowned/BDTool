@@ -7,11 +7,23 @@
 先运行 Official 与其离线对照，正常退出后再运行 Akio；只有六次调用全部通过才输出脱敏收据。
 #>
 [CmdletBinding()]
-param([string]$UnityCli='E:/AI/BDTools/BDTool/.tools/unity-cli/win-x64/unity-cli.exe')
+param([switch]$OfflineOnly, [string]$UnityCli='E:/AI/BDTools/BDTool/.tools/unity-cli/win-x64/unity-cli.exe')
 $ErrorActionPreference='Stop'; Set-StrictMode -Version Latest
 . "$PSScriptRoot/IsolatedEditorDiagnosisChecks.ps1"
 Assert-NoUnexpectedUnity
 $build=Get-DiagnosisBuild
+if ($OfflineOnly) {
+    # 与六次验收共享相同的绑定、宿主和收据检查；单独运行不创建 Unity 进程，也不要求提供 Akio 凭据。
+    $area='E:/AI/BDTools/M7TestArea'; Assert-IsolatedProbePath $area
+    $dir="$area/diagnosis-offline-$([guid]::NewGuid().ToString('N'))"; $project="$dir/OfflineProject"
+    $null=New-Item -ItemType Directory -Path $dir -ErrorAction Stop
+    [void][IO.Directory]::CreateDirectory("$project/ProjectSettings"); Assert-IsolatedProbePath "$project/ProjectSettings"
+    [IO.File]::WriteAllText("$project/ProjectSettings/ProjectVersion.txt","m_EditorVersion: 6000.6.0f1`n")
+    $offline=Test-IsolatedEditorDiagnosis 'offline' $project $dir @{} { Assert-OfflineDiagnosisTarget $dir $project }
+    if ($offline.buildSha256 -cne $build.sha256) { throw '离线对照未使用验收起始构建' }
+    $offline | ConvertTo-Json -Depth 12
+    return
+}
 $officialText=& "$PSScriptRoot/Invoke-IsolatedConsoleSample.ps1" -VerifyDiagnosis
 $official=Read-JsonObject ($officialText -join "`n")
 if ($official.official.buildSha256 -cne $build.sha256 -or $official.offline.buildSha256 -cne $build.sha256) {
