@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
@@ -10,13 +11,14 @@ using System.Threading.Tasks;
 using BDTool.Contracts.Activity;
 using BDTool.Contracts.Artifacts;
 using BDTool.Core.IO;
+using BDTool.Core.Operations;
 using BDTool.Core.Projects;
 
 namespace BDTool.Activity;
 
 /// <summary>
-/// Activity 的本地文件实现。每次调用写独立 JSON 文件，读取只枚举权威
-/// Activity 根目录，查询、按 ID 读取与实时跟随共享同一套序列化约定。
+/// Activity 的本地文件实现。历史查询可枚举权威 Activity 根目录，受限回读只访问凭据定位的文件；
+/// 两条路径共享写入布局与序列化约定。
 /// </summary>
 public sealed class FileActivityStore : IActivitySink, IActivityQuery, IActivityDiagnosticsQuery, IActivityStream
 {
@@ -48,16 +50,53 @@ public sealed class FileActivityStore : IActivitySink, IActivityQuery, IActivity
     /// </summary>
     public async Task RecordAsync(ActivityRecord record, CancellationToken cancellationToken)
     {
+        await RecordCoreAsync(record, issueReceipt: false, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 写入 MCP Activity，不覆盖同路径的既有记录；原子提交后才返回本实例的只读凭据。
+    /// 写入沿用 AtomicFile 的可信项目根及父链前置条件；凭据不代表路径安全或会话授权。
+    /// </summary>
+    public async Task<ActivityWriteReceipt> RecordWithReceiptAsync(
+        ActivityRecord record,
+        CancellationToken cancellationToken)
+    {
+        return (await RecordCoreAsync(record, issueReceipt: true, cancellationToken).ConfigureAwait(false))!;
+    }
+
+    /// <summary>用同一份序列化字节进行单次原子写入；只有受限写入才检查限额并计算哈希。</summary>
+    private async Task<ActivityWriteReceipt?> RecordCoreAsync(
+        ActivityRecord record,
+        bool issueReceipt,
+        CancellationToken cancellationToken)
+    {
         ArgumentNullException.ThrowIfNull(record);
 
-        if (!ActivityPaths.IsValidActivityId(record.ActivityId, out var error))
+        var activityId = record.ActivityId;
+        if (!ActivityPaths.IsValidActivityId(activityId, out var error))
         {
             throw new ArgumentException(error, nameof(record));
         }
 
-        if (record.StartedAt == default)
+        var startedAt = record.StartedAt;
+        if (startedAt == default)
         {
             throw new ArgumentException("StartedAt 必须是有效的开始时间。", nameof(record));
+        }
+
+        var operationId = record.OperationId;
+        if (issueReceipt && (!IsReceiptActivityId(activityId)
+            || !string.Equals(record.TraceId, activityId, StringComparison.Ordinal)
+            || !string.Equals(record.Source, ActivitySources.Mcp, StringComparison.Ordinal)
+            || !OperationIdRules.IsValid(operationId, out _)))
+        {
+            throw new ArgumentException("Activity 的 ID、追踪 ID、来源或操作 ID 不符合凭据写入约束。", nameof(record));
+        }
+
+        // 宽松历史记录允许缺失退出码或未定义状态，但不能为不可投影的记录签发回读凭据。
+        if (issueReceipt && (record.ExitCode is null || !Enum.IsDefined(record.Status)))
+        {
+            throw new InvalidDataException("Activity 必须包含退出码和已定义的状态，才能签发凭据。");
         }
 
         // AtomicFile 会补建父目录；若绑定项目根不存在，直接拒绝写入，
@@ -69,10 +108,54 @@ public sealed class FileActivityStore : IActivitySink, IActivityQuery, IActivity
 
         Normalize(record);
 
-        var path = ActivityPaths.GetActivityFilePath(_projectPath, record.ActivityId, record.StartedAt);
+        var path = ActivityPaths.GetActivityFilePath(_projectPath, activityId, startedAt);
         var payload = JsonSerializer.SerializeToUtf8Bytes(record, s_jsonOptions);
-        await AtomicFile.WriteAsync(path, payload, overwrite: true, cancellationToken).ConfigureAwait(false);
+        if (issueReceipt && payload.Length > ActivityWriteReceipt.MaxBytes)
+        {
+            throw new InvalidDataException("Activity 超过 1 MiB 凭据写入上限。");
+        }
+
+        var sha256 = issueReceipt ? SHA256.HashData(payload) : null;
+        if (!await AtomicFile.WriteAsync(path, payload, overwrite: !issueReceipt, cancellationToken).ConfigureAwait(false))
+        {
+            throw new InvalidDataException("同一 UTC 日期的 Activity ID 已存在，未覆盖或签发凭据。");
+        }
+
+        // 提交点之后不再检查取消：写入已经提交，凭据必须对应这次提交，而非下一次打开文件时的内容。
+        return sha256 is null
+            ? null
+            : new ActivityWriteReceipt(this, activityId, startedAt, operationId, payload.Length, sha256);
     }
+
+    /// <summary>只读凭据定位的单个文件；验证真实字节后返回固定的磁盘摘要，不扫描历史或附件。</summary>
+    public async Task<ActivityReceiptSummary> ReadReceiptAsync(
+        ActivityWriteReceipt receipt,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(receipt);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!receipt.BelongsTo(this) || receipt.ByteLength is <= 0 or > ActivityWriteReceipt.MaxBytes)
+        {
+            throw new InvalidDataException("Activity 凭据不属于本存储或长度无效。");
+        }
+
+        var path = ActivityPaths.GetActivityFilePath(_projectPath, receipt.ActivityId, receipt.StartedAt);
+        var payload = await ActivityReceiptFile.ReadAsync(_projectPath, path, receipt.ByteLength, cancellationToken)
+            .ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (payload.Length != receipt.ByteLength || !receipt.MatchesHash(payload))
+        {
+            throw new InvalidDataException("磁盘 Activity 字节与写入凭据不符。");
+        }
+
+        var summary = ActivityReceiptSummary.Parse(payload, receipt);
+        cancellationToken.ThrowIfCancellationRequested();
+        return summary;
+    }
+
+    /// <summary>受限凭据只签发给小写 GUID N；该格式也排除了 Windows 保留设备名。</summary>
+    private static bool IsReceiptActivityId(string value) =>
+        value.Length == 32 && value.All(character => character is >= '0' and <= '9' or >= 'a' and <= 'f');
 
     /// <summary>查询摘要；损坏文件被跳过，不影响其余记录。</summary>
     public async Task<IReadOnlyList<ActivitySummary>> QueryAsync(ActivityQuery query, CancellationToken cancellationToken)
