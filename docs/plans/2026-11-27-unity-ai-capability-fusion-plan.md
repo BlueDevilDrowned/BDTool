@@ -905,6 +905,13 @@ Official 在发送任何 HTTP 前校验描述符自报的绝对工程身份，�
 
 **CLI 历史回读（真实宿主，无 Editor）。** 从本工作树运行 `pwsh -NoProfile -NonInteractive -File tools/catalog-review/Test-IsolatedActivityReadback.ps1`，主审独立复跑 `activity-readback-c88c1ed4ea744bd682eff22932c0a81c`，退出 0；起止构建指纹均为 `385d5cfa…`。`workspace.read`：CLI 读合成文件成功，MCP 读缺失文件返回 `NOT_FOUND`（业务退出 2，stdio 宿主正常退出 0）。CLI `activity list/show` 按新增 ID 分别找到一条 `cli` 和一条 `mcp` 来源的 local Activity；各自 `traceId=activityId`，两次 ID 不同。`activity export` 聚合总数 2、失败 1，回查未新增记录。从成功记录 `output.artifact` 匹配全部 86,732 字节及历史 SHA-256 `f089359442b451ece38b00ad653c24019f43a9fd38c5aa3e3bb7bbfc066b621a`；同一引用在新副本缺失为 missing，同长度更改一字节为 sha-mismatch，原件仍匹配。仓外 `receipt.json` SHA-256 `023457335a3a78d8e1e54a055f7ff1a37d23482d132858d87dfbb583470a8c0f`。副本反例是测试脚本的比较，不是产品自动校验、MCP 历史回读、Desktop 或业务提交 Proof。下一项仍是 §11.2 的真实 Editor 稳定绑定与非阻塞状态采样；未将 §15 或 M12 标为通过。
 
+**下一现场切片的判据（先冻结）。** 候选直接路由只向本轮已验明的 Official 回环端口发固定 GET，不经 BDTool、不发布新操作。先取空闲样本，单次投递本工程专用的非阻塞编译请求；只在同一轮独立 `begin` 已出现、`end` 尚未出现时取一次窗口样本，响应后复核身份和事件序列，再等相应 `end`。若响应到达后的复核已越过 `end`，宁可报告未命中；不根据近似时间、单次 `false` 或 `ready` 推导恢复。禁止续用已失效的 PID/端口或在新实例上补齐半轮。客户端 deadline、HTTP 失败、服务端明示 dispatcher 超时分别保留，不阻塞 Editor 主线程来制造通过。单样本成功也不等于 `workflow.diagnose-editor` 双 Provider 在线通过。
+**直接状态路由切片复跑（2026-12-01，仍未取得真实 HTTP/编译窗口）。** 本轮把候选 `GET /api/editor_status` 固定为同一已绑定 Official 回环端口的非阻塞单次采样；没有新增公共操作或别名。新增的 `OfficialDirectStatusSample.ps1` 只允许 `127.0.0.1:<port>/api/editor_status`、Bearer 内存凭据、无代理/重定向/Cookie，并把客户端 5 秒截止、协议错误、路由明示 dispatcher 超时和绑定变化分开；`Test-OfficialDirectStatusClassification.ps1` 在进程内模拟 Handler 覆盖 43 例，退出 0，未开 socket。`Test-DirectCompilationWindow.ps1` 覆盖 7 个窗判定和 5 个非法事件流，退出 0，均为合成测试。
+
+使用命令：`pwsh -NoProfile -NonInteractive -File tools/catalog-review/Invoke-IsolatedConsoleSample.ps1 -DirectStatusSample -Preimport`（运行前以 `. E:/AI/BDTools/M7TestArea/fusion-build/enter-run.ps1` 设置 E 盘运行环境）。run=`a4a716e274084a6fba92e0e7c3198ded`，退出码 1；在 `startup` 阶段 240 秒仍有 1 个额外 `Unity.exe`，未达到只含本轮 PID=20792 的身份门禁，因而**没有调用 GET、没有发布 `Temp/p1-direct-request`、没有产生 `Temp/p1-direct-events`，也没有向 Editor 投递编译请求**。随后独立枚举已归零，但不能把事后归零倒推为现场唯一性。预导入部分的 E 盘证据是退出码 0、`preimport/ready`、`Assembly-CSharp-Editor.dll` 含 `P1DirectCompilationWitness` 类型，GI/loaded 见证存在；这只证明夹具实际编译及装载准备，不是在线状态或业务结果。`Temp/b2-events` 仅有 `gi-verified`/`loaded`，不能证明本切片的请求数量。
+
+本切片实现与回归已提交 `397c72d`，仍需单独推送后核验远端。现场验收保持未通过：在能连续证明 E 盘隔离工程唯一 Official PID、描述符和独占回环监听的环境前，不重试、不放宽门禁、不把本次失败写成 `GET`/编译健康证明。双 Provider 在线诊断、Activity/Proof 跨入口关联、Desktop 历史回读、P2/P3 写操作和 M12 仍是后续独立门禁。
+
 ### M9：能力目录和适配层（分阶段）
 
 交付：
