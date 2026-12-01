@@ -1,13 +1,12 @@
 using System.Text.Json;
 using BDTool.Contracts;
 using BDTool.Contracts.Operations;
-using ModelContextProtocol;
 using ModelContextProtocol.Protocol;
 
 namespace BDTool.Mcp;
 
 /// <summary>
-/// MCP Resource 只提供公共目录与项目上下文。目录不触达 Provider；
+/// 公开列表只提供目录与项目上下文，不枚举按当前连接凭据回读的 Activity；
 /// 项目上下文仍通过 Application Gateway 执行并保留 Activity。
 /// </summary>
 internal sealed class McpResources
@@ -24,8 +23,11 @@ internal sealed class McpResources
     private readonly IOperationCatalog _catalog;
     private readonly McpOperationInvoker _invoker;
 
-    public McpResources(IOperationCatalog catalog, McpOperationInvoker invoker)
+    private readonly McpSessionActivities? _session;
+
+    public McpResources(IOperationCatalog catalog, McpOperationInvoker invoker, McpSessionActivities? session = null)
     {
+        _session = session;
         _catalog = catalog ?? throw new ArgumentNullException(nameof(catalog));
         _invoker = invoker ?? throw new ArgumentNullException(nameof(invoker));
     }
@@ -57,7 +59,11 @@ internal sealed class McpResources
     public async Task<ReadResourceResult> ReadAsync(string uri, CancellationToken cancellationToken)
     {
         string text;
-        if (string.Equals(uri, CatalogUri, StringComparison.Ordinal))
+        if (_session is not null && uri.StartsWith(McpSessionActivities.Prefix, StringComparison.Ordinal))
+        {
+            text = await _session.ReadAsync(uri, cancellationToken).ConfigureAwait(false);
+        }
+        else if (string.Equals(uri, CatalogUri, StringComparison.Ordinal))
         {
             var payload = new
             {
@@ -74,7 +80,7 @@ internal sealed class McpResources
         }
         else
         {
-            throw new McpException("未知 MCP Resource：" + uri);
+            throw McpSessionActivities.Missing();
         }
 
         return new ReadResourceResult

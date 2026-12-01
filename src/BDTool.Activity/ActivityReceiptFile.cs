@@ -35,6 +35,25 @@ internal static class ActivityReceiptFile
     private const uint VolumeNameGuid = 1; // FILE_NAME_NORMALIZED 为 0。
     private const uint VolumeNameNt = 2;
 
+    /// <summary>发现阶段只判断已绑定的卷是否支持回读；不能替代每次读原件的句柄校验。</summary>
+    internal static bool SupportsProject(string projectRoot)
+    {
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(projectRoot)) return false;
+        try
+        {
+            var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(projectRoot));
+            ValidateDrivePath(root);
+            if (!Directory.Exists(root)) return false;
+            using var volume = OpenVolumeRoot(root[..DrivePrefixLength], out _);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException or
+            UnauthorizedAccessException or Win32Exception or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>沿已打开的目录逐段定位同一叶句柄，验证身份和大小后精确读取到 EOF。</summary>
     internal static async Task<byte[]> ReadAsync(
         string projectRoot, string path, int expectedLength, CancellationToken cancellationToken)

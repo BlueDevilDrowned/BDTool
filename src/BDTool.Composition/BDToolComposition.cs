@@ -8,6 +8,7 @@ using BDTool.Application.Offline;
 using BDTool.Activity;
 using BDTool.Composition.PrefabReview;
 using BDTool.Contracts;
+using BDTool.Contracts.Activity;
 using BDTool.Contracts.Agents;
 using BDTool.Contracts.Capabilities;
 using BDTool.Contracts.Editor;
@@ -55,9 +56,24 @@ public static class BDToolComposition
     /// 装配运行时：目录 + Workspace/可选 Editor Provider + Handler + 文件存储 + 网关。
     /// 基础设施只在这里创建，CLI 通过运行时访问器查询 Activity。
     /// </summary>
-    public static BDToolRuntime Create(BDToolCompositionOptions? options = null)
+    public static BDToolRuntime Create(BDToolCompositionOptions? options = null) =>
+        CreateCore(options ?? new BDToolCompositionOptions(), captureMcpActivity: false, out _);
+
+    /// <summary>为单个 MCP 宿主装配绑定项目的捕获器；普通运行时不装配该端口。</summary>
+    public static BDToolRuntime CreateForMcp(BDToolCompositionOptions options, out McpActivityCapture capture)
     {
-        options ??= new BDToolCompositionOptions();
+        ArgumentNullException.ThrowIfNull(options);
+        var runtime = CreateCore(options, captureMcpActivity: true, out var mcpCapture);
+        capture = mcpCapture!; // 仅此入口启用捕获器，且与网关共用同一个项目存储实例。
+        return runtime;
+    }
+
+    /// <summary>共享组合流程，只按宿主类型替换网关的 Activity 写入端口。</summary>
+    private static BDToolRuntime CreateCore(
+        BDToolCompositionOptions options,
+        bool captureMcpActivity,
+        out McpActivityCapture? capture)
+    {
         var projectPath = string.IsNullOrWhiteSpace(options.ProjectPath)
             ? Directory.GetCurrentDirectory()
             : Path.GetFullPath(options.ProjectPath);
@@ -70,6 +86,8 @@ public static class BDToolComposition
 
         // 项目级存储负责原子写入与查询，网关只接触端口。
         var activityStore = new FileActivityStore(projectPath);
+        capture = captureMcpActivity ? new McpActivityCapture(activityStore) : null;
+        IActivitySink activitySink = capture is null ? activityStore : capture;
         var artifactStore = new FileArtifactStore(projectPath);
         var settingsStore = new FileProjectSettingsStore(projectPath);
 
@@ -174,7 +192,7 @@ public static class BDToolComposition
             handlers,
             capabilities,
             contextFactory,
-            activityStore,
+            activitySink,
             projectPath: projectPath,
             appVersion: options.AppVersion,
             providers: providers,

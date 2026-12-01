@@ -1,6 +1,8 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using BDTool.Activity;
 using BDTool.Application.Serialization;
+using BDTool.Composition;
 using BDTool.Contracts;
 using BDTool.Contracts.Activity;
 using BDTool.Contracts.Gateway;
@@ -10,73 +12,68 @@ using ModelContextProtocol.Protocol;
 namespace BDTool.Mcp;
 
 /// <summary>
-/// MCP 到 Application 的唯一工具调用边界。参数对象是操作输入本身，
-/// 不是带命令或 Provider 类型的外壳；审计来源固定为 mcp。
+/// MCP 到 Application 的唯一工具调用边界。普通工具可由当前 stdio 会话获得受限回读票，
+/// 但业务信封和 Catalog 不增加历史查询字段。
 /// </summary>
 internal sealed class McpOperationInvoker
 {
-    private static readonly JsonSerializerOptions s_inputOptions = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase
-    };
-
+    private static readonly JsonSerializerOptions s_inputOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
     private readonly IApplicationGateway _gateway;
     private readonly string _projectPath;
+    private readonly McpActivityCapture? _capture;
+    private readonly IOperationCatalog? _catalog;
 
-    public McpOperationInvoker(IApplicationGateway gateway, string projectPath)
+    public McpOperationInvoker(IApplicationGateway gateway, string projectPath,
+        McpActivityCapture? capture = null, IOperationCatalog? catalog = null)
     {
         _gateway = gateway ?? throw new ArgumentNullException(nameof(gateway));
         _projectPath = projectPath ?? throw new ArgumentNullException(nameof(projectPath));
+        _capture = capture;
+        _catalog = catalog;
     }
 
-    /// <summary>只在工具响应元数据中回传关联 ID；不采用入站元数据或 JSON-RPC 编号。</summary>
-    public async ValueTask<CallToolResult> InvokeAsync(
-        CallToolRequestParams parameters,
-        CancellationToken cancellationToken)
+    /// <summary>只在工具响应元数据中回传关联 ID；不采用客户端自报编号或 JSON-RPC 编号。</summary>
+    public async ValueTask<CallToolResult> InvokeAsync(CallToolRequestParams parameters, CancellationToken cancellationToken,
+        Action<McpSessionActivities.Candidate>? onCandidate = null)
     {
         ArgumentNullException.ThrowIfNull(parameters);
-        if (string.IsNullOrWhiteSpace(parameters.Name))
-        {
-            throw new ArgumentException("MCP 工具名不能为空。", nameof(parameters));
-        }
+        if (string.IsNullOrWhiteSpace(parameters.Name)) throw new ArgumentException("MCP 工具名不能为空。", nameof(parameters));
+        var inputJson = parameters.Arguments is null ? "{}" : JsonSerializer.Serialize(parameters.Arguments, s_inputOptions);
+        var invocationId = Guid.NewGuid().ToString("N");
+        Task<OperationResult> Dispatch() => ExecuteWithActivityAsync(invocationId, parameters.Name, inputJson, cancellationToken);
 
-        var inputJson = parameters.Arguments is null
-            ? "{}"
-            : JsonSerializer.Serialize(parameters.Arguments, s_inputOptions);
-        var (result, invocationId) = await ExecuteWithActivityAsync(parameters.Name, inputJson, cancellationToken)
-            .ConfigureAwait(false);
-        var text = OperationResultJsonSerializer.Serialize(result);
-        return new CallToolResult
+        OperationResult result;
+        Func<CancellationToken, Task<ActivityReceiptSummary>>? read = null;
+        var descriptor = _catalog?.Find(parameters.Name);
+        var canIssueReadback = _capture is not null && onCandidate is not null &&
+            parameters.Name is not ("unity.component.remove" or "project.context") &&
+            descriptor is not null && descriptor.Id == parameters.Name && McpToolCatalog.IsExposed(descriptor);
+        if (canIssueReadback)
+            (result, read) = await _capture!.CaptureAsync(invocationId, parameters.Name, Dispatch).ConfigureAwait(false);
+        else
+            result = await Dispatch().ConfigureAwait(false);
+
+        var response = new CallToolResult
         {
-            Content = new List<ContentBlock>
-            {
-                new TextContentBlock { Text = text }
-            },
+            Content = new List<ContentBlock> { new TextContentBlock { Text = OperationResultJsonSerializer.Serialize(result) } },
             StructuredContent = OperationResultJsonSerializer.SerializeToElement(result),
             IsError = result.Status != OperationStatus.Completed,
-            // ID 只关联这次调用，不保证 Activity 已落盘。
             Meta = new JsonObject { ["bdtool/invocationId"] = invocationId }
         };
+        if (read is not null) onCandidate!(new(invocationId, read));
+        return response;
     }
 
-    /// <summary>资源仍只返回原业务结果，不暴露工具调用元数据。</summary>
-    public async Task<OperationResult> ExecuteAsync(
-        string operationId,
-        string inputJson,
-        CancellationToken cancellationToken)
+    /// <summary>固定资源调用仍只返回业务结果，不登记会话读票。</summary>
+    public async Task<OperationResult> ExecuteAsync(string operationId, string inputJson, CancellationToken cancellationToken)
     {
-        var (result, _) = await ExecuteWithActivityAsync(operationId, inputJson, cancellationToken)
-            .ConfigureAwait(false);
-        return result;
+        var activityId = Guid.NewGuid().ToString("N");
+        return await ExecuteWithActivityAsync(activityId, operationId, inputJson, cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>每次只分派一次，返回本次传给 Gateway 的同一个 Activity ID。</summary>
-    private async Task<(OperationResult Result, string InvocationId)> ExecuteWithActivityAsync(
-        string operationId,
-        string inputJson,
-        CancellationToken cancellationToken)
+    private async Task<OperationResult> ExecuteWithActivityAsync(
+        string activityId, string operationId, string inputJson, CancellationToken cancellationToken)
     {
-        var activityId = Guid.NewGuid().ToString("n");
         var request = new OperationRequest
         {
             OperationId = operationId,
@@ -88,15 +85,8 @@ internal sealed class McpOperationInvoker
             ActivityId = activityId,
             TraceId = activityId,
             Source = ActivitySources.Mcp,
-            Actor = new ActivityActor
-            {
-                Type = ActorTypes.Ai,
-                AgentId = string.Empty,
-                SessionId = string.Empty
-            }
+            Actor = new ActivityActor { Type = ActorTypes.Ai, AgentId = string.Empty, SessionId = string.Empty }
         };
-
-        var result = await _gateway.ExecuteAsync(request, activity, cancellationToken).ConfigureAwait(false);
-        return (result, activityId);
+        return await _gateway.ExecuteAsync(request, activity, cancellationToken).ConfigureAwait(false);
     }
 }

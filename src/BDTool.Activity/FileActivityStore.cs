@@ -38,6 +38,9 @@ public sealed class FileActivityStore : IActivitySink, IActivityQuery, IActivity
 
     private readonly string _projectPath;
 
+    /// <summary>只读探测已指定项目的卷是否支持受限回读；不为未绑定项目推断当前工作目录。</summary>
+    public static bool SupportsReceiptReadback(string projectPath) => ActivityReceiptFile.SupportsProject(projectPath);
+
     /// <summary>使用项目根创建存储；所有路径都由 ProjectLayout 推导。</summary>
     public FileActivityStore(string projectPath)
     {
@@ -50,7 +53,7 @@ public sealed class FileActivityStore : IActivitySink, IActivityQuery, IActivity
     /// </summary>
     public async Task RecordAsync(ActivityRecord record, CancellationToken cancellationToken)
     {
-        await RecordCoreAsync(record, issueReceipt: false, cancellationToken).ConfigureAwait(false);
+        await RecordCoreAsync(record, ReceiptMode.None, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -61,13 +64,25 @@ public sealed class FileActivityStore : IActivitySink, IActivityQuery, IActivity
         ActivityRecord record,
         CancellationToken cancellationToken)
     {
-        return (await RecordCoreAsync(record, issueReceipt: true, cancellationToken).ConfigureAwait(false))!;
+        return (await RecordCoreAsync(record, ReceiptMode.Required, cancellationToken).ConfigureAwait(false))!;
     }
 
-    /// <summary>用同一份序列化字节进行单次原子写入；只有受限写入才检查限额并计算哈希。</summary>
+    /// <summary>
+    /// 适格时受限写入并签发凭据；仅签发条件或大小不满足时才按普通审计语义写入并返回空。
+    /// 两者都只尝试一次写入；受限写入冲突及其他写入故障不降级、不覆盖。
+    /// </summary>
+    public Task<ActivityWriteReceipt?> RecordWithOptionalReceiptAsync(
+        ActivityRecord record,
+        CancellationToken cancellationToken) =>
+        RecordCoreAsync(record, ReceiptMode.IfEligible, cancellationToken);
+
+    /// <summary>区分兼容审计、严格凭据及允许保留兼容审计的可选凭据请求。</summary>
+    private enum ReceiptMode { None, Required, IfEligible }
+
+    /// <summary>用同一份序列化字节进行单次原子写入；只有实际受限写入才计算哈希。</summary>
     private async Task<ActivityWriteReceipt?> RecordCoreAsync(
         ActivityRecord record,
-        bool issueReceipt,
+        ReceiptMode receiptMode,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(record);
@@ -85,18 +100,25 @@ public sealed class FileActivityStore : IActivitySink, IActivityQuery, IActivity
         }
 
         var operationId = record.OperationId;
+        bool issueReceipt = receiptMode != ReceiptMode.None;
         if (issueReceipt && (!IsReceiptActivityId(activityId)
             || !string.Equals(record.TraceId, activityId, StringComparison.Ordinal)
             || !string.Equals(record.Source, ActivitySources.Mcp, StringComparison.Ordinal)
             || !OperationIdRules.IsValid(operationId, out _)))
         {
-            throw new ArgumentException("Activity 的 ID、追踪 ID、来源或操作 ID 不符合凭据写入约束。", nameof(record));
+            if (receiptMode == ReceiptMode.Required)
+                throw new ArgumentException("Activity 的 ID、追踪 ID、来源或操作 ID 不符合凭据写入约束。", nameof(record));
+
+            issueReceipt = false;
         }
 
         // 宽松历史记录允许缺失退出码或未定义状态，但不能为不可投影的记录签发回读凭据。
         if (issueReceipt && (record.ExitCode is null || !Enum.IsDefined(record.Status)))
         {
-            throw new InvalidDataException("Activity 必须包含退出码和已定义的状态，才能签发凭据。");
+            if (receiptMode == ReceiptMode.Required)
+                throw new InvalidDataException("Activity 必须包含退出码和已定义的状态，才能签发凭据。");
+
+            issueReceipt = false;
         }
 
         // AtomicFile 会补建父目录；若绑定项目根不存在，直接拒绝写入，
@@ -112,7 +134,11 @@ public sealed class FileActivityStore : IActivitySink, IActivityQuery, IActivity
         var payload = JsonSerializer.SerializeToUtf8Bytes(record, s_jsonOptions);
         if (issueReceipt && payload.Length > ActivityWriteReceipt.MaxBytes)
         {
-            throw new InvalidDataException("Activity 超过 1 MiB 凭据写入上限。");
+            if (receiptMode == ReceiptMode.Required)
+                throw new InvalidDataException("Activity 超过 1 MiB 凭据写入上限。");
+
+            // 直接用已序列化的字节兼容写入，不重试、不重新取样可变的记录对象。
+            issueReceipt = false;
         }
 
         var sha256 = issueReceipt ? SHA256.HashData(payload) : null;

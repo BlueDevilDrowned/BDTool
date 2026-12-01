@@ -116,6 +116,82 @@ public sealed class ActivityWriteReceiptTests
     {
         using var project = new TemporaryProject();
         var record = CreateRecord();
+        MakeIneligible(record, variant);
+        var error = await Record.ExceptionAsync(() => new FileActivityStore(project.ProjectPath).RecordWithReceiptAsync(record, default));
+        Assert.True(error is ArgumentException or InvalidDataException);
+        Assert.Empty(Directory.EnumerateFiles(project.ProjectPath, "*", SearchOption.AllDirectories));
+    }
+
+    /// <summary>不适格和超限都必须保留普通审计的覆盖和字节语义，而不是吞掉这条记录。</summary>
+    [Theory]
+    [InlineData("source")]
+    [InlineData("trace")]
+    [InlineData("upper-id")]
+    [InlineData("operation")]
+    [InlineData("exit-code")]
+    [InlineData("status")]
+    [InlineData("oversize")]
+    public async Task OptionalReceipt_IneligibleRecordOverwritesWithOrdinaryBytes(string variant)
+    {
+        using var project = new TemporaryProject();
+        using var ordinary = new TemporaryProject();
+        var store = new FileActivityStore(project.ProjectPath);
+        var record = CreateRecord();
+        MakeIneligible(record, variant);
+
+        // 先放一个同日同 ID 的历史版本，验证不适格时兼容路径确实可以整体替换。
+        var finalPreview = record.Input.PreviewJson;
+        record.Input.PreviewJson = "old-record";
+        await store.RecordAsync(record, default);
+        var before = Manifest(project.ProjectPath);
+        record.Input.PreviewJson = finalPreview;
+        await new FileActivityStore(ordinary.ProjectPath).RecordAsync(record, default);
+
+        Assert.Null(await store.RecordWithOptionalReceiptAsync(record, default));
+        var after = Manifest(project.ProjectPath);
+        Assert.Single(after);
+        Assert.NotEqual(before[0], after[0]);
+        Assert.Equal(Manifest(ordinary.ProjectPath), after);
+        if (variant == "oversize")
+        {
+            var path = ActivityPaths.GetActivityFilePath(project.ProjectPath, record.ActivityId, record.StartedAt);
+            Assert.True(new FileInfo(path).Length > 1024 * 1024);
+        }
+    }
+
+    /// <summary>适格记录写入后签发；碰撞必须保留第一次提交的字节，不能偷偷降级为覆盖写。</summary>
+    [Fact]
+    public async Task OptionalReceipt_EligibleCollisionDoesNotReplaceCommittedRecord()
+    {
+        using var project = new TemporaryProject();
+        var store = new FileActivityStore(project.ProjectPath);
+        var record = CreateRecord();
+
+        Assert.NotNull(await store.RecordWithOptionalReceiptAsync(record, default));
+        var committed = Manifest(project.ProjectPath);
+        Assert.Single(committed);
+        record.Status = OperationStatus.Partial;
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => store.RecordWithOptionalReceiptAsync(record, default));
+        Assert.Equal(committed, Manifest(project.ProjectPath));
+    }
+
+    /// <summary>可选只针对签发资格；权限、目录或其他写入故障仍由调用方处理。</summary>
+    [Fact]
+    public async Task OptionalReceipt_WriteFailureIsNotReportedAsIneligible()
+    {
+        using var project = new TemporaryProject();
+        await File.WriteAllTextAsync(project.Resolve(".bdtool"), "block parent");
+        var before = Manifest(project.ProjectPath);
+        var store = new FileActivityStore(project.ProjectPath);
+
+        await Assert.ThrowsAnyAsync<IOException>(() => store.RecordWithOptionalReceiptAsync(CreateRecord(), default));
+        Assert.Equal(before, Manifest(project.ProjectPath));
+    }
+
+    /// <summary>让严格与可选模式使用一致的不适格输入，分别验证拒写与兼容写。</summary>
+    private static void MakeIneligible(ActivityRecord record, string variant)
+    {
         switch (variant)
         {
             case "source": record.Source = ActivitySources.Cli; break;
@@ -126,9 +202,6 @@ public sealed class ActivityWriteReceiptTests
             case "status": record.Status = (OperationStatus)(-1); break;
             case "oversize": record.Input.PreviewJson = new string('x', 1024 * 1024); break;
         }
-        var error = await Record.ExceptionAsync(() => new FileActivityStore(project.ProjectPath).RecordWithReceiptAsync(record, default));
-        Assert.True(error is ArgumentException or InvalidDataException);
-        Assert.Empty(Directory.EnumerateFiles(project.ProjectPath, "*", SearchOption.AllDirectories));
     }
 
     [WindowsFact]
