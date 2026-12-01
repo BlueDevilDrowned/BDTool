@@ -721,7 +721,7 @@ BDTool.Orchestration
 | 顺序 | 完成条件 | 状态与接手位置 |
 | --- | --- | --- |
 | A：默认公共目录 | 同一构建运行 CLI 和 stdio MCP，动态对照所有默认公开操作的输入/输出 schema；以代表性成功/失败检查状态、错误和 Activity 来源。打包 Skill 通过真实 CLI 查询目录与 Provider 能力；固定命令示例逐条验证契约，绝不直接执行文档给出的写操作。 | 2026-11-30 已通过本切片；干净检出 `286241a`，见下方复跑步骤和[验收收据](./evidence/2026-11-30-public-catalog-parity.json)。 |
-| B：P1 诊断 | 盘点既有操作、Provider 支持和等价入口；以真实隔离 Editor 验收尚未覆盖的能力及 `workflow.diagnose-editor`，列出 Activity/错误/Proof 与 M12 的边界。 | 仅 B1 通过（2026-11-30，见下）；其余 B 未验收，不代表 M12、Desktop 或发布。 |
+| B：P1 诊断 | 盘点既有操作、Provider 支持和等价入口；以真实隔离 Editor 验收尚未覆盖的能力及 `workflow.diagnose-editor`，列出 Activity/错误/Proof 与 M12 的边界。 | B1 已通过；B2 已验收三个既有入口及其能力边界（见下），不是完整编译健康判定；其余 B 未验收，不代表 M12、Desktop 或发布。 |
 
 执行约束：主代理遵循 `project-refactor-review`，负责最终差异、验收证据及 Git；子代理各有唯一写入范围，不得创建新对话、线程、下层代理或自行提交推送。测试项目、临时文件和日志只放 E 盘工作区，不读取或修改 `D:/UnityHub/Project/TitanFall2验证`。使用合成项目和显式路径；不将写操作枚举等同于执行，不记录票据、密钥或私有账本。保留用户改动，不做全树暂存；每次通过验收后在此卡记录实际命令/退出结果/限制，按职责提交并推送检查点，再核对远端 SHA。未通过保留具体缺口，不勾销、不发版。
 
@@ -781,7 +781,48 @@ if ($LASTEXITCODE) { throw '真实 Editor 未通过' }
 
 真实 CLI 命令为 `dotnet <cli.dll> run project.console-get --project <隔离工程> --editor-provider official --json --input-json '{"tail":3,"level":"log"}'`；`dotnet <mcp.dll> serve --project <同一工程> --editor-provider official` 握手后发 `tools/call`，入参直接取 CLI 页。最终核对后向已复核绑定的自建进程发送 `editor quit {}`，确认进程退出。未在原始工程上运行任何命令。
 
-**剩余项（本轮未执行）：** B2 及后续仍须独立授权和验收；本轮不验其他 Provider、重启/跨会话、缓冲区丢失、Desktop、发布或 M12 Job/Proof。
+**B1 收尾时的剩余项：** 当时 B2 及后续仍须独立授权和验收；本轮不验其他 Provider、重启/跨会话、缓冲区丢失、Desktop、发布或 M12 Job/Proof。
+
+**B2：既有状态和 Console 摘要验收（2026-12-01）。** 分支 `codex/b2-editor-status`，从已核对的 B1 远端 `085d59b` 起步。实际构建/夹具 `81552bc`；无产品代码、公共 schema、操作别名或 workflow 变更。见[脱敏收据](./evidence/2026-12-01-official-editor-status.json)、[真实验收脚本](../../tools/catalog-review/Test-OfficialEditorStatus.ps1)、[编译事件夹具](../../tools/catalog-review/fixtures/B2CompilationWitness.cs)。结论是**三个入口有不同的证据用途，不能独立组成可靠的四态编译诊断器**。
+
+| 同一隔离实例/离线对照 | `project.context.data.editor` | `system.doctor` 的 `unity.connection` | `project.console-status`：`errors` / `compilationFailed` |
+| --- | --- | --- | --- |
+| 稳定基线 | ready / connected | pass | 2 / false |
+| Unity 真实 `compilationStarted` 回调内 | ready / connected | pass | 2 / false |
+| 合成 `#error` 被编译器报告，编译结束 | ready / connected | pass | 3 / true |
+| 修复、重载、源文件 SHA-256 恢复 | ready / connected | pass | 3 / false |
+| 无描述符的另一个 E 盘合成工程（编译状态未知） | completed，not-found / 未连接 | completed，not-found / warn | failed / `EDITOR_NOT_FOUND`，CLI 退出 4，无摘要 |
+
+前四行三个 CLI 调用均 completed / 0；warnings 和 logs 均为零。2 个基线错误来自保留缓冲，不是初始验收前提。稳定窗口在三个公共操作前后读 Official `console status` 对照。编译窗口以 Unity 的 `EditorApplication.isCompiling` 和本轮开始/结束事件定界，夹具**限时保留回调**以容纳三次读取，不是耗时测量。在窗口内拿到 false 只说明最后一次采样未标记失败；失败位变回 false 也不会抹去历史错误。上游保留的计数不等于 Unity 窗口实时计数。`/api/status` 是 Pipeline 服务状态；context 和 doctor 的 ready 是服务可用并匹配目标，不是编译成功。无样本、错型样本在模拟协议得到 null，不是 false；没有在真实 Editor 中强造 null 样本。
+
+绑定门禁核对启动 PID/程序和 `-projectPath`、工程内非重解析点描述符的路径/PID/版本/心跳、监听端口所有者。重载期间描述符暂缺只等待，不探测别的工程。最终五组各三次 CLI 读取均验证了唯一新增 Activity 的操作、来源、状态、退出码、无变更资产。context/doctor 的 Activity 是 `local`（本地组合操作，读取 Official 状态）；摘要是 `official`。离线摘要的 `official` 是失败调用归属，**不证明 Editor 执行了命令**。Akio 静态声明 `editor.status`，未声明 `editor.console.status`；未在 Akio 上执行。B2 没有复验 MCP、Desktop、完整项目文件清单、Job 或 Proof。
+
+**实跑与复跑（PowerShell 7.5+；E 盘专用区，不复用旧 PID）。** `b2-editor-run` 为仓库外的专有目录。`UnityProject/Packages/manifest.json` 从 B1 合成工程复制，将本地包路径 `file:../../deps` 替换为 `file:../../../b1-console-run/deps`；复制 B1 的 `ProjectSettings/ProjectVersion.txt`。将本分支编译夹具复制至 `Assets/Editor/B2CompilationWitness.cs`，用 `[IO.File]::WriteAllText` 初始化 `Assets/B2Subject.cs` 为 `internal class B2Subject {}` 加 LF（无 BOM）。仅对专用新工程或已恢复的同一夹具复跑。预建以下 E 盘目录，运行目录为本分支根：
+
+```powershell
+$o='E:/AI/BDTools/M7TestArea/b2-editor-run'; $p="$o/UnityProject"
+$env:TEMP=$env:TMP=$env:NUGET_SCRATCH="$o/tmp"; $env:DOTNET_CLI_HOME="$o/home"
+$env:NUGET_PACKAGES='E:/AI/BDTools/M7TestArea/b1-console-run/home/.nuget/packages'
+$env:NUGET_HTTP_CACHE_PATH="$o/http"; $env:NUGET_PLUGINS_CACHE_PATH="$o/plugins"
+# 初次联网还原曾超时；改用已有本地缓存还原，再构建测试。
+dotnet restore tests/BDTool.Tests -p:RestoreSources=$env:NUGET_PACKAGES -p:NuGetAudit=false
+if ($LASTEXITCODE) { throw 'restore failed' }
+dotnet test tests/BDTool.Tests -c Release --no-restore -p:UseSharedCompilation=false --filter 'FullyQualifiedName~OfficialEditorKernelTests'
+if ($LASTEXITCODE) { throw 'Official tests failed' }
+$env:BDTOOL_B2_WITNESS_ROOT=[IO.Path]::GetFullPath($p); $env:UPM_CACHE_ROOT="$o/upm"
+$env:USERPROFILE="$o/home"; $env:APPDATA="$o/appdata"; $env:LOCALAPPDATA="$o/local"
+$env:UNITY_LOG_FILE="$o/logs/editor3.log"
+$e=Start-Process 'D:/Unity文件夹/6000.6.0f1/Editor/Unity.exe' -WorkingDirectory $p -WindowStyle Hidden -PassThru -ArgumentList @(
+ '-batchmode','-nographics','-projectPath',$p,'-logFile',"$o/logs/editor3.log",'-upmLogFile',"$o/logs/upm3.log",
+ '-crash-report-folder',"$o/logs/crash",'-giCustomCacheLocation',"$o/gi",'-disable-assembly-updater')
+# 待本次启动/import/心跳就绪，并在 Editor 日志确认 GI 缓存指向 E 盘后运行。
+pwsh -NoProfile -File tools/catalog-review/Test-OfficialEditorStatus.ps1 -EditorProcessId $e.Id
+if ($LASTEXITCODE) { throw 'live B2 failed' }
+```
+
+最终脚本退出 0；验证后再次核对绑定，通过 `editor quit` 退出并等待同一进程消失。原始输出留 E 盘 `b2-editor-run/logs`，仅入库脱敏收据。早期一次重载中描述符消失触发门禁退出；另一次预检日志显示 Unity 自动选择了 **C 盘默认 GI 缓存**，未计入最终验收，未动共享缓存。最终用进程级 `-giCustomCacheLocation` 实测选中 E 盘，不能据此声称所有旧试跑或操作系统级 I/O 从未碰 C 盘。
+
+Official 类 20/20（含 6 个 B2 模拟摘要用例），不是全套测试绿。较宽过滤器 `FullyQualifiedName~OfficialEditorKernelTests|FullyQualifiedName~ProjectContext|FullyQualifiedName~Doctor` 为 45 过 / 4 失败；在干净 B1 工作树的既有 Release 测试程序集用 `--no-restore --no-build` 定向复现同四项：三个 doctor 用例期望 `M8.1`、实为 `M8`，一个 MCP 用例期望 12 个工具、实为 27。未为 B2 修改全局版本或目录测试。**剩余：** 公开判定“正在编译”以及样本新鲜度、完整诊断 workflow、其他 Provider 和 M12 均不在这份收据的通过范围。
 
 2. 状态复用 `project.context.data.editor` 与 `system.doctor`；摘要复用 `project.console-status`。场景、对象和项目浏览复用 M10（`docs/decisions/0017-bdtool-m10-unity-inspection.md`）：外层 `completed` 不代表 Editor 健康或每个子步骤成功。后续单独冻结编译中、失败、恢复、未知的语义及 `workflow.diagnose-editor`，只在实际证据支持时报告健康。
 3. `unity.asset.dependencies` 尚无公开入口，先界定正向直接/传递依赖、预算与索引新鲜度，不承诺反向引用。`project.asset-snapshot` 只覆盖一个 Prefab，不是项目级资产快照。
