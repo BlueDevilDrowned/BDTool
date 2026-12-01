@@ -11,6 +11,7 @@ bdtool operations describe workspace.fingerprint --json
 
 ## 输入契约
 
+- `unity.asset.dependencies`：在已绑定的 Akio Editor 中查询 `Assets/` 内单个文件的正向依赖。`mode=direct`（默认）只查一跳，`transitive` 查可达集合；`limit` 默认 64、最大 256。结果只涵盖该次导入索引里 Provider 能加载且可安全表示的依赖，`truncated=true` 时另有条目。不用于判断谁引用它、能否删除或磁盘是否最新。Official 无对应绑定。
 - `project.asset-snapshot`：以 `assetPath` 指定项目内单个资产。
 - `project.prefab-set-active`：`assetPath`、`expectedSha256`、`isActive` 必填；`expectedSha256` 必须与写前磁盘指纹一致，`isActive` 为目标布尔值。示例用输入字段 `dryRun: true` 预览；不启用 dry-run 时才会尝试写入。
 - `workspace.fingerprint`：以 `relativePaths` 数组指定待核对的文件；本示例只核对授权资产的路径。

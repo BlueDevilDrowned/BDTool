@@ -30,6 +30,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             ["project.inspect"] = new("get_hierarchy", false),
             ["project.probe"] = new("bdtool_read_only_probe", false),
             ["project.asset-snapshot"] = new("bdtool_core_read", false),
+            [CapabilityIds.UnityAssetDependencies] = new(AkioAssetDependenciesProtocol.ToolName, false),
             [CapabilityIds.UnityPrefabInspect] = new(AkioPrefabInspectionProtocol.ToolName, false),
             [CapabilityIds.UnityPrefabPatch] = new(AkioPrefabPatchProtocol.ToolName, true),
             [CapabilityIds.UnityComponentModify] = new(AkioComponentModifyProtocol.ToolName, true),
@@ -101,6 +102,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 [CapabilityIds.EditorStatus] = true,
                 [CapabilityIds.EditorToolRead] = true,
                 [CapabilityIds.EditorToolWrite] = true,
+                [CapabilityIds.UnityAssetDependencies] = true,
                 [CapabilityIds.UnityPrefabInspect] = true,
                 [CapabilityIds.UnityPrefabPatch] = true,
                 [CapabilityIds.UnityComponentModify] = true,
@@ -149,6 +151,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         }
     }
 
+    /// <summary>完成只读绑定或写入安全预检后才登记 Job，保留专属协议需要的请求上下文。</summary>
     public async Task<OperationHandle> SubmitAsync(
         EditorOperationRequest request,
         CancellationToken cancellationToken)
@@ -169,9 +172,15 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 });
         }
 
-        var projectPath = ResolveRequestedProjectPath(request.ProjectPath);
+        var isAssetDependency = operationId == CapabilityIds.UnityAssetDependencies;
+        var projectPath = ResolveRequestedProjectPath(request.ProjectPath, redactPaths: isAssetDependency);
         var inputJson = ValidateInputJson(request.InputJson);
         var inputDryRun = ValidateOperationRequest(request, operation, inputJson);
+        var dependencyRequest = isAssetDependency ? AkioAssetDependenciesProtocol.ReadRequest(inputJson) : null;
+        if (dependencyRequest is not null)
+        {
+            inputJson = dependencyRequest.CreateWireInput();
+        }
         if (string.Equals(operationId, CapabilityIds.UnityPrefabInspect, StringComparison.Ordinal))
         {
             // 新 opt-in 字段只在请求开启时进入 wire，默认分支保持旧 Adapter 输入不变。
@@ -215,30 +224,51 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
 
         // 进程启动前完成项目身份、Editor 就绪状态与工具预期写入性检查。
         // 任何一项失败都不创建 Job，也不执行 tool call。
+        var preflightStage = StatusStage;
         try
         {
+            if (dependencyRequest is not null)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
             var status = await QueryStatusAsync(
                     projectPath,
                     timeoutMilliseconds,
-                    cancellationToken)
+                    cancellationToken,
+                    validateDependencyEnvelope: dependencyRequest is not null)
                 .ConfigureAwait(false);
             EnsureReadyForToolCall(status);
+
+            preflightStage = ToolSchemaStage;
+            if (dependencyRequest is not null)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
 
             await EnsureToolSchemaAsync(
                     operation.ToolName,
                     operation.ExpectedMutating,
                     projectPath,
                     timeoutMilliseconds,
-                    cancellationToken)
+                    cancellationToken,
+                    validateDependencySchema: dependencyRequest is not null)
                 .ConfigureAwait(false);
+            if (dependencyRequest is not null)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
         }
         catch (Exception exception)
         {
-            throw MapException(
+            var mapped = MapException(
                 exception,
-                ToolSchemaStage,
+                dependencyRequest is null ? ToolSchemaStage : preflightStage,
                 cancellationToken,
                 operation.ToolName);
+            throw dependencyRequest is null
+                ? mapped
+                : AkioAssetDependenciesProtocol.SanitizeInfrastructureFailure(mapped, preflightStage);
         }
 
         // 只有非 dry-run 的写操作才会在进程启动后形成副作用风险。请求与 Core
@@ -260,7 +290,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 "无法登记新的 Editor Job。");
         }
 
-        _ = RunJobAsync(job, projectPath, inputJson, timeoutMilliseconds);
+        _ = RunJobAsync(job, projectPath, inputJson, timeoutMilliseconds, dependencyRequest);
         return job.CreateHandle(OperationStatus.Running);
     }
 
@@ -393,9 +423,11 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         EditorJob job,
         string projectPath,
         string inputJson,
-        int timeoutMilliseconds)
+        int timeoutMilliseconds,
+        AkioAssetDependenciesProtocol.Request? dependencyRequest)
     {
         EditorOperationResult result;
+        var receivedProcessResult = false;
         try
         {
             var invocation = CreateInvocation(
@@ -410,24 +442,21 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                     invocation,
                     job.CancellationToken)
                 .ConfigureAwait(false);
-            using var document = AkioCliProtocol.ParseSuccess(processResult, ToolCallStage);
+            receivedProcessResult = true;
             result = new EditorOperationResult
             {
                 Handle = job.CreateHandle(OperationStatus.Completed),
                 Status = OperationStatus.Completed,
-                OutputJson = job.ToolName switch
-                {
-                    AkioPrefabInspectionProtocol.ToolName =>
-                        AkioPrefabInspectionProtocol.Unwrap(document.RootElement, ToolCallStage),
-                    AkioPrefabPatchProtocol.ToolName =>
-                        AkioPrefabPatchProtocol.Unwrap(document.RootElement, ToolCallStage),
-                    AkioComponentModifyProtocol.ToolName =>
-                        AkioComponentModifyProtocol.Unwrap(document.RootElement, ToolCallStage),
-                    AkioComponentAddProtocol.ToolName =>
-                        AkioComponentAddProtocol.Unwrap(document.RootElement, ToolCallStage),
-                    _ => AkioCliProtocol.GetDataJson(document.RootElement, ToolCallStage)
-                }
+                OutputJson = dependencyRequest is null
+                    ? ReadExistingToolOutput(job.ToolName, processResult)
+                    : AkioAssetDependenciesProtocol.ProjectOutput(
+                        processResult, dependencyRequest, ToolCallStage, job.CancellationToken)
             };
+        }
+        catch (EditorException exception) when (dependencyRequest is not null && !receivedProcessResult)
+        {
+            result = CreateFailedResult(job,
+                AkioAssetDependenciesProtocol.SanitizeInfrastructureFailure(exception, ToolCallStage));
         }
         catch (EditorException exception) when (exception.Code == ErrorCodes.ExecutionUncertain)
         {
@@ -480,6 +509,24 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         await RetainCompletedJobAsync(job).ConfigureAwait(false);
     }
 
+    /// <summary>既有操作继续使用原来的输出协议，不共享正向依赖的投影策略。</summary>
+    private static string ReadExistingToolOutput(string toolName, UnityCliProcessResult processResult)
+    {
+        using var document = AkioCliProtocol.ParseSuccess(processResult, ToolCallStage);
+        return toolName switch
+        {
+            AkioPrefabInspectionProtocol.ToolName =>
+                AkioPrefabInspectionProtocol.Unwrap(document.RootElement, ToolCallStage),
+            AkioPrefabPatchProtocol.ToolName =>
+                AkioPrefabPatchProtocol.Unwrap(document.RootElement, ToolCallStage),
+            AkioComponentModifyProtocol.ToolName =>
+                AkioComponentModifyProtocol.Unwrap(document.RootElement, ToolCallStage),
+            AkioComponentAddProtocol.ToolName =>
+                AkioComponentAddProtocol.Unwrap(document.RootElement, ToolCallStage),
+            _ => AkioCliProtocol.GetDataJson(document.RootElement, ToolCallStage)
+        };
+    }
+
     private async Task RetainCompletedJobAsync(EditorJob job)
     {
         if (_options.CompletedJobRetentionMilliseconds > 0)
@@ -492,10 +539,12 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         job.Dispose();
     }
 
+    /// <summary>读取绑定项目状态；正向依赖还要求信封的项目身份不可被重复字段覆盖。</summary>
     private async Task<EditorStatus> QueryStatusAsync(
         string projectPath,
         int timeoutMilliseconds,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool validateDependencyEnvelope = false)
     {
         var invocation = CreateInvocation(
             projectPath,
@@ -505,6 +554,11 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         var processResult = await _runner.RunAsync(invocation, cancellationToken)
             .ConfigureAwait(false);
         using var document = AkioCliProtocol.ParseSuccess(processResult, StatusStage);
+        if (validateDependencyEnvelope)
+        {
+            AkioAssetDependenciesProtocol.ValidateStatusEnvelope(document.RootElement, StatusStage);
+        }
+
         return ParseStatus(document.RootElement, projectPath);
     }
 
@@ -633,13 +687,15 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
     /// <summary>
     /// 在调用工具前读取并验证 unity-cli schema。工具名称必须匹配，
     /// `mutating` 必须是布尔值且与操作映射的 ExpectedMutating 完全一致。
+    /// 正向依赖额外要求已知的内建远程绑定和固定参数；其他操作保留原有检查。
     /// </summary>
     private async Task EnsureToolSchemaAsync(
         string toolName,
         bool expectedMutating,
         string projectPath,
         int timeoutMilliseconds,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool validateDependencySchema)
     {
         var invocation = CreateInvocation(
             projectPath,
@@ -649,6 +705,12 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             toolName);
         var processResult = await _runner.RunAsync(invocation, cancellationToken)
             .ConfigureAwait(false);
+        if (validateDependencySchema)
+        {
+            AkioAssetDependenciesProtocol.ValidateSchema(processResult, ToolSchemaStage);
+            return;
+        }
+
         if (toolName == AkioPrefabInspectionProtocol.ToolName
             && AkioPrefabInspectionProtocol.IsUnknownTool(processResult))
         {
@@ -781,7 +843,8 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         return invocation;
     }
 
-    private string ResolveRequestedProjectPath(string? requestedProjectPath)
+    /// <summary>校验 Provider 绑定路径；正向依赖错误不回显本机项目位置。</summary>
+    private string ResolveRequestedProjectPath(string? requestedProjectPath, bool redactPaths = false)
     {
         var boundProjectPath = NormalizeProjectPath(_options.ProjectPath);
         if (string.IsNullOrWhiteSpace(requestedProjectPath))
@@ -792,16 +855,21 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         var normalizedRequest = NormalizeProjectPath(requestedProjectPath);
         if (!AreSameProject(normalizedRequest, boundProjectPath))
         {
+            var details = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["stage"] = "input",
+                ["reason"] = "request_project_mismatch"
+            };
+            if (!redactPaths)
+            {
+                details["requestedProjectPath"] = normalizedRequest;
+                details["boundProjectPath"] = boundProjectPath;
+            }
+
             throw new EditorException(
                 ErrorCodes.InvalidArgument,
                 "请求项目与 Akio Provider 绑定的项目不一致。",
-                new Dictionary<string, string>(StringComparer.Ordinal)
-                {
-                    ["stage"] = "input",
-                    ["reason"] = "request_project_mismatch",
-                    ["requestedProjectPath"] = normalizedRequest,
-                    ["boundProjectPath"] = boundProjectPath
-                });
+                details);
         }
 
         return boundProjectPath;

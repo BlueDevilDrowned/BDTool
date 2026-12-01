@@ -50,6 +50,7 @@ namespace BDTool.Contracts.Providers
         public const string EditorToolWrite = "editor.tool.write";
         public const string EditorConsoleStatus = "editor.console.status";
         public const string EditorConsoleGet = "editor.console.get";
+        public const string UnityAssetDependencies = "unity.asset.dependencies";
         public const string UnitySceneInspect = "unity.scene.inspect";
         public const string UnityPrefabInspect = "unity.prefab.inspect";
         public const string UnityPrefabValidate = "unity.prefab.validate";

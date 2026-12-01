@@ -765,6 +765,45 @@
       "notes": "输入严格为 {assetPath}；Akio 使用 bdtool_core_read，Official 使用官方 script eval 的固定只读脚本，两者都收敛为 typed 7 字段快照。只读，不修改资产；两个 Provider 均已在 Unity 6 fixture 上完成真实端到端验证。"
     },
     {
+      "id": "unity.asset.dependencies",
+      "description": "读取当前导入索引中某个资产的正向可加载依赖。",
+      "effect": "read",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.asset.dependencies"],
+      "inputSchema": {
+        "type": "object", "additionalProperties": false, "required": ["assetPath"],
+        "properties": {
+          "assetPath": { "type": "string", "description": "Assets/ 下现存且已导入的文件，不接受目录或 .meta。" },
+          "mode": { "type": "string", "enum": ["direct", "transitive"], "default": "direct" },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 256, "default": 64 }
+        }
+      },
+      "resultSchema": {
+        "type": "object", "required": ["status"],
+        "if": { "properties": { "status": { "const": "completed" } } },
+        "then": {
+          "required": ["data"],
+          "properties": {
+            "data": {
+              "type": "object", "required": ["assetPath", "mode", "limit", "coverage", "dependencies", "totalCount", "truncated"],
+              "properties": {
+                "assetPath": { "type": "string" },
+                "mode": { "type": "string", "enum": ["direct", "transitive"] },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 256 },
+                "coverage": { "type": "string", "enum": ["provider-loadable-index"] },
+                "dependencies": { "type": "array", "items": { "type": "string" }, "maxItems": 256 },
+                "totalCount": { "type": "integer", "minimum": 0 },
+                "truncated": { "type": "boolean" }
+              }
+            }
+          }
+        },
+        "properties": { "status": { "type": "string" } }
+      },
+      "timeoutSeconds": 30, "artifacts": [], "implemented": true, "milestone": "P1", "availability": "available",
+      "notes": "仅支持经只读 schema 验证的 Akio 正向查询。不含自身，Ordinal 去重排序后裁剪；limit 不限制上游 Unity 扫描开销。不证明磁盘最新或可安全删除。Official 无对应绑定。"
+    },
+    {
       "id": "unity.prefab.inspect",
       "description": "只读检查指定 Prefab 的层级和组件槽位；不读取组件的序列化值。",
       "effect": "read",
