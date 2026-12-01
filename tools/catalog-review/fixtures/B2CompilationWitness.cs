@@ -16,6 +16,19 @@ internal static class B2CompilationWitness
     {
         if (!string.Equals(Root, Environment.GetEnvironmentVariable("BDTOOL_B2_WITNESS_ROOT"), StringComparison.OrdinalIgnoreCase))
             return;
+        // 新鲜度验收的独立工程还要求实测生效的 GI 缓存，不以进程启动参数代替。
+        if (Environment.GetEnvironmentVariable("BDTOOL_P1_SAMPLE_RUN") == "1")
+        {
+            var run = Directory.GetParent(Root).FullName;
+            var property = typeof(Lightmapping).GetProperty("diskCachePath",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            var selected = property?.GetValue(null) as string;
+            if (!Application.isBatchMode || Application.unityVersion != "6000.6.0f1" || string.IsNullOrEmpty(selected) ||
+                !string.Equals(Path.GetFullPath(selected).TrimEnd('\\', '/'), Path.Combine(run, "gi"), StringComparison.OrdinalIgnoreCase))
+                return;
+            EditorApplication.update += () => { if (File.Exists(Path.Combine(run, "end-test"))) EditorApplication.Exit(0); };
+            Record("gi-verified");
+        }
         CompilationPipeline.compilationStarted += OnBegin;
         CompilationPipeline.assemblyCompilationFinished += (_, messages) =>
         {

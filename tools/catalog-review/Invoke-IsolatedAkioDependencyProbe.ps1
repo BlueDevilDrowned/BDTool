@@ -7,24 +7,7 @@ param([Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{32}\z')][string]$Native
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 # 此启动器仅供已具备 ADR0027 隔离夹具与相应本机版本的复跑环境；只复制合成链及其 GUID。
-function Assert-PlainPath([string]$Path) {
-    $item=Get-Item -LiteralPath $Path -Force
-    while ($null -ne $item) {
-        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {throw 'Unexpected reparse point'}
-        if ($item -is [IO.FileInfo]) {$item=$item.Directory} else {$item=$item.Parent}
-    }
-}
-# 本地 UPM 包会由 Unity 递归读取；不允许包内链接把导入带出隔离区。
-function Assert-PlainPackage([string]$Path) {
-    Assert-PlainPath $Path
-    $stack=[Collections.Generic.Stack[string]]::new(); $stack.Push($Path)
-    while($stack.Count) {
-        foreach($item in [IO.DirectoryInfo]::new($stack.Pop()).EnumerateFileSystemInfos()) {
-            if($item.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Reparse entry in a local UPM package'}
-            if($item -is [IO.DirectoryInfo]){$stack.Push($item.FullName)}
-        }
-    }
-}
+. "$PSScriptRoot/IsolatedProbePaths.ps1"
 # 仅比较已启动并完成导入后、读取前后的持久工程内容，不把 Library 或临时输出算作工程改动。
 function Get-ProjectInventory([string]$Project) {
     $stack=[Collections.Generic.Stack[string]]::new(); $stack.Push($Project)

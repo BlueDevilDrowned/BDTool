@@ -825,7 +825,7 @@ if ($LASTEXITCODE) { throw 'live B2 failed' }
 Official 类 20/20（含 6 个 B2 模拟摘要用例），不是全套测试绿。较宽过滤器 `FullyQualifiedName~OfficialEditorKernelTests|FullyQualifiedName~ProjectContext|FullyQualifiedName~Doctor` 为 45 过 / 4 失败；在干净 B1 工作树的既有 Release 测试程序集用 `--no-restore --no-build` 定向复现同四项：三个 doctor 用例期望 `M8.1`、实为 `M8`，一个 MCP 用例期望 12 个工具、实为 27。未为 B2 修改全局版本或目录测试。**剩余：** 公开判定“正在编译”以及样本新鲜度、完整诊断 workflow、其他 Provider 和 M12 均不在这份收据的通过范围。
 
 2. 状态复用 `project.context.data.editor` 与 `system.doctor`；摘要复用 `project.console-status`。场景、对象和项目浏览复用 M10（`docs/decisions/0017-bdtool-m10-unity-inspection.md`）：外层 `completed` 不代表 Editor 健康或每个子步骤成功。后续单独冻结编译中、失败、恢复、未知的语义及 `workflow.diagnose-editor`，只在实际证据支持时报告健康。
-3. `unity.asset.dependencies` 尚无公开入口，先界定正向直接/传递依赖、预算与索引新鲜度，不承诺反向引用。`project.asset-snapshot` 只覆盖一个 Prefab，不是项目级资产快照。
+3. B2 收尾时 `unity.asset.dependencies` 尚无公开入口，先界定正向直接/传递依赖、预算与索引新鲜度，不承诺反向引用。`project.asset-snapshot` 只覆盖一个 Prefab，不是项目级资产快照。
 4. 进入 M12 前区分调用审计、实际执行 Provider、跨调用 Job ID 与最终 Proof。单次 Activity 或取消请求均不能证明 Job 终态；原始测试 XML 不能抵扣公共 Job 查询验收。截图、测试 Job、取消和完整诊断工作流仍待独立验收。
 
 **整份计划的推进位置（2026-12-01，`codex/fusion-plan`）。** 从 B2 已核对的远端 `462ad737bdc69a30437186b9e93569d36e467af8` 继续；不重置或改写 B2。不为每节另设终态，整体验收看 §15。当前先处理 §11 第 2 项，P2–P3、M12–M15 及最终跨入口审核按上列依赖保留。
@@ -842,11 +842,25 @@ Official 类 20/20（含 6 个 B2 模拟摘要用例），不是全套测试绿�
 
 **BDTool 正向资产依赖：公共只读切片已通过（2026-12-01）。** 新增 `unity.asset.dependencies`，CLI/MCP 使用同一 Handler、相同 Catalog 和 Akio 专属映射；Official 不支持，无脚本或反查回退。`assetPath` 检查磁盘边界并不代表已导入。Akio 请求逐次校验项目身份、0.19.1 内建只读 schema 和嵌套成功信封；Handler 再核验公开字段、顺序、总数和裁剪的一致性。
 
-- Release：`dotnet test tests/BDTool.Tests -c Release --no-build --filter 'FullyQualifiedName~AssetDependenc'` 为 **143/143**；测试程序集由实际工作树构建，无临时 MSBuild 导入。`dotnet build src/BDTool.Cli -c Release --no-restore --disable-build-servers` 成功。将 `AkioEditorKernelTests` 一并纳入当次测试为 **175/179**，不能声称整个旧套件全绿。
+- Release：`dotnet test tests/BDTool.Tests -c Release --no-build --filter 'FullyQualifiedName~AssetDependenc'` 为 **143/143**；测试程序集由实际工作树构建，无临时 MSBuild 导入。`dotnet build src/BDTool.Cli -c Release --no-restore --disable-build-servers` 成功。将 `AkioEditorKernelTests` 一并纳入为 **175/179**。独立解包 `git archive 6bcfec7`、构建并对照当前 TRX，四项同名失败均已存在于基线（Prefab set-active 测试输入未满足单资产写范围，未到达 schema、timeout 或 cancel 路径）；保留为既有回归欠账，不能声称全绿。
 - 同包检查：在 E 盘新案例运行 `tools/catalog-review/Test-ParityBuildInputs.ps1 -CaseDirectory <新目录>`、`tools/catalog-review/Test-PublicCatalogParity.ps1 -CliDll <本树 Release CLI> -McpDll <本树 Release MCP>`，均退出 0。10 个共享程序集、5 份 Skill 安装文件一致；28 个公开项（含本操作）的 schema 同构。不是 28 项逐一真机业务验证。
 - 真机：`pwsh -NoProfile -File tools/catalog-review/Invoke-IsolatedAkioDependencyProbe.ps1 -NativeRun 28672cf634dc4ea196ee48c4284381ad -VerifyPublic`。启动器、Unity `6000.6.0f1` 退出 0；除了原生四例，公共 CLI `Root/direct` 返回 Middle；MCP `Root/transitive,limit=1` 返回 End、总数 2、truncated=true；CLI 已导入叶子返回 `[]`，CLI 缺文件返回 `NOT_FOUND` / 2。逐次检查新 Activity（3 CLI、1 MCP，选择 akio、类型/状态/退出码符合、无变更资产）；缺文件在 Handler 预检终止，绝非第四次 Provider 成功。真实测试证明有向合成链和可加载子集，不证明大型工程索引完整、请求原子性、磁盘最新或查询开销有界。
 - 核对的是所有**纳入清单**文件的相对路径与 SHA-256：进程已就绪至读取结束时 39 个均未变。排除 Library、Temp、Logs、Unity 缓存及另验的新 Activity；不是从工程创建至退出的全盘 I/O。仓库外 run `79d3b866f6024c83b103276565452f72`，Editor 日志 SHA-256 `3e1a97c128b35835f33301cec6f5a1dc3add7a0df062a67977a1a9a0d8499403`。首次测试驱动过早关闭 MCP stdin，未计通过；最终按序握手并等业务响应后关闭。
 - 继续 P1 编译样本新鲜度、诊断工作流、快照用途和 Activity/Proof 边界。此处只更新本能力的状态，不改写历史 A/B 收据，不解除 M12 及以后门禁。
+**项目快照与证据回读门禁（静态审核，不算实机通过）。** `InspectUnityProjectWorkflowHandler` 顺序汇总 `context → scene → console`，可选步骤不支持时保留上下文并返回 `Partial`。P1 诊断复用这个汇总，不为其新建「快照」别名。要承诺同一时点，须先定义覆盖范围、一致性标记，并用步骤间状态确实变化的反例验收；单 Prefab 指纹不代表整个项目。`ApplicationGateway → ActivityRecordFactory → FileArtifactStore` 保存调用审计/超阈值载荷；字节哈希不等于业务 Proof，空 Proof 也不代表成功。CLI 已有 `activity list/show/export`，MCP 尚未提供 Activity/Artifact 回读资源，Desktop 对应页仍是占位。§15 要求同一业务指纹、稳定引用、来源与终态在三端可关联，还须测引用缺失、内容改变、预览与实际提交区分；当前不据此开启 M12。
+**既有 `project.console-status` 的样本新鲜度（2026-12-01，Official）。** 未新增编译状态别名。只采用 `console status.groundTruth` 的上游布尔 `compiling` 及非负 Int64 `ageMs`；分别映射为可选 `compiling` / `sampleAgeMs`，无有效值时省略，不从本地响应时间补算。先用 `dotnet test tests/BDTool.Tests -c Release --no-restore --disable-build-servers --filter 'FullyQualifiedName~OfficialConsoleSampleTests|FullyQualifiedName~OfficialEditorKernelTests'` 验证 37/37（包含模拟协议、错误类型、部分字段缺失和合法零值）。CLI、MCP Release 构建成功；重新核对默认目录 28 项、10 个共享程序集、5 个安装文件。目录一致不等于 MCP 已真机执行此操作。
+
+`pwsh -NoProfile -File tools/catalog-review/Invoke-IsolatedConsoleSample.ps1` 在全新 E 盘合成工程、已证明实际 GI 和同一 Official Editor 绑定后执行；启动器、Unity 均退出 0。下列是 **CLI** 摘要值，不是延迟基准。主线程暂停采样时，在摘要读取前后核对上游 `sampledUtc` 相同，公共年龄落在两次上游年龄之间。
+
+| 窗口 | `compiling`（最近样本） | `compilationFailed` | `sampleAgeMs` | 保留错误数 |
+| --- | --- | --- | ---: | ---: |
+| 基线 | false | false | 141 | 0 |
+| Unity 回调已确认 `isCompiling=true`，限时保留主线程 | **false** | false | 3309 | 0 |
+| 本轮编译器已报合成错误并结束 | false | true | 217 | 1 |
+| 修复、重载，夹具源 SHA 恢复 | false | false | 143 | **1** |
+| 无描述符的对照工程 | 无摘要 | 无摘要 | — | `EDITOR_NOT_FOUND` / 退出 4 |
+
+四个在线窗口加离线对照，各自核验 context、doctor、摘要的 CLI Activity。仓库外 run `8bb565e7485448a1946508a44066cd57`，Editor log SHA-256 `f8d90669c9461c6a48976f7d8b126601dbc7605db1ecbe00821d666948769f28`。首次试跑遇域重载中的不完整描述符，未计通过；最终只在自己的工程内等待完整心跳，再重验 PID/路径/端口，未回退到其他工程。仅在本合成夹具用编译事件及源指纹证实恢复；公共单样本不能断言恢复。没有实测 `compiling=true` 的公共样本（协议回归涵盖 true）、MCP 现场编译窗口或直接 `GET /api/editor_status`。接下来 `workflow.diagnose-editor` 应区分连接、可用能力、最后采样与未知；不得将缓冲历史错误或就绪状态折叠为整体健康。
 ### M9：能力目录和适配层（分阶段）
 
 交付：

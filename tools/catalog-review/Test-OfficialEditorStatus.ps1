@@ -1,8 +1,9 @@
 #requires -Version 7.5
 <# 只对事先启动的 B2 隔离 Editor 验收；每次访问前重新验证同一实例，不进行全局发现。 #>
-param([Parameter(Mandatory)][int]$EditorProcessId)
+param([Parameter(Mandatory)][int]$EditorProcessId, [ValidatePattern('\A[a-f0-9]{32}\z')][string]$SampleRun)
 $ErrorActionPreference = 'Stop'
 $area = 'E:/AI/BDTools/M7TestArea/b2-editor-run'
+if($SampleRun){$area="E:/AI/BDTools/M7TestArea/p1-console-sample/$SampleRun"}
 $project = [IO.Path]::GetFullPath("$area/UnityProject")
 $repo = (Resolve-Path "$PSScriptRoot/../..").Path
 $cli = "$repo/src/BDTool.Cli/bin/Release/net10.0/bdtool.dll"
@@ -14,11 +15,19 @@ function Assert-Fact($value, [string]$reason) { if (!$value) { throw $reason } }
 
 # 比较本次启动参数、工程描述符、新鲜心跳和端口所有者；不读取或探测其他项目。
 function Get-Binding {
-    $f = Get-Item -LiteralPath "$project/Library/Pipeline/.unity-pipeline-port"
-    for ($path=$f.FullName; $path; $path=[IO.Path]::GetDirectoryName($path)) {
-        Assert-Fact (!((Get-Item -LiteralPath $path).Attributes -band [IO.FileAttributes]::ReparsePoint)) '工程路径含重解析点'
-    }
-    $d = Get-Content -Raw -LiteralPath $f.FullName | ConvertFrom-Json -DateKind String
+    $file="$project/Library/Pipeline/.unity-pipeline-port"
+    # 域重载时先出现占位文件，再发布带心跳的描述符。在本工程本地等待，不发 HTTP、不扫描其他端口。
+    $deadline=[datetime]::UtcNow.AddSeconds(20)
+    do {
+        for ($path=$file; $path; $path=[IO.Path]::GetDirectoryName($path)) {
+            $item=Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+            if($item){Assert-Fact (!($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) '工程路径含重解析点'}
+        }
+        try {$d=Get-Content -Raw -LiteralPath $file -ErrorAction Stop | ConvertFrom-Json -DateKind String -AsHashtable -ErrorAction Stop} catch {$d=$null}
+        if($d -is [System.Collections.IDictionary] -and $d['lastHeartbeat']){break}
+        Assert-Fact ([datetime]::UtcNow -lt $deadline) '本工程未发布带心跳的实例描述符'
+        Start-Sleep -Milliseconds 250
+    } while($true)
     $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$EditorProcessId"
     $m = [regex]::Matches($proc.CommandLine, '(?i)(?:^|\s)-projectPath\s+(?:"([^"]+)"|(\S+))(?=\s|$)')
     Assert-Fact ($m.Count -eq 1 -and $proc.ExecutablePath -eq [IO.Path]::GetFullPath('D:/Unity文件夹/6000.6.0f1/Editor/Unity.exe')) '不是本次启动的指定 Editor'
@@ -101,6 +110,9 @@ function Read-Stable([bool]$failed) {
         Assert-Fact ($calls[2].summary.errors -eq $s.counts.error -and $calls[2].summary.warnings -eq $s.counts.warn -and $calls[2].summary.logs -eq $s.counts.log) '读取窗口内计数未对齐'
     }
     Assert-Fact ($calls[2].summary.compilationFailed -is [bool] -and $calls[2].summary.compilationFailed -eq $failed) '公共失败位不符'
+    if($SampleRun){
+        Assert-Fact ($calls[2].summary.compiling -is [bool] -and !$calls[2].summary.compiling -and $calls[2].summary.sampleAgeMs -is [long] -and $calls[2].summary.sampleAgeMs -ge 0) '稳定窗口缺少真实编译样本或年龄'
+    }
     $calls
 }
 
@@ -120,8 +132,13 @@ try {
             Assert-Fact ([datetime]::UtcNow -lt $until) '未捕捉到真实编译事件'
             Start-Sleep -Milliseconds 100
         }
+        if($SampleRun){$sampleBefore=(Get-Upstream).groundTruth}
         $transition=@(foreach ($op in 'project.context','system.doctor','project.console-status') { Read-Public $op })
         Assert-Fact (@($transition | Where-Object { $_.status -cne 'completed' -or $_.exit -ne 0 }).Count -eq 0 -and $transition[0].state -ceq 'ready' -and $transition[1].check -ceq 'pass' -and $transition[2].summary.compilationFailed -is [bool] -and !$transition[2].summary.compilationFailed) '编译回调窗口的公开观察改变；请复核含义'
+        if($SampleRun){
+            $sampleAfter=(Get-Upstream).groundTruth; $summary=$transition[2].summary
+            Assert-Fact ($sampleBefore.sampledUtc -ceq $sampleAfter.sampledUtc -and $summary.compiling -is [bool] -and $summary.compiling -eq $sampleBefore.compiling -and $summary.sampleAgeMs -is [long] -and $summary.sampleAgeMs -ge $sampleBefore.ageMs -and $summary.sampleAgeMs -le $sampleAfter.ageMs -and $sampleAfter.ageMs -gt $sampleBefore.ageMs) '主线程保留窗口的样本或上游年龄不符'
+        }
         Assert-Fact (!(@(Get-Content $events | Select-Object -Skip $skip) -match ' end$')) '读取跨越编译窗口'
     } finally { Remove-Item -LiteralPath $hold }
     $null=Wait-State $skip 'expected-compiler-error' $true
