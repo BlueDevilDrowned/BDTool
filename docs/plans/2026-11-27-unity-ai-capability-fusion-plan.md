@@ -954,6 +954,29 @@ pwsh -NoProfile -NonInteractive -File tools/catalog-review/Test-PackagedSkillExa
 - 同次构建两宿主的 10 个共享程序集及 Catalog 字节一致，组合指纹 `89079c260819af76113d8bdb48036eb76a4c597572bb02e7043f88a29e86e7e6`。执行 `pwsh -NoProfile -NonInteractive -File tools/catalog-review/Test-IsolatedInvocationLink.ps1`，run `invocation-link-7af95c67c3784f099fabf01f285f5b97`、退出 0，仓外收据 SHA-256 `0ab131ddf2ff63d85ffd6cc935c1eb40a2ec01678f12241774298ba73b32a4b0`。实际 stdio 两个同名本地读取各按编号由 CLI 找回；第三次业务 completed 但审计写失败，CLI show 退出 2 `NOT_FOUND`。这条是**旧公共链路的兼容性回归**，不是 MCP 调用了新 reader；未运行 Unity 或 Desktop。
 - **下一项放行条件：** 组合根仅向绑定 stdio 宿主提供受限端口；成功写入与返回编号须在同一次分派中关联，不二次写审计。宿主只能登记本连接已回包且目录认可的工具调用，限定容量，明确并发、淘汰和进程退出行为。未知操作名、别会话 ID、普通资源读和专用隔离移除审计均不能借此授权。设计须保留原有审计：不能因「不适合签发摘要凭据」丢失原本可写的 Activity。然后实测同会话按编号读、不同会话持同一号被拒、损坏与缺失可区分、无自由文本和路径泄漏、回读零新增 Activity。未达这些条件前不发布历史查询；Desktop/Artifact/Proof、在线诊断与后续阶段分别验收。
 
+**MCP 同连接 Activity 摘要已验收（2026-12-01；真实 stdio，无 Editor）。** 上述存储和会话门槛在源码 `826fb2d9a552044ad24417afddac21754808be67` 上复验。只发布 `bdtool://activity/{invocationId}` 资源模板，不新增操作别名，也不提供全局历史检索。见[本次脱敏收据](./evidence/2026-12-01-session-activity.json)。
+
+| 验收层 | 实际结果 | 证据边界 |
+| --- | --- | --- |
+| 存储、分派及发送时序 | 61/61 定向测试通过，跳过 0。每个连接最多保留 128 个已签发编号，另有 128 个发送中的槽位；发送完成且传输仍连接才签发。发送失败、取消、断开或在途槽满不挤掉旧票；成功晋升才按先后淘汰。 | 延迟、取消、断开及容量边界由可控的内存发送测试覆盖，不是对 OS 管道的压力测试；传输写出不是客户端 ACK。读时仍从原件核验，不缓存摘要正文。 |
+| 两个真实 stdio 连接、同一 E 盘合成工程 | 本连接的 `workspace.read` 成功和失败各有一条 `mcp/local` Activity，按各自响应编号重复读取，与 CLI 历史核对，只返回 `activityId / operationId / source / status / exitCode`。另一个连接持相同编号被拒；发现列表始终只有两个固定资源。未显式绑定的新宿主不广告该模板。 | 未知编号、缺失原件和跨连接均为 `-32602`；已授权但内容损坏为 `-32603`。固定错误不回显输入或路径。仅在显式绑定且支持受限读取的工程上发布模板；不跨连接继承。 |
+| 审计与文件 | context 工具、context 资源、未知工具和 CLI 对照分别新增一条正常业务审计（未知工具为失败），均不能取得读权。挡住独立工程的审计目录后，业务成功保留，附 `ACTIVITY_WRITE_FAILED`，编号不可读。 | 正常工程初始清单 `25fe23fe…`；业务审计写入后 `ff1f39a6…`，回读及宿主退出后仍为该值。单独注入的损坏和删除均恢复；不能声称整轮零写入。该摘要不是隔离移除的 `reviewAuditId`、Artifact 或业务 Proof。 |
+| 同构建离线诊断对照 | `diagnosis-offline-6e4bfa8ab82244329566fdfdcab8e276`：CLI / MCP 均返回 `partial`，Official 连接为 `not-found`，均未采 Console；两条 Activity 的实际 Provider 为 `local`，历史输出匹配，MCP 响应编号吻合。CLI 业务退出 5，MCP 宿主退出 0。1 个持久文件清单前后均为 `7cbfe483…`。 | 这是无 Editor 对照，不是在线诊断，也没有在这次离线诊断中用新资源回读诊断编号。 |
+
+复跑时沿用 E 盘测试环境、显式缺失的 Unity CLI 并清除可选隔离绑定；以下三项在该源码提交实跑，命令均退出 0。CLI/MCP 核对 10 个共享程序集，组合指纹 `4aa588065f2a3663200938bc944df812002e625c15e0b5669f010c1fbd609b20`；TRX SHA-256 `4245e9e2bb0a81d98bf27ba2254a9a0a93ce5e3033a4e2b637a7c7df8c26459c`。不提交 TRX、工程或原始日志。
+
+```powershell
+. E:/AI/BDTools/M7TestArea/fusion-build/enter-run.ps1
+$env:BDTOOL_UNITY_CLI_PATH="$out/explicitly-absent.exe"
+foreach ($k in 'PROJECT','ROOT','EDITOR','EDITOR_SHA256') { [Environment]::SetEnvironmentVariable("BDTOOL_PREFAB_REVIEW_$k",$null,'Process') }
+$d=(New-Item -ItemType Directory "$out/session-review-$([guid]::NewGuid().ToString('N'))").FullName
+dotnet test tests/BDTool.Tests -c Release --no-restore --disable-build-servers --filter 'FullyQualifiedName~McpSessionActivitiesTests|FullyQualifiedName~McpActivityCaptureTests|FullyQualifiedName~McpInvocationIdTests|FullyQualifiedName~McpProtocolTests|FullyQualifiedName~ActivityWriteReceiptTests|FullyQualifiedName~FileActivityStoreTests|FullyQualifiedName~ActivityReceiptLinkTests' --results-directory $d --logger 'trx;LogFileName=review.trx'
+pwsh -NoProfile -NonInteractive -File tools/catalog-review/Test-IsolatedSessionActivity.ps1
+pwsh -NoProfile -NonInteractive -File tools/catalog-review/Invoke-IsolatedEditorDiagnosis.ps1 -OfflineOnly
+```
+
+**接手顺序：** B1 既有 Official Console 收据仍单列，不把本轮视为重验。在线诊断须先能持续证明 E 盘工程、唯一 PID、命令行项目路径、描述符与独占监听均匹配，再发业务请求；证据不足不重试。Desktop 关联查看须有实际页面可审查并与同一条 Activity 对照。以上均不由 stdio 摘要代验；P1、§15、M12 未完成，不自动开启后续写入阶段。
+
 ### M9：能力目录和适配层（分阶段）
 
 交付：
