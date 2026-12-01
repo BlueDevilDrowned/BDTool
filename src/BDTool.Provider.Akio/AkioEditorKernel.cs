@@ -1038,12 +1038,13 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         return dryRun.GetBoolean();
     }
 
+    /// <summary>用上游的绝对路径证明工程归属，不允许根据调用进程的当前目录补全身份。</summary>
     private static void EnsureProjectIdentity(
         string requestedProjectPath,
         string? actualProjectPath,
         string stage)
     {
-        if (string.IsNullOrWhiteSpace(actualProjectPath))
+        if (string.IsNullOrWhiteSpace(actualProjectPath) || !Path.IsPathFullyQualified(actualProjectPath.Trim()))
         {
             throw new EditorException(
                 ErrorCodes.PreconditionFailed,

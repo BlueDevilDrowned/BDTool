@@ -60,8 +60,7 @@ public sealed class ProjectConsoleStatusHandler : IOperationHandler
                 };
                 if (result.Status == OperationStatus.Completed)
                 {
-                    response.Data = JsonSerializer.Deserialize<ProjectConsoleStatusData>(result.OutputJson)
-                        ?? throw new JsonException();
+                    response.Data = ReadSummary(result.OutputJson);
                 }
 
                 return response;
@@ -90,6 +89,25 @@ public sealed class ProjectConsoleStatusHandler : IOperationHandler
                 ErrorCodes.ExecutionFailed, "editor", "Editor Console 状态格式无效。");
         }
     }
+
+    /// <summary>先核对 Job 的必填计数，避免默认 int 把缺少数据的成功回包投影成全零。</summary>
+    private static ProjectConsoleStatusData ReadSummary(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        var root = document.RootElement;
+        if (root.ValueKind != JsonValueKind.Object
+            || !HasCount(root, nameof(ProjectConsoleStatusData.Errors))
+            || !HasCount(root, nameof(ProjectConsoleStatusData.Warnings))
+            || !HasCount(root, nameof(ProjectConsoleStatusData.Logs)))
+            throw new JsonException();
+
+        return root.Deserialize<ProjectConsoleStatusData>() ?? throw new JsonException();
+    }
+
+    /// <summary>内部 Job 使用 DTO 的 PascalCase 字段；计数只接受非负整数。</summary>
+    private static bool HasCount(JsonElement root, string name) =>
+        root.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number
+        && value.TryGetInt32(out var count) && count >= 0;
 
     private static OperationResult InvalidInput() => OperationResults.Failure<ProjectConsoleStatusData>(
         ErrorCodes.InvalidArgument, "input", "Console 状态查询只接受空对象。");

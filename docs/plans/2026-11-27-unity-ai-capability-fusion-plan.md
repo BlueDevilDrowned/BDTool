@@ -864,6 +864,10 @@ Official 类 20/20（含 6 个 B2 模拟摘要用例），不是全套测试绿�
 **下一实施包：`workflow.diagnose-editor`（契约决策，尚未发布）。** 用 `{}` 作为唯一业务输入，项目和 Provider 仍由宿主绑定。复用 context 的 Editor 状态与现有 console-status，不再跑一次 doctor、场景检查或 Console 条目。返回连接观察、可选 Console 采样和两步状态/错误；不返回笼统的 `healthy`、`recovered` 或原始 Provider 消息。先核对 Provider、工程匹配和能力，未确认目标时决不取摘要；`ready` 但工程不符、超时、无 Provider 与明确 `not-found` 必须能区分。可从同一结果说明缺证的是哪一步，但不把“选择了 Provider”说成该步已执行。
 
 完成判据：连接和摘要均读取成功为 `Completed`（即使上一样本记录编译失败）；已有上下文但无法取得摘要为 `Partial`，缺专属能力的步骤为 `Unsupported`，不伪造空计数；调用取消保留取消语义。工作流仅一条 `local` Activity，源为实际 CLI 或 MCP。先用模拟端口断言错绑/超时不发第二次请求，再用同一构建的 CLI 和 stdio MCP 对照已绑定的 Official 正例、已绑定的 Akio 缺能力以及无描述符反例。无真实编译事件或足够时间序列，不宣称恢复。此契约不是实现或验收证据。
+**诊断工作流实现与回归（2026-12-01，不等于现场通过）。** 已在 `codex/fusion-plan` 接入 `workflow.diagnose-editor`。外层只需 `workspace.read`；直接读取已绑定 Editor 端口的描述和状态，复用 context 的工程比较与 `project.console-status` Handler，不递归 Gateway。直接读端口是为了保留「没有描述／没有尝试／取得负面观察」的区别，避免从聚合 capability 或 `project.context` 的自然语言消息推测。结果为 `connection`、可空 `console`、有序两步 `steps`。`attempted` 指发起该步端口调用；`resultObtained` 也可指得到明确的未找到状态，不代表成功连接或 HTTP 命令已执行。身份未证、超时均不调用摘要；`Partial` 不是恢复建议。
+
+Official 在发送任何 HTTP 前校验描述符自报的绝对工程身份，状态只接受 2xx；路由 404 不冒充工程离线，内部状态超时不冒充调用者取消。Akio 不再接受相对的上游工程身份；身份实际比对成功后保留既有请求路径的大小写表示。Console Job 必须显式给出三个非负计数；不以空对象填零。`dotnet test tests/BDTool.Tests -c Release --no-restore --disable-build-servers --filter 'FullyQualifiedName~DiagnoseEditorWorkflowTests|FullyQualifiedName~OfficialPipelineClientTests|FullyQualifiedName~OfficialEditorKernelTests|FullyQualifiedName~OfficialConsoleSampleTests|FullyQualifiedName~AkioEditorKernelTests.GetStatus|FullyQualifiedName~AssetDependenc'` 最终 251/251、退出 0。首轮 250/251 暴露 UNC 路径大小写兼容性退化，已修复并复测。该组为内存端口/合成描述符等回归，不是 251 次真实 Editor 请求。CLI/MCP 的 Release 构建均退出 0，`Test-ParityBuildInputs.ps1` 核实 10 个共享程序集、5 份安装文件；`Test-PublicCatalogParity.ps1` 核对 29 项默认目录与 schema，退出 0，仓外 run `catalog-parity-1e483daf33d345d697a2e728d1f7bbfd`。真实三场景、Activity 及持久文件另验；没有确认 `unity.project.snapshot` 的同一时点语义、M12 或 §15 全部完成。
+
 ### M9：能力目录和适配层（分阶段）
 
 交付：

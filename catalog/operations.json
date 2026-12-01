@@ -621,6 +621,59 @@
       "notes": "未指定目标时读取全场景的有界摘要；指定目标时先定位再应用预算。"
     },
     {
+      "id": "workflow.diagnose-editor",
+      "description": "核对宿主工程的 Editor 连接，再从同一 Provider 读取可用的 Console 采样；不推断健康或恢复。",
+      "effect": "read",
+      "environment": ["workspace", "editor"],
+      "requiredCapabilities": ["workspace.read"],
+      "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object", "additionalProperties": false,
+            "oneOf": [{ "maxProperties": 0 }, { "required": ["connection", "console", "steps"] }],
+            "properties": {
+              "connection": {
+                "type": "object", "additionalProperties": false,
+                "required": ["state", "connected", "projectMatches"],
+                "properties": {
+                  "state": { "type": "string" }, "connected": { "type": "boolean" },
+                  "projectMatches": { "type": ["boolean", "null"] }
+                }
+              },
+              "console": {
+                "type": ["object", "null"], "additionalProperties": false,
+                "required": ["errors", "warnings", "logs", "compilationFailed"],
+                "properties": {
+                  "errors": { "type": "integer", "minimum": 0 }, "warnings": { "type": "integer", "minimum": 0 },
+                  "logs": { "type": "integer", "minimum": 0 }, "compilationFailed": { "type": ["boolean", "null"] },
+                  "compiling": { "type": "boolean" }, "sampleAgeMs": { "type": "integer", "minimum": 0 }
+                }
+              },
+              "steps": {
+                "type": "array", "minItems": 2, "maxItems": 2,
+                "items": {
+                  "type": "object", "additionalProperties": false,
+                  "required": ["name", "providerId", "attempted", "resultObtained", "status", "errors"],
+                  "properties": {
+                    "name": { "enum": ["connection", "console"] }, "providerId": { "type": ["string", "null"] },
+                    "attempted": { "type": "boolean" }, "resultObtained": { "type": "boolean" },
+                    "status": { "type": "string" }, "errors": { "type": "array", "items": { "type": "object" } }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": [], "implemented": true, "milestone": "P1", "availability": "available",
+      "notes": "外层由 Workspace 编排，只有在连接和工程匹配均得到验证后才允许向 Editor 读取摘要。无采样返回 Partial，不读取日志正文。"
+    },
+    {
       "id": "workflow.inspect-unity-project",
       "description": "汇总项目、Editor、场景、Console 计数与编译失败状态；不可用步骤独立报告。",
       "effect": "read",

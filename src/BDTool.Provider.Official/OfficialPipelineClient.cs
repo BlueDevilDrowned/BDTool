@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
@@ -13,7 +14,10 @@ namespace BDTool.Provider.Official;
 internal sealed class OfficialPipelineClient : IOfficialPipelineClient
 {
     private const string DescriptorRelativePath = "Library/Pipeline/.unity-pipeline-port";
+    private const string StatusStage = "editor.status";
     private static readonly TimeSpan MaxHeartbeatAge = TimeSpan.FromSeconds(60);
+    private static readonly JsonSerializerOptions DescriptorJsonOptions =
+        new() { PropertyNameCaseInsensitive = true };
 
     /// <summary>
     /// 上游文档允许的最大嵌套深度。场景树每层节点同时增加 children 数组与节点对象两层，
@@ -29,9 +33,14 @@ internal sealed class OfficialPipelineClient : IOfficialPipelineClient
 
     public OfficialPipelineClient(HttpClient? httpClient = null)
     {
-        _httpClient = httpClient ?? new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+        // 重定向不是本机实例给出的成功证明，不能让默认 HTTP handler 隐藏它。
+        _httpClient = httpClient ?? new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+        {
+            Timeout = Timeout.InfiniteTimeSpan
+        };
     }
 
+    /// <summary>先验证本地实例身份，再从 HTTP 成功响应读取状态；内部探测超时不是调用方取消。</summary>
     public async Task<OfficialPipelineStatusSnapshot> GetStatusAsync(
         string projectPath,
         int timeoutMilliseconds,
@@ -40,8 +49,29 @@ internal sealed class OfficialPipelineClient : IOfficialPipelineClient
         var descriptor = await ReadDescriptorAsync(projectPath, cancellationToken).ConfigureAwait(false);
         using var request = CreateRequest(HttpMethod.Get, descriptor, "/api/status");
         using var timeout = CreateTimeout(cancellationToken, timeoutMilliseconds);
-        using var response = await SendAsync(request, timeout.Token, "editor.status").ConfigureAwait(false);
-        var body = await ReadJsonAsync(response, "editor.status").ConfigureAwait(false);
+        JsonElement body;
+        try
+        {
+            using var response = await SendAsync(request, timeout.Token, StatusStage).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                // 描述符已找到；HTTP 404 只是该实例没有此路由，不能映射为无实例。
+                var httpStatus = ((int)response.StatusCode).ToString(CultureInfo.InvariantCulture);
+                throw new OfficialPipelineException(
+                    response.StatusCode == HttpStatusCode.Unauthorized
+                        ? ErrorCodes.EditorDisconnected
+                        : ErrorCodes.ExecutionFailed,
+                    "Unity Pipeline 状态探测失败（HTTP " + httpStatus + "）。",
+                    new Dictionary<string, string>(StringComparer.Ordinal) { ["httpStatus"] = httpStatus });
+            }
+
+            body = await ReadJsonAsync(response, StatusStage, timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new OfficialPipelineException(ErrorCodes.Timeout, "Unity Pipeline 状态探测超时。");
+        }
+
         var state = GetString(body, "status");
         if (string.IsNullOrWhiteSpace(state))
         {
@@ -110,7 +140,8 @@ internal sealed class OfficialPipelineClient : IOfficialPipelineClient
         _httpClient.Dispose();
     }
 
-    private async Task<OfficialPipelineDescriptor> ReadDescriptorAsync(
+    /// <summary>读取同一份描述符并证明项目绑定；状态探测及命令发送共用此门禁。</summary>
+    private static async Task<OfficialPipelineDescriptor> ReadDescriptorAsync(
         string projectPath,
         CancellationToken cancellationToken)
     {
@@ -118,7 +149,12 @@ internal sealed class OfficialPipelineClient : IOfficialPipelineClient
         var descriptorPath = Path.Combine(
             normalizedProject,
             DescriptorRelativePath.Replace('/', Path.DirectorySeparatorChar));
-        if (!File.Exists(descriptorPath))
+        string json;
+        try
+        {
+            json = await File.ReadAllTextAsync(descriptorPath, cancellationToken).ConfigureAwait(false);
+        }
+        catch (IOException exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
         {
             throw new OfficialPipelineException(
                 ErrorCodes.EditorNotFound,
@@ -132,10 +168,26 @@ internal sealed class OfficialPipelineClient : IOfficialPipelineClient
         OfficialPipelineDescriptor? descriptor;
         try
         {
-            var json = await File.ReadAllTextAsync(descriptorPath, cancellationToken).ConfigureAwait(false);
-            descriptor = JsonSerializer.Deserialize<OfficialPipelineDescriptor>(
-                json,
-                new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            using var document = JsonDocument.Parse(json);
+            var root = document.RootElement;
+            if (root.ValueKind == JsonValueKind.Object)
+            {
+                // 在强类型反序列化前识别错型身份；属性名大小写及重复处理与反序列化一致。
+                string? actualProjectPath = null;
+                foreach (var property in root.EnumerateObject())
+                {
+                    if (string.Equals(property.Name, "projectPath", StringComparison.OrdinalIgnoreCase))
+                    {
+                        actualProjectPath = property.Value.ValueKind == JsonValueKind.String
+                            ? property.Value.GetString()
+                            : null;
+                    }
+                }
+
+                OfficialProjectIdentity.RequireMatch(normalizedProject, actualProjectPath);
+            }
+
+            descriptor = root.Deserialize<OfficialPipelineDescriptor>(DescriptorJsonOptions);
         }
         catch (JsonException)
         {
@@ -151,21 +203,6 @@ internal sealed class OfficialPipelineClient : IOfficialPipelineClient
             throw new OfficialPipelineException(
                 ErrorCodes.EditorDisconnected,
                 "Unity Pipeline 实例描述缺少有效端口或认证信息。");
-        }
-
-        if (!string.Equals(
-                Path.GetFullPath(descriptor.ProjectPath),
-                normalizedProject,
-                StringComparison.OrdinalIgnoreCase))
-        {
-            throw new OfficialPipelineException(
-                ErrorCodes.EditorNotFound,
-                "Unity Pipeline 实例绑定的项目与请求项目不一致。",
-                new Dictionary<string, string>(StringComparer.Ordinal)
-                {
-                    ["requestedProjectPath"] = normalizedProject,
-                    ["actualProjectPath"] = descriptor.ProjectPath
-                });
         }
 
         if (descriptor.LastHeartbeat != default
@@ -215,9 +252,10 @@ internal sealed class OfficialPipelineClient : IOfficialPipelineClient
 
     private static async Task<JsonElement> ReadJsonAsync(
         HttpResponseMessage response,
-        string stage)
+        string stage,
+        CancellationToken cancellationToken = default)
     {
-        var text = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        var text = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         JsonElement element;
         try
         {
@@ -266,4 +304,76 @@ internal sealed class OfficialPipelineClient : IOfficialPipelineClient
         && element.ValueKind == JsonValueKind.String
             ? element.GetString()
             : null;
+}
+
+/// <summary>以当前 OS 的路径规则比对请求和已观察的项目身份，不访问磁盘或用请求路径补齐证据。</summary>
+internal static class OfficialProjectIdentity
+{
+    internal static StringComparison PathComparison => OperatingSystem.IsWindows()
+        ? StringComparison.OrdinalIgnoreCase
+        : StringComparison.Ordinal;
+
+    /// <summary>对缺失、非法及错绑身份返回稳定原因，供上层区分错绑、离线和一般执行失败。</summary>
+    internal static void RequireMatch(string expectedProjectPath, string? actualProjectPath)
+    {
+        var actual = NormalizeAbsolutePath(actualProjectPath);
+        if (actual is null)
+        {
+            throw new OfficialPipelineException(
+                ErrorCodes.PreconditionFailed,
+                "Unity Pipeline 未报告有效的绝对项目路径。",
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["reason"] = "project_identity_missing",
+                    ["expectedProjectPath"] = expectedProjectPath
+                });
+        }
+
+        if (!string.Equals(actual, NormalizeAbsolutePath(expectedProjectPath), PathComparison))
+        {
+            throw new OfficialPipelineException(
+                ErrorCodes.PreconditionFailed,
+                "Unity Pipeline 实例绑定的项目与请求项目不一致。",
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["reason"] = "project_mismatch",
+                    ["expectedProjectPath"] = expectedProjectPath,
+                    ["actualProjectPath"] = actual
+                });
+        }
+    }
+
+    /// <summary>仅接受能独立定位的路径；Windows 还需拒绝 GetFullPath 不校验的文件名字符。</summary>
+    private static string? NormalizeAbsolutePath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path))
+        {
+            return null;
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            path = path.Replace('/', '\\');
+            // 仅比较普通盘符或 UNC 项目目录，不猜测 Win32 设备命名空间的等价关系。
+            var hasDrive = path.Length >= 3 && char.IsAsciiLetter(path[0])
+                && path[1] == ':' && path[2] == '\\';
+            var segments = path[(hasDrive ? 2 : 0)..].Split('\\', StringSplitOptions.RemoveEmptyEntries);
+            var invalidChars = Path.GetInvalidFileNameChars();
+            if ((!hasDrive && (!path.StartsWith(@"\\", StringComparison.Ordinal) || segments.Length < 2
+                    || segments[0] is "." or ".." || segments[1] is "." or ".."))
+                || Array.Exists(segments, segment => segment.IndexOfAny(invalidChars) >= 0))
+            {
+                return null;
+            }
+        }
+
+        try
+        {
+            return Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        }
+        catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
+        }
+    }
 }

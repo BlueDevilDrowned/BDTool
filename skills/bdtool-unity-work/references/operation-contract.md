@@ -11,6 +11,7 @@ bdtool operations describe workspace.fingerprint --json
 
 ## 输入契约
 
+- `workflow.diagnose-editor`：输入 `{}`，只观察宿主绑定的工程。先核对连接及所选 Provider 的摘要能力，再读取一次 Console 计数和可选编译采样。`completed` 表示两步证据已取得，不代表 Editor 健康；`partial` 时看分步状态，不能把缺失的摘要当作零错误。只产生一次工作流 Activity，不读取日志正文。
 - `project.console-status`：Official 的 `compiling`、`compilationFailed` 是上一次主线程采样，不是请求返回时的实时结论。`sampleAgeMs` 是上游在读取时计算的样本年龄；无有效 `compiling` 或 `sampleAgeMs` 时省略该字段。不要把缺失当 `false`，也不要从单次 `false`、零错误计数或服务 ready 推断恢复。
 - `unity.asset.dependencies`：在已绑定的 Akio Editor 中查询 `Assets/` 内单个文件的正向依赖。`mode=direct`（默认）只查一跳，`transitive` 查可达集合；`limit` 默认 64、最大 256。结果只涵盖该次导入索引里 Provider 能加载且可安全表示的依赖，`truncated=true` 时另有条目。不用于判断谁引用它、能否删除或磁盘是否最新。Official 无对应绑定。
 - `project.asset-snapshot`：以 `assetPath` 指定项目内单个资产。

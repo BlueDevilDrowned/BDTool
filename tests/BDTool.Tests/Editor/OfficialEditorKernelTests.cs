@@ -39,10 +39,12 @@ public sealed class OfficialEditorKernelTests : IDisposable
         Assert.True(descriptor.Capabilities[CapabilityIds.EditorToolWrite]);
     }
 
+    /// <summary>等价路径可以证明身份，但公开快照仍保留实际报告的拼写。</summary>
     [Fact]
     public async Task GetStatus_MapsOfficialReadyState()
     {
-        var client = new FakePipelineClient();
+        var reported = _project.ProjectPath + Path.DirectorySeparatorChar;
+        var client = new FakePipelineClient { ReportedProjectPath = reported };
         using var kernel = CreateKernel(client);
 
         var status = await kernel.GetStatusAsync(
@@ -50,9 +52,40 @@ public sealed class OfficialEditorKernelTests : IDisposable
             CancellationToken.None);
 
         Assert.Equal("ready", status.State);
-        Assert.Equal(Path.GetFullPath(_project.ProjectPath), status.ProjectPath);
+        Assert.Equal(reported, status.ProjectPath);
         Assert.Equal("6000.6.0f1", status.UnityVersion);
         Assert.Equal(4242, status.ProcessId);
+    }
+
+    /// <summary>即使窄端口报告 ready，缺失、相对、非法或错绑的身份也不得进入命令阶段。</summary>
+    [Theory]
+    [InlineData("", "project_identity_missing")]
+    [InlineData("synthetic-relative-project", "project_identity_missing")]
+    [InlineData("invalid", "project_identity_missing")]
+    [InlineData("mismatch", "project_mismatch")]
+    public async Task UnprovenReady_RejectsStatusAndSubmit(string reported, string reason)
+    {
+        reported = reported switch
+        {
+            "invalid" => _project.ProjectPath + '\0',
+            "mismatch" => _project.ProjectPath + "-other",
+            _ => reported
+        };
+        var client = new FakePipelineClient { ReportedProjectPath = reported };
+        using var kernel = CreateKernel(client);
+
+        var statusError = await Assert.ThrowsAsync<EditorException>(() => kernel.GetStatusAsync(
+            new EditorStatusRequest { ProjectPath = _project.ProjectPath }, CancellationToken.None));
+        var submitError = await Assert.ThrowsAsync<EditorException>(() => kernel.SubmitAsync(
+            Request("project.console-status", "{}"), CancellationToken.None));
+
+        foreach (var error in new[] { statusError, submitError })
+        {
+            Assert.Equal(ErrorCodes.PreconditionFailed, error.Code);
+            Assert.Equal(reason, error.Details["reason"]);
+            Assert.Equal("editor.status", error.Details["stage"]);
+        }
+        Assert.Empty(client.Calls);
     }
 
     [Fact]
@@ -127,6 +160,39 @@ public sealed class OfficialEditorKernelTests : IDisposable
         Assert.Equal(2, data.GetProperty("Warnings").GetInt32());
         Assert.Equal(3, data.GetProperty("Logs").GetInt32());
         Assert.Equal(failed, data.GetProperty("CompilationFailed").Deserialize<bool?>());
+    }
+
+    /// <summary>缺项与错型不能合成零，而上游明确报告三个零是合法的状态。</summary>
+    [Theory]
+    [InlineData("""{"warn":0,"log":0}""", false)]
+    [InlineData("""{"error":0,"log":0}""", false)]
+    [InlineData("""{"error":0,"warn":0}""", false)]
+    [InlineData("""{"error":0.5,"warn":0,"log":0}""", false)]
+    [InlineData("""{"error":0,"warn":"0","log":0}""", false)]
+    [InlineData("""{"error":0,"warn":0,"log":null}""", false)]
+    [InlineData("""{"error":0,"warn":0,"log":-1}""", false)]
+    [InlineData("""{"error":0,"warn":0,"log":0}""", true)]
+    public async Task ConsoleStatus_RequiresEachCountButAcceptsExplicitZeros(string counts, bool valid)
+    {
+        var client = new FakePipelineClient();
+        client.Commands["console status"] = Json("{\"counts\":" + counts + "}");
+        using var kernel = CreateKernel(client);
+
+        var handle = await kernel.SubmitAsync(Request("project.console-status", "{}"), CancellationToken.None);
+        var result = await WaitForResultAsync(kernel, handle);
+        Assert.Equal("console status", Assert.Single(client.Calls).Command);
+        if (!valid)
+        {
+            Assert.Equal(OperationStatus.Failed, result.Status);
+            Assert.Equal(ErrorCodes.ExecutionFailed, Assert.Single(result.Errors).Code);
+            return;
+        }
+
+        Assert.Equal(OperationStatus.Completed, result.Status);
+        using var json = JsonDocument.Parse(result.OutputJson);
+        Assert.Equal(0, json.RootElement.GetProperty("Errors").GetInt32());
+        Assert.Equal(0, json.RootElement.GetProperty("Warnings").GetInt32());
+        Assert.Equal(0, json.RootElement.GetProperty("Logs").GetInt32());
     }
 
     /// <summary>上游必须明确给出 entries 数组；只有合法空数组才是一次成功的空页读取。</summary>
@@ -400,6 +466,7 @@ public sealed class OfficialEditorKernelTests : IDisposable
             new(StringComparer.Ordinal);
 
         public List<Call> Calls { get; } = new();
+        public string? ReportedProjectPath { get; set; }
         public OfficialPipelineException? StatusFailure { get; set; }
         public OfficialPipelineException? ExecuteFailure { get; set; }
         public bool DelayUntilCancelled { get; set; }
@@ -418,7 +485,7 @@ public sealed class OfficialEditorKernelTests : IDisposable
             return Task.FromResult(new OfficialPipelineStatusSnapshot
             {
                 State = "ready",
-                ProjectPath = projectPath,
+                ProjectPath = ReportedProjectPath ?? projectPath,
                 UnityVersion = "6000.6.0f1",
                 ProcessId = 4242
             });

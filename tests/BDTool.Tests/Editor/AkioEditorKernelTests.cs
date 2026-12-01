@@ -290,6 +290,20 @@ public sealed class AkioEditorKernelTests
         Assert.Equal(0, calls);
     }
 
+    /// <summary>即使宿主能自行补全相对路径，也不能把它当成来自 Editor 的身份凭据。</summary>
+    [Theory]
+    [InlineData(".")]
+    [InlineData("")]
+    public async Task GetStatus_RejectsUnqualifiedProjectIdentity(string reported)
+    {
+        var data = System.Text.Json.JsonSerializer.Serialize(new { state = "ready", projectPath = reported });
+        using var kernel = CreateKernel((_, _) => Task.FromResult(Success(data)));
+        var exception = await Assert.ThrowsAsync<EditorException>(() =>
+            kernel.GetStatusAsync(new EditorStatusRequest(), CancellationToken.None));
+        Assert.Equal(ErrorCodes.PreconditionFailed, exception.Code);
+        Assert.Equal("project_identity_missing", exception.Details["reason"]);
+    }
+
     [Fact]
     public async Task GetStatus_RejectsEditorProjectMismatch()
     {
