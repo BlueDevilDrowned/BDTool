@@ -828,6 +828,14 @@ Official 类 20/20（含 6 个 B2 模拟摘要用例），不是全套测试绿�
 3. `unity.asset.dependencies` 尚无公开入口，先界定正向直接/传递依赖、预算与索引新鲜度，不承诺反向引用。`project.asset-snapshot` 只覆盖一个 Prefab，不是项目级资产快照。
 4. 进入 M12 前区分调用审计、实际执行 Provider、跨调用 Job ID 与最终 Proof。单次 Activity 或取消请求均不能证明 Job 终态；原始测试 XML 不能抵扣公共 Job 查询验收。截图、测试 Job、取消和完整诊断工作流仍待独立验收。
 
+**整份计划的推进位置（2026-12-01，`codex/fusion-plan`）。** 从 B2 已核对的远端 `462ad737bdc69a30437186b9e93569d36e467af8` 继续；不重置或改写 B2。不为每节另设终态，整体验收看 §15。当前先处理 §11 第 2 项，P2–P3、M12–M15 及最终跨入口审核按上列依赖保留。
+
+| P1 待办 | 已有证据及下一道门槛 |
+| --- | --- |
+| 场景、对象与项目检查 | 复用 [M10 历史实机记录](../decisions/0017-bdtool-m10-unity-inspection.md)，不是本轮重跑。`unity.scene.inspect`、`unity.gameobject.inspect`、`workflow.inspect-scene` 共用 Inspector；GameObject 固定单节点，工作流可选目标子树。`workflow.inspect-unity-project` 顺序汇总，允许 `Partial`；没有同一时刻的项目快照保证。需另定项目快照一致性及用途，不为相近名字另添别名。 |
+| 编译诊断 | 区分当前是否编译、最近失败采样、样本新鲜度；单次 `false` 不是恢复。BDTool Official 目前访问 `/api/status`。隔离包 `com.unity.pipeline@0.10.0-exp.1` 的 *另一条* `/api/editor_status` 在主线程取 `isCompiling`，遇模态对话框可返回旧快照并重填响应时间。候选数据源尚未经 BDTool 实机验证，不用本机收件时间冒充源采样时间。 |
+| 正向资产依赖 | [ADR0027](../decisions/0027-p1-forward-asset-dependencies.md) 区分当前 Unity 索引、Akio 返回的可加载子集、公开裁剪三种边界。Akio 0.19.1 包源码有 `get_dependencies` 分支，不等于 BDTool 已有绑定。 |
+
 ### M9：能力目录和适配层（分阶段）
 
 交付：
