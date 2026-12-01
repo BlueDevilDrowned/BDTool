@@ -1,0 +1,98 @@
+{
+  "buildSourceCommit": "7bbffbcb717e4b142b246c8e07b77dcffe2c89c4",
+  "verificationSourceCommit": "18a2a14264294bf7bae4b154f7a3f35e15ba6d2e",
+  "artifactTests": {
+    "failed": 0,
+    "skipped": 0,
+    "passed": 21
+  },
+  "runs": [
+    {
+      "mode": "inline",
+      "sourceReceiptSha256": "5879c6820c986f2c2b1a5f5782f7074d28e6f64d35e98626f2859854eed230b0",
+      "result": {
+        "buildSha256": "6084ac082baa0b28e264140196e741e3f58dc8c4d9ad7b9ec50bb848128f1f45",
+        "desktopSha256": "03aeaa8ff1c2d87e4bbd82e05f667a716da1f5bd2ddee63ed953b22c3101fee3",
+        "sharedAssemblies": 10,
+        "operation": "workspace.read",
+        "source": "mcp",
+        "provider": "local",
+        "runName": "desktop-activity-6c7fcfaabcd0480194da4c26b6266e09",
+        "transport": "real stdio + CLI + visible WPF/UIA",
+        "sameWindow": true,
+        "matchedFieldsPerRecord": 5,
+        "records": [
+          {
+            "resourceStatus": "completed",
+            "resourceExitCode": 0,
+            "desktopStatus": "completed",
+            "desktopExitCode": "0"
+          },
+          {
+            "resourceStatus": "failed",
+            "resourceExitCode": 2,
+            "desktopStatus": "failed",
+            "desktopExitCode": "2"
+          }
+        ],
+        "missingCliError": "NOT_FOUND",
+        "missingRpcError": -32602,
+        "missingCleared": true,
+        "initialManifest": "837aa6d711342653e2f0bb5258bc010147e68432b7b8096da1dae4cb61bca0f9",
+        "afterBusinessManifest": "925f95d21822dc85683a4247e830446948e1e6baa30469514cf6352c1adb7eb8",
+        "finalManifest": "925f95d21822dc85683a4247e830446948e1e6baa30469514cf6352c1adb7eb8",
+        "externalOutput": null,
+        "businessArtifactFilesAdded": 0,
+        "businessAuditFilesAdded": 2,
+        "readbackFileChanges": 0,
+        "editorUsed": false
+      }
+    },
+    {
+      "mode": "external",
+      "sourceReceiptSha256": "78b2640204673802998b70472e3165cac9e8d33e48b60e8ae3abaa8f5ad8da9f",
+      "result": {
+        "buildSha256": "6084ac082baa0b28e264140196e741e3f58dc8c4d9ad7b9ec50bb848128f1f45",
+        "desktopSha256": "03aeaa8ff1c2d87e4bbd82e05f667a716da1f5bd2ddee63ed953b22c3101fee3",
+        "sharedAssemblies": 10,
+        "operation": "workspace.read",
+        "source": "mcp",
+        "provider": "local",
+        "runName": "desktop-activity-5fed8bf0e6744b9998bc97ff88534fb5",
+        "transport": "real stdio + CLI + visible WPF/UIA",
+        "sameWindow": true,
+        "matchedFieldsPerRecord": 5,
+        "records": [
+          {
+            "resourceStatus": "completed",
+            "resourceExitCode": 0,
+            "desktopStatus": "completed",
+            "desktopExitCode": "0"
+          },
+          {
+            "resourceStatus": "failed",
+            "resourceExitCode": 2,
+            "desktopStatus": "failed",
+            "desktopExitCode": "2"
+          }
+        ],
+        "missingCliError": "NOT_FOUND",
+        "missingRpcError": -32602,
+        "missingCleared": true,
+        "initialManifest": "355e2e6f249d8b53d9e03e5e62f5256336586c10ed26c448f81e8b7252eff863",
+        "afterBusinessManifest": "e3d256c9e2f293843fdd6581ccc123bf157a682ecc0e6c064665dcd0c7b73ef4",
+        "finalManifest": "e3d256c9e2f293843fdd6581ccc123bf157a682ecc0e6c064665dcd0c7b73ef4",
+        "externalOutput": {
+          "sameLengthMismatch": true,
+          "missingCopy": true,
+          "match": true,
+          "bytes": 86732
+        },
+        "businessArtifactFilesAdded": 1,
+        "businessAuditFilesAdded": 2,
+        "readbackFileChanges": 0,
+        "editorUsed": false
+      }
+    }
+  ]
+}

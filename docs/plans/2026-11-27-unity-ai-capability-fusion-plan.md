@@ -998,6 +998,25 @@ pwsh -NoProfile -NonInteractive -File tools/catalog-review/Test-DesktopActivityL
 - 同一 MCP stdio 连接对 E 盘合成文件实施真实 `workspace.read` 成功和缺文件失败，各以回包编号查 CLI 历史与本连接资源。两条实际 Provider 均为 `local`、来源 `mcp`；真实 WPF 同窗复用同一输入与按钮，五字段分别对齐 `completed/0`、`failed/2`。第二条是**成功查到业务失败的记录**。第三个从未签发的编号在 CLI 为 `NOT_FOUND`（退出 2）、MCP 为 `-32602`，窗口显示固定未找到解释；每次换号、未找到终态均无旧五字段可见。不是截图或像素差异测试。
 - 两次业务仅各新增一条审计；各读点比较整个合成工程的目录、类型和文件字节哈希，读前与退窗后清单相同。未开启 Unity。五字段不包含 Artifact：下一步以一次产生 `output.artifact` 的 MCP 业务读取，分开核对 CLI 所见引用、同号三端摘要、受控全文件校验和副本反例。`FileArtifactStore.ReadAsync` 会计算当前字节的哈希，不会自动与旧引用比较；预览和 Activity 自身的写入凭据亦不是附件完整性或业务 Proof。
 
+**阶段交接／暂停点（2026-12-01）：同号外置输出与原件相符；未发布附件读取接口。** 验收脚本 `18a2a14264294bf7bae4b154f7a3f35e15ba6d2e`，沿用上述 `7bbffbc` 的同一套 Release 宿主；[两种输入的脱敏收据](./evidence/2026-12-01-activity-external-output.json) 分别记录构建指纹和实际清单。每种输入使用各自新建的 E 盘工程；单次运行内 CLI、MCP 资源与 WPF 窗口使用同一业务编号，而非跨运行拼接。
+
+| 检查 | 实测 | 边界 |
+|---|---|---|
+| 小输出对照 | 两条业务审计、零附件，成功／业务失败／未找到三种窗口结果符合预期 | 不把未生成引用算作文件丢失 |
+| 大输出（真实 `workspace.read`，`local`） | CLI 按服务端编号查到 `output.artifact`；全量 **86,732 B**、SHA-256 与历史引用和预览摘要一致；落盘 JSON 与本次 MCP 即时业务结果结构等价 | 比较的是整个文件，不是预览片段；业务结果中没有声称额外生成业务产物 |
+| 独立副本 | 目标缺失与同长改动一个字节分别被识别，改写前副本匹配，原件复核仍匹配 | 属于验收脚本的只读校验，不代表产品自动验签或拒绝篡改 |
+| 同号回读 | 本次大输出也验证两条审计、一个外置文件；同连接 MCP 与可见 WPF 仍只比对 Activity 五字段。业务之后至退出清单一致，回读零改动 | 不等于附件正文三端可见，不等于 Proof；没有打开或驱动 Unity |
+
+复跑：沿用上段 E 盘环境和 Release 构建，执行以下命令；21 项附件相关测试通过，两个窗口脚本最终均退出 0。开发过程第一次大输出试跑未取得可用输入框，未记作通过；之后使用新工程，按原窗口断言复跑，未降级为模拟。
+
+```powershell
+dotnet test tests/BDTool.Tests -c Release --no-build --no-restore --filter 'FullyQualifiedName~FileArtifactStoreTests|FullyQualifiedName~LargeInputAndOutput_WriteVerifiableArtifactsWithoutSecrets|FullyQualifiedName~ArtifactVerifyMismatch_ExcludesReferencesButKeepsBusinessResultAndFile|FullyQualifiedName~ArtifactWriteFailure_OnlyAddsWarningAndKeepsBusinessResult' --results-directory $d --logger 'trx;LogFileName=artifact.trx' -v:q
+pwsh -NoProfile -NonInteractive -File tools/catalog-review/Test-DesktopActivityLookup.ps1
+pwsh -NoProfile -NonInteractive -File tools/catalog-review/Test-DesktopActivityLookup.ps1 -ExternalOutput
+```
+
+**恢复时的第一项判断（未实施）：** 是否需要展示当前 Activity 附件的有限元数据；先定 CLI、会话内 MCP、显式绑定 Desktop 各自的读取权限和脱敏字段，再考虑实现。不把持有 ID、指纹一致或预览可读当作可公开正文的授权。Proof 语义另行定义。整份计划按用户要求停在这个检查点；B2、P2/P3、M12 的门禁不变。
+
 ### M9：能力目录和适配层（分阶段）
 
 交付：
@@ -1293,7 +1312,7 @@ M9.1-D：现有 14 操作迁移和契约测试
 - 真实 Unity 隔离项目和自动化契约测试均有证据；
 - 未实现能力明确标注为 unsupported/planned，而不是以占位功能掩盖。
 
-**跨入口证据现状（2026-12-01）：** §11.2 已在同构建 CLI、MCP、可见 Desktop 窗口分别比对成功与失败 Activity 的五字段摘要，并验证同窗查无此号不残留。Artifact 与 Proof 尚未完成三端关联；此项和本节整体仍未完成。
+**跨入口证据现状（2026-12-01）：** §11.2 已在同构建 CLI、MCP、可见 Desktop 窗口分别比对成功与失败 Activity 的五字段摘要，并验证同窗查无此号不残留。单个同号外置输出已由 CLI 引用和整份文件校验对应，MCP/Desktop 读到的仍是 Activity 摘要。Artifact 与 Proof 尚未完成三端关联；此项和本节整体仍未完成。
 
 ### 15.1 M9.1 完成定义
 
