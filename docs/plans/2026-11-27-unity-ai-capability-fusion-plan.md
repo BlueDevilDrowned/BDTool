@@ -883,13 +883,14 @@ Official 在发送任何 HTTP 前校验描述符自报的绝对工程身份，�
 
 **隔离启动复测。** 同一产品构建、每轮全新 E 工程：`804e41d209114ff9bcedc88d31548e9d` 实际启动参数已含进程内导入、standby=0 和 idle=1000，240 秒后仍有两个额外 Unity PID；`762efdd8b4b0428693eabe4750f63dd7` 在启动前禁用本工程 Search 索引，实读设置为 false，240 秒后仍有一个额外 PID。两轮均在发送产品请求前退出 1。启动参数或本工程索引文件不能证明另一 PID 的身份。
 
-第五轮 `07b88351942540e1abee9f23f2b361ea` 在新工程初始化限定 worker 数；核对 `EditorUserSettings.asset` 三项值确为 `1/0/1000`（desired/standby/idle-ms）。240 秒后仍多一个 PID，运行器退出 1。未向 Editor 发诊断；Official 在线与后续 Akio 对照两项仍无这次的运行结果。只提交可复跑的门禁与投影断言，不提交 Editor 日志、描述符、凭据或工程内容；上述每轮均已结束，不终止未知实例。不再以更改默认参数后重复等待替代实例绑定证据。
+第五轮 `07b88351942540e1abee9f23f2b361ea` 在新工程初始化限定 worker 数；核对 `EditorUserSettings.asset` 三项值确为 `1/0/1000`（desired/standby/idle-ms）。240 秒后仍多一个 PID，运行器退出 1。未向 Editor 发诊断；Official 在线与后续 Akio 对照两项仍无这次的运行结果。只提交可复跑的门禁与投影断言，不提交 Editor 日志、描述符、凭据或工程内容；上述各轮均已结束。旧启动器失败清理使用所持进程的 `Kill(true)`；未向额外 PID 发业务请求，但不能据此宣称它们全部自然退出。不再以更改默认参数后重复等待替代实例绑定证据。
 
 **顺序巡检：已实现，反例为自动化回归。** `workflow.inspect-unity-project` 在原有 typed `data` 中返回恒定 `observationMode: "sequential"`，不额外读工程、不生成修订或证明。无业务 DTO 的失败仍是 `data: {}`。原操作名、输入和顺序不变；Catalog 输出 schema 和项目级 Skill 同步说明。有状态的内存 Editor 端口在 scene 返回后、console 取值前制造 A→B 与 A→B→A；三个步骤仍可全部成功。另测 Partial、入参失败和空业务 DTO。**不是**真实 Editor 切场、全项目原子快照或事务提交证明。
 
 `dotnet test tests/BDTool.Tests -c Debug --no-restore --disable-build-servers --filter 'FullyQualifiedName~ProjectInspectionConsistencyTests'` 通过 5/5。Release 复用上面的诊断定向过滤并追加 `|FullyQualifiedName~ProjectInspectionConsistencyTests`，通过 256/256、退出 0，TRX SHA-256 `fc866e383f65e3165ead83f4ab72b3f9a9b4183724b44f097d05f9feeeec4179`。`Test-ParityBuildInputs.ps1 -CaseDirectory <E 盘新目录>` 通过（10 公共程序集、5 安装文件）。最初目录验收漏给必填宿主参数，未执行；改用 `Test-PublicCatalogParity.ps1 -CliDll <本工作树 Release bdtool.dll> -McpDll <本工作树 Release bdtool-mcp.dll>`，默认目录 29 对 schema、退出 0，run `catalog-parity-1ea90a24b5194f76a9e557f591c9032b`。不把目录枚举或内存端口当作对场景变更的实机验证。
 
 **当前目录与现场进度（2026-12-01）。** 从上述 `Test-PublicCatalogParity.ps1` 成功收据取 `catalogOperations`，与 §2.2 代码块逐行排序执行 `Compare-Object`，29 对 29、差集为空。A 的 27 项是历史构建，不作为当前数值。独立执行 `pwsh -NoProfile -File tools/catalog-review/Invoke-IsolatedAkioDependencyProbe.ps1 -VerifyDiagnosis`（run `1421edd2b4dd44ada53b6cc02c5fe647`）：E 工程产生 GI 绑定见证，但 240 秒后仍有一个额外 Unity PID，运行器退出 1，收尾后无 Unity 进程。没有向 Editor 发诊断、没有在线 DTO、Activity 对或在线文件清单可验；不得以离线收据补足此项。
+**清理边界与同构建复核。** 共享诊断清理改为只对本次启动返回的主进程对象调用无参数 `Kill()`；父子关系不是额外 Unity PID 的工程证明。未就绪分支用模拟 Process 检查无树标志并释放句柄；不是现场退出证明，旧非诊断模式也不在这次清理修改内。最新 Release（顺序标记已包含）的 `Get-DiagnosisBuild` 指纹为 `385d5cfa720384ed0625120083ec87bda233e815d478f237cd81bf2f8d24629c`；在全机无 Unity 时，独立执行 `Test-IsolatedEditorDiagnosis offline`，run `diagnosis-offline-00c4bd7c43fd424d9270e8c15f086118`，退出 0。CLI/MCP 各一条 local Activity，均为 partial，两步错误 `EDITOR_NOT_FOUND` / `PRECONDITION_FAILED`，无 Console 采样，1 文件清单前后 SHA-256 均为 `7cbfe48354c226e368fab84ed3750b98195b155df099fa3f7407b7ff0a24eb84`。不与旧构建的在线或离线结果拼成六次验收。
 ### M9：能力目录和适配层（分阶段）
 
 交付：

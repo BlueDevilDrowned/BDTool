@@ -186,7 +186,12 @@ function Stop-OwnedDiagnosisEditor($Process, [string]$Project, [string]$EditorEx
         }
         if ($Ready -and $Process.ExitCode -ne 0) { throw "本轮 Unity 退出码为 $($Process.ExitCode)" }
     } finally {
-        if (!$Process.HasExited) { $Process.Kill($true); [void]$Process.WaitForExit(10000) }
-        $Process.Dispose()
+        # Process 对象来自本轮 Start；进程树中的后代并不自动继承该工程的身份证明。
+        try {
+            if (!$Process.HasExited) {
+                $Process.Kill()
+                if (!$Process.WaitForExit(10000)) { throw '所持 Editor 主进程未退出，不得启动下一组' }
+            }
+        } finally { $Process.Dispose() }
     }
 }
