@@ -242,6 +242,22 @@ public sealed class OperationCatalogTests
         }
     }
 
+    /// <summary>
+    /// 诊断工作流的 Editor 能力由 Handler 分步判断；若把它们提升为 Gateway 硬前置，
+    /// 无 Provider/未连接时就无法返回已有的 partial/not-found 诊断结果。
+    /// </summary>
+    [Fact]
+    public void RealCatalog_DiagnoseEditorKeepsWorkspaceGateAndRuntimeEditorChecks()
+    {
+        var catalog = OperationCatalogLoader.Load(RepoPaths.CatalogFile);
+        var diagnose = Assert.Single(catalog.GetAll(), item => item.Id == "workflow.diagnose-editor");
+
+        Assert.Equal(new[] { "workspace", "editor" }, diagnose.Environment);
+        Assert.Equal(new[] { CapabilityIds.WorkspaceRead }, diagnose.RequiredCapabilities);
+        Assert.Equal(OperationEffects.Read, diagnose.Effect);
+        Assert.True(diagnose.Implemented);
+        Assert.Equal(OperationAvailability.Available, diagnose.Availability);
+    }
     [Fact]
     public void RealCatalog_SchemasAreJsonObjects()
     {
