@@ -1,0 +1,2 @@
+# Unity 默认导入器在三个空字段后各保留一个空格；测试按原字节校验 SHA。
+target.prefab.meta text eol=lf whitespace=-blank-at-eol

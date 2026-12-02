@@ -88,7 +88,10 @@ namespace BDTool.Contracts.Activity
         public bool HasArtifacts { get; set; }
     }
 
-    /// <summary>Activity 查询条件。时间范围统一使用 UTC。</summary>
+    /// <summary>
+    /// Activity 查询条件。FromUtc 表示“从该时刻开始或在该时刻之后结束”的活动，
+    /// 以兼容运行时间长于观察窗口的任务；ToUtc 按开始时间截止。
+    /// </summary>
     public sealed class ActivityQuery
     {
         public DateTimeOffset? FromUtc { get; set; }

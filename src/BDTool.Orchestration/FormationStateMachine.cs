@@ -449,13 +449,23 @@ internal static class FormationStateMachine
         task.UpdatedAt = now;
     }
 
-    public static void PrepareRework(FormationData formation, string taskId)
+    /// <summary>在持久化锁内保护已确认的审核轮次，只恢复 Ready，不派发任务。</summary>
+    public static void PrepareRework(FormationData formation, string taskId, string? expectedReviewId)
     {
         EnsureFormationStatus(formation, FormationStatuses.InProgress, "Formation 当前状态不允许返工。");
         var task = RequireTask(formation, taskId);
         if (!string.Equals(task.State, FormationTaskStates.NeedsRework, StringComparison.Ordinal))
         {
             throw Conflict("只有 NeedsRework 任务可以准备下一轮。", task.State, "state");
+        }
+
+        if (expectedReviewId is not null)
+        {
+            var latest = task.Reviews.LastOrDefault();
+            if (latest is null || latest.Passed || !string.Equals(latest.Id, expectedReviewId, StringComparison.Ordinal))
+            {
+                throw Conflict("失败审核轮次已经变化，请刷新后重新确认。", latest?.Id ?? string.Empty, "expectedReviewId");
+            }
         }
 
         task.State = FormationTaskStates.Ready;

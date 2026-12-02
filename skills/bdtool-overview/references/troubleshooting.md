@@ -20,17 +20,23 @@ bdtool context --project <项目路径> --json
 ## Editor 未就绪或项目不匹配
 
 - 请用户在目标项目中打开并完成导入，等待 Editor 报告 ready。
-- 重新执行 `bdtool context --json`，确认 Editor 挂载项目与请求项目一致。
+- 重新执行项目上下文查询，确认 Editor 挂载项目与请求项目一致：
+
+```powershell
+bdtool context --json
+```
+
 - 仍不匹配时停止；不要尝试切换后端或手工修改 Editor 状态。
 
 ## 能力缺失或操作不可用
 
 ```powershell
 bdtool operations list --json
-bdtool operations describe <operationId> --json
+bdtool operations describe workspace.fingerprint --json
+bdtool run capabilities.list --input-json '{"providerId":"local"}'
 ```
 
-- 只有 `availability=available` 且所需能力存在时才继续。
+- 上例的操作 ID 和 Provider ID 只是示范。按当前请求调整查询；目录中的 `availability=available` 不是执行保证，还需检查上下文里的实际能力与操作所需环境。
 - 退出码 `3` 表示能力不支持；向用户说明限制，不尝试底层替代。
 
 ## 前置条件失败、超时或结果不确定

@@ -52,7 +52,11 @@ public sealed class ActivityPayloadSummary
 public static class ActivityContentPolicy
 {
     /// <summary>对一段输入或输出生成可写入 Activity 的摘要。</summary>
-    public static ActivityPayloadSummary Summarize(string? payload, string payloadKind)
+    public static ActivityPayloadSummary Summarize(string? payload, string payloadKind) =>
+        Summarize(payload, payloadKind, null);
+
+    /// <summary>在生成预览或 Artifact 之前，按操作契约剔除只能在内存中传递的字段。</summary>
+    public static ActivityPayloadSummary Summarize(string? payload, string payloadKind, string? operationId)
     {
         var text = payload ?? string.Empty;
         if (text.Length == 0)
@@ -63,6 +67,25 @@ public static class ActivityContentPolicy
         var bytes = Encoding.UTF8.GetByteCount(text);
         var redacted = false;
         var redactedNode = TryRedactJson(text, ref redacted);
+        if (operationId == "project.console-get")
+        {
+            // 非对象/坏 JSON 不回退到明文。合法页仅删除续读凭据；保留级别和计数等审计信息。
+            if (redactedNode is not JsonObject root)
+            {
+                redactedNode = new JsonObject();
+                redacted = true;
+            }
+            else if (payloadKind == "input")
+            {
+                redacted |= root.Remove("since");
+                redacted |= root.Remove("sinceSession");
+            }
+            else if (payloadKind == "output" && root["data"] is JsonObject page)
+            {
+                redacted |= page.Remove("cursor");
+                redacted |= page.Remove("session");
+            }
+        }
         var normalized = redactedNode?.ToJsonString() ?? text;
         var artifactRequired = bytes > ActivityPolicy.LargeContentThresholdBytes;
 
@@ -156,6 +179,15 @@ public static class ActivityContentPolicy
                                 ["$length"] = rawLength
                             };
                         }
+                        else if (string.Equals(property.Key, "entries", StringComparison.Ordinal)
+                            && property.Value is JsonArray consoleEntries)
+                        {
+                            // Console 日志正文只允许在当前 UI 请求内存中展示，不能进入
+                            // Activity 预览或 Artifact；保留条目结构与长度，便于诊断页
+                            // 判断返回数量，但不把 Message 写入任何持久化审计载荷。
+                            redacted = true;
+                            result[property.Key] = RedactConsoleEntries(consoleEntries);
+                        }
                         else
                         {
                             result[property.Key] = RedactNode(property.Value, ref redacted);
@@ -185,5 +217,41 @@ public static class ActivityContentPolicy
     {
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(text));
         return Convert.ToHexString(hash).ToLowerInvariant();
+    }
+
+    private static JsonArray RedactConsoleEntries(JsonArray entries)
+    {
+        var result = new JsonArray();
+        foreach (var item in entries)
+        {
+            if (item is not JsonObject entry)
+            {
+                result.Add(null);
+                continue;
+            }
+
+            var copy = new JsonObject();
+            foreach (var property in entry)
+            {
+                if (string.Equals(property.Key, "message", StringComparison.Ordinal)
+                    || string.Equals(property.Key, "stackTrace", StringComparison.Ordinal))
+                {
+                    var length = property.Value?.ToJsonString().Length ?? 0;
+                    copy[property.Key] = new JsonObject
+                    {
+                        ["$redacted"] = true,
+                        ["$length"] = length
+                    };
+                }
+                else
+                {
+                    copy[property.Key] = property.Value?.DeepClone();
+                }
+            }
+
+            result.Add(copy);
+        }
+
+        return result;
     }
 }

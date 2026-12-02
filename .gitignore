@@ -5,7 +5,7 @@
 bin/
 obj/
 TestResults/
-artifacts/
+/artifacts/
 
 # Unity 工程生成目录（M2+ 才可能出现）
 Library/

@@ -48,6 +48,15 @@ namespace BDTool.Contracts.Providers
         public const string EditorStatus = "editor.status";
         public const string EditorToolRead = "editor.tool.read";
         public const string EditorToolWrite = "editor.tool.write";
+        public const string EditorConsoleStatus = "editor.console.status";
+        public const string EditorConsoleGet = "editor.console.get";
+        public const string UnityAssetDependencies = "unity.asset.dependencies";
+        public const string UnitySceneInspect = "unity.scene.inspect";
+        public const string UnityPrefabInspect = "unity.prefab.inspect";
+        public const string UnityPrefabValidate = "unity.prefab.validate";
+        public const string UnityPrefabPatch = "unity.prefab.patch";
+        public const string UnityComponentModify = "unity.component.modify";
+        public const string UnityComponentAdd = "unity.component.add";
         public const string EditorJob = "editor.job";
         public const string EditorCancel = "editor.cancel";
     }

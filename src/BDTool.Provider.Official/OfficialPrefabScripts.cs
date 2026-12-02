@@ -25,6 +25,9 @@ internal static class OfficialPrefabScripts
             + "return new { ok = true, assetPath = path, exists = true, sha256, rootObjectName = asset.name, childCount = asset.transform.childCount, unityVersion = Application.unityVersion };";
     }
 
+    /// <summary>
+    /// 保存只走目标 Prefab 路径；不能刷新项目中与本次操作无关的脏资产。
+    /// </summary>
     public static string BuildSetActiveCode(
         string assetPath,
         string expectedSha256,
@@ -54,10 +57,10 @@ internal static class OfficialPrefabScripts
             + "var finalActive = targetActive;\r\n"
             + "var saved = false;\r\n"
             + "var verified = false;\r\n"
-            + "try { if (!dryRun && changed) { root.SetActive(targetActive); PrefabUtility.SaveAsPrefabAsset(root, path, out var success); saved = success; } }\r\n"
+            + "try { if (!dryRun && changed) { if (!String.Equals(hash(), expected, StringComparison.OrdinalIgnoreCase)) return new { ok = false, errorCode = \"PRECONDITION_FAILED\", message = \"Prefab SHA-256 changed after loading its contents.\" }; root.SetActive(targetActive); PrefabUtility.SaveAsPrefabAsset(root, path, out var success); saved = success; } }\r\n"
             + "finally { PrefabUtility.UnloadPrefabContents(root); }\r\n"
-            + "var newSha = dryRun ? previous : hash();\r\n"
-            + "if (!dryRun) { AssetDatabase.SaveAssets(); AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceSynchronousImport | ImportAssetOptions.ForceUpdate); var loaded = AssetDatabase.LoadAssetAtPath<GameObject>(path); finalActive = loaded != null ? loaded.activeSelf : wasActive; verified = loaded != null && loaded.activeSelf == targetActive; newSha = hash(); }\r\n"
+            + "if (saved) { AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceSynchronousImport | ImportAssetOptions.ForceUpdate); var loaded = AssetDatabase.LoadAssetAtPath<GameObject>(path); finalActive = loaded != null ? loaded.activeSelf : wasActive; verified = loaded != null && loaded.activeSelf == targetActive; }\r\n"
+            + "var newSha = hash();\r\n"
             + "return new { ok = true, assetPath = path, previousSha256 = previous, newSha256 = newSha, wasActive, isActive = finalActive, changed, saved, dryRun, undoGroup = \"\", verified };";
     }
 

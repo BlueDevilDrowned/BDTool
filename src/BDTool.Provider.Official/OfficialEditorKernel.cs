@@ -23,6 +23,9 @@ public sealed class OfficialEditorKernel : IEditorKernel, IDisposable
         new Dictionary<string, OperationSupport>(StringComparer.Ordinal)
         {
             ["project.inspect"] = new("scene get_hierarchy", ExpectedMutating: false),
+            ["unity.scene.inspect"] = new("scene get_hierarchy", ExpectedMutating: false),
+            ["project.console-status"] = new("console status", ExpectedMutating: false),
+            ["project.console-get"] = new("console get", ExpectedMutating: false),
             ["project.asset-snapshot"] = new("script eval", ExpectedMutating: false),
             ["project.prefab-set-active"] = new("script eval", ExpectedMutating: true)
         };
@@ -91,6 +94,9 @@ public sealed class OfficialEditorKernel : IEditorKernel, IDisposable
                 [CapabilityIds.EditorStatus] = true,
                 [CapabilityIds.EditorToolRead] = true,
                 [CapabilityIds.EditorToolWrite] = true,
+                [CapabilityIds.EditorConsoleStatus] = true,
+                [CapabilityIds.EditorConsoleGet] = true,
+                [CapabilityIds.UnitySceneInspect] = true,
                 [CapabilityIds.EditorJob] = true,
                 [CapabilityIds.EditorCancel] = true
             },
@@ -106,6 +112,7 @@ public sealed class OfficialEditorKernel : IEditorKernel, IDisposable
         });
     }
 
+    /// <summary>公开已证明的状态；无实例及连接失败不能补写未观察到的项目身份。</summary>
     public async Task<EditorStatus> GetStatusAsync(
         EditorStatusRequest request,
         CancellationToken cancellationToken)
@@ -126,7 +133,6 @@ public sealed class OfficialEditorKernel : IEditorKernel, IDisposable
             return new EditorStatus
             {
                 State = "not-found",
-                ProjectPath = projectPath,
                 Message = exception.Message
             };
         }
@@ -135,7 +141,6 @@ public sealed class OfficialEditorKernel : IEditorKernel, IDisposable
             return new EditorStatus
             {
                 State = "stopped",
-                ProjectPath = projectPath,
                 Message = exception.Message
             };
         }
@@ -385,12 +390,19 @@ public sealed class OfficialEditorKernel : IEditorKernel, IDisposable
         job.Dispose();
     }
 
-    private EditorStatus MapStatus(OfficialPipelineStatusSnapshot snapshot, string requestedProjectPath)
+    /// <summary>仅投影快照自带的项目身份；就绪状态缺证时不对外报告 ready，也不能提交 Job。</summary>
+    private static EditorStatus MapStatus(OfficialPipelineStatusSnapshot snapshot, string requestedProjectPath)
     {
+        var state = NormalizeState(snapshot.State);
+        if (state == "ready")
+        {
+            OfficialProjectIdentity.RequireMatch(requestedProjectPath, snapshot.ProjectPath);
+        }
+
         return new EditorStatus
         {
-            State = NormalizeState(snapshot.State),
-            ProjectPath = requestedProjectPath,
+            State = state,
+            ProjectPath = snapshot.ProjectPath,
             UnityVersion = snapshot.UnityVersion,
             ProcessId = snapshot.ProcessId,
             Message = snapshot.Message
@@ -441,7 +453,7 @@ public sealed class OfficialEditorKernel : IEditorKernel, IDisposable
         if (!string.Equals(
                 Path.TrimEndingDirectorySeparator(normalized),
                 Path.TrimEndingDirectorySeparator(Path.GetFullPath(_options.ProjectPath)),
-                StringComparison.OrdinalIgnoreCase))
+                OfficialProjectIdentity.PathComparison))
         {
             throw new EditorException(
                 ErrorCodes.ProjectNotFound,

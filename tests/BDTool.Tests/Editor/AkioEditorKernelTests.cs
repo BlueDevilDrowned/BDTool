@@ -59,11 +59,15 @@ public sealed class AkioEditorKernelTests
         }
         """;
 
+    private const string PrefabAssetPath = "Assets/Prefabs/Test.prefab";
+    // 模拟 Workspace 返回的无前缀 SHA-256，不依赖磁盘资产。
+    private const string PrefabExpectedSha256 = "01971b505c1404ccb1c2831b7c4dd1f7f0213d3caabe72ec52e4062b1fcdb883";
+
     private const string PrefabSetActiveWriteInput =
-        """{"isActive":true,"dryRun":false,"expectedSha256":"sha256:abc123"}""";
+        $$"""{"assetPath":"{{PrefabAssetPath}}","isActive":true,"dryRun":false,"expectedSha256":"{{PrefabExpectedSha256}}"}""";
 
     private const string PrefabSetActiveDryRunInput =
-        """{"isActive":true,"dryRun":true,"expectedSha256":"sha256:abc123"}""";
+        $$"""{"assetPath":"{{PrefabAssetPath}}","isActive":true,"dryRun":true,"expectedSha256":"{{PrefabExpectedSha256}}"}""";
 
     [Fact]
     public async Task Describe_AdvertisesEditorCapabilitiesWithoutBrandBranches()
@@ -290,6 +294,20 @@ public sealed class AkioEditorKernelTests
         Assert.Equal(0, calls);
     }
 
+    /// <summary>即使宿主能自行补全相对路径，也不能把它当成来自 Editor 的身份凭据。</summary>
+    [Theory]
+    [InlineData(".")]
+    [InlineData("")]
+    public async Task GetStatus_RejectsUnqualifiedProjectIdentity(string reported)
+    {
+        var data = System.Text.Json.JsonSerializer.Serialize(new { state = "ready", projectPath = reported });
+        using var kernel = CreateKernel((_, _) => Task.FromResult(Success(data)));
+        var exception = await Assert.ThrowsAsync<EditorException>(() =>
+            kernel.GetStatusAsync(new EditorStatusRequest(), CancellationToken.None));
+        Assert.Equal(ErrorCodes.PreconditionFailed, exception.Code);
+        Assert.Equal("project_identity_missing", exception.Details["reason"]);
+    }
+
     [Fact]
     public async Task GetStatus_RejectsEditorProjectMismatch()
     {
@@ -462,9 +480,11 @@ public sealed class AkioEditorKernelTests
         Assert.DoesNotContain("--dry-run", toolCall!.Arguments);
     }
 
+    /// <summary>通过单资产输入预检后，拒绝上游声明为只读的工具。</summary>
     [Fact]
     public async Task SubmitPrefabSetActive_RejectsReadOnlyToolSchema()
     {
+        UnityCliInvocation? schemaCall = null;
         var calls = 0;
         using var kernel = CreateWriteToolKernel(
             (_, _) =>
@@ -472,14 +492,17 @@ public sealed class AkioEditorKernelTests
                 calls++;
                 throw new InvalidOperationException("schema 预检拒绝后不应进入 tool call。");
             },
-            schemaMutating: false);
+            schemaMutating: false,
+            schemaCall: invocation => schemaCall = invocation);
 
         var exception = await Assert.ThrowsAsync<EditorException>(() =>
             kernel.SubmitAsync(
                 CreatePrefabSetActiveRequest(),
                 CancellationToken.None));
 
+        Assert.NotNull(schemaCall);
         Assert.Equal(ErrorCodes.PreconditionFailed, exception.Code);
+        Assert.Equal("editor.tool.schema", exception.Details["stage"]);
         Assert.Equal("non_mutating_tool", exception.Details["reason"]);
         Assert.Equal("true", exception.Details["expectedMutating"]);
         Assert.Equal("false", exception.Details["actualMutating"]);
@@ -514,7 +537,7 @@ public sealed class AkioEditorKernelTests
                     Mutating = requestMutating,
                     InputJson = isWrite ? PrefabSetActiveWriteInput : "{}",
                     WriteScope = isWrite
-                        ? new List<string> { "Assets/Prefabs" }
+                        ? new List<string> { PrefabAssetPath }
                         : new List<string>()
                 },
                 CancellationToken.None));
@@ -526,8 +549,11 @@ public sealed class AkioEditorKernelTests
         Assert.Equal(0, calls);
     }
 
-    [Fact]
-    public async Task SubmitPrefabSetActive_RejectsEmptyWriteScope()
+    /// <summary>有效的资产输入不能替代显式写入范围；拒绝时不派发任何命令。</summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("   ")]
+    public async Task SubmitPrefabSetActive_RejectsEmptyWriteScope(string? scope)
     {
         var calls = 0;
         using var kernel = CreateKernel((_, _) =>
@@ -538,7 +564,9 @@ public sealed class AkioEditorKernelTests
 
         var exception = await Assert.ThrowsAsync<EditorException>(() =>
             kernel.SubmitAsync(
-                CreatePrefabSetActiveRequest(writeScope: new List<string> { "   " }),
+                CreatePrefabSetActiveRequest(writeScope: scope is null
+                    ? new List<string>()
+                    : new List<string> { scope }),
                 CancellationToken.None));
 
         Assert.Equal(ErrorCodes.InvalidArgument, exception.Code);
@@ -548,19 +576,19 @@ public sealed class AkioEditorKernelTests
 
     [Theory]
     [InlineData(
-        """{"dryRun":false,"expectedSha256":"sha256:abc123"}""",
+        $$"""{"dryRun":false,"expectedSha256":"{{PrefabExpectedSha256}}"}""",
         "prefab_set_active_is_active_required")]
     [InlineData(
         """{"isActive":true,"dryRun":false}""",
         "prefab_set_active_expected_sha256_required")]
     [InlineData(
-        """{"isActive":true,"expectedSha256":"sha256:abc123"}""",
+        $$"""{"isActive":true,"expectedSha256":"{{PrefabExpectedSha256}}"}""",
         "prefab_set_active_dry_run_required")]
     [InlineData(
-        """{"isActive":"true","dryRun":false,"expectedSha256":"sha256:abc123"}""",
+        $$"""{"isActive":"true","dryRun":false,"expectedSha256":"{{PrefabExpectedSha256}}"}""",
         "prefab_set_active_is_active_required")]
     [InlineData(
-        """{"isActive":true,"dryRun":"false","expectedSha256":"sha256:abc123"}""",
+        $$"""{"isActive":true,"dryRun":"false","expectedSha256":"{{PrefabExpectedSha256}}"}""",
         "prefab_set_active_dry_run_required")]
     public async Task SubmitPrefabSetActive_RejectsMissingCoreParameters(
         string inputJson,
@@ -669,30 +697,40 @@ public sealed class AkioEditorKernelTests
         Assert.True(error.Retryable);
     }
 
+    /// <summary>只有已派发的写调用超时才按可能产生副作用处理。</summary>
     [Fact]
     public async Task SubmitPrefabSetActive_MapsTimeoutToUncertain()
     {
-        using var kernel = CreateWriteToolKernel((_, _) =>
-            Task.FromException<UnityCliProcessResult>(new TimeoutException("timed out")));
+        UnityCliInvocation? toolCall = null;
+        using var kernel = CreateWriteToolKernel((invocation, _) =>
+        {
+            toolCall = invocation;
+            return Task.FromException<UnityCliProcessResult>(new TimeoutException("timed out"));
+        });
 
         var handle = await kernel.SubmitAsync(
             CreatePrefabSetActiveRequest(),
             CancellationToken.None);
         var result = await WaitForTerminalAsync(kernel, handle);
 
+        Assert.NotNull(toolCall);
         Assert.Equal(OperationStatus.Uncertain, result.Status);
         var error = Assert.Single(result.Errors);
         Assert.Equal(ErrorCodes.ExecutionUncertain, error.Code);
         Assert.False(error.Retryable);
+        Assert.Equal("editor.tool.call", error.Details["stage"]);
         Assert.Equal("timeout", error.Details["reason"]);
         Assert.Equal("possible", error.Details["sideEffectRisk"]);
     }
 
+    /// <summary>从写工具桩收到派发信号后才取消，不依赖 Job handle 的返回时机。</summary>
     [Fact]
     public async Task Cancel_WriteJobAfterStartMapsToUncertain()
     {
+        var toolCallStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var kernel = CreateWriteToolKernel(async (_, cancellationToken) =>
         {
+            toolCallStarted.SetResult();
             await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
             throw new InvalidOperationException("unreachable");
         });
@@ -700,6 +738,7 @@ public sealed class AkioEditorKernelTests
         var handle = await kernel.SubmitAsync(
             CreatePrefabSetActiveRequest(),
             CancellationToken.None);
+        await toolCallStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
         await kernel.CancelAsync(handle, CancellationToken.None);
         var result = await WaitForTerminalAsync(kernel, handle);
 
@@ -707,6 +746,8 @@ public sealed class AkioEditorKernelTests
         var error = Assert.Single(result.Errors);
         Assert.Equal(ErrorCodes.ExecutionUncertain, error.Code);
         Assert.False(error.Retryable);
+        Assert.Equal("editor.tool.call", error.Details["stage"]);
+        Assert.Equal("caller_cancelled", error.Details["reason"]);
         Assert.Equal("possible", error.Details["sideEffectRisk"]);
     }
 
@@ -835,6 +876,7 @@ public sealed class AkioEditorKernelTests
         Assert.Equal(0, calls);
     }
 
+    /// <summary>模拟 Handler 的单资产绑定；反例可以显式替换声明的范围。</summary>
     private static EditorOperationRequest CreatePrefabSetActiveRequest(
         bool mutating = true,
         bool dryRun = false,
@@ -847,7 +889,8 @@ public sealed class AkioEditorKernelTests
             InputJson = inputJson,
             Mutating = mutating,
             DryRun = dryRun,
-            WriteScope = writeScope ?? new List<string> { "Assets/Prefabs" }
+            WriteScope = writeScope ?? new List<string> { PrefabAssetPath },
+            ExpectedFingerprint = PrefabExpectedSha256
         };
 
     private static AkioEditorKernel CreateInspectKernel(

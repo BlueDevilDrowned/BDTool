@@ -1,8 +1,11 @@
 using BDTool.Contracts.Gateway;
 using BDTool.Contracts.Activity;
+using BDTool.Contracts.Artifacts;
 using BDTool.Contracts.Capabilities;
+using BDTool.Contracts.Codex;
 using BDTool.Contracts.Formation;
 using BDTool.Contracts.Operations;
+using BDTool.Contracts.Settings;
 using BDTool.Operations.Handlers;
 
 namespace BDTool.Composition;
@@ -18,19 +21,33 @@ public sealed class BDToolRuntime
         IOperationHandlerRegistry handlers,
         IApplicationGateway gateway,
         IActivityQuery activityQuery,
+        IActivityStream activityStream,
+        IActivityDiagnosticReport activityDiagnosticReport,
+        IArtifactCatalog artifactCatalog,
         IFormationService formation,
+        ICodexStatusQuery codexStatus,
+        IProjectSettingsStore settings,
         ICapabilityInspector capabilities,
+        ICapabilityRegistry capabilityRegistry,
         string projectPath,
-        string catalogPath)
+        string catalogPath,
+        ICodexMcpRegistration? codexMcpRegistration = null)
     {
         Catalog = catalog;
         Handlers = handlers;
         Gateway = gateway;
         ActivityQuery = activityQuery;
+        ActivityStream = activityStream;
+        ActivityDiagnosticReport = activityDiagnosticReport;
+        ArtifactCatalog = artifactCatalog;
         Formation = formation;
+        CodexStatus = codexStatus;
+        Settings = settings;
         Capabilities = capabilities;
+        CapabilityRegistry = capabilityRegistry;
         ProjectPath = projectPath;
         CatalogPath = catalogPath;
+        CodexMcpRegistration = codexMcpRegistration;
     }
 
     /// <summary>冻结的操作目录快照。</summary>
@@ -48,11 +65,35 @@ public sealed class BDToolRuntime
     /// </summary>
     public IActivityQuery ActivityQuery { get; }
 
+    /// <summary>Activity 实时跟随端口；UI 重连后按 ActivityId 去重。</summary>
+    public IActivityStream ActivityStream { get; }
+
+    /// <summary>仅生成固定聚合字段的诊断报告；输出位置由调用入口处理。</summary>
+    public IActivityDiagnosticReport ActivityDiagnosticReport { get; }
+
+    /// <summary>Artifacts 只读目录端口；写入能力只留在 Application OperationContext。</summary>
+    public IArtifactCatalog ArtifactCatalog { get; }
+
     /// <summary>M7 Formation 服务；CLI 经组合根访问，不直接依赖 Orchestration。</summary>
     public IFormationService Formation { get; }
 
+    /// <summary>
+    /// Codex 文件态查询端口。只读取项目内 Skill、Agent Profile 与 MCP 配置，
+    /// 不修改宿主配置；结果中的宿主加载状态固定为 Unverified。
+    /// </summary>
+    public ICodexStatusQuery CodexStatus { get; }
+
+    /// <summary>项目级 MCP 受控注册端口；不访问宿主信任或用户级设置。</summary>
+    public ICodexMcpRegistration? CodexMcpRegistration { get; }
+
+    /// <summary>项目级白名单设置端口；不访问 Codex 宿主配置。</summary>
+    public IProjectSettingsStore Settings { get; }
+
     /// <summary>页面能力快照入口；表现层不直接读取 Provider。</summary>
     public ICapabilityInspector Capabilities { get; }
+
+    /// <summary>M9.1 只读能力注册表；执行仍必须通过 Gateway。</summary>
+    public ICapabilityRegistry CapabilityRegistry { get; }
 
     /// <summary>解析后的项目路径。</summary>
     public string ProjectPath { get; }

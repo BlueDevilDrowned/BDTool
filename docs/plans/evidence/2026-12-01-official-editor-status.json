@@ -1,0 +1,112 @@
+{
+  "slice": "11.2-B2",
+  "date": "2026-12-01",
+  "base": "085d59b42607f7fa3e0aea7548abc708f8625212",
+  "testedCommit": "81552bc3fd9c1f18749b3403afe4e7397d823b5c",
+  "unity": "6000.6.0f1",
+  "pipeline": "0.10.0-exp.1",
+  "transport": "CLI",
+  "operations": [
+    "project.context",
+    "system.doctor",
+    "project.console-status"
+  ],
+  "matrix": {
+    "baseline": {
+      "context": "ready",
+      "connected": true,
+      "doctorConnection": "pass",
+      "consoleStatus": "completed",
+      "consoleExit": 0,
+      "summary": {
+        "errors": 2,
+        "warnings": 0,
+        "logs": 0,
+        "compilationFailed": false
+      },
+      "errorCode": null
+    },
+    "transition": {
+      "context": "ready",
+      "connected": true,
+      "doctorConnection": "pass",
+      "consoleStatus": "completed",
+      "consoleExit": 0,
+      "summary": {
+        "errors": 2,
+        "warnings": 0,
+        "logs": 0,
+        "compilationFailed": false
+      },
+      "errorCode": null
+    },
+    "failed": {
+      "context": "ready",
+      "connected": true,
+      "doctorConnection": "pass",
+      "consoleStatus": "completed",
+      "consoleExit": 0,
+      "summary": {
+        "errors": 3,
+        "warnings": 0,
+        "logs": 0,
+        "compilationFailed": true
+      },
+      "errorCode": null
+    },
+    "recovered": {
+      "context": "ready",
+      "connected": true,
+      "doctorConnection": "pass",
+      "consoleStatus": "completed",
+      "consoleExit": 0,
+      "summary": {
+        "errors": 3,
+        "warnings": 0,
+        "logs": 0,
+        "compilationFailed": false
+      },
+      "errorCode": null
+    },
+    "offline": {
+      "context": "not-found",
+      "connected": false,
+      "doctorConnection": "warn",
+      "consoleStatus": "failed",
+      "consoleExit": 4,
+      "summary": null,
+      "errorCode": "EDITOR_NOT_FOUND"
+    }
+  },
+  "transitionWitness": "All three reads began and finished inside the real compilationStarted(isCompiling=True) / compilationFinished interval; fixture held callback for observation. No public compiling field.",
+  "stableOracle": "Official console status before and after each stable trio; matching retained counts and boolean samples; fixed marker compiler error, reload and subject hash restoration.",
+  "activities": {
+    "changedAssets": 0,
+    "doctor": "local",
+    "source": "cli",
+    "context": "local",
+    "count": 15,
+    "consoleStatus": "official"
+  },
+  "sourceRestored": true,
+  "editorExited": true,
+  "tests": {
+    "officialPassed": 20,
+    "baselineSameFailures": 4,
+    "summaryCases": 6,
+    "broadFailed": 4,
+    "broadPassed": 45
+  },
+  "localEvidenceSha256": {
+    "verified-live.json": "10e877f4e5bb97c49798e51da3f8a057106fad75d31f16af03b30dcd9e63e051",
+    "final-official.log": "a5bc4deb7cf264f06f5f894dc56f9eb37d3e9224dc3b491c685c323389f969b8",
+    "final-tests.log": "bb78d76bae80659cd3e55fa9a5dbce3ce6644c7efcf96ed9e90ab7ae226ec6c7",
+    "baseline-four.log": "96445aa7000afea23a3cf39670d45ded33503ef897601e7ac864e91699d8735c"
+  },
+  "scopeLimits": [
+    "No public compile-in-progress or fresh-sample guarantee. Missing/mistyped failure samples are tested with a fake only.",
+    "No all-project file inventory or OS-wide IO trace in B2; source hash and Activity changedAssets only.",
+    "No new MCP, Akio, Desktop, workflow, Job, or Proof acceptance."
+  ],
+  "environmentException": "Preliminary launch reported default C: GI cache. Discarded; session-local E: GI override verified in final Editor log."
+}

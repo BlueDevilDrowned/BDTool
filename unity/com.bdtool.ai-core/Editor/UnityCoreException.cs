@@ -13,7 +13,8 @@ namespace BDTool.UnityCore
         NotPrefab,
         PreconditionFailed,
         InvalidAsset,
-        WriteFailed
+        WriteFailed,
+        CapabilityUnsupported
     }
 
     /// <summary>

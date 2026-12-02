@@ -114,7 +114,12 @@ public sealed class FileFormationService : IFormationService
             formation =>
             {
                 _validator.ValidateIdentifier(request.TaskId, "taskId");
-                FormationStateMachine.PrepareRework(formation, request.TaskId);
+                if (request.ExpectedReviewId is not null)
+                {
+                    _validator.ValidateIdentifier(request.ExpectedReviewId, "expectedReviewId");
+                }
+
+                FormationStateMachine.PrepareRework(formation, request.TaskId, request.ExpectedReviewId);
             },
             cancellationToken);
 

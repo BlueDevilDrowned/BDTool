@@ -24,6 +24,18 @@ public sealed class PresentationTests
             navigation.Select(item => item.Id));
     }
 
+    /// <summary>未绑定工程时仍可导航到真实页面，但不能从默认工作目录读取历史。</summary>
+    [Fact]
+    public void UnboundShell_NavigatesToUnavailableActivityReader()
+    {
+        var shell = new ShellViewModel(new ModuleRegistry(StandardModules.Create()),
+            new CapabilitySnapshot(), "", "", "");
+        shell.SelectedNavigation = Assert.Single(shell.NavigationItems, item => item.Id == "activity");
+        var page = Assert.IsType<ActivityLookupPageViewModel>(shell.CurrentPage);
+        Assert.Equal(PageViewState.Unsupported, page.State);
+        Assert.False(page.LookupCommand.CanExecute(null));
+    }
+
     [Fact]
     public void Shell_SelectsOverviewByDefault()
     {

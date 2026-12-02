@@ -13,7 +13,7 @@ namespace BDTool.Application;
 
 /// <summary>
 /// 合并真实 Provider 能力与操作目录/Handler 状态，不探测 Unity。
-/// 两层语义保持独立：操作 ID 只记录"是否已注册 Handler"，供 UI 判断可分发性；
+/// 两层语义保持独立：操作 ID 记录是否有对应的分发入口，供 UI 判断可分发性；
 /// requiredCapabilities 的可用性只认 Provider 上报值——未上报、上报 false 与未知能力
 /// 一律不可用，已注册 Handler 不能替代 Provider 能力。快照仍是单 Provider 扁平形状。
 /// </summary>
@@ -22,15 +22,18 @@ public sealed class CatalogCapabilityInspector : ICapabilityInspector
     private readonly IOperationCatalog _catalog;
     private readonly IOperationHandlerRegistry _handlers;
     private readonly IReadOnlyList<ProviderDescriptor> _providers;
+    private readonly IIsolatedPrefabRemovalRoute? _prefabRemovalRoute;
 
     public CatalogCapabilityInspector(
         IOperationCatalog catalog,
         IOperationHandlerRegistry handlers,
-        IReadOnlyList<ProviderDescriptor>? providers = null)
+        IReadOnlyList<ProviderDescriptor>? providers = null,
+        IIsolatedPrefabRemovalRoute? prefabRemovalRoute = null)
     {
         _catalog = catalog ?? throw new ArgumentNullException(nameof(catalog));
         _handlers = handlers ?? throw new ArgumentNullException(nameof(handlers));
         _providers = providers ?? Array.Empty<ProviderDescriptor>();
+        _prefabRemovalRoute = prefabRemovalRoute;
     }
 
     /// <inheritdoc />
@@ -63,11 +66,13 @@ public sealed class CatalogCapabilityInspector : ICapabilityInspector
         var descriptors = _catalog.GetAll();
         var capabilities = new Dictionary<string, bool>(StringComparer.Ordinal);
 
-        // 第二层：操作注册视图。目录中每个操作 ID 记录"是否已注册 Handler"，
-        // 供 UI/诊断判断该操作在当前构建里是否可分发。
+        // 与 Gateway 的分流保持一致：隔离移除只能走专用路由，普通 Handler 无权顶替。
         foreach (var descriptor in descriptors)
         {
-            capabilities[descriptor.Id] = _handlers.Find(descriptor.Id) is not null;
+            capabilities[descriptor.Id] = descriptor.Id == "unity.component.remove"
+                ? _prefabRemovalRoute is not null && descriptor.Implemented
+                    && descriptor.Availability == OperationAvailability.Available
+                : _handlers.Find(descriptor.Id) is not null;
         }
 
         // 第三层：门禁覆盖。requiredCapabilities 的可用性只能来自 Provider 上报，不能用

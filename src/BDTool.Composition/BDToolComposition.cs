@@ -6,20 +6,29 @@ using BDTool.Application;
 using BDTool.Application.Diagnostics;
 using BDTool.Application.Offline;
 using BDTool.Activity;
+using BDTool.Composition.PrefabReview;
 using BDTool.Contracts;
+using BDTool.Contracts.Activity;
 using BDTool.Contracts.Agents;
+using BDTool.Contracts.Capabilities;
 using BDTool.Contracts.Editor;
 using BDTool.Contracts.Errors;
 using BDTool.Contracts.Operations;
 using BDTool.Contracts.Providers;
 using BDTool.Contracts.Skills;
+using BDTool.Contracts.Settings;
 using BDTool.Core.Agents;
+using BDTool.Core.Capabilities;
+using BDTool.Core.Codex;
 using BDTool.Core.Skills;
+using BDTool.Core.Settings;
 using BDTool.Operations.Catalog;
+using BDTool.Operations.Capabilities;
 using BDTool.Operations.Diagnostics;
 using BDTool.Operations.Handlers;
 using BDTool.Operations.Operations;
 using BDTool.Operations.Projects;
+using BDTool.Operations.Unity;
 using BDTool.Operations.Workspace;
 using BDTool.Orchestration;
 using BDTool.Provider.Local;
@@ -47,19 +56,40 @@ public static class BDToolComposition
     /// 装配运行时：目录 + Workspace/可选 Editor Provider + Handler + 文件存储 + 网关。
     /// 基础设施只在这里创建，CLI 通过运行时访问器查询 Activity。
     /// </summary>
-    public static BDToolRuntime Create(BDToolCompositionOptions? options = null)
+    public static BDToolRuntime Create(BDToolCompositionOptions? options = null) =>
+        CreateCore(options ?? new BDToolCompositionOptions(), captureMcpActivity: false, out _);
+
+    /// <summary>为单个 MCP 宿主装配绑定项目的捕获器；普通运行时不装配该端口。</summary>
+    public static BDToolRuntime CreateForMcp(BDToolCompositionOptions options, out McpActivityCapture capture)
     {
-        options ??= new BDToolCompositionOptions();
+        ArgumentNullException.ThrowIfNull(options);
+        var runtime = CreateCore(options, captureMcpActivity: true, out var mcpCapture);
+        capture = mcpCapture!; // 仅此入口启用捕获器，且与网关共用同一个项目存储实例。
+        return runtime;
+    }
+
+    /// <summary>共享组合流程，只按宿主类型替换网关的 Activity 写入端口。</summary>
+    private static BDToolRuntime CreateCore(
+        BDToolCompositionOptions options,
+        bool captureMcpActivity,
+        out McpActivityCapture? capture)
+    {
         var projectPath = string.IsNullOrWhiteSpace(options.ProjectPath)
             ? Directory.GetCurrentDirectory()
             : Path.GetFullPath(options.ProjectPath);
         var catalogPath = ResolveCatalogPath(options.CatalogPath);
 
-        var catalog = OperationCatalogLoader.Load(catalogPath);
+        var baseCatalog = OperationCatalogLoader.Load(catalogPath);
+        // 宿主未完整配置时直接使用原目录；成功绑定时只给本次运行时追加专用命令。
+        var prefabReview = PrefabReviewHostBinding.TryCreate(options, projectPath, baseCatalog);
+        var catalog = prefabReview?.Catalog ?? baseCatalog;
 
         // 项目级存储负责原子写入与查询，网关只接触端口。
         var activityStore = new FileActivityStore(projectPath);
+        capture = captureMcpActivity ? new McpActivityCapture(activityStore) : null;
+        IActivitySink activitySink = capture is null ? activityStore : capture;
         var artifactStore = new FileArtifactStore(projectPath);
+        var settingsStore = new FileProjectSettingsStore(projectPath);
 
         // 唯一允许直接依赖 Provider.Local 的位置。Provider 绑定项目根，
         // 描述快照注入 Application/Doctor/能力检查，业务层不按品牌分支。
@@ -107,6 +137,9 @@ public static class BDToolComposition
             providers.Add(editor.DescribeAsync(CancellationToken.None).GetAwaiter().GetResult());
         }
 
+        // 能力注册表只读取公开 Provider 描述；它不触发 Provider 调用，也不把底层工具数量当作 available。
+        var capabilityRegistry = CapabilityRegistryFactory.Create(providers);
+
         // 一致性校验保证目录不会谎报可用，也不会遗漏已注册 Handler。
         var handlers = new OperationHandlerRegistry();
         handlers.Register(new DoctorHandler(
@@ -118,8 +151,25 @@ public static class BDToolComposition
             editor));
         handlers.Register(new OperationsListHandler(catalog));
         handlers.Register(new OperationsDescribeHandler(catalog));
+        handlers.Register(new CapabilitiesListHandler(capabilityRegistry));
+        handlers.Register(new CapabilitiesDescribeHandler(capabilityRegistry));
         handlers.Register(new ProjectContextHandler());
         handlers.Register(new ProjectInspectHandler());
+        handlers.Register(new ProjectConsoleStatusHandler());
+        handlers.Register(new ProjectConsoleGetHandler());
+        handlers.Register(new UnityAssetDependenciesHandler());
+        handlers.Register(new UnitySceneInspectHandler());
+        handlers.Register(new UnityGameObjectInspectHandler());
+        handlers.Register(new UnityPrefabInspectHandler());
+        handlers.Register(new UnityPrefabValidateHandler());
+        handlers.Register(new UnityPrefabPatchHandler());
+        handlers.Register(new SafeEditPrefabWorkflowHandler());
+        handlers.Register(new ModifyComponentWorkflowHandler());
+        handlers.Register(new UnityComponentModifyHandler());
+        handlers.Register(new UnityComponentAddHandler());
+        handlers.Register(new InspectSceneWorkflowHandler());
+        handlers.Register(new InspectUnityProjectWorkflowHandler());
+        handlers.Register(new DiagnoseEditorWorkflowHandler());
         handlers.Register(new ProjectProbeHandler());
         handlers.Register(new ProjectAssetSnapshotHandler());
         handlers.Register(new PrefabSetActiveHandler());
@@ -127,9 +177,11 @@ public static class BDToolComposition
         handlers.Register(new WorkspaceSearchHandler());
         handlers.Register(new WorkspaceFingerprintHandler());
         handlers.Register(new WorkspaceApplyHandler());
-        handlers.EnsureConsistent(catalog);
+        // 隔离移除没有普通 Handler，由同一绑定的专用路由执行；基础目录仍须与注册表完全一致。
+        handlers.EnsureConsistent(baseCatalog);
 
-        var capabilities = new CatalogCapabilityInspector(catalog, handlers, providers);
+        // 专用路由同样使能力快照可分发；未绑定时传空，保持原有注册语义。
+        var capabilities = new CatalogCapabilityInspector(catalog, handlers, providers, prefabReview?.Route);
         var contextFactory = new OperationContextFactory(
             workspace,
             artifactStore,
@@ -140,23 +192,36 @@ public static class BDToolComposition
             handlers,
             capabilities,
             contextFactory,
-            activityStore,
+            activitySink,
             projectPath: projectPath,
             appVersion: options.AppVersion,
             providers: providers,
             artifacts: artifactStore,
-            executionProviderId: workspaceProvider.Id);
+            executionProviderId: workspaceProvider.Id,
+            prefabRemovalRoute: prefabReview?.Route);
 
         var formation = new FileFormationService(projectPath);
+        // 文件态查询和受控写入是独立端口；未指定本机服务位置时不开放写入。
+        var codexStatus = new FileCodexStatusQuery(projectPath);
+        var codexMcpRegistration = string.IsNullOrWhiteSpace(options.McpServerAssemblyPath)
+            ? null
+            : new FileCodexMcpRegistration(projectPath, options.McpServerAssemblyPath);
         return new BDToolRuntime(
             catalog,
             handlers,
             gateway,
             activityStore,
+            activityStore,
+            new ActivityDiagnosticReport(activityStore),
+            artifactStore,
             formation,
+            codexStatus,
+            settingsStore,
             capabilities,
+            capabilityRegistry,
             projectPath,
-            catalogPath);
+            catalogPath,
+            codexMcpRegistration);
     }
 
     /// <summary>

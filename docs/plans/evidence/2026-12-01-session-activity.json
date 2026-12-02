@@ -1,0 +1,26 @@
+{
+  "sourceCommit": "826fb2d9a552044ad24417afddac21754808be67",
+  "run": "session-activity-99d7d0cee0d2433bba51937f870ad1f3",
+  "sourceReceiptSha256": "f7a36873b945a5fcd19dc3022731053fc39fa5f043ac0ec8d25e7d5a1da3be6b",
+  "result": {
+    "buildSha256": "4aa588065f2a3663200938bc944df812002e625c15e0b5669f010c1fbd609b20",
+    "sharedAssemblies": 10,
+    "protocol": "2025-11-25",
+    "template": "bdtool://activity/{invocationId}",
+    "simultaneousStdioHosts": 2,
+    "missingError": -32602,
+    "corruptError": -32603,
+    "sameConnection": "success+failure; at least twice each",
+    "mcpToolActivities": 2,
+    "contextActivities": 2,
+    "unknownToolActivities": 1,
+    "cliActivities": 1,
+    "initialManifest": "25fe23fea9a094b6d6388e36c98aab8aa9c68e63bef8c02c6fb7b61f57151b07",
+    "beforeReadbackManifest": "ff1f39a60bb2ba29038b1362c82c12f170daf5551e9b2e05273559910ca97c54",
+    "finalManifest": "ff1f39a60bb2ba29038b1362c82c12f170daf5551e9b2e05273559910ca97c54",
+    "readbackFileChanges": 0,
+    "originalRestored": true,
+    "auditWriteFailureVerified": true,
+    "editorUsed": false
+  }
+}

@@ -22,11 +22,14 @@ bdtool doctor --json
 bdtool context --json
 ```
 
-需要确认具体操作是否存在、是否可用时，再执行：
+需要选择操作时，查询当前 CLI 的公开操作目录与能力注册表：
 
 ```powershell
 bdtool operations list --json
+bdtool run capabilities.list --input-json '{}'
 ```
+
+Skill 中的固定 ID 和命令只是示例，不是完整目录，也不代表当前项目已具备执行条件。
 
 只读查询失败时按 `references/troubleshooting.md` 处理；不要改用其他后端或手工命令绕过 BDTool。
 
@@ -35,7 +38,7 @@ bdtool operations list --json
 | 观察结果 | 处理 |
 | --- | --- |
 | `bdtool doctor` 退出码 `0`，项目与 Editor 检查通过 | 继续执行 `bdtool context --json` |
-| `context.projectExists=false` 或退出码 `4` | 停止，向用户确认项目路径；不要猜测或替换项目 |
+| `data.projectExists=false` 或退出码 `4` | 停止，向用户确认项目路径；不要猜测或替换项目 |
 | Editor 未就绪，但 workspace 能力可用 | 只执行 workspace 范围操作；Unity 检查或写入留到 Editor 就绪后 |
 | 所需能力缺失，或操作 `availability` 不是 `available` | 停止并说明缺口，不尝试底层替代方案 |
 | 退出码 `6`（超时）或 `8`（结果不确定） | 停止自动重试；先回读状态，再向用户报告 |
@@ -43,12 +46,13 @@ bdtool operations list --json
 
 ## 不猜 Provider
 
-- 只依据 `bdtool doctor` 与 `bdtool context` 返回的 providers、capabilities 和 editor 状态判断可用性，不根据项目类型或历史经验推断。
+- 用 `doctor` 的 `data.checks` 判断诊断情况，用 `context` 的 `data.providers`、`data.capabilities.capabilities` 和 `data.editor` 核对当前装配的 Provider、有效能力与 Editor 连接。需要查询某个 Provider 的注册表视图时，用 `capabilities.list` 的 `providerId` 输入字段；能力详情的 `bindings` 说明 Provider 的绑定与证据。注册表状态不等于当前 Editor 已就绪，也不替代 Gateway 的门禁。
 - 不直接调用底层编辑器、桥接或 Provider 命令；所有动作都通过 `bdtool` 完成。
-- 需要操作明细时读取目录中的权威描述：
+- 为目标操作查询 `effect`、`environment`、`requiredCapabilities`、`inputSchemaJson` 和 `resultSchemaJson`；以下用工作区只读操作与能力举例，将 ID 替换为实际发现的目标：
 
 ```powershell
-bdtool operations describe <operationId> --json
+bdtool operations describe workspace.fingerprint --json
+bdtool run capabilities.describe --input-json '{"capabilityId":"workspace.read"}'
 ```
 
 ## 写入路由

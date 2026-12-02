@@ -15,6 +15,7 @@ using BDTool.Contracts.Gateway;
 using BDTool.Contracts.Operations;
 using BDTool.Contracts.Skills;
 using BDTool.Core;
+using BDTool.Core.IO;
 using BDTool.Operations.Catalog;
 
 namespace BDTool.Cli;
@@ -346,7 +347,9 @@ public static class CliEntrypoint
         if (!string.Equals(subcommand, "list", StringComparison.Ordinal)
             && !string.Equals(subcommand, "show", StringComparison.Ordinal))
         {
-            return WriteInvalidArgument("activity 需要 list 或 show 子命令。", new CliOptions(), stdout, stderr);
+            return string.Equals(subcommand, "export", StringComparison.Ordinal)
+                ? await RunActivityExportAsync(args, stdout, stderr, cancellationToken).ConfigureAwait(false)
+                : WriteInvalidArgument("activity 需要 list、show 或 export 子命令。", new CliOptions(), stdout, stderr);
         }
 
         string? activityId = null;
@@ -441,6 +444,83 @@ public static class CliEntrypoint
             WriteResult(failed, options, stdout, stderr);
             return (int)ExitCodePolicy.Map(failed);
         }
+    }
+
+    /// <summary>导出诊断仅创建显式指定的新 JSON 文件；文件提交后才向 stdout 回报成功。</summary>
+    private static async Task<int> RunActivityExportAsync(
+        string[] args,
+        TextWriter stdout,
+        TextWriter stderr,
+        CancellationToken cancellationToken)
+    {
+        const string route = "activity";
+        var parse = CliOptionParser.Parse(
+            args, 2, allowOperationOptions: false, allowRuntimeOptions: false, allowOutputOption: true);
+        var jsonOptions = new CliOptions();
+        if (parse.Error is not null)
+        {
+            return WriteInvalidArgument(parse.Error, jsonOptions, stdout, stderr);
+        }
+
+        var options = parse.Options!;
+        if (options.Human || options.OutputPath is null)
+        {
+            return WriteInvalidArgument("activity export 需要 --output <file.json>，且只支持 JSON 输出。", jsonOptions, stdout, stderr);
+        }
+
+        OperationResult failure;
+        try
+        {
+            var path = Path.GetFullPath(options.OutputPath);
+            var parent = Path.GetDirectoryName(path);
+            if (!string.Equals(Path.GetExtension(path), ".json", StringComparison.OrdinalIgnoreCase)
+                || Path.GetFileName(path).IndexOfAny(Path.GetInvalidFileNameChars()) >= 0
+                || !Directory.Exists(parent))
+            {
+                return WriteInvalidArgument("输出必须是已有目录中的 .json 文件。", jsonOptions, stdout, stderr);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            if (File.Exists(path) || Directory.Exists(path))
+            {
+                failure = Failure(ErrorCodes.PreconditionFailed, route, "导出目标已存在；不会覆盖原内容。");
+            }
+            else
+            {
+                var runtimeResult = TryCreateRuntime(options);
+                if (runtimeResult.Failure is not null)
+                {
+                    WriteResult(runtimeResult.Failure, options, stdout, stderr);
+                    return (int)ExitCodePolicy.Map(runtimeResult.Failure);
+                }
+
+                var report = await runtimeResult.Runtime!.ActivityDiagnosticReport
+                    .BuildAsync(cancellationToken).ConfigureAwait(false);
+                if (await AtomicFile.WriteUtf8Async(path, report, overwrite: false, cancellationToken).ConfigureAwait(false))
+                {
+                    stdout.Write(report);
+                    return (int)CliExitCode.Success;
+                }
+
+                failure = Failure(ErrorCodes.PreconditionFailed, route, "导出目标已存在；不会覆盖原内容。");
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            failure = Failure(ErrorCodes.Cancelled, route, "诊断导出已取消。", OperationStatus.Cancelled);
+        }
+        catch (ArgumentException)
+        {
+            failure = Failure(ErrorCodes.InvalidArgument, route, "输出文件路径无效。");
+        }
+        catch (Exception exception)
+        {
+            failure = Failure(ErrorCodes.ExecutionFailed, route, "诊断导出失败。", details:
+                new Dictionary<string, string> { ["exceptionType"] = exception.GetType().Name });
+        }
+
+        WriteResult(failure, jsonOptions, stdout, stderr);
+        return (int)ExitCodePolicy.Map(failure);
     }
 
     /// <summary>
@@ -795,6 +875,7 @@ public static class CliEntrypoint
         writer.WriteLine("  bdtool run <id> [--input <file> | --input-json <json>] [--dry-run] [--project <path>] [--editor-provider akio|official] [--unity-cli <exe>] [--human]");
         writer.WriteLine("  bdtool <id> [--input <file> | --input-json <json>] [--project <path>] [--editor-provider akio|official] [--unity-cli <exe>] [--human]");
         writer.WriteLine("  bdtool activity list|show <activityId> [--project <path>] [--human]");
+        writer.WriteLine("  bdtool activity export --output <file.json> [--project <path>] [--json]");
         writer.WriteLine("  bdtool formation create --id <id> --objective <text> --request-id <id|auto> [--budget-json <json>] [--project <path>] [--human]");
         writer.WriteLine("  bdtool formation seat add --formation <id> --id <id> --role <role> --display-name <text> [--access read|write --write-path <path>]... --request-id <id|auto>");
         writer.WriteLine("  bdtool formation task create --formation <id> --id <id> --title <text> --objective <text> --instructions <text> --acceptance <text> --executor-seat <id> --reviewer-seat <id> [--access read|write] [--write-path <path>]... --request-id <id|auto>");

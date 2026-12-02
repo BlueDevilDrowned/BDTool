@@ -40,6 +40,21 @@ namespace BDTool.UnityCore.Tests
         /// <summary>创建带指定直接子对象数和根对象激活状态的 Prefab，并强制同步导入。</summary>
         public string CreatePrefab(string fileName, string rootName, int childCount, bool rootActive = true)
         {
+            return CreatePrefab(fileName, rootName, childCount, rootActive, null);
+        }
+
+        /// <summary>
+        /// 创建可在保存前配置根组件的 Prefab。configureRoot 在对象仍处于场景中时调用，
+        /// 用于生成 M11.5 的 Transform + BoxCollider 严格夹具或故意的反例形态；
+        /// 保存后强制同步导入，保证调用方读取的是当次落盘结果。
+        /// </summary>
+        public string CreatePrefab(
+            string fileName,
+            string rootName,
+            int childCount,
+            bool rootActive,
+            Action<GameObject> configureRoot)
+        {
             string assetPath = AssetFolderPath + "/" + fileName;
             GameObject root = new GameObject(rootName);
             try
@@ -52,6 +67,7 @@ namespace BDTool.UnityCore.Tests
 
                 // 根对象 activeSelf 会随 Prefab 保存；测试需要同时覆盖从激活与未激活状态出发。
                 root.SetActive(rootActive);
+                configureRoot?.Invoke(root);
                 GameObject savedRoot = PrefabUtility.SaveAsPrefabAsset(root, assetPath);
                 if (savedRoot == null)
                 {
@@ -70,7 +86,12 @@ namespace BDTool.UnityCore.Tests
         /// <summary>测试侧独立读取原始字节，避免复用被测服务的哈希实现。</summary>
         public static string ComputeFileSha256(string assetPath)
         {
-            byte[] bytes = File.ReadAllBytes(ToAbsolutePath(assetPath));
+            return ComputeSha256(File.ReadAllBytes(ToAbsolutePath(assetPath)));
+        }
+
+        /// <summary>测试侧独立计算任意字节的 SHA-256，用于核对单字节 delta 的预期结果。</summary>
+        public static string ComputeSha256(byte[] bytes)
+        {
             using (SHA256 sha256 = SHA256.Create())
             {
                 byte[] hash = sha256.ComputeHash(bytes);

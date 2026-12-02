@@ -52,6 +52,7 @@ public sealed class ApplicationGateway : IApplicationGateway
     private readonly string _projectPath;
     private readonly string _appVersion;
     private readonly string _executionProviderId;
+    private readonly IIsolatedPrefabRemovalRoute? _prefabRemovalRoute;
 
     /// <summary>显式构造函数；所有依赖由组合根传入，网关不自行创建基础设施。</summary>
     public ApplicationGateway(
@@ -64,7 +65,8 @@ public sealed class ApplicationGateway : IApplicationGateway
         string appVersion,
         IReadOnlyList<ProviderDescriptor>? providers = null,
         IArtifactStore? artifacts = null,
-        string? executionProviderId = null)
+        string? executionProviderId = null,
+        IIsolatedPrefabRemovalRoute? prefabRemovalRoute = null)
     {
         _catalog = catalog ?? throw new ArgumentNullException(nameof(catalog));
         _handlers = handlers ?? throw new ArgumentNullException(nameof(handlers));
@@ -73,6 +75,7 @@ public sealed class ApplicationGateway : IApplicationGateway
         // 审计是 M0 的验收项：拒绝无 sink 构造，避免调用成功却没有可查询记录。
         _activitySink = activitySink ?? throw new ArgumentNullException(nameof(activitySink));
         _artifacts = artifacts;
+        _prefabRemovalRoute = prefabRemovalRoute;
         _providers = providers is null
             ? Array.Empty<ProviderDescriptor>()
             : new List<ProviderDescriptor>(providers);
@@ -123,10 +126,22 @@ public sealed class ApplicationGateway : IApplicationGateway
             return Failure(ErrorCodes.InvalidArgument, "activity", activityError);
         }
 
-        // 记录在分发前建立，确保 unknown/unsupported 也留下审计轨迹；
+        // 即便尚未注册，通用流程也会把未知操作的原始输入摘要写回来源。必须在构造摘要前分流。
+        if (request.OperationId == "unity.component.remove")
+        {
+            var descriptor = _catalog.Find(request.OperationId);
+            if (descriptor is null)
+                return Failure(ErrorCodes.NotFound, "catalog", "操作目录中不存在：unity.component.remove",
+                    new Dictionary<string, string> { ["operationId"] = request.OperationId });
+            if (!descriptor.Implemented || descriptor.Availability != OperationAvailability.Available || _prefabRemovalRoute is null)
+                return Unsupported(request.OperationId, "未启用隔离组件审查入口；未访问来源工程存储。", descriptor.Milestone);
+            return await _prefabRemovalRoute.ExecuteAsync(request, activity, cancellationToken).ConfigureAwait(false);
+        }
+
+        // 其余操作仍在分发前建立记录，确保 unknown/unsupported 也留下审计轨迹；
         // ActivityId 与 TraceId 来自同一个调用上下文，全程保持一致。
         // 输入摘要只计算一次：Activity 预览与 Artifact 内容共用同一份脱敏结果。
-        var inputSummary = ActivityContentPolicy.Summarize(request.InputJson, "input");
+        var inputSummary = ActivityContentPolicy.Summarize(request.InputJson, "input", request.OperationId);
         var record = ActivityRecordFactory.CreateStarted(activity, request, DateTimeOffset.UtcNow, inputSummary);
 
         var dispatch = await DispatchAsync(request, cancellationToken).ConfigureAwait(false);
@@ -338,7 +353,7 @@ public sealed class ApplicationGateway : IApplicationGateway
         record.Input.Artifact = await TryWriteArtifactAsync(inputSummary, record, "input", result).ConfigureAwait(false);
         var outputSummary = ActivityContentPolicy.Summarize(
             ActivityRecordFactory.SerializeForPreview(result),
-            "output");
+            "output", record.OperationId);
 
         // 输出 Artifact 写入可能追加 Warning（写失败/校验不一致）。
         // 正常成功路径直接复用同一份摘要，保证 PreviewJson 的哈希与 Artifact 完全一致；
@@ -349,7 +364,7 @@ public sealed class ApplicationGateway : IApplicationGateway
             ? outputSummary
             : ActivityContentPolicy.Summarize(
                 ActivityRecordFactory.SerializeForPreview(result),
-                "output");
+                "output", record.OperationId);
         ActivityRecordFactory.Complete(
             record,
             result,

@@ -19,7 +19,7 @@ internal static class McpToolCatalog
         return new ListToolsResult { Tools = tools };
     }
 
-    private static bool IsExposed(OperationDescriptor descriptor)
+    internal static bool IsExposed(OperationDescriptor descriptor)
     {
         return descriptor.Implemented
             && string.Equals(descriptor.Availability, OperationAvailability.Available, StringComparison.Ordinal);

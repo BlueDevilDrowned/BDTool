@@ -13,4 +13,16 @@
     <ProjectReference Include="..\BDTool.Core\BDTool.Core.csproj" />
   </ItemGroup>
 
+  <!-- 只嵌入已审核的固定文件；不能把工作区新增脚本、设置或包带入隔离工程。 -->
+  <ItemGroup>
+    <!-- 同一组纯 .NET 源既编入主机，也原样嵌入隔离 Editor；ReviewBatch 只在 Editor 中运行。 -->
+    <PrefabReviewSharedSource Include="..\..\tools\prefab-review\Editor\ReviewPrefabAdmission.cs" />
+    <PrefabReviewSharedSource Include="..\..\unity\com.bdtool.ai-core\Editor\UnityCoreException.cs" />
+    <PrefabReviewSharedSource Include="..\..\unity\com.bdtool.ai-core\Editor\Services\PrefabRootPatchDiskGuard.cs;..\..\unity\com.bdtool.ai-core\Editor\Services\PrefabComponentAddDiskGuard.cs;..\..\unity\com.bdtool.ai-core\Editor\Services\PrefabPatchInputValidation.cs" />
+    <Compile Include="@(PrefabReviewSharedSource)" />
+    <EmbeddedResource Include="@(PrefabReviewSharedSource);..\..\tools\prefab-review\Editor\ReviewBatch.cs" LogicalName="BDTool.Review.Assets.Editor.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="..\..\tools\prefab-review\Packages\manifest.json" LogicalName="BDTool.Review.Packages.manifest.json" />
+    <EmbeddedResource Include="..\..\tools\prefab-review\ProjectSettings\ProjectVersion.txt" LogicalName="BDTool.Review.ProjectSettings.ProjectVersion.txt" />
+  </ItemGroup>
+
 </Project>

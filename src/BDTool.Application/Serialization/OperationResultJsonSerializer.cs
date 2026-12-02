@@ -48,6 +48,8 @@ public static class OperationResultJsonSerializer
         var options = new JsonSerializerOptions
         {
             WriteIndented = true,
+            // M10 允许 32 条父子边；每级包含节点对象和 children 数组，再加工作流信封，超过默认 64。
+            MaxDepth = 128,
             PropertyNamingPolicy = JsonNamingPolicy.CamelCase
         };
         options.Converters.Add(new JsonStringEnumConverter(JsonNamingPolicy.CamelCase));

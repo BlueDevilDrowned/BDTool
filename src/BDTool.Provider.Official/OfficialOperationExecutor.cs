@@ -2,6 +2,7 @@ using System.Text.Json;
 using BDTool.Contracts;
 using BDTool.Contracts.Editor;
 using BDTool.Contracts.Errors;
+using BDTool.Contracts.Projects;
 
 namespace BDTool.Provider.Official;
 
@@ -31,11 +32,34 @@ internal sealed class OfficialOperationExecutor
         {
             OfficialPrefabScripts.BuildSnapshotCode(RequireString(root, "assetPath"));
         }
+        else if (request.OperationId == "project.console-status" && root.EnumerateObject().MoveNext())
+        {
+            throw new JsonException("Console 状态查询只接受空对象。");
+        }
+        else if (request.OperationId == "project.console-get")
+        {
+            ProjectConsoleProjection.ValidateGetInput(root);
+        }
+        else if (request.OperationId == "unity.scene.inspect")
+        {
+            OfficialSceneInspection.Validate(root);
+        }
         else if (request.OperationId == "project.prefab-set-active")
         {
+            var assetPath = RequireString(root, "assetPath");
+            var expectedSha256 = RequireString(root, "expectedSha256");
+            // 不能让声明的写入范围与实际传入固定脚本的资产不一致。
+            if (request.WriteScope.Count != 1
+                || !string.Equals(request.WriteScope[0], assetPath, StringComparison.Ordinal)
+                || (request.ExpectedFingerprint is not null
+                    && !string.Equals(request.ExpectedFingerprint, expectedSha256, StringComparison.OrdinalIgnoreCase)))
+            {
+                throw new ArgumentException("Prefab 请求的单资产写入范围或指纹与输入不一致。");
+            }
+
             OfficialPrefabScripts.BuildSetActiveCode(
-                RequireString(root, "assetPath"),
-                RequireString(root, "expectedSha256"),
+                assetPath,
+                expectedSha256,
                 RequireBoolean(root, "isActive"),
                 request.DryRun || GetBoolean(root, "dryRun", defaultValue: false));
         }
@@ -52,6 +76,19 @@ internal sealed class OfficialOperationExecutor
         var input = document.RootElement;
         switch (request.OperationId)
         {
+            case "project.console-status":
+                var console = await _client.ExecuteAsync(
+                    projectPath, "console status", new Dictionary<string, object?>(),
+                    timeoutMilliseconds, cancellationToken).ConfigureAwait(false);
+                return ProjectConsoleProjection.Normalize(console);
+
+            case "project.console-get":
+                var inputParameters = ProjectConsoleProjection.ToGetParameters(input);
+                var page = await _client.ExecuteAsync(
+                    projectPath, "console get", inputParameters,
+                    timeoutMilliseconds, cancellationToken).ConfigureAwait(false);
+                return ProjectConsoleProjection.NormalizeLogs(page);
+
             case "project.inspect":
                 var hierarchy = await _client.ExecuteAsync(
                         projectPath,
@@ -61,6 +98,16 @@ internal sealed class OfficialOperationExecutor
                         cancellationToken)
                     .ConfigureAwait(false);
                 return OfficialHierarchyNormalizer.Normalize(hierarchy, status.UnityVersion, input);
+
+            case "unity.scene.inspect":
+                var scene = await _client.ExecuteAsync(
+                        projectPath,
+                        "scene get_hierarchy",
+                        new Dictionary<string, object?>(StringComparer.Ordinal),
+                        timeoutMilliseconds,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                return OfficialSceneInspection.Project(scene, status, input);
 
             case "project.asset-snapshot":
                 return await ExecuteScriptAsync(

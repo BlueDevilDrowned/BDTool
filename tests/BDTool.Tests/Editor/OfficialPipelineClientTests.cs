@@ -1,0 +1,244 @@
+using System.Net;
+using System.Text.Json;
+using BDTool.Contracts.Editor;
+using BDTool.Contracts.Errors;
+using BDTool.Provider.Official;
+using BDTool.Tests.Support;
+
+namespace BDTool.Tests.Editor;
+
+/// <summary>使用磁盘上的合成描述符与内存 HTTP 端口，不连接真实 Editor。</summary>
+public sealed class OfficialPipelineClientTests : IDisposable
+{
+    private const string ReadyBody = """{"status":"ready"}""";
+    private readonly TemporaryProjectDirectory _project = new();
+
+    /// <summary>身份拒绝必须发生在发送 GET 和 POST 之前，即使描述符有端口和认证信息。</summary>
+    [Theory]
+    [InlineData("missing", "project_identity_missing")]
+    [InlineData("empty", "project_identity_missing")]
+    [InlineData("null", "project_identity_missing")]
+    [InlineData("wrong-type", "project_identity_missing")]
+    [InlineData("relative", "project_identity_missing")]
+    [InlineData("invalid", "project_identity_missing")]
+    [InlineData("mismatch", "project_mismatch")]
+    public async Task InvalidDescriptorIdentity_RejectsBeforeStatusOrCommandHttp(string shape, string reason)
+    {
+        var descriptor = CreateDescriptor();
+        if (shape != "missing")
+        {
+            descriptor["projectPath"] = shape switch
+            {
+                "empty" => "",
+                "null" => null,
+                "wrong-type" => 123,
+                "relative" => "synthetic-relative-project",
+                "invalid" => _project.ProjectPath + '\0',
+                "mismatch" => _project.ProjectPath + "-other",
+                _ => throw new ArgumentOutOfRangeException(nameof(shape))
+            };
+        }
+        WriteDescriptor(descriptor);
+        using var handler = new StubHttpHandler((_, _) => Task.FromResult(Response(HttpStatusCode.OK, ReadyBody)));
+        var client = new OfficialPipelineClient(new HttpClient(handler));
+        using var kernel = CreateKernel(client);
+
+        var statusError = await Assert.ThrowsAsync<EditorException>(() => kernel.GetStatusAsync(
+            StatusRequest(), CancellationToken.None));
+        var submitError = await Assert.ThrowsAsync<EditorException>(() => kernel.SubmitAsync(
+            ConsoleRequest(), CancellationToken.None));
+        var execError = await Assert.ThrowsAsync<OfficialPipelineException>(() => client.ExecuteAsync(
+            _project.ProjectPath, "console status", new Dictionary<string, object?>(), 1000, CancellationToken.None));
+
+        foreach (var error in new[] { statusError, submitError })
+        {
+            Assert.Equal(ErrorCodes.PreconditionFailed, error.Code);
+            Assert.Equal(reason, error.Details["reason"]);
+        }
+        Assert.Equal(ErrorCodes.PreconditionFailed, execError.Code);
+        Assert.Equal(reason, execError.Details["reason"]);
+        Assert.Empty(handler.Requests);
+    }
+
+    /// <summary>同一拼写仅有大小写变化：Windows 接受，其他 OS 不能把它当成同一项目。</summary>
+    [Fact]
+    public async Task DescriptorIdentity_MatchesUsingPlatformCaseRules()
+    {
+        var descriptor = CreateDescriptor();
+        // 临时项目路径包含测试目录名 bdtool-tests，因此大写转换一定造成可观察差别。
+        var actual = _project.ProjectPath.ToUpperInvariant() + Path.DirectorySeparatorChar;
+        descriptor["ProjectPath"] = actual;
+        WriteDescriptor(descriptor);
+        using var handler = new StubHttpHandler((_, _) => Task.FromResult(Response(HttpStatusCode.OK, ReadyBody)));
+        using var kernel = CreateKernel(new OfficialPipelineClient(new HttpClient(handler)));
+
+        if (OperatingSystem.IsWindows())
+        {
+            var status = await kernel.GetStatusAsync(StatusRequest(), CancellationToken.None);
+            Assert.Equal("ready", status.State);
+            Assert.Equal(actual, status.ProjectPath);
+            Assert.Equal("/api/status", Assert.Single(handler.Requests));
+        }
+        else
+        {
+            var error = await Assert.ThrowsAsync<EditorException>(() => kernel.GetStatusAsync(
+                StatusRequest(), CancellationToken.None));
+            Assert.Equal(ErrorCodes.PreconditionFailed, error.Code);
+            Assert.Equal("project_mismatch", error.Details["reason"]);
+            Assert.Empty(handler.Requests);
+        }
+    }
+
+    /// <summary>没有本地描述符才是未发现实例，且离线快照不能添上请求身份。</summary>
+    [Fact]
+    public async Task MissingDescriptor_ReturnsNotFoundWithoutHttp()
+    {
+        using var handler = new StubHttpHandler((_, _) => Task.FromResult(Response(HttpStatusCode.OK, ReadyBody)));
+        using var kernel = CreateKernel(new OfficialPipelineClient(new HttpClient(handler)));
+
+        var status = await kernel.GetStatusAsync(StatusRequest(), CancellationToken.None);
+        var error = await Assert.ThrowsAsync<EditorException>(() => kernel.SubmitAsync(
+            ConsoleRequest(), CancellationToken.None));
+
+        Assert.Equal("not-found", status.State);
+        Assert.Empty(status.ProjectPath);
+        Assert.Equal(ErrorCodes.EditorNotFound, error.Code);
+        Assert.Empty(handler.Requests);
+    }
+
+    /// <summary>非成功 HTTP 不可用消息体证明 ready；路由 404 不等于没有描述符。</summary>
+    [Theory]
+    [InlineData(HttpStatusCode.Redirect, ReadyBody, "302")]
+    [InlineData(HttpStatusCode.NotFound, ReadyBody, "404")]
+    [InlineData(HttpStatusCode.NotFound, "route absent", "404")]
+    [InlineData(HttpStatusCode.InternalServerError, ReadyBody, "500")]
+    public async Task NonSuccessStatusResponse_CannotAuthorizeSubmit(
+        HttpStatusCode statusCode, string body, string httpStatus)
+    {
+        WriteMatchingDescriptor();
+        using var handler = new StubHttpHandler((_, _) => Task.FromResult(Response(statusCode, body)));
+        using var kernel = CreateKernel(new OfficialPipelineClient(new HttpClient(handler)));
+
+        var error = await Assert.ThrowsAsync<EditorException>(() => kernel.SubmitAsync(
+            ConsoleRequest(), CancellationToken.None));
+
+        Assert.Equal(ErrorCodes.ExecutionFailed, error.Code);
+        Assert.Equal(httpStatus, error.Details["httpStatus"]);
+        Assert.Equal("/api/status", Assert.Single(handler.Requests));
+    }
+
+    /// <summary>认证失败保留断开语义，不从失败响应正文读取 ready。</summary>
+    [Fact]
+    public async Task UnauthorizedStatusResponse_PreservesDisconnectedSemantics()
+    {
+        WriteMatchingDescriptor();
+        using var handler = new StubHttpHandler((_, _) => Task.FromResult(Response(HttpStatusCode.Unauthorized, ReadyBody)));
+        using var kernel = CreateKernel(new OfficialPipelineClient(new HttpClient(handler)));
+
+        var error = await Assert.ThrowsAsync<EditorException>(() => kernel.SubmitAsync(
+            ConsoleRequest(), CancellationToken.None));
+
+        Assert.Equal(ErrorCodes.EditorDisconnected, error.Code);
+        Assert.Equal("/api/status", Assert.Single(handler.Requests));
+    }
+
+    /// <summary>状态预算超时作为公共 TIMEOUT 返回，不冒充用户取消或提交命令。</summary>
+    [Fact]
+    public async Task StatusProbeDeadline_ReturnsTimeoutWithoutExecutingCommand()
+    {
+        WriteMatchingDescriptor();
+        using var handler = new StubHttpHandler(async (_, token) =>
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            return Response(HttpStatusCode.OK, ReadyBody);
+        });
+        using var kernel = CreateKernel(new OfficialPipelineClient(new HttpClient(handler)), timeoutMilliseconds: 250);
+
+        var error = await Assert.ThrowsAsync<EditorException>(() => kernel.SubmitAsync(
+            ConsoleRequest(), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5)));
+
+        Assert.Equal(ErrorCodes.Timeout, error.Code);
+        Assert.Equal("editor.status", error.Details["stage"]);
+        Assert.Equal("/api/status", Assert.Single(handler.Requests));
+    }
+
+    /// <summary>调用方主动取消仍应原样沿状态探测抛出取消，不转成 TIMEOUT。</summary>
+    [Fact]
+    public async Task CallerCancellation_RemainsCancellation()
+    {
+        WriteMatchingDescriptor();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var source = new CancellationTokenSource();
+        using var handler = new StubHttpHandler(async (_, token) =>
+        {
+            started.SetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            return Response(HttpStatusCode.OK, ReadyBody);
+        });
+        using var kernel = CreateKernel(new OfficialPipelineClient(new HttpClient(handler)), timeoutMilliseconds: 30_000);
+
+        var statusTask = kernel.GetStatusAsync(StatusRequest(), source.Token);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        source.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => statusTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal("/api/status", Assert.Single(handler.Requests));
+    }
+
+    public void Dispose() => _project.Dispose();
+
+    private OfficialEditorKernel CreateKernel(OfficialPipelineClient client, int timeoutMilliseconds = 10_000) =>
+        new(new OfficialEditorOptions
+        {
+            ProjectPath = _project.ProjectPath,
+            DefaultTimeoutMilliseconds = timeoutMilliseconds
+        }, client);
+
+    private EditorStatusRequest StatusRequest() => new() { ProjectPath = _project.ProjectPath };
+
+    private EditorOperationRequest ConsoleRequest() => new()
+    {
+        ProjectPath = _project.ProjectPath,
+        OperationId = "project.console-status"
+    };
+
+    private static Dictionary<string, object?> CreateDescriptor() => new()
+    {
+        ["port"] = 12345,
+        ["evalToken"] = "synthetic-test-token"
+    };
+
+    private void WriteMatchingDescriptor()
+    {
+        var descriptor = CreateDescriptor();
+        descriptor["projectPath"] = _project.ProjectPath;
+        WriteDescriptor(descriptor);
+    }
+
+    /// <summary>只向当前测试的隔离目录写入描述符，不解析描述符所指向的目标目录。</summary>
+    private void WriteDescriptor(Dictionary<string, object?> descriptor)
+    {
+        var directory = Path.Combine(_project.ProjectPath, "Library", "Pipeline");
+        Directory.CreateDirectory(directory);
+        File.WriteAllText(Path.Combine(directory, ".unity-pipeline-port"), JsonSerializer.Serialize(descriptor));
+    }
+
+    private static HttpResponseMessage Response(HttpStatusCode statusCode, string body) => new(statusCode)
+    {
+        Content = new StringContent(body)
+    };
+
+    /// <summary>记录真实 PipelineClient 构造的路由，不打开任何 socket。</summary>
+    private sealed class StubHttpHandler(
+        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond) : HttpMessageHandler
+    {
+        public List<string> Requests { get; } = new();
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Requests.Add(request.RequestUri!.AbsolutePath);
+            return respond(request, cancellationToken);
+        }
+    }
+}

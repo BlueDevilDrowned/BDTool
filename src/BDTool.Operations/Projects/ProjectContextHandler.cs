@@ -172,7 +172,14 @@ public sealed class ProjectContextHandler : IOperationHandler
         catch (EditorException exception)
         {
             data.Editor.Connected = false;
-            data.Editor.Status = "error";
+            // 只根据结构化错误区分超时与未证实的工程身份；其他失败仍然不是离线。
+            data.Editor.Status = exception.Code switch
+            {
+                ErrorCodes.Timeout => "timeout",
+                ErrorCodes.PreconditionFailed when exception.Details.TryGetValue("reason", out var reason)
+                    && reason is "project_mismatch" or "project_identity_missing" => "unverified-project",
+                _ => "error"
+            };
             data.Editor.Message = exception.Code + ": " + exception.Message;
         }
 

@@ -1,0 +1,57 @@
+{
+  "operation": "workflow.diagnose-editor",
+  "productCommit": "28e0214497bb865b28944345791bff5fe17378d8",
+  "buildSha256": "385d5cfa720384ed0625120083ec87bda233e815d478f237cd81bf2f8d24629c",
+  "offline": {
+    "run": "diagnosis-offline-00c4bd7c43fd424d9270e8c15f086118",
+    "filesCompared": 1,
+    "inventoryBeforeSha256": "7cbfe48354c226e368fab84ed3750b98195b155df099fa3f7407b7ff0a24eb84",
+    "inventoryAfterSha256": "7cbfe48354c226e368fab84ed3750b98195b155df099fa3f7407b7ff0a24eb84",
+    "calls": [
+      {
+        "source": "cli",
+        "status": "partial",
+        "processExit": 5,
+        "activityProvider": "local",
+        "connection": "not-found",
+        "consoleAttempted": false,
+        "errorCodes": [
+          "EDITOR_NOT_FOUND",
+          "PRECONDITION_FAILED"
+        ]
+      },
+      {
+        "source": "mcp",
+        "status": "partial",
+        "processExit": 0,
+        "activityProvider": "local",
+        "connection": "not-found",
+        "consoleAttempted": false,
+        "errorCodes": [
+          "EDITOR_NOT_FOUND",
+          "PRECONDITION_FAILED"
+        ]
+      }
+    ]
+  },
+  "officialPreimport": {
+    "driverCommit": "8a05e1737b40033b2e3d9204d3798b37117569c4",
+    "run": "0236261a1a974a0986bde164d963c086",
+    "preimportExit": 0,
+    "compiledSubjectObserved": true,
+    "preimportWitnessSha256": "e5a0f53015ac3b313c9bea6aa5292dcc10540ae059feb6ff7da671ad3bf351c1",
+    "freshOnlineFixtureObserved": true,
+    "driverExit": 1,
+    "onlineDiagnosisAccepted": false,
+    "failure": "could not establish continuous unique Editor identity",
+    "requestsSent": null
+  },
+  "akio": {
+    "run": "1421edd2b4dd44ada53b6cc02c5fe647",
+    "driverExit": 1,
+    "startupWaitSeconds": 240,
+    "extraUnityProcessesAtDeadline": 1,
+    "diagnosisAttempted": false
+  },
+  "sixCallAcceptance": "not-established"
+}
