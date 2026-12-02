@@ -199,6 +199,7 @@ public sealed class OfficialEditorKernelTests : IDisposable
     [Theory]
     [InlineData("{}", false)]
     [InlineData("{\"entries\":{}}", false)]
+    [InlineData("{\"entries\":[1]}", false)]
     [InlineData("{\"entries\":[]}", true)]
     public async Task ConsoleGet_DistinguishesMalformedResponseFromEmptyPage(string payload, bool valid)
     {

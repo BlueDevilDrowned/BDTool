@@ -122,7 +122,7 @@ internal static class ProjectConsoleProjection
         foreach (var entry in entries.EnumerateArray())
         {
             if (entry.ValueKind != JsonValueKind.Object)
-                continue;
+                throw new JsonException("Editor Console entries 含有非对象条目。");
             data.Entries.Add(new ProjectConsoleLogEntry
             {
                 Sequence = ReadInt64(entry, "seq"),
