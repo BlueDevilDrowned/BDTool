@@ -48,7 +48,7 @@ internal static class McpServerHost
                     value.TryGetValue<string>(out var id) && id == ticket.Id)
                 {
                     var transport = message.Services?.GetService<ITransport>() as StdioServerTransport;
-                    await session.SendAsync(id, ticket.Read, () => next(message, token), token,
+                    await session.SendAsync(ticket, () => next(message, token), token,
                         () => transport?.IsConnected == true).ConfigureAwait(false);
                 }
                 else
@@ -63,6 +63,7 @@ internal static class McpServerHost
                 return await invoker.InvokeAsync(parameters, token, candidate => request.Items[CandidateKey] = candidate).ConfigureAwait(false);
             })
             .WithListResourcesHandler((_, _) => ValueTask.FromResult(McpResources.List()))
+            // 仅公布 URI 形状，不枚举任何调用编号；两种资源共用原有的受限读取门禁。
             .WithListResourceTemplatesHandler((_, _) => ValueTask.FromResult(new ListResourceTemplatesResult
             {
                 ResourceTemplates = !supported ? [] : new List<ResourceTemplate>
@@ -72,6 +73,13 @@ internal static class McpServerHost
                         Name = "BDTool activity receipt",
                         UriTemplate = McpSessionActivities.Prefix + "{invocationId}",
                         Description = "当前 stdio 会话已回包工具调用的受限 Activity 摘要。",
+                        MimeType = "application/json"
+                    },
+                    new()
+                    {
+                        Name = "BDTool activity attachment declarations",
+                        UriTemplate = McpSessionActivities.Prefix + "{invocationId}" + McpSessionActivities.AttachmentsSuffix,
+                        Description = "当前 stdio 会话已回包工具调用所记录的附件声明；不读取附件正文。",
                         MimeType = "application/json"
                     }
                 }

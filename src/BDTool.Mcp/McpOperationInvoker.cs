@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using BDTool.Activity;
 using BDTool.Application.Serialization;
 using BDTool.Composition;
 using BDTool.Contracts;
@@ -32,7 +31,7 @@ internal sealed class McpOperationInvoker
         _catalog = catalog;
     }
 
-    /// <summary>只在工具响应元数据中回传关联 ID；不采用客户端自报编号或 JSON-RPC 编号。</summary>
+    /// <summary>只在工具响应元数据中回传服务端关联 ID；双回读候选票仅随服务端请求上下文流转。</summary>
     public async ValueTask<CallToolResult> InvokeAsync(CallToolRequestParams parameters, CancellationToken cancellationToken,
         Action<McpSessionActivities.Candidate>? onCandidate = null)
     {
@@ -43,13 +42,13 @@ internal sealed class McpOperationInvoker
         Task<OperationResult> Dispatch() => ExecuteWithActivityAsync(invocationId, parameters.Name, inputJson, cancellationToken);
 
         OperationResult result;
-        Func<CancellationToken, Task<ActivityReceiptSummary>>? read = null;
+        McpActivityCapture.ReceiptReaders? readers = null;
         var descriptor = _catalog?.Find(parameters.Name);
         var canIssueReadback = _capture is not null && onCandidate is not null &&
             parameters.Name is not ("unity.component.remove" or "project.context") &&
             descriptor is not null && descriptor.Id == parameters.Name && McpToolCatalog.IsExposed(descriptor);
         if (canIssueReadback)
-            (result, read) = await _capture!.CaptureAsync(invocationId, parameters.Name, Dispatch).ConfigureAwait(false);
+            (result, readers) = await _capture!.CaptureAsync(invocationId, parameters.Name, Dispatch).ConfigureAwait(false);
         else
             result = await Dispatch().ConfigureAwait(false);
 
@@ -60,7 +59,7 @@ internal sealed class McpOperationInvoker
             IsError = result.Status != OperationStatus.Completed,
             Meta = new JsonObject { ["bdtool/invocationId"] = invocationId }
         };
-        if (read is not null) onCandidate!(new(invocationId, read));
+        if (readers is not null) onCandidate!(new(invocationId, readers.ReadSummary, readers.ReadAttachments));
         return response;
     }
 

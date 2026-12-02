@@ -303,6 +303,100 @@ public sealed class ActivityLookupTests
         Assert.Equal(FirstId, page.ActivityId);
     }
 
+    /// <summary>扩展端口按单次组合读取发布摘要和附件行，并保留失败 Activity 的声明。</summary>
+    [Fact]
+    public async Task LookupAsync_UsesSingleAttachmentReadAndProjectsRows()
+    {
+        var record = Record(FirstId);
+        record.Status = OperationStatus.Failed;
+        var declarations = Declarations(FirstId, "input", "output");
+        var query = new AttachmentFakeQuery(_ =>
+            Task.FromResult(new ActivityAttachmentLookup(record, declarations)));
+        var page = new ActivityLookupPageViewModel(query, s_operationIds) { InvocationId = FirstId };
+
+        await page.LookupAsync();
+
+        Assert.Equal(FirstId, Assert.Single(query.AttachmentRequests));
+        Assert.Empty(query.LegacyRequests);
+        Assert.Equal("failed", page.Status);
+        Assert.Equal("已记录 2 项附件声明。", page.AttachmentsStatus);
+        var rows = page.Attachments;
+        Assert.Equal(2, rows.Count);
+        Assert.Equal("input", rows[0].Kind);
+        Assert.Equal("art-0123456789abcdef", rows[0].ArtifactId);
+        Assert.Equal(17, rows[0].DeclaredSizeBytes);
+        Assert.Equal(new string('a', 64), rows[0].DeclaredSha256);
+        Assert.Equal("declared", rows[0].State);
+        Assert.Equal("output", rows[1].Kind);
+    }
+
+    /// <summary>换号、迟到的组合读取和未找到都不能把旧附件行留在当前选择上。</summary>
+    [Fact]
+    public async Task LookupAsync_ClearsStaleAttachmentRowsOnSelectionChangeAndMissing()
+    {
+        var firstRead = new TaskCompletionSource<ActivityAttachmentLookup>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var query = new AttachmentFakeQuery(id => id == FirstId
+            ? firstRead.Task
+            : Task.FromResult(new ActivityAttachmentLookup(Record(id), Declarations(id, "output"))));
+        var page = new ActivityLookupPageViewModel(query, s_operationIds) { InvocationId = FirstId };
+        var oldLookup = page.LookupAsync();
+
+        page.InvocationId = SecondId;
+        Assert.Empty(page.Attachments);
+        await page.LookupAsync();
+        Assert.Equal(SecondId, page.ActivityId);
+        Assert.Single(page.Attachments);
+
+        firstRead.SetResult(new ActivityAttachmentLookup(Record(FirstId), Declarations(FirstId, "input")));
+        await oldLookup.WaitAsync(s_timeout);
+        Assert.Equal(SecondId, page.ActivityId);
+        Assert.Equal("output", Assert.Single(page.Attachments).Kind);
+
+        var missing = new ActivityLookupPageViewModel(
+            new AttachmentFakeQuery(_ => throw new FileNotFoundException(PrivateText, PrivateText)), s_operationIds)
+        { InvocationId = FirstId };
+        await missing.LookupAsync();
+        Assert.Equal(PageViewState.Empty, missing.State);
+        Assert.Empty(missing.AttachmentsStatus);
+        Assert.Empty(missing.Attachments);
+    }
+
+    /// <summary>旧端口、合法零项和坏声明必须显示三种不同状态，且坏声明不伪装成空列表。</summary>
+    [Fact]
+    public async Task LookupAsync_DistinguishesLegacyEmptyAndInvalidAttachmentStates()
+    {
+        var legacy = new ActivityLookupPageViewModel(
+            new FakeQuery(_ => Task.FromResult(Record(FirstId))), s_operationIds)
+        { InvocationId = FirstId };
+        await legacy.LookupAsync();
+        Assert.Equal("当前 Activity 查询端口不支持附件声明。", legacy.AttachmentsStatus);
+        Assert.Empty(legacy.Attachments);
+
+        var emptyDeclarations = new ActivityAttachmentDeclarations(FirstId, Array.Empty<ActivityAttachmentDeclaration>());
+        var empty = new ActivityLookupPageViewModel(
+            new AttachmentFakeQuery(_ => Task.FromResult(new ActivityAttachmentLookup(Record(FirstId), emptyDeclarations))), s_operationIds)
+        { InvocationId = FirstId };
+        await empty.LookupAsync();
+        Assert.Equal("未记录附件声明。", empty.AttachmentsStatus);
+        Assert.Empty(empty.Attachments);
+
+        var broken = new ActivityLookupPageViewModel(
+            new AttachmentFakeQuery(_ => Task.FromResult(new ActivityAttachmentLookup(Record(FirstId), null))), s_operationIds)
+        { InvocationId = FirstId };
+        await broken.LookupAsync();
+        Assert.Equal("无法显示附件声明。", broken.AttachmentsStatus);
+        Assert.Empty(broken.Attachments);
+    }
+
+    /// <summary>测试默认记录使用 CLI/MCP 真实关联号约定，并附带不得进入页面的载荷。</summary>
+    private static ActivityAttachmentDeclarations Declarations(string id, params string[] kinds) =>
+        new(id, kinds.Select((kind, index) => new ActivityAttachmentDeclaration(
+            kind,
+            "art-0123456789abcdef",
+            index == 0 ? "application/json" : "application/octet-stream",
+            index == 0 ? 17 : 23,
+            new string((char)('a' + index), 64))).ToArray());
     /// <summary>测试默认记录使用 CLI/MCP 真实关联号约定，并附带不得进入页面的载荷。</summary>
     private static ActivityRecord Record(string id) => new()
     {
@@ -329,6 +423,33 @@ public sealed class ActivityLookupTests
         Assert.Empty(page.Status);
         Assert.Empty(page.ExitCode);
         Assert.Empty(page.ActivityId);
+        Assert.Empty(page.AttachmentsStatus);
+        Assert.Empty(page.Attachments);
+    }
+
+    /// <summary>扩展端口只允许组合读取；若页面回退到 GetAsync，测试立即失败。</summary>
+    private sealed class AttachmentFakeQuery(
+        Func<string, Task<ActivityAttachmentLookup>> read) : IActivityQuery, IActivityAttachmentLookup
+    {
+        public ConcurrentQueue<string> AttachmentRequests { get; } = new();
+        public ConcurrentQueue<string> LegacyRequests { get; } = new();
+
+        public Task<ActivityAttachmentLookup> GetWithAttachmentsAsync(
+            string activityId, CancellationToken cancellationToken)
+        {
+            AttachmentRequests.Enqueue(activityId);
+            return read(activityId);
+        }
+
+        public Task<ActivityRecord> GetAsync(string activityId, CancellationToken cancellationToken)
+        {
+            LegacyRequests.Enqueue(activityId);
+            throw new InvalidOperationException("扩展端口不得回退到 GetAsync。");
+        }
+
+        public Task<IReadOnlyList<ActivitySummary>> QueryAsync(
+            ActivityQuery query, CancellationToken cancellationToken) =>
+            throw new NotSupportedException("不应查询 Activity 列表。");
     }
 
     /// <summary>只支持按号读取并记录入参；意外调用列表时立即使测试失败。</summary>

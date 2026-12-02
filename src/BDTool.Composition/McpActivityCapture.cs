@@ -17,10 +17,10 @@ public sealed class McpActivityCapture : IActivitySink
     internal McpActivityCapture(FileActivityStore store) => _store = store;
 
     /// <summary>
-    /// 每次分派只执行一次；只要匹配记录实际以受限模式落盘，就为原文件凭据创建可重复读取的回调。
-    /// 回读不重分派业务，也不缓存摘要；每次调用都会重新校验原始文件。
+    /// 每次只分派一次；匹配记录以受限模式落盘后，才为同一原始写入凭据绑定两条回读。
+    /// 回读不重分派业务、不缓存投影，每次都由存储重新验证 Activity 原件。
     /// </summary>
-    public async Task<(OperationResult Result, Func<CancellationToken, Task<ActivityReceiptSummary>>? Read)> CaptureAsync(
+    public async Task<(OperationResult Result, ReceiptReaders? Readers)> CaptureAsync(
         string activityId,
         string operationId,
         Func<Task<OperationResult>> dispatch)
@@ -45,7 +45,7 @@ public sealed class McpActivityCapture : IActivitySink
             _current.Value = previous;
         }
 
-        return (result, receipt is not null ? CreateRead(_store, receipt) : null);
+        return (result, receipt is not null ? CreateReaders(_store, receipt) : null);
     }
 
     /// <summary>
@@ -66,13 +66,15 @@ public sealed class McpActivityCapture : IActivitySink
         slot.Publish(receipt);
     }
 
-    /// <summary>
-    /// 读取回调只持有同一存储实例和原始磁盘凭据；可重复调用，每次都重新读取并验证文件。
-    /// </summary>
-    private static Func<CancellationToken, Task<ActivityReceiptSummary>> CreateRead(
-        FileActivityStore store,
-        ActivityWriteReceipt receipt) =>
-        token => store.ReadReceiptAsync(receipt, token);
+    /// <summary>两种投影独立读取，但始终绑定到同一次 Activity 写入和同一存储实例。</summary>
+    public sealed record ReceiptReaders(
+        Func<CancellationToken, Task<ActivityReceiptSummary>> ReadSummary,
+        Func<CancellationToken, Task<ActivityAttachmentDeclarations>> ReadAttachments);
+
+    /// <summary>只闭包捕获原始凭据与存储，不捕获业务结果，也不打开附件正文。</summary>
+    private static ReceiptReaders CreateReaders(FileActivityStore store, ActivityWriteReceipt receipt) => new(
+        token => store.ReadReceiptAsync(receipt, token),
+        token => store.ReadReceiptAttachmentsAsync(receipt, token));
 
     /// <summary>槽对象随异步上下文流动，子任务共享同一个认领和关闭状态。</summary>
     private sealed class CaptureSlot(string activityId, string operationId)

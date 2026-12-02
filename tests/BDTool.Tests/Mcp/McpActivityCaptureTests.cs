@@ -15,7 +15,7 @@ namespace BDTool.Tests.Mcp;
 
 /// <summary>
 /// 从真实组合根到 Gateway 验证 MCP Activity 捕获：并发调用按 ID 隔离，
-/// 失败业务信封也能取得原文件凭据，并且重复读取不会使用缓存。
+/// 失败业务信封也能取得原文件凭据；摘要和附件声明独立回读，均不使用缓存。
 /// </summary>
 public sealed class McpActivityCaptureTests
 {
@@ -81,20 +81,24 @@ public sealed class McpActivityCaptureTests
         Assert.Equal(1, dispatchCounts[failedId]);
         Assert.Equal(OperationStatus.Completed, captured[0].Result.Status);
         Assert.Equal(OperationStatus.Failed, captured[1].Result.Status);
-        Assert.NotNull(captured[0].Read);
-        Assert.NotNull(captured[1].Read);
+        var successReaders = Assert.IsType<McpActivityCapture.ReceiptReaders>(captured[0].Readers);
+        var failedReaders = Assert.IsType<McpActivityCapture.ReceiptReaders>(captured[1].Readers);
         Assert.Contains(captured[1].Result.Errors, error => error.Code == "NOT_FOUND");
 
-        var successSummary = await captured[0].Read!(CancellationToken.None);
-        var successRepeat = await captured[0].Read!(CancellationToken.None);
+        var successSummary = await successReaders.ReadSummary(CancellationToken.None);
+        var successRepeat = await successReaders.ReadSummary(CancellationToken.None);
         AssertReceipt(successSummary, successId, OperationStatus.Completed, (int)CliExitCode.Success);
         AssertReceipt(successRepeat, successId, OperationStatus.Completed, (int)CliExitCode.Success);
 
-        var failedSummary = await captured[1].Read!(CancellationToken.None);
+        var failedSummary = await failedReaders.ReadSummary(CancellationToken.None);
         AssertReceipt(failedSummary, failedId, OperationStatus.Failed, (int)CliExitCode.InvalidArgument);
         Assert.NotEqual(successSummary.ActivityId, failedSummary.ActivityId);
         Assert.Equal("workspace.read", failedSummary.OperationId);
         Assert.Equal(ActivitySources.Mcp, failedSummary.Source);
+
+        // 这两次调用的负载均未转存；空声明仍须保留各自凭据的 ID。
+        AssertEmptyDeclarations(await successReaders.ReadAttachments(CancellationToken.None), successId);
+        AssertEmptyDeclarations(await failedReaders.ReadAttachments(CancellationToken.None), failedId);
 
         var failedRecord = await runtime.ActivityQuery.GetAsync(failedId, CancellationToken.None);
         var failedPath = ActivityPaths.GetActivityFilePath(
@@ -106,20 +110,30 @@ public sealed class McpActivityCaptureTests
         {
             await File.WriteAllBytesAsync(failedPath, originalBytes[..^1]);
             await Assert.ThrowsAsync<InvalidDataException>(
-                () => captured[1].Read!(CancellationToken.None));
+                () => failedReaders.ReadSummary(CancellationToken.None));
+            await Assert.ThrowsAsync<InvalidDataException>(
+                () => failedReaders.ReadAttachments(CancellationToken.None));
         }
         finally
         {
             await File.WriteAllBytesAsync(failedPath, originalBytes);
         }
 
-        var failedRepeat = await captured[1].Read!(CancellationToken.None);
+        AssertEmptyDeclarations(await failedReaders.ReadAttachments(CancellationToken.None), failedId);
+        var failedRepeat = await failedReaders.ReadSummary(CancellationToken.None);
         AssertReceipt(failedRepeat, failedId, OperationStatus.Failed, (int)CliExitCode.InvalidArgument);
         Assert.Equal(failedSummary.ActivityId, failedRepeat.ActivityId);
         Assert.Equal(failedSummary.OperationId, failedRepeat.OperationId);
         Assert.Equal(failedSummary.Source, failedRepeat.Source);
         Assert.Equal(failedSummary.Status, failedRepeat.Status);
         Assert.Equal(failedSummary.ExitCode, failedRepeat.ExitCode);
+    }
+
+    /// <summary>确认没有声明和没有票是不同结果，且回读仍绑定原调用 ID。</summary>
+    private static void AssertEmptyDeclarations(ActivityAttachmentDeclarations declarations, string id)
+    {
+        Assert.Equal(id, declarations.ActivityId);
+        Assert.Empty(declarations.Attachments);
     }
 
     private static void AssertReceipt(

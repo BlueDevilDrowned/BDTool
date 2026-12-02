@@ -7,6 +7,8 @@ using System.Threading.Tasks;
 using BDTool.Cli;
 using BDTool.Mcp;
 using BDTool.Tests.Support;
+using BDTool.Tests.Workspace;
+using ModelContextProtocol;
 using ModelContextProtocol.Client;
 using ModelContextProtocol.Protocol;
 
@@ -170,6 +172,129 @@ public sealed class McpProtocolTests
             "CLI 与 MCP 结果不一致。\nCLI=" + stdout + "\nMCP=" + mcpText);
     }
 
+    /// <summary>用真实工具回包取得双资源票，核对同一原件的 CLI 历史、会话隔离和损坏拒绝。</summary>
+    [WindowsFact]
+    public async Task StdioServer_ActivityReceiptAndDeclarationsShareOneSessionTicket()
+    {
+        using var project = new TemporaryProjectDirectory();
+        const string fixtureName = "attachment-private-filename.txt";
+        const string bodyCanary = "p1-synthetic-line;";
+        var relativePath = "Assets/" + fixtureName;
+        Directory.CreateDirectory(Path.Combine(project.ProjectPath, "Assets"));
+        // 超过 Activity 内联阈值，通过实际 Gateway 产生 output.artifact，不手工伪造回读票。
+        File.WriteAllText(Path.Combine(project.ProjectPath, "Assets", fixtureName),
+            string.Concat(Enumerable.Repeat(bodyCanary, 4800)));
+
+        using var stderr = new StringWriter();
+        using var otherStderr = new StringWriter();
+        await using var client = await CreateClientAsync(project.ProjectPath, stderr);
+        await using var otherClient = await CreateClientAsync(project.ProjectPath, otherStderr);
+        AssertSameUniqueIds(
+            new[] { "bdtool://activity/{invocationId}", "bdtool://activity/{invocationId}/attachments" },
+            (await client.ListResourceTemplatesAsync()).Select(template => template.ProtocolResourceTemplate.UriTemplate));
+
+        var call = await client.CallToolAsync("workspace.read", new Dictionary<string, object?> { ["relativePath"] = relativePath });
+        Assert.False(call.IsError);
+        var id = Assert.IsType<string>(call.Meta?["bdtool/invocationId"]?.GetValue<string>());
+        Assert.Matches("^[0-9a-f]{32}$", id);
+        var summaryUri = "bdtool://activity/" + id;
+        var attachmentsUri = summaryUri + "/attachments";
+        AssertSameUniqueIds(new[] { McpResources.CatalogUri, McpResources.ProjectContextUri },
+            (await client.ListResourcesAsync()).Select(resource => resource.Uri));
+
+        using var cliStdout = new StringWriter();
+        using var cliStderr = new StringWriter();
+        var cliExit = await CliEntrypoint.RunAsync(
+            new[] { "activity", "show", id, "--project", project.ProjectPath, "--json", "--editor-provider", "akio",
+                "--unity-cli", Path.Combine(project.ProjectPath, "missing-unity-cli.exe") }, cliStdout, cliStderr);
+        Assert.True(cliExit == 0, cliStderr.ToString());
+        using var history = JsonDocument.Parse(cliStdout.ToString());
+
+        using var summary = JsonDocument.Parse(await ReadActivityResourceTextAsync(client, summaryUri));
+        var summaryFields = new[] { "activityId", "operationId", "source", "status", "exitCode" };
+        AssertSameUniqueIds(summaryFields, summary.RootElement.EnumerateObject().Select(property => property.Name));
+        foreach (var field in summaryFields)
+            Assert.True(JsonElement.DeepEquals(history.RootElement.GetProperty(field), summary.RootElement.GetProperty(field)), field);
+
+        var declarationsText = await ReadActivityResourceTextAsync(client, attachmentsUri);
+        using var declarations = JsonDocument.Parse(declarationsText);
+        AssertSameUniqueIds(new[] { "activityId", "attachments" },
+            declarations.RootElement.EnumerateObject().Select(property => property.Name));
+        Assert.Equal(id, declarations.RootElement.GetProperty("activityId").GetString());
+        var declaration = Assert.Single(declarations.RootElement.GetProperty("attachments").EnumerateArray());
+        AssertSameUniqueIds(new[] { "kind", "artifactId", "contentType", "declaredSizeBytes", "declaredSha256", "state" },
+            declaration.EnumerateObject().Select(property => property.Name));
+        Assert.Equal("output", declaration.GetProperty("kind").GetString());
+        Assert.Equal("declared", declaration.GetProperty("state").GetString());
+        var reference = history.RootElement.GetProperty("output").GetProperty("artifact");
+        Assert.Equal(reference.GetProperty("artifactId").GetString(), declaration.GetProperty("artifactId").GetString());
+        Assert.Equal(reference.GetProperty("contentType").GetString(), declaration.GetProperty("contentType").GetString());
+        Assert.Equal(reference.GetProperty("sizeBytes").GetInt64(), declaration.GetProperty("declaredSizeBytes").GetInt64());
+        Assert.Equal(reference.GetProperty("sha256").GetString(), declaration.GetProperty("declaredSha256").GetString());
+        foreach (var canary in new[] { bodyCanary, fixtureName, reference.GetProperty("fileName").GetString()!,
+                     reference.GetProperty("relativePath").GetString()! })
+        {
+            Assert.False(string.IsNullOrWhiteSpace(canary));
+            Assert.DoesNotContain(canary, declarationsText, StringComparison.Ordinal);
+        }
+
+        var unknownAttachmentsUri = "bdtool://activity/" + Guid.NewGuid().ToString("N") + "/attachments";
+        var unknown = await AssertActivityReadRejectedAsync(client, unknownAttachmentsUri, McpErrorCode.InvalidParams);
+        var crossConnection = await AssertActivityReadRejectedAsync(otherClient, attachmentsUri, McpErrorCode.InvalidParams);
+        Assert.Equal(unknown, crossConnection);
+        await AssertActivityReadRejectedAsync(otherClient, summaryUri, McpErrorCode.InvalidParams);
+
+        // 改动 JSON 行间空白，保持长度与 JSON 内容语义不变；只有校验原始写入字节才能察觉。
+        var originalPath = Assert.Single(Directory.EnumerateFiles(project.ActivityRoot, id + ".json", SearchOption.AllDirectories));
+        var originalBytes = File.ReadAllBytes(originalPath);
+        var changed = originalBytes.ToArray();
+        var newline = Array.IndexOf(changed, (byte)'\n');
+        Assert.True(newline >= 0, "Activity 原件应包含可替换的行间空白。");
+        changed[newline] = (byte)' ';
+        try
+        {
+            File.WriteAllBytes(originalPath, changed);
+            await AssertActivityReadRejectedAsync(client, attachmentsUri, McpErrorCode.InternalError);
+            await AssertActivityReadRejectedAsync(client, summaryUri, McpErrorCode.InternalError);
+            Assert.Equal(unknown, await AssertActivityReadRejectedAsync(otherClient, attachmentsUri, McpErrorCode.InvalidParams));
+        }
+        finally
+        {
+            File.WriteAllBytes(originalPath, originalBytes);
+        }
+
+        Assert.Equal(declarationsText, await ReadActivityResourceTextAsync(client, attachmentsUri));
+    }
+
+    /// <summary>从项目目录启动并不等于显式绑定项目；未绑定时不公布受限回读模板。</summary>
+    [Fact]
+    public async Task StdioServer_WithoutExplicitProjectDoesNotAdvertiseActivityTemplates()
+    {
+        using var project = new TemporaryProjectDirectory();
+        using var stderr = new StringWriter();
+        await using var client = await CreateClientAsync(project.ProjectPath, stderr, bindProject: false);
+        Assert.Empty(await client.ListResourceTemplatesAsync());
+    }
+
+    /// <summary>校验真实资源回复使用请求 URI 和 JSON MIME，返回投影正文给契约断言。</summary>
+    private static async Task<string> ReadActivityResourceTextAsync(McpClient client, string uri)
+    {
+        var reply = await client.ReadResourceAsync(uri);
+        var content = Assert.IsType<TextResourceContents>(Assert.Single(reply.Contents));
+        Assert.Equal(uri, content.Uri);
+        Assert.Equal("application/json", content.MimeType);
+        return content.Text;
+    }
+
+    /// <summary>协议拒绝只提供固定文案；返回客户端异常文案以比较未知号和跨连接拒绝。</summary>
+    private static async Task<string> AssertActivityReadRejectedAsync(McpClient client, string uri, McpErrorCode expectedCode)
+    {
+        var error = await Assert.ThrowsAsync<McpProtocolException>(async () => { await client.ReadResourceAsync(uri); });
+        Assert.Equal(expectedCode, error.ErrorCode);
+        Assert.EndsWith("资源不可用。", error.Message, StringComparison.Ordinal);
+        return error.Message;
+    }
+
     [Fact]
     public async Task ConfigCommand_GeneratesJsonAndCodexToml()
     {
@@ -268,7 +393,8 @@ public sealed class McpProtocolTests
     /// <summary>只对临时工程启动 stdio 宿主；让 Akio 装配在缺失的显式路径处停止，不发现本机 Editor。</summary>
     private static async Task<McpClient> CreateClientAsync(
         string projectPath,
-        TextWriter stderr)
+        TextWriter stderr,
+        bool bindProject = true)
     {
         var serverPath = Path.Combine(AppContext.BaseDirectory, "bdtool-mcp.dll");
         Assert.True(File.Exists(serverPath), "测试输出中缺少 bdtool-mcp.dll：" + serverPath);
@@ -279,7 +405,9 @@ public sealed class McpProtocolTests
         var transport = new StdioClientTransport(new StdioClientTransportOptions
         {
             Command = string.IsNullOrWhiteSpace(dotnetHost) ? "dotnet" : dotnetHost,
-            Arguments = new[] { serverPath, "serve", "--project", projectPath, "--editor-provider", "akio" },
+            Arguments = bindProject
+                ? new[] { serverPath, "serve", "--project", projectPath, "--editor-provider", "akio" }
+                : new[] { serverPath, "serve", "--editor-provider", "akio" },
             // serve 不接受 --unity-cli；只覆盖子进程环境，避免影响并行测试。
             EnvironmentVariables = new Dictionary<string, string?>
             {

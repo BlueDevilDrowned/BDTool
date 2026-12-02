@@ -8,6 +8,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
+using BDTool.Contracts;
 using BDTool.Contracts.Activity;
 using BDTool.Contracts.Artifacts;
 using BDTool.Core.IO;
@@ -17,10 +18,9 @@ using BDTool.Core.Projects;
 namespace BDTool.Activity;
 
 /// <summary>
-/// Activity 的本地文件实现。历史查询可枚举权威 Activity 根目录，受限回读只访问凭据定位的文件；
-/// 两条路径共享写入布局与序列化约定。
+/// Activity 的本地文件实现。历史查询保持原有完整记录；凭据和 Desktop 投影均用句柄限长读取原件。
 /// </summary>
-public sealed class FileActivityStore : IActivitySink, IActivityQuery, IActivityDiagnosticsQuery, IActivityStream
+public sealed class FileActivityStore : IActivitySink, IActivityQuery, IActivityDiagnosticsQuery, IActivityStream, IActivityAttachmentLookup
 {
     /// <summary>WatchAsync 未提供有效间隔时使用的默认轮询间隔。</summary>
     public const int DefaultPollIntervalMilliseconds = 1000;
@@ -35,6 +35,8 @@ public sealed class FileActivityStore : IActivitySink, IActivityQuery, IActivity
     public const int MaxQueryLimit = 100_000;
 
     private static readonly JsonSerializerOptions s_jsonOptions = CreateJsonOptions();
+    private static readonly Dictionary<string, OperationStatus> s_lookupStatuses = Enum.GetValues<OperationStatus>()
+        .ToDictionary(status => JsonNamingPolicy.CamelCase.ConvertName(status.ToString()), StringComparer.Ordinal);
 
     private readonly string _projectPath;
 
@@ -158,6 +160,27 @@ public sealed class FileActivityStore : IActivitySink, IActivityQuery, IActivity
         ActivityWriteReceipt receipt,
         CancellationToken cancellationToken)
     {
+        var (_, summary) = await ReadValidatedReceiptAsync(receipt, cancellationToken).ConfigureAwait(false);
+        return summary;
+    }
+
+    /// <summary>复核同一写入凭据的原件后投影附件声明，不打开附件，也不改变五字段摘要的校验。</summary>
+    public async Task<ActivityAttachmentDeclarations> ReadReceiptAttachmentsAsync(
+        ActivityWriteReceipt receipt,
+        CancellationToken cancellationToken)
+    {
+        var (payload, _) = await ReadValidatedReceiptAsync(receipt, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        var declarations = ActivityAttachmentProjection.Parse(payload, receipt.ActivityId);
+        cancellationToken.ThrowIfCancellationRequested();
+        return declarations;
+    }
+
+    /// <summary>每次回读只读取一次凭据定位的文件，共用长度、哈希和摘要身份校验。</summary>
+    private async Task<(byte[] Payload, ActivityReceiptSummary Summary)> ReadValidatedReceiptAsync(
+        ActivityWriteReceipt receipt,
+        CancellationToken cancellationToken)
+    {
         ArgumentNullException.ThrowIfNull(receipt);
         cancellationToken.ThrowIfCancellationRequested();
         if (!receipt.BelongsTo(this) || receipt.ByteLength is <= 0 or > ActivityWriteReceipt.MaxBytes)
@@ -176,7 +199,7 @@ public sealed class FileActivityStore : IActivitySink, IActivityQuery, IActivity
 
         var summary = ActivityReceiptSummary.Parse(payload, receipt);
         cancellationToken.ThrowIfCancellationRequested();
-        return summary;
+        return (payload, summary);
     }
 
     /// <summary>受限凭据只签发给小写 GUID N；该格式也排除了 Windows 保留设备名。</summary>
@@ -264,6 +287,105 @@ public sealed class FileActivityStore : IActivitySink, IActivityQuery, IActivity
 
         throw new FileNotFoundException("找不到 Activity 记录：" + activityId + "。", fileName);
     }
+
+    /// <summary>为 Desktop 按明确关联号只读一次原件；损坏的附件声明不覆盖可用的摘要。</summary>
+    public async Task<ActivityAttachmentLookup> GetWithAttachmentsAsync(
+        string activityId,
+        CancellationToken cancellationToken)
+    {
+        if (activityId is null || !IsReceiptActivityId(activityId))
+            throw new ArgumentException("Activity 关联号必须是 32 位小写十六进制。", nameof(activityId));
+
+        var (payload, day) = await ActivityReceiptFile.ReadByDateAsync(
+            _projectPath, ProjectLayout.GetActivityRoot(_projectPath), activityId + ActivityPaths.FileExtension,
+            cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        var record = ParseLookupRecord(payload, activityId, day);
+        ActivityAttachmentDeclarations? declarations;
+        try
+        {
+            declarations = ActivityAttachmentProjection.Parse(payload, activityId);
+        }
+        catch (InvalidDataException)
+        {
+            declarations = null;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        return new ActivityAttachmentLookup(record, declarations);
+    }
+
+    /// <summary>只取 Desktop 的摘要和定位字段，不反序列化附件、Actor、预览或错误内容。</summary>
+    private static ActivityRecord ParseLookupRecord(ReadOnlyMemory<byte> payload, string activityId, DateOnly day)
+    {
+        try
+        {
+            // 附件区的重复属性由严格投影拒绝；这里仅拒绝摘要或定位字段自身的重复定义。
+            using var document = JsonDocument.Parse(payload);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                throw InvalidLookupRecord();
+
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var property in root.EnumerateObject())
+            {
+                if (property.Name is ("activityId" or "traceId" or "startedAt" or "source" or "operationId" or "status" or "exitCode")
+                    && !seen.Add(property.Name))
+                {
+                    throw InvalidLookupRecord();
+                }
+            }
+
+            if (ReadLookupString(root, "activityId") != activityId || ReadLookupString(root, "traceId") != activityId
+                || !root.TryGetProperty("startedAt", out var started) || started.ValueKind != JsonValueKind.String
+                || !started.TryGetDateTimeOffset(out var startedAt) || startedAt == default
+                || DateOnly.FromDateTime(startedAt.UtcDateTime) != day)
+            {
+                throw InvalidLookupRecord();
+            }
+
+            string? source = ReadLookupString(root, "source");
+            string? operationId = ReadLookupString(root, "operationId");
+            string? statusText = ReadLookupString(root, "status");
+            if (source is not (ActivitySources.Cli or ActivitySources.Mcp) || operationId is null
+                || !OperationIdRules.IsValid(operationId, out _) || statusText is null
+                || !s_lookupStatuses.TryGetValue(statusText, out var status))
+            {
+                throw InvalidLookupRecord();
+            }
+
+            int? exitCode = null;
+            if (root.TryGetProperty("exitCode", out var exit) && exit.ValueKind != JsonValueKind.Null)
+            {
+                if (exit.ValueKind != JsonValueKind.Number || !exit.TryGetInt32(out var value))
+                    throw InvalidLookupRecord();
+                exitCode = value;
+            }
+
+            return new ActivityRecord
+            {
+                ActivityId = activityId,
+                TraceId = activityId,
+                StartedAt = startedAt,
+                Source = source,
+                OperationId = operationId,
+                Status = status,
+                ExitCode = exitCode
+            };
+        }
+        catch (Exception exception) when (exception is JsonException or InvalidOperationException)
+        {
+            throw InvalidLookupRecord();
+        }
+    }
+
+    /// <summary>按磁盘规范读取精确名称的字符串；不把错型转换成摘要默认值。</summary>
+    private static string? ReadLookupString(JsonElement root, string propertyName) =>
+        root.TryGetProperty(propertyName, out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString()
+            : null;
+
+    private static InvalidDataException InvalidLookupRecord() => new("磁盘 Activity 摘要或身份无效。");
 
     /// <summary>
     /// 轮询式实时跟随。按 ActivityId 去重，Follow=false 时读完当前快照即结束。

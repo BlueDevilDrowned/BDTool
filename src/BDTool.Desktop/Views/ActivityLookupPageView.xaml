@@ -41,6 +41,73 @@
                 <TextBlock Grid.Row="4" Margin="0,3,14,3" Style="{StaticResource SecondaryText}" Text="退出码" />
                 <TextBlock Grid.Row="4" Grid.Column="1" Margin="0,3" AutomationProperties.AutomationId="ActivityLookupExitCode" Text="{Binding ExitCode}" TextWrapping="Wrap" />
             </Grid>
+            <GroupBox Header="记录的附件声明" Margin="0,18,0,0"
+                      Foreground="{StaticResource brush.text.primary}"
+                      AutomationProperties.AutomationId="ActivityAttachments">
+                <GroupBox.Style>
+                    <Style TargetType="GroupBox">
+                        <Setter Property="Visibility" Value="Collapsed" />
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding State}" Value="Ready">
+                                <Setter Property="Visibility" Value="Visible" />
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </GroupBox.Style>
+                <StackPanel Margin="8,4">
+                    <TextBlock Margin="0,0,0,4" Style="{StaticResource SecondaryText}"
+                               AutomationProperties.AutomationId="ActivityAttachmentsNotice" AutomationProperties.Name="{Binding Text, RelativeSource={RelativeSource Self}}"
+                               Text="仅展示附件声明；不读取正文，未验证内容。" TextWrapping="Wrap" />
+                    <TextBlock Style="{StaticResource SecondaryText}"
+                               AutomationProperties.AutomationId="ActivityAttachmentsStatus" AutomationProperties.Name="{Binding Text, RelativeSource={RelativeSource Self}}"
+                               Text="{Binding AttachmentsStatus}" TextWrapping="Wrap" />
+                    <!-- 投影最多 32 行，交由外层页面滚动；即使未滚入可见区，UIA 也能访问行。 -->
+                    <ListBox AutomationProperties.AutomationId="ActivityAttachmentsList"
+                             ItemsSource="{Binding Attachments}" VirtualizingPanel.IsVirtualizing="False"
+                             ScrollViewer.VerticalScrollBarVisibility="Disabled">
+                        <ListBox.ItemContainerStyle>
+                            <Style TargetType="ListBoxItem" BasedOn="{StaticResource {x:Type ListBoxItem}}">
+                                <Setter Property="AutomationProperties.AutomationId" Value="ActivityAttachmentRow" />
+                                <Setter Property="AutomationProperties.Name" Value="{Binding ArtifactId}" />
+                            </Style>
+                        </ListBox.ItemContainerStyle>
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <Grid>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Row="0" Margin="0,0,12,0" Style="{StaticResource SecondaryText}" Text="种类" />
+                                    <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding Kind}"
+                                               AutomationProperties.AutomationId="AttachmentKind" AutomationProperties.Name="{Binding Text, RelativeSource={RelativeSource Self}}" />
+                                    <TextBlock Grid.Row="1" Margin="0,0,12,0" Style="{StaticResource SecondaryText}" Text="附件 ID" />
+                                    <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding ArtifactId}" TextWrapping="Wrap"
+                                               AutomationProperties.AutomationId="AttachmentArtifactId" AutomationProperties.Name="{Binding Text, RelativeSource={RelativeSource Self}}" />
+                                    <TextBlock Grid.Row="2" Margin="0,0,12,0" Style="{StaticResource SecondaryText}" Text="内容类型" />
+                                    <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding ContentType}" TextWrapping="Wrap"
+                                               AutomationProperties.AutomationId="AttachmentContentType" AutomationProperties.Name="{Binding Text, RelativeSource={RelativeSource Self}}" />
+                                    <TextBlock Grid.Row="3" Margin="0,0,12,0" Style="{StaticResource SecondaryText}" Text="声明字节数" />
+                                    <TextBlock Grid.Row="3" Grid.Column="1"
+                                               Text="{Binding DeclaredSizeBytes, StringFormat={}{0:D}, ConverterCulture=en-US}"
+                                               AutomationProperties.AutomationId="AttachmentDeclaredSizeBytes" AutomationProperties.Name="{Binding Text, RelativeSource={RelativeSource Self}}" />
+                                    <TextBlock Grid.Row="4" Margin="0,0,12,0" Style="{StaticResource SecondaryText}" Text="声明 SHA-256" />
+                                    <TextBlock Grid.Row="4" Grid.Column="1" Text="{Binding DeclaredSha256}" TextWrapping="Wrap"
+                                               AutomationProperties.AutomationId="AttachmentDeclaredSha256" AutomationProperties.Name="{Binding Text, RelativeSource={RelativeSource Self}}" />
+                                    <TextBlock Grid.Row="5" Margin="0,0,12,0" Style="{StaticResource SecondaryText}" Text="声明状态" />
+                                    <TextBlock Grid.Row="5" Grid.Column="1" Text="{Binding State}"
+                                               AutomationProperties.AutomationId="AttachmentState" AutomationProperties.Name="{Binding Text, RelativeSource={RelativeSource Self}}" />
+                                </Grid>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </StackPanel>
+            </GroupBox>
         </StackPanel>
     </ScrollViewer>
 </UserControl>

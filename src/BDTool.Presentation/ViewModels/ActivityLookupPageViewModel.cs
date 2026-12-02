@@ -7,7 +7,7 @@ using BDTool.Presentation.States;
 
 namespace BDTool.Presentation.ViewModels;
 
-/// <summary>Desktop 显式按关联号读取一条 Activity；不枚举或跟随历史。</summary>
+/// <summary>Desktop 显式按关联号读取 Activity 摘要与已记录的附件声明；不枚举历史或读取附件正文。</summary>
 public sealed class ActivityLookupPageViewModel : PageViewModelBase
 {
     private readonly IActivityQuery? _query;
@@ -59,6 +59,11 @@ public sealed class ActivityLookupPageViewModel : PageViewModelBase
     public string ExitCode => _result?.ExitCode ?? string.Empty;
     public string ActivityId => _result?.ActivityId ?? string.Empty;
 
+    /// <summary>只有通过 Activity 校验的选择才发布附件状态和只读行。</summary>
+    public string AttachmentsStatus => _result?.AttachmentsStatus ?? string.Empty;
+    public IReadOnlyList<AttachmentRow> Attachments =>
+        _result?.Attachments ?? Array.Empty<AttachmentRow>();
+
     /// <summary>在 UI 线程触发并更新绑定；端口的同步前置工作和读取均在后台执行。</summary>
     public async Task LookupAsync()
     {
@@ -89,11 +94,22 @@ public sealed class ActivityLookupPageViewModel : PageViewModelBase
             State = PageViewState.Loading;
             _lookupCommand.RaiseCanExecuteChanged();
 
+            var attachmentLookup = query as IActivityAttachmentLookup;
             ActivityRecord? record;
+            ActivityAttachmentDeclarations? declarations = null;
             try
             {
-                // GetAsync 进入第一个 await 前可能已经在同步枚举日期目录。
-                record = await Task.Run(() => query.GetAsync(id, CancellationToken.None));
+                // 端口可能在首个 await 前枚举日期目录。扩展端口一次读取原件，不能再回退读摘要。
+                if (attachmentLookup is not null)
+                {
+                    var read = await Task.Run(() => attachmentLookup.GetWithAttachmentsAsync(id, CancellationToken.None));
+                    record = read.Record;
+                    declarations = read.Declarations;
+                }
+                else
+                {
+                    record = await Task.Run(() => query.GetAsync(id, CancellationToken.None));
+                }
             }
             catch (FileNotFoundException)
             {
@@ -119,7 +135,7 @@ public sealed class ActivityLookupPageViewModel : PageViewModelBase
                 return;
             }
 
-            var result = ProjectRecord(record, id);
+            var result = ProjectRecord(record, id, attachmentLookup is not null, declarations);
             if (result is null)
             {
                 SetError("无法显示 Activity", "记录与关联号不符，或不属于支持的 CLI / MCP 活动。");
@@ -147,8 +163,9 @@ public sealed class ActivityLookupPageViewModel : PageViewModelBase
         id.Length == 32 && Guid.TryParseExact(id, "N", out var guid)
         && string.Equals(id, guid.ToString("N"), StringComparison.Ordinal);
 
-    /// <summary>只投影五个值；不保留端口返回的可变记录或其自由文本载荷。</summary>
-    private LookupResult? ProjectRecord(ActivityRecord? record, string id)
+    /// <summary>先验证原有五字段摘要的授权边界，再独立处理附件声明；不保留记录或自由文本载荷。</summary>
+    private LookupResult? ProjectRecord(
+        ActivityRecord? record, string id, bool supportsAttachments, ActivityAttachmentDeclarations? declarations)
     {
         if (record is null || record.ActivityId != id || record.TraceId != id)
         {
@@ -167,8 +184,41 @@ public sealed class ActivityLookupPageViewModel : PageViewModelBase
 
         // 成功读取不等于操作成功：保留原状态和退出码，缺失退出码不伪造成 0。
         var statusText = JsonNamingPolicy.CamelCase.ConvertName(status.ToString());
+        var (attachmentsStatus, attachments) = ProjectAttachments(id, supportsAttachments, declarations);
         return new LookupResult(source, operationId, statusText,
-            record.ExitCode?.ToString(CultureInfo.InvariantCulture) ?? string.Empty, id);
+            record.ExitCode?.ToString(CultureInfo.InvariantCulture) ?? string.Empty, id, attachmentsStatus, attachments);
+    }
+
+    /// <summary>区分旧端口、损坏声明和合法空投影；坏声明不使可用摘要失效。</summary>
+    private static (string Status, IReadOnlyList<AttachmentRow> Rows) ProjectAttachments(
+        string id, bool supported, ActivityAttachmentDeclarations? declarations)
+    {
+        if (!supported)
+        {
+            return ("当前 Activity 查询端口不支持附件声明。", Array.Empty<AttachmentRow>());
+        }
+
+        if (declarations?.Attachments is not { } attachments || declarations.ActivityId != id)
+        {
+            return ("无法显示附件声明。", Array.Empty<AttachmentRow>());
+        }
+
+        // 字段由端口校验和脱敏；这里不保留可变 DTO，按原序逐行复制六个声明值。
+        var snapshot = new AttachmentRow[attachments.Count];
+        for (var i = 0; i < snapshot.Length; i++)
+        {
+            if (attachments[i] is not { } item)
+            {
+                return ("无法显示附件声明。", Array.Empty<AttachmentRow>());
+            }
+
+            snapshot[i] = new AttachmentRow(
+                item.Kind, item.ArtifactId, item.ContentType, item.DeclaredSizeBytes, item.DeclaredSha256, item.State);
+        }
+
+        return snapshot.Length == 0
+            ? ("未记录附件声明。", Array.Empty<AttachmentRow>())
+            : (FormattableString.Invariant($"已记录 {snapshot.Length} 项附件声明。"), Array.AsReadOnly(snapshot));
     }
 
     /// <summary>回到未读取状态；缺口只使用固定文案，不展示端口内部信息。</summary>
@@ -197,8 +247,16 @@ public sealed class ActivityLookupPageViewModel : PageViewModelBase
         OnPropertyChanged(nameof(Status));
         OnPropertyChanged(nameof(ExitCode));
         OnPropertyChanged(nameof(ActivityId));
+        OnPropertyChanged(nameof(AttachmentsStatus));
+        OnPropertyChanged(nameof(Attachments));
     }
 
-    /// <summary>通过校验后才创建的显示快照。</summary>
-    private sealed record LookupResult(string Source, string OperationId, string Status, string ExitCode, string ActivityId);
+    /// <summary>附件声明的六个展示字段，不携带存储对象、预览或正文。</summary>
+    public sealed record AttachmentRow(
+        string Kind, string ArtifactId, string ContentType, long DeclaredSizeBytes, string DeclaredSha256, string State);
+
+    /// <summary>通过校验后才整体发布摘要和附件状态，避免换号或迟到的请求留下旧行。</summary>
+    private sealed record LookupResult(
+        string Source, string OperationId, string Status, string ExitCode, string ActivityId,
+        string AttachmentsStatus, IReadOnlyList<AttachmentRow> Attachments);
 }

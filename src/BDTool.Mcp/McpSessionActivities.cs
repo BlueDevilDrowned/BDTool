@@ -2,6 +2,7 @@ using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using BDTool.Activity;
+using BDTool.Contracts.Activity;
 using ModelContextProtocol;
 
 namespace BDTool.Mcp;
@@ -10,9 +11,11 @@ namespace BDTool.Mcp;
 internal sealed class McpSessionActivities
 {
     internal const string Prefix = "bdtool://activity/";
+    internal const string AttachmentsSuffix = "/attachments";
+    private const int ActivityIdLength = 32;
     private const int Capacity = 128;
     private readonly object _gate = new();
-    private readonly Dictionary<string, Func<CancellationToken, Task<ActivityReceiptSummary>>> _active = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Candidate> _active = new(StringComparer.Ordinal);
     private readonly Dictionary<string, TaskCompletionSource<bool>> _sending = new(StringComparer.Ordinal);
     private readonly Queue<string> _order = new();
     private static readonly JsonSerializerOptions s_json = new()
@@ -21,13 +24,17 @@ internal sealed class McpSessionActivities
         Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) }
     };
 
-    /// <summary>服务端请求私有候选票；不放进协议、全局查询表或业务信封。</summary>
-    internal sealed record Candidate(string Id, Func<CancellationToken, Task<ActivityReceiptSummary>> Read);
+    /// <summary>服务端私有候选票；两条受限回调整体晋升、淘汰，不放进协议或业务信封。</summary>
+    internal sealed record Candidate(
+        string Id,
+        Func<CancellationToken, Task<ActivityReceiptSummary>> ReadSummary,
+        Func<CancellationToken, Task<ActivityAttachmentDeclarations>> ReadAttachments);
 
     /// <summary>回包成功后才晋升为可读票，按晋升顺序淘汰；在途槽满只放弃本次签票，不阻断回包或挤占旧票。</summary>
-    internal async Task SendAsync(string id, Func<CancellationToken, Task<ActivityReceiptSummary>> read,
+    internal async Task SendAsync(Candidate ticket,
         Func<Task> send, CancellationToken cancellationToken, Func<bool>? stillConnected = null)
     {
+        var id = ticket.Id;
         TaskCompletionSource<bool>? sending = null;
         lock (_gate)
         {
@@ -53,7 +60,7 @@ internal sealed class McpSessionActivities
                     if (sent)
                     {
                         if (_active.Count == Capacity) _active.Remove(_order.Dequeue());
-                        _active.Add(id, read);
+                        _active.Add(id, ticket);
                         _order.Enqueue(id);
                     }
                     sending.SetResult(sent);
@@ -62,15 +69,15 @@ internal sealed class McpSessionActivities
         }
     }
 
-    /// <summary>读到响应的客户端可能跑在发送 continuation 前。只对已知在途票限时等待；不在锁内做 I/O。</summary>
+    /// <summary>严格按 URI 选择投影。只对当前连接的已知在途票限时等待，不在锁内做 I/O。</summary>
     internal async Task<string> ReadAsync(string uri, CancellationToken cancellationToken)
     {
-        if (!TryGetId(uri, out var id)) throw Missing();
-        Func<CancellationToken, Task<ActivityReceiptSummary>>? read;
+        if (!TryParseUri(uri, out var id, out var attachments)) throw Missing();
+        Candidate? ticket;
         Task<bool>? pending;
         lock (_gate)
         {
-            _active.TryGetValue(id, out read);
+            _active.TryGetValue(id, out ticket);
             pending = _sending.GetValueOrDefault(id)?.Task;
         }
         if (pending is not null)
@@ -80,14 +87,16 @@ internal sealed class McpSessionActivities
                 if (!await pending.WaitAsync(TimeSpan.FromSeconds(30), cancellationToken).ConfigureAwait(false)) throw Missing();
             }
             catch (TimeoutException) { throw Missing(); }
-            lock (_gate) _active.TryGetValue(id, out read);
+            lock (_gate) _active.TryGetValue(id, out ticket);
         }
-        // 已在锁内取得的读引用允许完成；淘汰后的新请求不能再取得它。
-        if (read is null) throw Missing();
+        // 已在锁内取得的票允许完成；淘汰后的新请求不能取得任一回调。
+        if (ticket is null) throw Missing();
         try
         {
-            var summary = await read(cancellationToken).ConfigureAwait(false);
-            return JsonSerializer.Serialize(summary, s_json);
+            // 两条投影各自验证原件：读取一种资源不要求另一种投影合法。
+            return attachments
+                ? JsonSerializer.Serialize(await ticket.ReadAttachments(cancellationToken).ConfigureAwait(false), s_json)
+                : JsonSerializer.Serialize(await ticket.ReadSummary(cancellationToken).ConfigureAwait(false), s_json);
         }
         catch (OperationCanceledException) { throw; }
         catch (FileNotFoundException) { throw Missing(); }
@@ -95,13 +104,28 @@ internal sealed class McpSessionActivities
         catch (Exception) { throw new McpProtocolException("资源不可用。", McpErrorCode.InternalError); }
     }
 
-    private static bool TryGetId(string uri, out string id)
+    /// <summary>只接受原始的小写 GUID N 和两个精确路径；不做 URI 解码、大小写或路径归一化。</summary>
+    private static bool TryParseUri(string uri, out string id, out bool attachments)
     {
         id = string.Empty;
-        if (uri is null || uri.Length != Prefix.Length + 32 || !uri.StartsWith(Prefix, StringComparison.Ordinal)) return false;
-        var suffix = uri[Prefix.Length..];
-        if (!Guid.TryParseExact(suffix, "N", out var guid) || !string.Equals(suffix, guid.ToString("N"), StringComparison.Ordinal)) return false;
-        id = suffix;
+        attachments = false;
+        var summaryLength = Prefix.Length + ActivityIdLength;
+        if (uri is null || uri.Length < summaryLength || !uri.StartsWith(Prefix, StringComparison.Ordinal)) return false;
+
+        var suffix = uri.AsSpan(summaryLength);
+        if (!suffix.IsEmpty)
+        {
+            attachments = suffix.SequenceEqual(AttachmentsSuffix.AsSpan());
+            if (!attachments) return false;
+        }
+
+        var idText = uri.AsSpan(Prefix.Length, ActivityIdLength);
+        foreach (var character in idText)
+        {
+            if (!char.IsAsciiHexDigitLower(character)) return false;
+        }
+
+        id = idText.ToString();
         return true;
     }
 
