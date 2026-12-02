@@ -122,3 +122,37 @@ TRX、Unity 原始日志、私有内容和完整工程均不入库；具体仓�
 ## 8. 当前主代理决策
 
 截至 `2026-12-02`：双计划结构已建立；A 和 B1 维持局部通过；P1 真实编译状态采样仍未验证；整份计划持续目标保持 `active`。下一步只能从唯一 E 盘 Editor 绑定门禁开始，失败则记录具体阻塞并暂停该现场切片，不降低门槛、不自动推进 B2 或 M12。
+
+## 9. 暂停交接记录（2026-12-02）
+
+本轮按用户要求在完成计划文档拆分后暂停持续目标，不自动推进 P1 现场采样、B2、Proof、P2/P3 或 M12。
+
+### 已完成
+
+- 新建本 active plan；仅保留当前目标、完成定义摘要、门禁、最近验证、下一项和恢复说明，未复制历史计划全文。
+- 在历史计划顶部增加角色指针，并将其标记为历史完成记录、设计基线和证据索引；历史计划的详细证据、命令和边界仍保留。
+- 主代理审核了两份文档的职责边界、相对链接、禁止误报语义和当前下一项；没有委派子任务，没有创建额外对话/线程/下级代理，没有修改产品源码或公共 Catalog。
+- `git diff --check`：退出 `0`。
+- 初始拆分提交：`a445c88`，`docs(plan): split active and historical execution plans`。
+
+### 暂停时状态
+
+- 工作树：应保持干净；分支为 `codex/fusion-plan`，不得切换到 `main`。
+- 计划状态：`active` 目标按用户要求暂时 `paused`；恢复后仍以本文件为当前执行入口，历史计划只作证据索引。
+- A 默认公共目录：局部 `passed`，实际构建 `286241a`。
+- B1 `project.console-get`：局部 `passed`，未新增别名；缺失/非数组/数组内非对象受控失败，合法空数组才是正常空页。
+- P1 真实编译状态采样：`unverified / blocked-by-binding-gate`。最近现场尝试因额外 `Unity.exe` 未通过唯一性门禁，未调用 `/api/editor_status`、未投递编译请求；离线算法和模拟回归不能替代真实 Editor 证据。
+- 未读取、写入或驱动 `D:/UnityHub/Project/TitanFall2验证`，未切换或批量暂存 `E:/AI/BDTools/BDTool`。
+
+### 恢复入口
+
+恢复时先运行：
+
+```powershell
+git status -sb
+git log -5 --oneline --decorate
+git ls-remote origin refs/heads/codex/fusion-plan
+Get-Content -Raw docs/plans/2026-12-02-unity-ai-capability-fusion-active-plan.md
+```
+
+然后重新执行 Unity MCP 资源优先检查和唯一 E 盘 Editor 绑定核验。只有同一轮连续证明唯一 PID、`-projectPath`、描述符、心跳和独占回环端口后，才可考虑 P1 直接状态采样；若门禁再次失败，更新本节和“当前下一项”，保留 `unverified`，不要降低门槛或把失败写成通过。

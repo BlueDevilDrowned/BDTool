@@ -1422,3 +1422,11 @@ trace.session.start(
 - `skills/`：当前可安装给 Codex 的 Skill；
 - `MyUnityAI/DESIGN.md` 等：较早的 MyUnityAI 产品设计参考；本计划以当前 BDTool 的实际产品名、Catalog 和 Provider 状态为准；
 - `unity-cli/docs/tools.md`：Akio 底层能力参考，不是 BDTool 公共 API 清单。
+
+---
+
+## 历史回执：双计划文档拆分（2026-12-02）
+
+为避免持续计划继续膨胀并失去当前上下文意义，当前执行清单已拆分为 [`2026-12-02-unity-ai-capability-fusion-active-plan.md`](./2026-12-02-unity-ai-capability-fusion-active-plan.md)。本文件保留历史完成事项、详细命令、验收收据、设计决策和证据边界；active plan 只保留当前任务、下一项、门禁和恢复入口。
+
+主代理完成了相对链接、职责边界和误报限制审核；`git diff --check` 退出 `0`。初始文档拆分提交为 `a445c88`（`docs(plan): split active and historical execution plans`）。本次仅修改计划文档，不修改产品源码、公共入口、Catalog 或 Provider；没有启动/驱动 Unity，也没有推进 B2、Proof、P2/P3 或 M12。随后按用户要求暂停持续目标。
