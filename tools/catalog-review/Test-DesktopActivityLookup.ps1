@@ -1,13 +1,13 @@
 #requires -Version 7.5
 <#
 .SYNOPSIS
-    在同一真实窗口核对成功、失败 Activity 的五字段和未找到状态；不构建、不打开 Unity、不改系统设置。
+    在同一真实窗口核对成功、失败 Activity 的五字段和附件声明，并验证未找到状态；不打开 Unity。
 .DESCRIPTION
     先在此工作树构建同一份 Release CLI、MCP、Desktop（.NET 10 Windows Desktop）。
     从已登录且未锁屏的 Windows 桌面执行 pwsh -NoProfile -File <此脚本>；不会使用离屏/模型替代。
     仅创建 E 盘测试区的一次性合成目录，不复制已有工程。输出指纹及结论，不输出业务关联号或原始响应。
 .PARAMETER ExternalOutput
-    使成功调用生成外置审计输出。在受控工程比较历史引用与文件全量字节，不改变 MCP/Desktop 的可见字段。
+    使成功调用生成外置审计输出，比较历史引用与文件全量字节，并在 MCP/Desktop 比较同号输出声明的六个字段。
 #>
 [CmdletBinding()]
 param([string]$DotnetRoot = 'C:\Program Files\dotnet', [switch]$ExternalOutput)
@@ -17,9 +17,21 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/SessionActivityWire.ps1"
 . "$PSScriptRoot/DesktopActivityExternalOutput.ps1"
 
-# SessionActivityWire 的回调；仅输出固定步骤标签，不回显应用响应或私有路径。
+# 验收只公开脚本定义的标签。意外的 IO／JSON／系统异常可能包含路径或业务值，不打印原话。
+trap {
+    $label = $_.Exception.Data['DesktopLookupCheck']
+    if ($label -isnot [string]) { $label = "未公开的执行错误（脚本行 $($_.InvocationInfo.ScriptLineNumber)）" }
+    [Console]::Error.WriteLine("Desktop Activity 验收失败：$label")
+    exit 1
+}
+
+# SessionActivityWire 的回调；标签由脚本定义，不传入应用响应或私有路径。
 function Confirm-Session([bool]$Ok, [string]$Label) {
-    if (!$Ok) { throw "Desktop Activity 验收失败：$Label" }
+    if (!$Ok) {
+        $failure = [InvalidOperationException]::new()
+        $failure.Data['DesktopLookupCheck'] = $Label
+        throw $failure
+    }
 }
 
 # 除 E 盘隔离区外，只接受 C 盘的系统组件；在打开文件前逐级检查，不经过链接。
@@ -123,15 +135,19 @@ function Assert-DesktopBusinessWrites($Before, $After, [string]$Id, [bool]$WithO
     Assert-DesktopLookupInventory $expected $After 'workspace.read 仅写该号审计与预期附件'
 }
 
-# 先验证资源外壳，再逐项比较同连接资源/CLI 的四个字符串、一个整数及精确字段集合。
-function Read-DesktopLookupSummary($Session, [string]$Id, $History) {
-    $uri = "bdtool://activity/$Id"
+# 两种回读资源共用信封检查；正文留在内存，不输出 URI 或原始响应。
+function Read-DesktopActivityResource($Session, [string]$Uri) {
     $resource = Get-SessionRpcResult (Invoke-SessionRpc $Session 'resources/read' @{uri=$uri}) 'resources/read'
     $contents = $resource['contents']
     Confirm-Session ($contents -is [array] -and $contents.Count -eq 1 -and
         $contents[0]['uri'] -ceq $uri -and $contents[0]['mimeType'] -ceq 'application/json' -and
         $contents[0]['text'] -is [string] -and !$resource.Contains('_meta')) '回读资源外壳不符'
-    try { $summary = Read-JsonObject $contents[0]['text'] } catch { throw '资源正文不是唯一 JSON 对象' }
+    try { Read-JsonObject $contents[0]['text'] } catch { Confirm-Session $false '资源正文不是唯一 JSON 对象' }
+}
+
+# 保留原五字段比较：精确键集合、四个字符串、一个整数，均来自同连接资源与同号 CLI。
+function Read-DesktopLookupSummary($Session, [string]$Id, $History) {
+    $summary = Read-DesktopActivityResource $Session "bdtool://activity/$Id"
     $keys = @('activityId','operationId','source','status','exitCode')
     Confirm-Session ($summary.Count -eq $keys.Count -and @($summary.Keys | Where-Object { $_ -cnotin $keys }).Count -eq 0) '资源未精确投影五字段'
     foreach ($key in $keys) {
@@ -140,6 +156,46 @@ function Read-DesktopLookupSummary($Session, [string]$Id, $History) {
             $summary[$key] -ceq $History[$key]) "同连接资源与 CLI 的 $key 不符"
     }
     $summary
+}
+
+# 此合成用例只允许零条或唯一 output 声明。CLI 的引用已在外置用例中独立核对实际文件字节，
+# 这里从同号历史提取六个期望值，拒绝缺失槽位或额外引用，而不是用 MCP 的输出当自己的期望。
+function Read-DesktopLookupAttachments($Session, [string]$Id, $History, [bool]$WithOutput) {
+    $inputPayload = $History['input']; $outputPayload = $History['output']
+    Confirm-Session ($inputPayload -is [Collections.IDictionary] -and $inputPayload.Contains('artifact') -and
+        $null -eq $inputPayload['artifact'] -and $outputPayload -is [Collections.IDictionary] -and
+        $outputPayload.Contains('artifact') -and $History.Contains('stdoutArtifact') -and
+        $null -eq $History['stdoutArtifact'] -and $History.Contains('stderrArtifact') -and
+        $null -eq $History['stderrArtifact'] -and $History['artifacts'] -is [array] -and
+        $History['artifacts'].Count -eq 0) 'CLI 附件槽位缺失或出现额外引用'
+    $reference = $outputPayload['artifact']
+    $expected = @()
+    if ($WithOutput) {
+        Confirm-Session ($reference -is [Collections.IDictionary] -and $reference['artifactId'] -is [string] -and
+            $reference['artifactId'] -cmatch '\Aart-[0-9a-f]{16}\z') 'CLI 外置附件 ID 不符合声明契约'
+        $expected = @([ordered]@{
+            kind='output'; artifactId=$reference['artifactId']; contentType=$reference['contentType']
+            declaredSizeBytes=[long]$reference['sizeBytes']; declaredSha256=$reference['sha256']; state='declared'
+        })
+    } else {
+        Confirm-Session ($null -eq $reference) 'CLI 内联记录不应有输出引用'
+    }
+
+    $resource = Read-DesktopActivityResource $Session "bdtool://activity/$Id/attachments"
+    $rows = $resource['attachments']
+    Confirm-Session ($resource.Count -eq 2 -and 'activityId' -cin $resource.Keys -and 'attachments' -cin $resource.Keys -and
+        $resource['activityId'] -is [string] -and $resource['activityId'] -ceq $Id -and
+        $rows -is [array] -and $rows.Count -eq $expected.Count) '同连接附件资源的关联号、外壳或行数不符'
+    for ($i = 0; $i -lt $expected.Count; $i++) {
+        $row = $rows[$i]; $expectedRow = $expected[$i]
+        Confirm-Session ($row -is [Collections.IDictionary] -and $row.Count -eq $expectedRow.Count -and
+            @($row.Keys | Where-Object { $_ -cnotin $expectedRow.Keys }).Count -eq 0) 'MCP 附件声明未精确返回六字段'
+        foreach ($key in $expectedRow.Keys) {
+            $type = if ($key -ceq 'declaredSizeBytes') { [long] } else { [string] }
+            Confirm-Session ($row[$key] -is $type -and $row[$key] -ceq $expectedRow[$key]) "MCP 与同号 CLI 声明的 $key 不符"
+        }
+    }
+    return ,$expected # 不能把合法空数组折叠成 null，也不能把单行折叠成对象。
 }
 
 # 重用会话启动器的清空环境规则；用非项目工作目录证明 Desktop 没有依赖当前目录兜底。
@@ -162,9 +218,11 @@ function New-DesktopLookupStart([string]$Program, [switch]$Visible) {
 }
 
 # UIA 在单独无窗口的 MTA worker 内运行；即使系统 UIA 阻塞也能限时，只回收本轮子进程。
-function Invoke-DesktopLookupUia($Desktop, [string]$Id, [string]$FailedId, [string]$MissingId) {
+function Invoke-DesktopLookupUia($Desktop, [string]$Id, [string]$FailedId, [string]$MissingId, [array]$ExpectedAttachments) {
     Assert-IsolatedProbePath $uiaHelper -File
     $info = New-DesktopLookupStart $windowsPowerShell
+    # 仅传已与同号 MCP 核对的六个公开声明值，不传历史对象、正文或路径。
+    $info.Environment['BDTOOL_DESKTOP_EXPECTED_ATTACHMENTS'] = ConvertTo-Json -InputObject @{rows=$ExpectedAttachments} -Compress -Depth 4
     foreach ($arg in @('-NoLogo','-NoProfile','-MTA','-NonInteractive','-File',$uiaHelper,
         '-TargetProcessId',[string]$Desktop.Id,'-TargetStartTicks',[string]$Desktop.StartTime.ToUniversalTime().Ticks,'-ActivityId',$Id,'-FailedId',$FailedId,'-MissingId',$MissingId)) {
         $info.ArgumentList.Add($arg)
@@ -177,7 +235,7 @@ function Invoke-DesktopLookupUia($Desktop, [string]$Id, [string]$FailedId, [stri
         try {
             $null = $stderr.WaitAsync($ioTimeout).GetAwaiter().GetResult()
             $reply = Read-JsonObject ($stdout.WaitAsync($ioTimeout).GetAwaiter().GetResult())
-        } catch { throw 'UI Automation 未返回有效状态（检查交互会话及 Windows PowerShell 脚本策略）' }
+        } catch { Confirm-Session $false 'UI Automation 未返回有效状态（检查交互会话及 Windows PowerShell 脚本策略）' }
         if ($worker.ExitCode -ne 0 -or $reply['state'] -cne 'read') {
             $failure = switch -CaseSensitive ($reply['state']) {
                 'visible-window-not-found' { '未找到脚本启动的可见 WPF 窗口；检查交互桌面及 .NET Desktop Runtime' }
@@ -186,14 +244,16 @@ function Invoke-DesktopLookupUia($Desktop, [string]$Id, [string]$FailedId, [stri
                 'activity-submit-unavailable' { 'Activity 查找按钮不可用；检查工程绑定' }
                 'activity-lookup-rejected' { 'WPF 页面显示查找失败状态' }
                 'activity-result-incomplete' { 'WPF 页面未呈现完整的五字段' }
+                'activity-attachments-incomplete' { 'WPF 窗口的附件状态、行数或六字段不符' }
+                'activity-attachment-expectations-invalid' { 'UIA 未收到有效的附件期望' }
                 'activity-reset-incomplete' { '提交前没有呈现新编号对应的初始空态' }
-                'activity-missing-incomplete' { '不存在编号未得到无旧字段的固定未找到状态' }
+                'activity-missing-incomplete' { '不存在编号未得到无旧摘要或附件的固定未找到状态' }
                 'activity-controls-changed' { '验收中窗口或页面控件被替换' }
                 'ambiguous-control' { '出现多个同 ID 的可见控件' }
                 'desktop-exited' { 'Desktop 在 UIA 验收期间退出' }
                 default { '无法在同一交互会话内使用 UI Automation 驱动本轮窗口' }
             }
-            throw $failure
+            Confirm-Session $false $failure
         }
         Confirm-Session ($reply.Count -eq 4 -and $reply['completed'] -is [System.Collections.IDictionary] -and
             $reply['failed'] -is [System.Collections.IDictionary] -and $reply['missingCleared'] -is [bool] -and
@@ -277,8 +337,9 @@ function Invoke-DesktopBusinessCase($Session, $Previous, [string]$Path, [bool]$F
     }
     Assert-DesktopLookupInventory $after (Get-DesktopLookupInventory) 'CLI 回读'
     $summary = Read-DesktopLookupSummary $Session $id $history
-    Assert-DesktopLookupInventory $after (Get-DesktopLookupInventory) '同连接 MCP 回读'
-    @{summary=$summary; inventory=$after; external=$external}
+    $attachments = Read-DesktopLookupAttachments $Session $id $history $withOutput
+    Assert-DesktopLookupInventory $after (Get-DesktopLookupInventory) '同连接 MCP 摘要和附件回读'
+    @{summary=$summary; attachments=$attachments; inventory=$after; external=$external}
 }
 
 $mcp = Start-SessionMcp $fixtureProject
@@ -306,12 +367,17 @@ $desktop = [Diagnostics.Process]::Start((New-DesktopLookupStart $build.desktop -
 try {
     $stdout = $desktop.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
     $stderr = $desktop.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
-    $observed = Invoke-DesktopLookupUia $desktop $ids[0] $ids[1] $ids[2]
+    $observed = Invoke-DesktopLookupUia $desktop $ids[0] $ids[1] $ids[2] $success.attachments
     foreach ($case in $success,$failure) {
         $summary = $case.summary
         $fields = $observed[$summary.status]
-        $keys = @('ActivityId','OperationId','Source','Status','ExitCode')
-        Confirm-Session ($fields.Count -eq 5 -and @($fields.Keys | Where-Object { $_ -cnotin $keys }).Count -eq 0) 'UIA 未返回精确五字段'
+        $keys = @('OperationId','Source','Status','ExitCode')
+        # UIA 已在同一采样内精确比对 ActivityId，回包只带结论，不回显完整关联号。
+        $replyKeys = $keys + @('activityIdMatched','attachmentRows')
+        Confirm-Session ($fields.Count -eq $replyKeys.Count -and
+            @($fields.Keys | Where-Object { $_ -cnotin $replyKeys }).Count -eq 0 -and
+            $fields['activityIdMatched'] -is [bool] -and $fields['activityIdMatched'] -and
+            $fields['attachmentRows'] -is [long] -and $fields['attachmentRows'] -eq $case.attachments.Count) 'UIA 未确认关联号、摘要字段或附件行数'
         foreach ($key in $keys) {
             $jsonKey = [char]::ToLowerInvariant($key[0]) + $key.Substring(1)
             $expected = if ($key -ceq 'ExitCode') { $summary.exitCode.ToString([Globalization.CultureInfo]::InvariantCulture) } else { $summary[$jsonKey] }
@@ -330,11 +396,17 @@ $finalBuild = Get-DesktopLookupBuild
 Confirm-Session ($build.sha256 -ceq $finalBuild.sha256 -and $build.desktopSha256 -ceq $finalBuild.desktopSha256) '宿主构建在验收期间改变'
 [ordered]@{
     buildSha256=$build.sha256; desktopSha256=$build.desktopSha256; sharedAssemblies=$build.shared
-    operation='workspace.read'; source='mcp'; provider='local'; runName=[IO.Path]::GetFileName($run)
+    operation='workspace.read'; source='mcp'; provider='local'; runName='desktop-activity-synthetic'
     transport='real stdio + CLI + visible WPF/UIA'; sameWindow=$true; matchedFieldsPerRecord=5
+    attachmentComparison='same Activity: CLI history + same-session MCP declarations + Desktop UIA'
     records=@(foreach ($case in $success,$failure) {
         $fields=$observed[$case.summary.status]
-        [ordered]@{resourceStatus=$case.summary.status; resourceExitCode=$case.summary.exitCode; desktopStatus=$fields.Status; desktopExitCode=$fields.ExitCode}
+        [ordered]@{
+            resourceStatus=$case.summary.status; resourceExitCode=$case.summary.exitCode
+            desktopStatus=$fields.Status; desktopExitCode=$fields.ExitCode; attachmentRows=$fields.attachmentRows
+            attachmentState=if ($fields.attachmentRows -eq 0) { 'legal-empty' } else { 'declared' }
+            matchedFieldsPerAttachment=if ($fields.attachmentRows -eq 0) { 0 } else { 6 }
+        }
     })
     missingCliError=$missing['errors'][0]['code']; missingRpcError=$missingCode; missingCleared=$observed['missingCleared']
     initialManifest=(Get-DiagnosisDigest @($before.GetEnumerator() | ForEach-Object { "$($_.Key)|$($_.Value)" } | Sort-Object -CaseSensitive))

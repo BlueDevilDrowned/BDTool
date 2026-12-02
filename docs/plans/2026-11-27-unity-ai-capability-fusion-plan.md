@@ -1017,6 +1017,24 @@ pwsh -NoProfile -NonInteractive -File tools/catalog-review/Test-DesktopActivityL
 
 **恢复时的第一项判断（未实施）：** 是否需要展示当前 Activity 附件的有限元数据；先定 CLI、会话内 MCP、显式绑定 Desktop 各自的读取权限和脱敏字段，再考虑实现。不把持有 ID、指纹一致或预览可读当作可公开正文的授权。Proof 语义另行定义。整份计划按用户要求停在这个检查点；B2、P2/P3、M12 的门禁不变。
 
+**2026-12-02 恢复：同号附件声明。** 接续上述判断，跨端契约见 `docs/decisions/0028-activity-attachment-declarations.md`。旧的五字段资源不变；独立资源仅提供声明。验收需区分原始历史、会话授权和可见窗口，不以存储测试代替三端实测。
+
+**2026-12-02 本阶段实际结果（附件声明切片，已完成本阶段验收，计划继续推进）：**
+
+- 决策与实现：`docs/decisions/0028-activity-attachment-declarations.md`；保留既有 `bdtool://activity/{id}` 五字段资源，不新增 Catalog 操作别名；新增不可枚举的同会话 `bdtool://activity/{id}/attachments` 资源模板，返回 `activityId` 与六字段声明行。CLI 的本地完整 `activity show` 仍是历史 oracle；MCP/Desktop 不读取附件正文、路径、文件名、预览或 Proof。
+- 本地实现（已完成交付审核）：`ActivityAttachmentProjection` 严格拒绝缺字段、错类型、重复属性和超限，不把损坏声明伪装成合法空数组；`FileActivityStore` 复用同一受限句柄/原件凭据读取摘要与附件投影；MCP 票据按连接、回包成功后晋升和 FIFO 淘汰；Desktop 组合读取保留五字段并区分旧端口、合法空和损坏声明。
+- 统一命令（每次在同一 PowerShell 调用先 source E 盘环境脚本）及结果：
+  - `dotnet build BDTool.sln -c Release --no-restore --disable-build-servers -v:q`：退出 0，0 警告、0 错误。
+  - dotnet test tests/BDTool.Tests -c Release --no-build --no-restore --disable-build-servers --filter 'FullyQualifiedName~ActivityAttachment|FullyQualifiedName~ActivityLookup|FullyQualifiedName~McpSessionActivities|FullyQualifiedName~McpActivityCapture|FullyQualifiedName~McpProtocol'：最终复跑 85/85 通过，收据为 E:/AI/BDTools/M7TestArea/fusion-build/final-targeted-20261202-180237/final-targeted.trx。此前 49/49 定向结果仍可复用。
+  - `Test-IsolatedSessionActivity.ps1`：退出 0；真实 stdio 双宿主、同会话摘要与损坏回读拒绝、前后清单 0 变化；`editorUsed=false`。
+  - Test-DesktopActivityLookup.ps1：默认模式和 -ExternalOutput 均退出 0；真实 stdio + CLI + 可见 WPF/UIA，同窗口成功/失败各 5 字段一致，未找到清空，前后清单 0 变化；外置模式成功记录 1 行声明、失败记录合法空数组，六字段逐项一致；两次 editorUsed=false。脱敏收据：E:/AI/BDTools/M7TestArea/fusion-build/desktop-activity-uia-attachments-inline-receipt-20261202-175927.json、E:/AI/BDTools/M7TestArea/fusion-build/desktop-activity-uia-attachments-external-receipt-20261202-175949.json。
+- 证据边界与剩余项：本阶段已完成代码、合同测试、同会话 MCP 资源回归和同窗 Desktop/UIA 六字段实测；两种真实窗口收据均明确 `editorUsed=false`。本阶段未启动或驱动 Unity Official Editor，未证明 Editor 指向 E 盘隔离项目，因此按门禁不发送 Unity 操作；这不是 B1、B2、P1 或 M12 的整体完成。Proof 与 M12 仍未开放。
+- 全量 `dotnet test tests/BDTool.Tests -c Release --no-build --no-restore --disable-build-servers`：本次复跑 `E:/AI/BDTools/M7TestArea/fusion-build/attachments-full-20261202-180323/full.trx`，1058 项执行，1048 通过、10 失败（Catalog、Identity、CLI、Doctor）；与 `E:/AI/BDTools/M7TestArea/fusion-build/base-compare-e108f6d712914dbe85ad28530b56ef9e` 基线对应失败的名称和断言消息 10/10 一致，因此不能宣称全量绿色，但没有发现本阶段引入的新失败。
+- 本阶段变更已由主代理审核并提交为 `f44e2823697c18d9381fc1a8b5c0a9622ba9f1b1`；Desktop/UIA 验收脚本与本计划将在下一提交中纳入。继续项：从当前接手卡选择不打开 B2、Proof 或 M12 门禁的下一项；不提交 TRX、工程或原始日志。
+
+
+**恢复后的基线对照（2026-12-02）：** 从 `46306b7018c70f5c417123af8feb9366cf4c5513` 用 `git archive` 导出无工作树改动的源码，在 E 盘用本地 NuGet 缓存还原；从上述 full.trx 提取十个失败测试的全限定名称，在此源码重跑 `dotnet test tests/BDTool.Tests -c Release --no-restore --disable-build-servers --filter $filter --logger 'trx;LogFileName=base.trx'`。10/10 同名失败、退出 1，逐项对照断言消息完全一致。基线 TRX 在仓外 `fusion-build/base-compare-e108f6d712914dbe85ad28530b56ef9e`。这是针对十项的对照，不表示全量绿色；未修改断言、Catalog 或版本号来消除失败。
+
 ### M9：能力目录和适配层（分阶段）
 
 交付：
@@ -1382,3 +1400,5 @@ trace.session.start(
 - `skills/`：当前可安装给 Codex 的 Skill；
 - `MyUnityAI/DESIGN.md` 等：较早的 MyUnityAI 产品设计参考；本计划以当前 BDTool 的实际产品名、Catalog 和 Provider 状态为准；
 - `unity-cli/docs/tools.md`：Akio 底层能力参考，不是 BDTool 公共 API 清单。
+
+
