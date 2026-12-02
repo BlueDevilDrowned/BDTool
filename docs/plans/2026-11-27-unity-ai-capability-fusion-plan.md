@@ -856,6 +856,8 @@ Official 类 20/20（含 6 个 B2 模拟摘要用例），不是全套测试绿�
 
 `pwsh -NoProfile -File tools/catalog-review/Invoke-IsolatedConsoleSample.ps1` 在全新 E 盘合成工程、已证明实际 GI 和同一 Official Editor 绑定后执行；启动器、Unity 均退出 0。下列是 **CLI** 摘要值，不是延迟基准。主线程暂停采样时，在摘要读取前后核对上游 `sampledUtc` 相同，公共年龄落在两次上游年龄之间。
 
+本次同构建回归复核：`dotnet test tests/BDTool.Tests -c Release --no-restore --disable-build-servers --filter 'FullyQualifiedName~OfficialConsoleSampleTests|FullyQualifiedName~OfficialEditorKernelTests'` 退出 0，49/49 通过；TRX 为 `E:/AI/BDTools/M7TestArea/fusion-build/console-sample-freshness-20261202/targeted.trx`，SHA-256 `f442445ae9f61c22098663f58ecd8b383b959e7c8ad4b21b521f20a5c4a7c6b`。这是协议/投影和边界回归，不新增真实 Editor 现场证据。
+
 | 窗口 | `compiling`（最近样本） | `compilationFailed` | `sampleAgeMs` | 保留错误数 |
 | --- | --- | --- | ---: | ---: |
 | 基线 | false | false | 141 | 0 |
