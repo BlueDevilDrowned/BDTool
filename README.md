@@ -1,3 +1,25 @@
+# fusion-plan 计划文档入口
+
+本 worktree 对应 `codex/fusion-plan`，在保留 BDTool 项目说明的同时，维护 Unity AI 能力融合的**当前计划、快速交接和可选支持资料**。
+
+| 用途 | 入口 | 规则 |
+| --- | --- | --- |
+| 当前正在推进的计划 | [`docs/plans/2026-12-02-unity-ai-capability-fusion-active-plan.md`](docs/plans/2026-12-02-unity-ai-capability-fusion-active-plan.md) | 只写当前目标、门禁、下一项和最近状态 |
+| 快速交接 | [`docs/handoffs/2026-12-03-unity-ai-capability-fusion-handoff.md`](docs/handoffs/2026-12-03-unity-ai-capability-fusion-handoff.md) | 写当前现状、边界、阻塞和恢复命令 |
+| 可选支持资料 | [`docs/support/README.md`](docs/support/README.md) | 历史、决策和脱敏证据；不构成当前授权 |
+
+文档阅读顺序：先读 active plan；需要接手时读 handoff；只有需要历史背景、设计依据或验收收据时再查 support。不要从历史文档反推当前任务。
+
+```text
+docs/
+├─ plans/       # 只放当前正在推进的计划
+├─ handoffs/    # 当前现状快照和恢复入口
+└─ support/     # history/、decisions/、evidence/ 等可选资料
+```
+
+当前整理边界：只提交 `codex/fusion-plan`；不推 `main`，不批量合并冻结验收分支；`E:/AI/BDTools/BDTool` 和 `D:/UnityHub/Project/TitanFall2验证` 均不触碰；本轮不推进 P1、B2 或 M12。
+
+---
 # BDTool
 
 BDTool 是面向个人 AI 工作流的本地工具。M1 已把本地 Workspace Provider 接入真实 Application：可查询操作目录与项目上下文，并在项目内执行文本读写、搜索、指纹与带 CAS 的原子写入。**M2 已完成**：新增可选的 `BDTool.Provider.Akio`，通过 `unity-cli` 在真实 Unity 6（6000.6.0f1）上验证 `system ping`、`project.inspect` 与 `project.probe` custom tool。**M3 已完成并真实验证**：新增只读 `project.asset-snapshot` 与单 Prefab 根对象 activeSelf 写入 `project.prefab-set-active`，目录 12 个操作全部 `available`；已在 Unity `6000.6.0f1` fixture 上跑通资产快照、dry-run、真实写入、stale CAS 拒绝与回滚恢复，Core EditMode 测试 25/25 通过。**M4 已完成**：提供可安装到项目 `.agents/skills` 的 `bdtool-overview` 与 `bdtool-unity-work` Codex Skill，包含防覆盖安装、Agent 使用边界和真实 CLI 验证。**M5 已完成**：新增 `bdtool-mcp` stdio Adapter，把 12 个 catalog 操作映射为高层 MCP Tool，并提供两个只读 Resource 与 Codex/JSON 配置生成。**M6 已完成并真实验证**：新增 `BDTool.Provider.Official`，通过 Unity 官方 `com.unity.pipeline@0.10.0-exp.1` 公共 HTTP API 支持状态、场景层级、Prefab 快照和 activeSelf 写入。**M7 已完成并真实验证**：Formation 支持人工闭环、原生子智能体派发包、真实 AgentId 绑定、结果回收、取消/DeliveryUnknown、用户授权下的独立 SessionId 绑定，以及项目级 Agent Profile 安装；应用自身不调用宿主私有接口，也不伪造 Agent/Session 身份。**M8.1 已完成**：建立 UI 无关 Presentation、八模块 WPF Shell、统一状态语义、Graphite Studio Token/深浅主题、共享组件、命令面板骨架和可重复视觉捕获。
@@ -221,7 +243,7 @@ bdtool agents install ...
 - `session-prepare` 未获得显式用户授权时返回 `PRECONDITION_FAILED`，`sessionMax/treeSessionMax` 在创建 Attempt 前检查。
 - 真实验证使用 `E:\AI\BDTools\M7TestArea\host-native-v2` 与 `host-session-v2`：原生 AgentId 与独立 SessionId 均由宿主工具实际返回、经结构化 attestation 回填、通过 `collect` 收集结果并审核完成；没有手工生成 ID。
 
-阶段设计与限制详见 [0010](docs/decisions/0010-bdtool-m7-1-formation.md) 与 [0011](docs/decisions/0011-bdtool-m7-runtime-formations.md)。
+阶段设计与限制详见 [0010](docs/support/decisions/0010-bdtool-m7-1-formation.md) 与 [0011](docs/support/decisions/0011-bdtool-m7-runtime-formations.md)。
 
 ## M8.1 Shell 与 Design System（已完成）
 
@@ -344,4 +366,4 @@ bdtool-mcp config --project <项目路径> --format codex
 - 未安装 `unity-cli` 或 Editor 未就绪时，Editor 能力返回未就绪/不支持，M1 本地操作不受影响。
 - 不支持二进制写入、流式传输、跨进程强一致 CAS 或 CLI `--timeout` 覆盖；`workspace.apply` 编码后上限 1 MiB。
 - Activity 列表最多返回最近 100 条摘要；不持久化 Started 中间态。
-- 详细设计见 [0003](docs/decisions/0003-bdtool-m1-workspace-contract.md)、[0004](docs/decisions/0004-bdtool-m1-runtime.md)、[0005](docs/decisions/0005-bdtool-m2-akio-editor.md)、[0006](docs/decisions/0006-bdtool-m3-unity-core.md)、[0007](docs/decisions/0007-bdtool-m4-skills.md)、[0008](docs/decisions/0008-bdtool-m5-mcp.md)、[0009](docs/decisions/0009-bdtool-m6-official-provider.md)、[0010](docs/decisions/0010-bdtool-m7-1-formation.md)、[0011](docs/decisions/0011-bdtool-m7-runtime-formations.md) 与 [0012](docs/decisions/0012-bdtool-m8-1-shell.md)。
+- 详细设计见 [0003](docs/support/decisions/0003-bdtool-m1-workspace-contract.md)、[0004](docs/support/decisions/0004-bdtool-m1-runtime.md)、[0005](docs/support/decisions/0005-bdtool-m2-akio-editor.md)、[0006](docs/support/decisions/0006-bdtool-m3-unity-core.md)、[0007](docs/support/decisions/0007-bdtool-m4-skills.md)、[0008](docs/support/decisions/0008-bdtool-m5-mcp.md)、[0009](docs/support/decisions/0009-bdtool-m6-official-provider.md)、[0010](docs/support/decisions/0010-bdtool-m7-1-formation.md)、[0011](docs/support/decisions/0011-bdtool-m7-runtime-formations.md) 与 [0012](docs/support/decisions/0012-bdtool-m8-1-shell.md)。
