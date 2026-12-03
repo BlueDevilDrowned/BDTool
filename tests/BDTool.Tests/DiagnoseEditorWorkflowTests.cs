@@ -98,6 +98,8 @@ public sealed class DiagnoseEditorWorkflowTests
     [InlineData("wrong", "ready", false, true, ErrorCodes.PreconditionFailed)]
     [InlineData("missing", "ready", null, true, ErrorCodes.PreconditionFailed)]
     [InlineData("unknown", "unknown", null, true, ErrorCodes.EditorNotReady)]
+    [InlineData("reloading", "reloading", null, true, ErrorCodes.EditorNotReady)]
+    [InlineData("blocked_by_dialog", "blocked_by_dialog", null, true, ErrorCodes.EditorNotReady)]
     [InlineData("not-found", "not-found", null, true, ErrorCodes.EditorNotFound)]
     [InlineData("null", "unknown", null, false, ErrorCodes.ExecutionFailed)]
     public async Task UnconfirmedConnection_NeverSubmitsConsole(
@@ -110,6 +112,8 @@ public sealed class DiagnoseEditorWorkflowTests
                 "wrong" => Ready(Path.Combine(s_projectPath, PrivateValue)),
                 "missing" => Ready(string.Empty),
                 "unknown" => new EditorStatus { State = PrivateValue, Message = PrivateValue },
+                "reloading" => new EditorStatus { State = "reloading", ProjectPath = s_projectPath },
+                "blocked_by_dialog" => new EditorStatus { State = "blocked_by_dialog", ProjectPath = s_projectPath },
                 "not-found" => new EditorStatus { State = "not-found", ProjectPath = s_projectPath },
                 _ => null!
             }

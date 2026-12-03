@@ -27,7 +27,9 @@ public sealed class OfficialEditorKernel : IEditorKernel, IDisposable
             ["project.console-status"] = new("console status", ExpectedMutating: false),
             ["project.console-get"] = new("console get", ExpectedMutating: false),
             ["project.asset-snapshot"] = new("script eval", ExpectedMutating: false),
-            ["project.prefab-set-active"] = new("script eval", ExpectedMutating: true)
+            ["project.prefab-set-active"] = new("script eval", ExpectedMutating: true),
+            [CapabilityIds.UnitySceneOpen] = new("scene open", ExpectedMutating: true),
+            [CapabilityIds.UnitySceneSave] = new("scene save", ExpectedMutating: true)
         };
 
     private readonly OfficialEditorOptions _options;
@@ -97,6 +99,8 @@ public sealed class OfficialEditorKernel : IEditorKernel, IDisposable
                 [CapabilityIds.EditorConsoleStatus] = true,
                 [CapabilityIds.EditorConsoleGet] = true,
                 [CapabilityIds.UnitySceneInspect] = true,
+                [CapabilityIds.UnitySceneOpen] = true,
+                [CapabilityIds.UnitySceneSave] = true,
                 [CapabilityIds.EditorJob] = true,
                 [CapabilityIds.EditorCancel] = true
             },
@@ -405,7 +409,10 @@ public sealed class OfficialEditorKernel : IEditorKernel, IDisposable
             ProjectPath = snapshot.ProjectPath,
             UnityVersion = snapshot.UnityVersion,
             ProcessId = snapshot.ProcessId,
-            Message = snapshot.Message
+            Message = snapshot.Message,
+            IsCompiling = snapshot.IsCompiling,
+            IsDomainReloading = snapshot.IsDomainReloading,
+            SampledAtUtc = snapshot.SampledAtUtc
         };
     }
 
@@ -415,6 +422,8 @@ public sealed class OfficialEditorKernel : IEditorKernel, IDisposable
             "ready" => "ready",
             "starting" => "starting",
             "compiling" => "compiling",
+            "reloading" => "reloading",
+            "blocked_by_dialog" => "blocked_by_dialog",
             "stopped" => "stopped",
             "safe_mode" => "safe_mode",
             _ => "unknown"

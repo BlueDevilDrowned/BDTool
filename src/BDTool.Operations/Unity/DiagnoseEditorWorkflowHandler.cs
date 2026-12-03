@@ -142,7 +142,8 @@ public sealed class DiagnoseEditorWorkflowHandler : IOperationHandler
     {
         observation.State = status.State switch
         {
-            "ready" or "not-found" or "starting" or "compiling" or "safe_mode" or "busy"
+            "ready" or "not-found" or "starting" or "compiling" or "reloading"
+                or "blocked_by_dialog" or "safe_mode" or "busy"
                 or "stopped" or "disconnected" or "timeout" or "unverified-project" => status.State,
             _ => "unknown"
         };

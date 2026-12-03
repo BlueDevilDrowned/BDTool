@@ -1490,3 +1490,15 @@ trace.session.start(
 - 实机 Official `workflow.diagnose-editor` 对照：`runId=cf149290d9a4439f86d6bf9840217e6e`，退出 `0`。Official Editor PID `45248` 在线 CLI（exit `0`）与 stdio MCP（exit `0`）均返回 `completed / ready / connected=true / hasConsole=true`；同轮新建离线空白对照 CLI（exit `5`）与 stdio MCP（exit `0`）均返回 `partial / not-found`（`EDITOR_NOT_FOUND` + `PRECONDITION_FAILED`），`editorExitedCleanly=true`。仓外收据 SHA-256 `6c7937ce873cd733d17718955f9dc0e5cc5554740fb99e091dc66592449ea393`。
 - 定向 `.NET` 回归：`OfficialEditorKernelTests|OfficialConsoleKernelTests|OfficialConsoleSampleTests|OfficialPipelineClientTests|DiagnoseEditorWorkflowTests|ProjectInspectionConsistencyTests|ArchitectureTests` 为 `124/124` 通过、0 失败、0 跳过，退出 `0`；`P1VerificationRunner` 格式校验退出 `0`。
 - 脱敏收据：[`2026-12-03-p1-direct-compilation-sample.json`](../evidence/2026-12-03-p1-direct-compilation-sample.json)。限制：`OfficialPipelineClient.GetStatusAsync` 尚未切换至 `/api/editor_status`；Akio 在线 `workflow.diagnose-editor` 尚未在本轮补跑；P2/P3 与 M12–M15 未推进。
+
+## Stage 1 收口：ADR 0030 产品接入与六次诊断矩阵闭合（2026-12-03）
+
+- 冻结并实施 [0030](../decisions/0030-p1-official-editor-status.md)：`OfficialPipelineClient.GetStatusAsync` 先只读 `/api/status` 短路 `blocked_by_dialog` / `settling`，就绪后再以受限 64 KiB UTF-8 JSON 探测 `/api/editor_status`，区分 `compiling`、`reloading`、`blocked_by_dialog`、404 兼容回退及精确 `dispatcher_timeout`；`EditorStatus` 新增 `IsCompiling`、`IsDomainReloading`、`SampledAtUtc`（仅来自源端采样，阻塞降级保留 `null`），`DiagnoseEditorWorkflowHandler` 扩展白名单。
+- 回归测试：`OfficialEditorKernelTests|OfficialConsoleKernelTests|OfficialConsoleSampleTests|OfficialPipelineClientTests|DiagnoseEditorWorkflowTests|ProjectInspectionConsistencyTests|ArchitectureTests|ProjectContext` 为 **137/137** 通过，退出 `0`。
+- 实机复验（`unity-verification` 空白 `6000.6.0f1` 工程）：Official 在线/离线 `workflow.diagnose-editor`（`runId=c4422336ebe74546bbe54085ad20a3e9`，收据 SHA-256 `2d194bb24b86c6b1cbfea4e85bfe8f6e18f0328fa9664584144cb1eb89337645`）与 Akio `0.19.1` 在线 `workflow.diagnose-editor`（`runId=0e4e2345f52d402ea19555f3c53ede34`，收据 SHA-256 `93c1a394d5deee122cef5d022ea84cf7b63fa3533dc911c547a06a1060b4f4ea`）均退出 `0` 并实现退出后 Editor 归零，闭合六次诊断矩阵。脱敏收据见 [`2026-12-03-p1-diagnosis-six-call.json`](../evidence/2026-12-03-p1-diagnosis-six-call.json)。
+
+## Stage 2 / S2.1 收口：`unity.scene.open` 与 `unity.scene.save`（2026-12-03）
+
+- 冻结并实施 [0031](../decisions/0031-p2-scene-open-save.md)：新增 `unity.scene.open` 与 `unity.scene.save` 公开契约、`catalog/operations.json`（升至 31 个操作）、`CapabilityRegistryFactory`、Operations Handler（含统一 `Mutating=true`、非空 `WriteScope`、`ProofData` 与 `EXECUTION_UNCERTAIN` 收敛）及 Official/Akio 双 Provider 协议。
+- 回归测试：`UnitySceneLifecycleHandlerTests|OfficialSceneLifecycleTests|AkioSceneLifecycleTests|McpToolCatalogTests|ArchitectureTests` **147/147** 通过，退出 `0`。
+- 实机验收（`unity-verification` 空白 `6000.6.0f1` 工程）：Official（`4a1c670fa255485d83158829c5edc52d`，收据 SHA-256 `96a11f0978f111e5c5d35cc41ff53183d9c274449431de58ba98781ba0eea253`）与 Akio（`c496cad7d97c45578aaaf730bb3b4527`，收据 SHA-256 `1ed94d76148d359bdc82eb5630a1ed5570efb70d0687ec7fbb2779d4c701417d`）各自 10/10 CLI 与 stdio MCP 调用全部通过，退出后 Editor 进程归零。脱敏收据见 [`2026-12-03-p2-scene-lifecycle.json`](../evidence/2026-12-03-p2-scene-lifecycle.json)。

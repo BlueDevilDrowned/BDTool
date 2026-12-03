@@ -3,6 +3,7 @@ using BDTool.Contracts;
 using BDTool.Contracts.Editor;
 using BDTool.Contracts.Errors;
 using BDTool.Contracts.Projects;
+using BDTool.Contracts.Providers;
 
 namespace BDTool.Provider.Official;
 
@@ -43,6 +44,14 @@ internal sealed class OfficialOperationExecutor
         else if (request.OperationId == "unity.scene.inspect")
         {
             OfficialSceneInspection.Validate(root);
+        }
+        else if (request.OperationId == CapabilityIds.UnitySceneOpen)
+        {
+            OfficialSceneLifecycleProtocol.ValidateOpenInput(root);
+        }
+        else if (request.OperationId == CapabilityIds.UnitySceneSave)
+        {
+            OfficialSceneLifecycleProtocol.ValidateSaveInput(root);
         }
         else if (request.OperationId == "project.prefab-set-active")
         {
@@ -108,6 +117,26 @@ internal sealed class OfficialOperationExecutor
                         cancellationToken)
                     .ConfigureAwait(false);
                 return OfficialSceneInspection.Project(scene, status, input);
+
+            case CapabilityIds.UnitySceneOpen:
+                return await OfficialSceneLifecycleProtocol.OpenAsync(
+                        _client,
+                        request,
+                        input,
+                        projectPath,
+                        timeoutMilliseconds,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+            case CapabilityIds.UnitySceneSave:
+                return await OfficialSceneLifecycleProtocol.SaveAsync(
+                        _client,
+                        request,
+                        input,
+                        projectPath,
+                        timeoutMilliseconds,
+                        cancellationToken)
+                    .ConfigureAwait(false);
 
             case "project.asset-snapshot":
                 return await ExecuteScriptAsync(

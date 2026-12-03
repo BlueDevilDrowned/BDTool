@@ -77,7 +77,7 @@ public sealed class OfficialPipelineClientTests : IDisposable
             var status = await kernel.GetStatusAsync(StatusRequest(), CancellationToken.None);
             Assert.Equal("ready", status.State);
             Assert.Equal(actual, status.ProjectPath);
-            Assert.Equal("/api/status", Assert.Single(handler.Requests));
+            Assert.Equal(new[] { "/api/status", "/api/editor_status" }, handler.Requests);
         }
         else
         {
@@ -183,6 +183,136 @@ public sealed class OfficialPipelineClientTests : IDisposable
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => statusTask.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.Equal("/api/status", Assert.Single(handler.Requests));
+    }
+
+    /// <summary>ADR 0030：监听线程报告 blocked_by_dialog 或 settling 时应立即短路，不阻塞主线程也不保留采样时间。</summary>
+    [Theory]
+    [InlineData("blocked_by_dialog", "blocked_by_dialog")]
+    [InlineData("settling", "starting")]
+    public async Task ListenerNonReady_ShortCircuitsWithoutCallingEditorStatus(string upstreamState, string expectedState)
+    {
+        WriteMatchingDescriptor();
+        using var handler = new StubHttpHandler((_, _) => Task.FromResult(
+            Response(HttpStatusCode.OK, $$"""{"status":"{{upstreamState}}","lastHeartbeat":"2026-12-03T06:00:00Z"}""")));
+        using var kernel = CreateKernel(new OfficialPipelineClient(new HttpClient(handler)));
+
+        var status = await kernel.GetStatusAsync(StatusRequest(), CancellationToken.None);
+
+        Assert.Equal(expectedState, status.State);
+        Assert.Null(status.IsCompiling);
+        Assert.Null(status.IsDomainReloading);
+        Assert.Null(status.SampledAtUtc);
+        Assert.Equal("/api/status", Assert.Single(handler.Requests));
+    }
+
+    /// <summary>ADR 0030：主线程 /api/editor_status 报告编译或域重载时阻断写入/命令，并保留源采样时间。</summary>
+    [Theory]
+    [InlineData("""{"status":"compiling","compiling":true,"domainReloadInProgress":false,"lastHeartbeat":"2026-12-03T06:10:00Z"}""", "compiling", true, false)]
+    [InlineData("""{"status":"reloading","compiling":false,"domainReloadInProgress":true,"lastHeartbeat":"2026-12-03T06:10:01Z"}""", "reloading", false, true)]
+    [InlineData("""{"status":"ready","compiling":false,"domainReloadInProgress":false,"lastHeartbeat":"2026-12-03T06:10:02Z"}""", "ready", false, false)]
+    public async Task EditorStatusRoute_MapsMainThreadCompilationAndReloadStates(
+        string editorStatusJson,
+        string expectedState,
+        bool expectedCompiling,
+        bool expectedReloading)
+    {
+        WriteMatchingDescriptor();
+        using var handler = new StubHttpHandler((request, _) =>
+        {
+            var body = request.RequestUri!.AbsolutePath == "/api/status"
+                ? ReadyBody
+                : editorStatusJson;
+            return Task.FromResult(Response(HttpStatusCode.OK, body));
+        });
+        using var kernel = CreateKernel(new OfficialPipelineClient(new HttpClient(handler)));
+
+        var status = await kernel.GetStatusAsync(StatusRequest(), CancellationToken.None);
+
+        Assert.Equal(expectedState, status.State);
+        Assert.Equal(expectedCompiling, status.IsCompiling);
+        Assert.Equal(expectedReloading, status.IsDomainReloading);
+        Assert.NotNull(status.SampledAtUtc);
+        Assert.Equal(new[] { "/api/status", "/api/editor_status" }, handler.Requests);
+
+        if (expectedState != "ready")
+        {
+            var submitError = await Assert.ThrowsAsync<EditorException>(() =>
+                kernel.SubmitAsync(ConsoleRequest(), CancellationToken.None));
+            Assert.Equal(ErrorCodes.EditorNotReady, submitError.Code);
+        }
+    }
+
+    /// <summary>ADR 0030：/api/editor_status 返回 404 时退回未知采样；精确 400 dispatcher 超时才映射为 Timeout。</summary>
+    [Fact]
+    public async Task EditorStatusRoute_Handles404FallbackAndExactDispatcherTimeout()
+    {
+        WriteMatchingDescriptor();
+        using (var notFoundHandler = new StubHttpHandler((request, _) => Task.FromResult(
+            request.RequestUri!.AbsolutePath == "/api/status"
+                ? Response(HttpStatusCode.OK, ReadyBody)
+                : Response(HttpStatusCode.NotFound, "not found"))))
+        using (var kernel = CreateKernel(new OfficialPipelineClient(new HttpClient(notFoundHandler))))
+        {
+            var status = await kernel.GetStatusAsync(StatusRequest(), CancellationToken.None);
+            Assert.Equal("ready", status.State);
+            Assert.Null(status.IsCompiling);
+            Assert.Null(status.IsDomainReloading);
+            Assert.Null(status.SampledAtUtc);
+        }
+
+        const string dispatcherBody =
+            """{"error":"Editor Status Error","errorDetails":"Failed to get editor status: Main thread operation timed out after 60000ms"}""";
+        using (var timeoutHandler = new StubHttpHandler((request, _) => Task.FromResult(
+            request.RequestUri!.AbsolutePath == "/api/status"
+                ? Response(HttpStatusCode.OK, ReadyBody)
+                : Response(HttpStatusCode.BadRequest, dispatcherBody))))
+        using (var kernel = CreateKernel(new OfficialPipelineClient(new HttpClient(timeoutHandler))))
+        {
+            var error = await Assert.ThrowsAsync<EditorException>(() =>
+                kernel.GetStatusAsync(StatusRequest(), CancellationToken.None));
+            Assert.Equal(ErrorCodes.Timeout, error.Code);
+            Assert.Equal("dispatcher_timeout", error.Details["reason"]);
+        }
+
+        using (var spoofedHandler = new StubHttpHandler((request, _) => Task.FromResult(
+            request.RequestUri!.AbsolutePath == "/api/status"
+                ? Response(HttpStatusCode.OK, ReadyBody)
+                : Response(HttpStatusCode.BadRequest, dispatcherBody.Replace("60000ms", "5000ms")))))
+        using (var kernel = CreateKernel(new OfficialPipelineClient(new HttpClient(spoofedHandler))))
+        {
+            var error = await Assert.ThrowsAsync<EditorException>(() =>
+                kernel.GetStatusAsync(StatusRequest(), CancellationToken.None));
+            Assert.Equal(ErrorCodes.ExecutionFailed, error.Code);
+        }
+    }
+
+    /// <summary>ADR 0030：拒绝重复 JSON 属性与超过 64 KiB 的状态正文。</summary>
+    [Fact]
+    public async Task EditorStatusRoute_RejectsDuplicateJsonKeysAndOversizeBody()
+    {
+        WriteMatchingDescriptor();
+        using (var dupHandler = new StubHttpHandler((request, _) => Task.FromResult(
+            request.RequestUri!.AbsolutePath == "/api/status"
+                ? Response(HttpStatusCode.OK, ReadyBody)
+                : Response(HttpStatusCode.OK, """{"compiling":true,"compiling":false}"""))))
+        using (var kernel = CreateKernel(new OfficialPipelineClient(new HttpClient(dupHandler))))
+        {
+            var error = await Assert.ThrowsAsync<EditorException>(() =>
+                kernel.GetStatusAsync(StatusRequest(), CancellationToken.None));
+            Assert.Equal(ErrorCodes.ExecutionFailed, error.Code);
+        }
+
+        var oversize = "{\"compiling\":false}".PadRight(65 * 1024);
+        using (var oversizeHandler = new StubHttpHandler((request, _) => Task.FromResult(
+            request.RequestUri!.AbsolutePath == "/api/status"
+                ? Response(HttpStatusCode.OK, ReadyBody)
+                : Response(HttpStatusCode.OK, oversize))))
+        using (var kernel = CreateKernel(new OfficialPipelineClient(new HttpClient(oversizeHandler))))
+        {
+            var error = await Assert.ThrowsAsync<EditorException>(() =>
+                kernel.GetStatusAsync(StatusRequest(), CancellationToken.None));
+            Assert.Equal(ErrorCodes.ExecutionFailed, error.Code);
+        }
     }
 
     public void Dispose() => _project.Dispose();

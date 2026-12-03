@@ -39,13 +39,13 @@ E:/AI/BDTools/
 - 已删除本地 `codex/m11-7-isolated-removal` 阶段分支和 A 冻结 detached worktree；对应远端审计分支保留；
 - 后续 Unity 验收环境改为 `E:/AI/BDTools/unity-verification/` 下按次新建的空白 Unity 6 项目，不使用 TitanFall2 工程或其任何副本；
 - A、B1、B2 与 M11 检查点均已分别保留其局部范围和证据边界；它们不代表整份计划、P1 或 M12 完成。
-- 已完成 P1 真实编译状态采样（`9ed1572af3cd4622b0964fe14b45ca68`，`GET /api/editor_status` 在真实 `[begin, end)` 编译窗口内返回 `200 / compiling=true`）及 Official 在线/离线 `workflow.diagnose-editor` CLI/MCP 验收（`cf149290d9a4439f86d6bf9840217e6e`），均在 `E:/AI/BDTools/unity-verification/` 空白项目执行；脱敏收据见 [`2026-12-03-p1-direct-compilation-sample.json`](../support/evidence/2026-12-03-p1-direct-compilation-sample.json)。
+- 已完成 P1 真实编译状态采样（`9ed1572af3cd4622b0964fe14b45ca68`）、[ADR 0030](../support/decisions/0030-p1-official-editor-status.md) Official `/api/editor_status` 产品接入与复验（`c4422336ebe74546bbe54085ad20a3e9`），以及 Akio 在线 `workflow.diagnose-editor` 对照（`0e4e2345f52d402ea19555f3c53ede34`），均在 `E:/AI/BDTools/unity-verification/` 空白项目执行；脱敏收据见 [`2026-12-03-p1-direct-compilation-sample.json`](../support/evidence/2026-12-03-p1-direct-compilation-sample.json) 与 [`2026-12-03-p1-diagnosis-six-call.json`](../support/evidence/2026-12-03-p1-diagnosis-six-call.json)。
+- 已完成 Stage 2 / S2.1 `unity.scene.open` 与 `unity.scene.save`（[ADR 0031](../support/decisions/0031-p2-scene-open-save.md)）：Official（`4a1c670fa255485d83158829c5edc52d`）与 Akio（`c496cad7d97c45578aaaf730bb3b4527`）各自 10/10 CLI/MCP 实机调用全部通过，脱敏收据见 [`2026-12-03-p2-scene-lifecycle.json`](../support/evidence/2026-12-03-p2-scene-lifecycle.json)。
 
 ## 3. 当前未完成与阻塞
 
-- P1 产品侧接入：需冻结 `/api/editor_status` 四态/未知/新鲜度 ADR 后接入 `BDTool.Provider.Official` 并补齐测试；
-- Akio 在线 `workflow.diagnose-editor` 2 次对照尚未补跑；
-- Proof、P2/P3、M12–M15：尚未推进。
+- Stage 2（P2）：正在推进 S2.2 `unity.gameobject.create`/`modify`/`delete`（已冻结 [ADR 0032](../support/decisions/0032-p2-gameobject-authoring.md)）；
+- Stage 3–5（P3、M12–M15、Desktop 实装页与 M8 核验）：待按计划推进。
 
 ## 4. 禁止触碰的边界
 

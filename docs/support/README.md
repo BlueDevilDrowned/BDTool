@@ -17,7 +17,8 @@
 
 - [`evidence/`](evidence/)：只保存可提交的脱敏 JSON 收据和证据索引，不保存原始日志、私有项目内容、完整 Unity 工程或临时输出。
 - A/B1 收据：[`2026-11-30-public-catalog-parity.json`](evidence/2026-11-30-public-catalog-parity.json)、[`2026-11-30-official-console-follow.json`](evidence/2026-11-30-official-console-follow.json)。
-- P1 真实编译状态采样与 Official 在线诊断收据：[`2026-12-03-p1-direct-compilation-sample.json`](evidence/2026-12-03-p1-direct-compilation-sample.json)。
+- P1 真实编译状态采样与六次诊断收据：[`2026-12-03-p1-direct-compilation-sample.json`](evidence/2026-12-03-p1-direct-compilation-sample.json)、[`2026-12-03-p1-diagnosis-six-call.json`](evidence/2026-12-03-p1-diagnosis-six-call.json)。
+- P2 场景打开/保存实机收据：[`2026-12-03-p2-scene-lifecycle.json`](evidence/2026-12-03-p2-scene-lifecycle.json)。
 - 其他诊断与 Activity 收据按文件名日期检索；证据等级仍以当前计划和交接文档为准。
 
 ## 维护规则

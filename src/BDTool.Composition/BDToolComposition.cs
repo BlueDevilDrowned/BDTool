@@ -159,6 +159,8 @@ public static class BDToolComposition
         handlers.Register(new ProjectConsoleGetHandler());
         handlers.Register(new UnityAssetDependenciesHandler());
         handlers.Register(new UnitySceneInspectHandler());
+        handlers.Register(new UnitySceneOpenHandler());
+        handlers.Register(new UnitySceneSaveHandler());
         handlers.Register(new UnityGameObjectInspectHandler());
         handlers.Register(new UnityPrefabInspectHandler());
         handlers.Register(new UnityPrefabValidateHandler());

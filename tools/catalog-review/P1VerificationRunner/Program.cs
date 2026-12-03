@@ -15,7 +15,7 @@ internal static class Program
     {
         if (args.Length != 1)
         {
-            Console.Error.WriteLine("Usage: P1VerificationRunner [--offline-self-test | --direct-status-sample | --verify-official-diagnosis]");
+            Console.Error.WriteLine("Usage: P1VerificationRunner [--offline-self-test | --direct-status-sample | --verify-official-diagnosis | --verify-akio-diagnosis | --verify-p2-scenes]");
             return 2;
         }
 
@@ -24,6 +24,9 @@ internal static class Program
             "--offline-self-test" => OfflineSelfTests.RunAll(),
             "--direct-status-sample" => RunDirectStatusSample(),
             "--verify-official-diagnosis" => RunOfficialDiagnosis(),
+            "--verify-akio-diagnosis" => AkioDiagnosisVerifier.Run(),
+            "--verify-p2-scenes" => SceneLifecycleVerifier.Run(),
+            "--verify-p2-akio-scenes" => SceneLifecycleVerifier.RunAkioOnly(),
             _ => throw new ArgumentException("Unknown mode: " + args[0])
         };
     }
@@ -186,7 +189,7 @@ internal static class Program
         return 0;
     }
 
-    private static (string RunDir, string ProjectDir, string EditorExe) PrepareBlankVerificationProject(
+    internal static (string RunDir, string ProjectDir, string EditorExe) PrepareBlankVerificationProject(
         string repoRoot,
         string runId,
         bool includeDirectWitness)
@@ -279,7 +282,7 @@ internal static class Program
         return (runDir, projectDir, editorExe);
     }
 
-    private static void RunPreimport(string editorExe, string projectDir, string runDir, string runId)
+    internal static void RunPreimport(string editorExe, string projectDir, string runDir, string runId)
     {
         IsolatedEditorGate.AssertUnityProcessGate(null, null, null, null);
         var phaseDir = Path.Combine(runDir, "preimport");
@@ -330,7 +333,7 @@ internal static class Program
         }
     }
 
-    private static (VerifiedOfficialBinding Binding, T Result, bool ExitedCleanly) RunBoundOnlineSession<T>(
+    internal static (VerifiedOfficialBinding Binding, T Result, bool ExitedCleanly) RunBoundOnlineSession<T>(
         string editorExe,
         string projectDir,
         string runDir,
@@ -707,13 +710,13 @@ internal static class Program
         };
     }
 
-    private static void WriteMcpFrame(Process proc, object payload)
+    internal static void WriteMcpFrame(Process proc, object payload)
     {
         proc.StandardInput.WriteLine(JsonSerializer.Serialize(payload));
         proc.StandardInput.Flush();
     }
 
-    private static JsonElement ReadMcpFrame(Process proc, int expectedId)
+    internal static JsonElement ReadMcpFrame(Process proc, int expectedId)
     {
         var deadline = DateTimeOffset.UtcNow.AddSeconds(50);
         while (DateTimeOffset.UtcNow < deadline)
@@ -738,7 +741,7 @@ internal static class Program
         throw new TimeoutException("MCP response timed out.");
     }
 
-    private static ProcessStartInfo NewIsolatedUnityStartInfo(
+    internal static ProcessStartInfo NewIsolatedUnityStartInfo(
         string editorExe,
         string runDir,
         string workingDir,
@@ -772,7 +775,7 @@ internal static class Program
         return si;
     }
 
-    private static string FindRepoRoot()
+    internal static string FindRepoRoot()
     {
         var current = new DirectoryInfo(AppContext.BaseDirectory);
         while (current is not null)

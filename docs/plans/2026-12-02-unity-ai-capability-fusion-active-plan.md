@@ -37,41 +37,47 @@
 - 可复跑脚本：[`Test-OfficialConsoleFollow.ps1`](../../tools/catalog-review/Test-OfficialConsoleFollow.ps1)。
 - 最近定向回归：`50/50`，退出码 `0`；其中模拟上游形状测试与真实 Editor 证据严格区分。
 
-### 2.3 P1 真实编译状态采样与 Official 在线诊断
+### 2.3 P1 真实编译状态采样与六次诊断闭环（Stage 1 已完成）
 
-- 范围状态：`passed`（候选数据源 `GET /api/editor_status` 实机采样 + Official 在线/离线 `workflow.diagnose-editor` CLI/MCP）。
-- 验收环境：在 `E:/AI/BDTools/unity-verification/` 下按次由 `Unity.exe -createProject` 新建空白 `6000.6.0f1` 项目并挂载独立 `com.unity.pipeline@0.10.0-exp.1` 包，未复制历史测试工程或原始工程。
+- 范围状态：`passed`（候选数据源 `GET /api/editor_status` 实机采样 + [ADR 0030](../support/decisions/0030-p1-official-editor-status.md) 产品接线 + Official 在线/离线与 Akio 在线 `workflow.diagnose-editor` 六次完整矩阵）。
+- 验收环境：在 `E:/AI/BDTools/unity-verification/` 下按次由 `Unity.exe -createProject` 新建空白 `6000.6.0f1` 项目并挂载独立 `com.unity.pipeline@0.10.0-exp.1` 或 MIT `com.akiojin.unity-cli-bridge@0.19.1` 包，未复制历史测试工程或原始工程。
 - 实机结果：
   - `9ed1572af3cd4622b0964fe14b45ca68`：`GET /api/editor_status` 基线 `200 / compiling=false`，并在 `CompilationPipeline.RequestScriptCompilation(CleanBuildCache)` 的 `[begin, end)` 真实编译窗口内非阻塞取得 `200 / compiling=true`，3 条同轮事件完整闭合；
-  - `cf149290d9a4439f86d6bf9840217e6e`：`workflow.diagnose-editor` Official 在线 CLI/MCP 均返回 `completed / ready / connected=true`，离线空白对照均返回 `partial / not-found`（`EDITOR_NOT_FOUND` + `PRECONDITION_FAILED`）；
-  - 离线自测：`P1VerificationRunner --offline-self-test` 通过 43 例分类、7 个窗口判定、5 个非法流、5 个进程门禁用例；定向 `.NET` 回归 `124/124` 通过。
-- 脱敏收据：[`2026-12-03-p1-direct-compilation-sample.json`](../support/evidence/2026-12-03-p1-direct-compilation-sample.json)。
+  - `c4422336ebe74546bbe54085ad20a3e9`（ADR 0030 接入后复验）：`workflow.diagnose-editor` Official 在线 CLI/MCP 均返回 `completed / ready / connected=true`，离线空白对照均返回 `partial / not-found`；
+  - `0e4e2345f52d402ea19555f3c53ede34`：`workflow.diagnose-editor` Akio 在线 CLI（exit `5`）与 stdio MCP（exit `0`）均返回 `partial / ready / connected=true / projectMatches=true / console=null / CAPABILITY_UNSUPPORTED`，退出后 Editor 进程归零；
+  - 离线自测与回归：`P1VerificationRunner --offline-self-test` 通过 43 例分类、7 个窗口判定、5 个非法流、5 个进程门禁用例；定向 `.NET` 回归 `137/137` 通过。
+- 脱敏收据：[`2026-12-03-p1-direct-compilation-sample.json`](../support/evidence/2026-12-03-p1-direct-compilation-sample.json)、[`2026-12-03-p1-diagnosis-six-call.json`](../support/evidence/2026-12-03-p1-diagnosis-six-call.json)。
 - 验证工具：[`P1VerificationRunner`](../../tools/catalog-review/P1VerificationRunner/P1VerificationRunner.csproj)。
-- 限制：外接 Unity MCP 资源在本环境不可用（记为 `unavailable / unverified`）；`OfficialPipelineClient.GetStatusAsync` 尚未切换至 `/api/editor_status`；Akio 在线 `workflow.diagnose-editor` 尚未在此轮补跑。
+- 限制：外接 Unity MCP 资源在本环境不可用（记为 `unavailable / unverified`）。
 
 ### 2.4 其他已完成基础
 
-Activity 附件声明、项目检查一致性、正向资产依赖等已有切片的详细范围与限制，见 [`support/decisions/`](../support/decisions/) 和历史收据。它们不改变本计划当前门禁，也不等同于 P1 全部收口或 M12 完成。
+Activity 附件声明、项目检查一致性、正向资产依赖等已有切片的详细范围与限制，见 [`support/decisions/`](../support/decisions/) 和历史收据。它们不改变后续阶段门禁，也不等同于 P2/P3 或 M12 完成。
 
-## 3. 当前门禁与下一项
+## 3. 整体推进目标与阶段路线
 
-### 3.1 下一项：P1 编译状态产品接入与 Akio 诊断对照
+总目标：将 BDTool 建成 **AI 操作 Unity 的唯一、可审计、可验证公共入口**（CLI、stdio MCP、Skill、Desktop 同源共用 `catalog/operations.json`），每个切片严格执行“冻结 ADR → 并行实现与契约测试 → 主代理审核与回归 → `unity-verification/` 空白项目实机验收 → 脱敏收据与主线同步”。
 
-当前状态：`active / next-slice`。
+| 阶段 | 范围 | 状态 | 关键门禁与产出 |
+| --- | --- | --- | --- |
+| Stage 1 (P1 收口) | `/api/editor_status` 实机采样、ADR 0030 产品接入、六次诊断矩阵 | `passed` | [ADR 0030](../support/decisions/0030-p1-official-editor-status.md)、两份脱敏收据、137/137 定向回归 |
+| Stage 2 (P2 编辑) | S2.1 `unity.scene.open`/`save`（`passed`）；S2.2 `unity.gameobject.create`/`modify`/`delete`（`in-progress`） | `in-progress` | [ADR 0031](../support/decisions/0031-p2-scene-open-save.md)、[ADR 0032](../support/decisions/0032-p2-gameobject-authoring.md)、[S2.1 收据](../support/evidence/2026-12-03-p2-scene-lifecycle.json) |
+| Stage 3 (P3 Prefab) | `unity.prefab.create`、`apply-instance`、`revert-instance` 与 `ai-adapter-akio` 工具补齐 | `pending` | 实例化/覆盖回滚、CAS 与安全校验 |
+| Stage 4 (M12 闭环) | 公共 `job.*` 持久化查询/取消、`unity.tests.run`/`status`、`unity.screenshot.capture`、Artifact/Proof 关联 | `pending` | 启动不等于通过、仅终态成功进 Proof、PNG/XML 入库 |
+| Stage 5 (M13–M15 & 交付) | `unity.build.validate`/`status`、Trace/Replay、Desktop 实装页、M8 真窗口/缩放/Codex 宿主核验 | `pending` | 全端同源一致、主线与远端 SHA 一致 |
 
-`GET /api/editor_status` 已通过实机非阻塞编译窗口验证后，下一步推进顺序：
+### 3.1 当前进行项：Stage 2 / S2.2 `unity.gameobject.create`、`modify`、`delete`
 
-1. 编写并冻结 P1 编译状态产品接入 ADR（明确样本新鲜度、`compiling` / `reloading` / `ready` / `blocked_by_dialog` / `unknown` 语义，不把单次 `false` 当成恢复或把响应时间当作源采样时间）；
-2. 在 `BDTool.Provider.Official` 接入并补齐契约/回归测试，再用 `E:/AI/BDTools/unity-verification/` 空白项目复验；
-3. 补齐 Akio 隔离空白项目的 `workflow.diagnose-editor` 在线 CLI/MCP 对照，闭合 6 次诊断矩阵。
+当前状态：`active / implementing`（S2.1 `unity.scene.open` / `save` 已完成双 Provider 10/10 实机验收，见 [`2026-12-03-p2-scene-lifecycle.json`](../support/evidence/2026-12-03-p2-scene-lifecycle.json)）。
+
+依据 [ADR 0032](../support/decisions/0032-p2-gameobject-authoring.md) 推进实现并完成双 Provider（Official 与 Akio）空白工程实机验收。
 
 现场最低门禁（继续适用）：
 
 1. 优先检查可用 MCP 资源；资源不可用时明确记为未验证；
 2. 唯一主 `Unity.exe` Editor PID、启动 PID、目标项目 `-projectPath`、项目描述符、心跳、端口所有权相互一致；若存在 `-adb2` 导入 worker，仅允许由本轮主 Editor PID 派生且绑定同一隔离工程的 worker，发现任何外部 Editor 立即拒绝；
-3. 只有 `begin` 已出现且 `end` 尚未出现时才可取编译窗口样本；越过窗口即报告未命中；
-4. 区分客户端 deadline、HTTP/协议失败、dispatcher 忙、Editor 未绑定和真实编译状态；
-5. 测试项目必须从空白模板在 `E:/AI/BDTools/unity-verification/` 下新建；日志、临时文件和证据也只放 E 盘测试区，不复制或读取原始 TitanFall2 工程。
+3. 写操作必须通过 `dryRun` 与前置条件门禁，写后回读真实状态与磁盘指纹，禁止自动重试 `EXECUTION_UNCERTAIN`；
+4. 测试项目必须从空白模板在 `E:/AI/BDTools/unity-verification/` 下新建；日志、临时文件和证据也只放 E 盘测试区，不复制或读取原始 TitanFall2 工程。
 
 ### 3.2 主线同步事实
 
@@ -81,9 +87,9 @@ Activity 附件声明、项目检查一致性、正向资产依赖等已有切�
 
 ### 3.3 当前尚未完成范围
 
-- P1 产品侧 `/api/editor_status` 接入与 Akio 在线 `workflow.diagnose-editor` 对照；
-- P2/P3（Scene/GameObject/Component/Prefab 扩展编辑）；
-- M12–M15（Test Runner、Screenshot、Job/Proof、Build 验证、Runtime Trace/Replay）。
+- Stage 2（S2.2 GameObject 创建/修改/删除）；
+- Stage 3（P3 Prefab 扩展与 `ai-adapter-akio` 补齐）；
+- Stage 4–5（M12–M15、Desktop 实装页、M8 真窗口与发布核验）。
 
 ## 4. 当前交付与回写规则
 

@@ -13,7 +13,7 @@ public static class P1AkioGuard
     {
         string project = Path.GetDirectoryName(Application.dataPath).Replace('\\', '/');
         if (!Application.isBatchMode || Application.unityVersion != "6000.6.0f1" ||
-            !Regex.IsMatch(project, @"\AE:/AI/BDTools/M7TestArea/p1-akio-dependency/[0-9a-f]{32}/UnityProject\z"))
+            !Regex.IsMatch(project, @"\AE:/AI/BDTools/unity-verification/[0-9a-f]{32}/UnityProject\z"))
             throw new InvalidOperationException("Unexpected project binding");
         for (var d = new DirectoryInfo(Application.dataPath); d != null; d = d.Parent)
             if ((d.Attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("Unexpected reparse point");

@@ -1,0 +1,56 @@
+{
+  "slice": "P1-closure-adr0030-and-six-call-diagnosis",
+  "date": "2026-12-03",
+  "baseRevision": "1fa063b47b24df4437697f71c645051c70099609",
+  "adr": "docs/support/decisions/0030-p1-official-editor-status.md",
+  "unityVersion": "6000.6.0f1",
+  "externalMcpResources": "unavailable / unverified",
+  "targetedDotnetTests": {
+    "filter": "OfficialEditorKernelTests|OfficialConsoleKernelTests|OfficialConsoleSampleTests|OfficialPipelineClientTests|DiagnoseEditorWorkflowTests|ProjectInspectionConsistencyTests|ArchitectureTests|ProjectContext",
+    "passed": 137,
+    "failed": 0,
+    "skipped": 0,
+    "exitCode": 0
+  },
+  "officialDiagnosisAfterAdr0030": {
+    "runId": "c4422336ebe74546bbe54085ad20a3e9",
+    "pipelinePackage": "com.unity.pipeline@0.10.0-exp.1",
+    "binding": {
+      "editorPid": 46628,
+      "port": 7800,
+      "ownedImportWorkers": 1,
+      "ignoredHubHelpers": 1
+    },
+    "online": {
+      "cli": { "exitCode": 0, "status": "completed", "connectionState": "ready", "connected": true, "hasConsole": true },
+      "mcp": { "exitCode": 0, "status": "completed", "connectionState": "ready", "connected": true, "hasConsole": true, "invocationId": "edad2e8e2c2e4205ab1e6db6bcf27445" }
+    },
+    "offline": {
+      "cli": { "exitCode": 5, "status": "partial", "connectionState": "not-found", "connected": false, "hasConsole": false, "errorCodes": ["EDITOR_NOT_FOUND", "PRECONDITION_FAILED"] },
+      "mcp": { "exitCode": 0, "status": "partial", "connectionState": "not-found", "connected": false, "hasConsole": false, "errorCodes": ["EDITOR_NOT_FOUND", "PRECONDITION_FAILED"], "invocationId": "3c37751971ab40b6a9bd022e4b3e6c10" }
+    },
+    "editorExitedCleanly": true,
+    "localReceiptSha256": "2d194bb24b86c6b1cbfea4e85bfe8f6e18f0328fa9664584144cb1eb89337645"
+  },
+  "akioDiagnosis": {
+    "runId": "0e4e2345f52d402ea19555f3c53ede34",
+    "bridgePackage": "com.akiojin.unity-cli-bridge@0.19.1",
+    "binding": {
+      "editorPid": 46148,
+      "port": 59517,
+      "ownedImportWorkers": 1,
+      "ignoredHubHelpers": 1,
+      "giBoundVerified": true,
+      "registrationVerified": true,
+      "loopbackListenerVerified": true
+    },
+    "online": {
+      "cli": { "exitCode": 5, "status": "partial", "connectionState": "ready", "connected": true, "projectMatches": true, "consoleIsNull": true, "errorCodes": ["CAPABILITY_UNSUPPORTED"] },
+      "mcp": { "exitCode": 0, "status": "partial", "connectionState": "ready", "connected": true, "projectMatches": true, "consoleIsNull": true, "errorCodes": ["CAPABILITY_UNSUPPORTED"], "invocationId": "2f96315249054b3f8816c624ef203cf7" }
+    },
+    "editorExitedCleanly": true,
+    "postExitEditorProcesses": 0,
+    "localReceiptSha256": "93c1a394d5deee122cef5d022ea84cf7b63fa3533dc911c547a06a1060b4f4ea"
+  },
+  "sixCallAcceptance": "established-on-blank-unity-verification-projects"
+}

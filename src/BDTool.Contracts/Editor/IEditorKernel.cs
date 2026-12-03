@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
@@ -26,12 +27,21 @@ namespace BDTool.Contracts.Editor
 
     public sealed class EditorStatus
     {
-        /// <summary>稳定状态，例如 not-found、starting、ready、busy、disconnected。</summary>
+        /// <summary>稳定状态，例如 not-found、starting、ready、compiling、reloading、blocked_by_dialog、busy、disconnected。</summary>
         public string State { get; set; } = "unknown";
         public string ProjectPath { get; set; } = string.Empty;
         public string UnityVersion { get; set; } = string.Empty;
         public int? ProcessId { get; set; }
         public string Message { get; set; } = string.Empty;
+
+        /// <summary>来自源端主线程状态采样的编译标志；未知时必须保持 null。</summary>
+        public bool? IsCompiling { get; set; }
+
+        /// <summary>来自源端主线程状态采样的域重载标志；未知时必须保持 null。</summary>
+        public bool? IsDomainReloading { get; set; }
+
+        /// <summary>源端状态采样时间（UTC）；缺失或为阻塞降级快照时必须为 null。</summary>
+        public DateTimeOffset? SampledAtUtc { get; set; }
     }
 
     /// <summary>

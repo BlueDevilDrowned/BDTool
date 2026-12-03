@@ -1,0 +1,65 @@
+{
+  "slice": "Stage2-S2.1-scene-open-and-save",
+  "date": "2026-12-03",
+  "adr": "docs/support/decisions/0031-p2-scene-open-save.md",
+  "unityVersion": "6000.6.0f1",
+  "projectTemplate": "blank-unity-createProject",
+  "externalMcpResources": "unavailable / unverified",
+  "targetedDotnetTests": {
+    "filter": "UnitySceneLifecycleHandlerTests|OfficialSceneLifecycleTests|AkioSceneLifecycleTests|McpToolCatalogTests|ArchitectureTests",
+    "passed": 147,
+    "failed": 0,
+    "skipped": 0,
+    "exitCode": 0
+  },
+  "official": {
+    "runId": "4a1c670fa255485d83158829c5edc52d",
+    "pipelinePackage": "com.unity.pipeline@0.10.0-exp.1",
+    "binding": {
+      "editorPid": 45516,
+      "port": 7800,
+      "ownedImportWorkers": 1,
+      "ignoredHubHelpers": 1
+    },
+    "calls": [
+      { "source": "cli", "operationId": "unity.scene.save", "case": "untitled_rejected", "exitCode": 5, "status": "failed", "errorCodes": ["PRECONDITION_FAILED"] },
+      { "source": "cli", "operationId": "unity.scene.open", "case": "missing_scene", "exitCode": 2, "status": "failed", "errorCodes": ["NOT_FOUND"] },
+      { "source": "cli", "operationId": "unity.scene.open", "case": "dry_run_scene_a", "exitCode": 0, "status": "completed", "dryRun": true, "verified": false, "isLoaded": false },
+      { "source": "cli", "operationId": "unity.scene.open", "case": "open_scene_a", "exitCode": 0, "status": "completed", "dryRun": false, "verified": true, "isLoaded": true, "changedAssetsCount": 0 },
+      { "source": "cli", "operationId": "unity.scene.inspect", "case": "verify_scene_a", "exitCode": 0, "status": "completed", "scenePath": "Assets/Scenes/SceneA.unity" },
+      { "source": "mcp", "operationId": "unity.scene.save", "case": "dry_run_save_scene_a", "exitCode": 0, "status": "completed", "dryRun": true, "saved": false, "verified": false },
+      { "source": "mcp", "operationId": "unity.scene.save", "case": "save_scene_a", "exitCode": 0, "status": "completed", "dryRun": false, "saved": true, "verified": true, "isDirtyAfter": false },
+      { "source": "mcp", "operationId": "unity.scene.open", "case": "open_scene_b", "exitCode": 0, "status": "completed", "dryRun": false, "verified": true, "isLoaded": true },
+      { "source": "cli", "operationId": "unity.scene.inspect", "case": "verify_scene_b", "exitCode": 0, "status": "completed", "scenePath": "Assets/Scenes/SceneB.unity" },
+      { "source": "cli", "operationId": "unity.scene.open", "case": "additive_open_scene_a", "exitCode": 0, "status": "completed", "dryRun": false, "verified": true, "isLoaded": true }
+    ],
+    "editorExitedCleanly": true,
+    "postExitEditorProcesses": 0,
+    "localReceiptSha256": "96a11f0978f111e5c5d35cc41ff53183d9c274449431de58ba98781ba0eea253"
+  },
+  "akio": {
+    "runId": "c496cad7d97c45578aaaf730bb3b4527",
+    "bridgePackage": "com.akiojin.unity-cli-bridge@0.19.1",
+    "binding": {
+      "editorPid": 35700,
+      "port": 52274,
+      "ownedImportWorkers": 1,
+      "ignoredHubHelpers": 1
+    },
+    "calls": [
+      { "source": "cli", "operationId": "unity.scene.save", "case": "untitled_rejected", "exitCode": 5, "status": "failed", "errorCodes": ["PRECONDITION_FAILED"] },
+      { "source": "cli", "operationId": "unity.scene.open", "case": "missing_scene", "exitCode": 2, "status": "failed", "errorCodes": ["NOT_FOUND"] },
+      { "source": "cli", "operationId": "unity.scene.open", "case": "dry_run_scene_a", "exitCode": 0, "status": "completed", "dryRun": true, "verified": false, "isLoaded": false },
+      { "source": "cli", "operationId": "unity.scene.open", "case": "open_scene_a", "exitCode": 0, "status": "completed", "dryRun": false, "verified": true, "isLoaded": true, "changedAssetsCount": 0 },
+      { "source": "cli", "operationId": "project.inspect", "case": "verify_scene_a", "exitCode": 0, "status": "completed" },
+      { "source": "mcp", "operationId": "unity.scene.save", "case": "dry_run_save_scene_a", "exitCode": 0, "status": "completed", "dryRun": true, "saved": false, "verified": false },
+      { "source": "mcp", "operationId": "unity.scene.save", "case": "save_scene_a", "exitCode": 0, "status": "completed", "dryRun": false, "saved": true, "verified": true, "isDirtyAfter": false },
+      { "source": "mcp", "operationId": "unity.scene.open", "case": "open_scene_b", "exitCode": 0, "status": "completed", "dryRun": false, "verified": true, "isLoaded": true },
+      { "source": "cli", "operationId": "project.inspect", "case": "verify_scene_b", "exitCode": 0, "status": "completed" },
+      { "source": "cli", "operationId": "unity.scene.open", "case": "additive_open_scene_a", "exitCode": 0, "status": "completed", "dryRun": false, "verified": true, "isLoaded": true }
+    ],
+    "editorExitedCleanly": true,
+    "postExitEditorProcesses": 0,
+    "localReceiptSha256": "1ed94d76148d359bdc82eb5630a1ed5570efb70d0687ec7fbb2779d4c701417d"
+  }
+}

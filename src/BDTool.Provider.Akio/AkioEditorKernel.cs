@@ -6,6 +6,7 @@ using BDTool.Contracts.Editor;
 using BDTool.Contracts.Errors;
 using BDTool.Contracts.Operations;
 using BDTool.Contracts.Providers;
+using BDTool.Contracts.Unity;
 
 namespace BDTool.Provider.Akio;
 
@@ -35,6 +36,8 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             [CapabilityIds.UnityPrefabPatch] = new(AkioPrefabPatchProtocol.ToolName, true),
             [CapabilityIds.UnityComponentModify] = new(AkioComponentModifyProtocol.ToolName, true),
             [CapabilityIds.UnityComponentAdd] = new(AkioComponentAddProtocol.ToolName, true),
+            [CapabilityIds.UnitySceneOpen] = new(AkioSceneLifecycleProtocol.LoadSceneToolName, true),
+            [CapabilityIds.UnitySceneSave] = new(AkioSceneLifecycleProtocol.SaveSceneToolName, true),
             [PrefabSetActiveOperationId] = new("bdtool_core_prefab_set_active", true)
         };
 
@@ -107,6 +110,8 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 [CapabilityIds.UnityPrefabPatch] = true,
                 [CapabilityIds.UnityComponentModify] = true,
                 [CapabilityIds.UnityComponentAdd] = true,
+                [CapabilityIds.UnitySceneOpen] = true,
+                [CapabilityIds.UnitySceneSave] = true,
                 [CapabilityIds.EditorJob] = true,
                 [CapabilityIds.EditorCancel] = true
             },
@@ -175,7 +180,34 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         var isAssetDependency = operationId == CapabilityIds.UnityAssetDependencies;
         var projectPath = ResolveRequestedProjectPath(request.ProjectPath, redactPaths: isAssetDependency);
         var inputJson = ValidateInputJson(request.InputJson);
-        var inputDryRun = ValidateOperationRequest(request, operation, inputJson);
+
+        AkioSceneLifecycleProtocol.SceneOpenRequest? sceneOpenRequest = null;
+        AkioSceneLifecycleProtocol.SceneSaveRequest? sceneSaveRequest = null;
+        bool inputDryRun;
+        if (string.Equals(operationId, CapabilityIds.UnitySceneOpen, StringComparison.Ordinal))
+        {
+            sceneOpenRequest = AkioSceneLifecycleProtocol.ParseOpenRequest(request, inputJson);
+            ValidateSceneOperationRequest(
+                request,
+                sceneOpenRequest.EffectiveDryRun,
+                requireWriteScope: !sceneOpenRequest.EffectiveDryRun);
+            inputDryRun = sceneOpenRequest.InputDryRun;
+        }
+        else if (string.Equals(operationId, CapabilityIds.UnitySceneSave, StringComparison.Ordinal))
+        {
+            sceneSaveRequest = AkioSceneLifecycleProtocol.ParseSaveRequest(request, inputJson);
+            ValidateSceneOperationRequest(
+                request,
+                sceneSaveRequest.EffectiveDryRun,
+                requireWriteScope: !sceneSaveRequest.EffectiveDryRun
+                    && sceneSaveRequest.ScenePath is not null);
+            inputDryRun = sceneSaveRequest.InputDryRun;
+        }
+        else
+        {
+            inputDryRun = ValidateOperationRequest(request, operation, inputJson);
+        }
+
         var dependencyRequest = isAssetDependency ? AkioAssetDependenciesProtocol.ReadRequest(inputJson) : null;
         if (dependencyRequest is not null)
         {
@@ -220,6 +252,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             inputDryRun = componentAddDryRun;
         }
 
+        var isSceneLifecycle = sceneOpenRequest is not null || sceneSaveRequest is not null;
         var timeoutMilliseconds = ResolveTimeoutMilliseconds(request.TimeoutSeconds);
 
         // 进程启动前完成项目身份、Editor 就绪状态与工具预期写入性检查。
@@ -236,7 +269,8 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                     projectPath,
                     timeoutMilliseconds,
                     cancellationToken,
-                    validateDependencyEnvelope: dependencyRequest is not null)
+                    validateDependencyEnvelope: dependencyRequest is not null,
+                    rejectPlayMode: isSceneLifecycle)
                 .ConfigureAwait(false);
             EnsureReadyForToolCall(status);
 
@@ -271,9 +305,12 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 : AkioAssetDependenciesProtocol.SanitizeInfrastructureFailure(mapped, preflightStage);
         }
 
-        // 只有非 dry-run 的写操作才会在进程启动后形成副作用风险。请求与 Core
-        // 参数必须同时声明 dry-run，避免任一标志失真导致误判为“无写入风险”。
-        var hasWriteRisk = operation.ExpectedMutating && !(request.DryRun && inputDryRun);
+        // 只有非 dry-run 的写操作才会在进程启动后形成副作用风险。
+        // 场景生命周期支持外层或内层任意 dryRun 触发只读预览；既有写操作继续要求双端一致。
+        var isDryRun = isSceneLifecycle
+            ? (sceneOpenRequest?.EffectiveDryRun ?? sceneSaveRequest!.EffectiveDryRun)
+            : (request.DryRun && inputDryRun);
+        var hasWriteRisk = operation.ExpectedMutating && !isDryRun;
         var job = new EditorJob(
             "akio-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture),
             operationId,
@@ -290,7 +327,14 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 "无法登记新的 Editor Job。");
         }
 
-        _ = RunJobAsync(job, projectPath, inputJson, timeoutMilliseconds, dependencyRequest);
+        _ = RunJobAsync(
+            job,
+            projectPath,
+            inputJson,
+            timeoutMilliseconds,
+            dependencyRequest,
+            sceneOpenRequest,
+            sceneSaveRequest);
         return job.CreateHandle(OperationStatus.Running);
     }
 
@@ -424,22 +468,45 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         string projectPath,
         string inputJson,
         int timeoutMilliseconds,
-        AkioAssetDependenciesProtocol.Request? dependencyRequest)
+        AkioAssetDependenciesProtocol.Request? dependencyRequest,
+        AkioSceneLifecycleProtocol.SceneOpenRequest? sceneOpenRequest,
+        AkioSceneLifecycleProtocol.SceneSaveRequest? sceneSaveRequest)
     {
+        if (sceneOpenRequest is not null)
+        {
+            var sceneResult = await ExecuteSceneOpenAsync(
+                    job,
+                    projectPath,
+                    sceneOpenRequest,
+                    timeoutMilliseconds)
+                .ConfigureAwait(false);
+            job.Complete(sceneResult);
+            await RetainCompletedJobAsync(job).ConfigureAwait(false);
+            return;
+        }
+
+        if (sceneSaveRequest is not null)
+        {
+            var sceneResult = await ExecuteSceneSaveAsync(
+                    job,
+                    projectPath,
+                    sceneSaveRequest,
+                    timeoutMilliseconds)
+                .ConfigureAwait(false);
+            job.Complete(sceneResult);
+            await RetainCompletedJobAsync(job).ConfigureAwait(false);
+            return;
+        }
+
         EditorOperationResult result;
         var receivedProcessResult = false;
         try
         {
-            var invocation = CreateInvocation(
-                projectPath,
-                timeoutMilliseconds,
-                "tool",
-                "call",
-                job.ToolName,
-                "--json",
-                inputJson);
-            var processResult = await _runner.RunAsync(
-                    invocation,
+            var processResult = await InvokeToolAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    job.ToolName,
+                    inputJson,
                     job.CancellationToken)
                 .ConfigureAwait(false);
             receivedProcessResult = true;
@@ -509,6 +576,359 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         await RetainCompletedJobAsync(job).ConfigureAwait(false);
     }
 
+    private async Task<EditorOperationResult> ExecuteSceneOpenAsync(
+        EditorJob job,
+        string projectPath,
+        AkioSceneLifecycleProtocol.SceneOpenRequest openRequest,
+        int timeoutMilliseconds)
+    {
+        var writeStarted = false;
+        try
+        {
+            var activeBeforeResult = await InvokeToolAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    AkioSceneLifecycleProtocol.GetSceneInfoToolName,
+                    AkioSceneLifecycleProtocol.CreateGetActiveSceneInfoInput(),
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+            var activeBefore = AkioSceneLifecycleProtocol.ParseSceneInfo(
+                activeBeforeResult,
+                ToolCallStage);
+
+            var targetBeforeResult = await InvokeToolAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    AkioSceneLifecycleProtocol.GetSceneInfoToolName,
+                    AkioSceneLifecycleProtocol.CreateGetSceneInfoByPathInput(openRequest.ScenePath),
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+            var targetBefore = AkioSceneLifecycleProtocol.ParseSceneInfo(
+                targetBeforeResult,
+                ToolCallStage);
+
+            if (!openRequest.Additive && activeBefore.IsDirty && !openRequest.AllowDiscardUnsaved)
+            {
+                throw new EditorException(
+                    ErrorCodes.PreconditionFailed,
+                    "当前活动场景存在未保存变更，且未允许丢弃未保存修改。",
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["stage"] = ToolCallStage,
+                        ["reason"] = "active_scene_dirty"
+                    });
+            }
+
+            var wouldChange = AkioSceneLifecycleProtocol.ComputeWouldChange(
+                openRequest.Additive,
+                activeBefore,
+                targetBefore);
+
+            if (openRequest.EffectiveDryRun)
+            {
+                return new EditorOperationResult
+                {
+                    Handle = job.CreateHandle(OperationStatus.Completed),
+                    Status = OperationStatus.Completed,
+                    OutputJson = AkioSceneLifecycleProtocol.SerializeOpenData(new UnitySceneOpenData
+                    {
+                        ScenePath = !string.IsNullOrWhiteSpace(targetBefore.ScenePath)
+                            ? targetBefore.ScenePath
+                            : openRequest.ScenePath,
+                        SceneName = targetBefore.SceneName,
+                        Additive = openRequest.Additive,
+                        IsLoaded = targetBefore.IsLoaded,
+                        IsDirty = targetBefore.IsDirty,
+                        DryRun = true,
+                        WouldChange = wouldChange,
+                        ActiveScenePathBefore = activeBefore.ScenePath,
+                        ActiveSceneDirtyBefore = activeBefore.IsDirty,
+                        Verified = false
+                    })
+                };
+            }
+
+            writeStarted = true;
+            var loadResult = await InvokeToolAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    AkioSceneLifecycleProtocol.LoadSceneToolName,
+                    AkioSceneLifecycleProtocol.CreateLoadSceneInput(
+                        openRequest.ScenePath,
+                        openRequest.Additive),
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+            AkioSceneLifecycleProtocol.ValidateLoadSceneResult(loadResult, ToolCallStage);
+
+            AkioSceneLifecycleProtocol.SceneInfoSnapshot targetAfter;
+            try
+            {
+                var targetAfterResult = await InvokeToolAsync(
+                        projectPath,
+                        timeoutMilliseconds,
+                        AkioSceneLifecycleProtocol.GetSceneInfoToolName,
+                        AkioSceneLifecycleProtocol.CreateGetSceneInfoByPathInput(openRequest.ScenePath),
+                        job.CancellationToken)
+                    .ConfigureAwait(false);
+                targetAfter = AkioSceneLifecycleProtocol.ParseSceneInfo(
+                    targetAfterResult,
+                    ToolCallStage);
+            }
+            catch (Exception exception) when (exception is not EditorException { Code: ErrorCodes.ExecutionUncertain })
+            {
+                throw CreateSceneUncertainException(
+                    "场景打开后回读状态失败，无法确认编辑器当前场景状态。",
+                    "scene_open_readback_failed",
+                    exception);
+            }
+
+            if (!targetAfter.IsLoaded || (!openRequest.Additive && !targetAfter.IsActive))
+            {
+                throw CreateSceneUncertainException(
+                    "场景打开后回读未确认目标场景已加载或成为活动场景，禁止自动重试。",
+                    "scene_open_verification_failed");
+            }
+
+            return new EditorOperationResult
+            {
+                Handle = job.CreateHandle(OperationStatus.Completed),
+                Status = OperationStatus.Completed,
+                OutputJson = AkioSceneLifecycleProtocol.SerializeOpenData(new UnitySceneOpenData
+                {
+                    ScenePath = !string.IsNullOrWhiteSpace(targetAfter.ScenePath)
+                        ? targetAfter.ScenePath
+                        : openRequest.ScenePath,
+                    SceneName = targetAfter.SceneName,
+                    Additive = openRequest.Additive,
+                    IsLoaded = targetAfter.IsLoaded,
+                    IsDirty = targetAfter.IsDirty,
+                    DryRun = false,
+                    WouldChange = wouldChange,
+                    ActiveScenePathBefore = activeBefore.ScenePath,
+                    ActiveSceneDirtyBefore = activeBefore.IsDirty,
+                    Verified = true
+                })
+            };
+        }
+        catch (Exception exception)
+        {
+            return MapSceneLifecycleFailure(job, writeStarted, exception);
+        }
+    }
+
+    private async Task<EditorOperationResult> ExecuteSceneSaveAsync(
+        EditorJob job,
+        string projectPath,
+        AkioSceneLifecycleProtocol.SceneSaveRequest saveRequest,
+        int timeoutMilliseconds)
+    {
+        var writeStarted = false;
+        try
+        {
+            var activeBeforeResult = await InvokeToolAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    AkioSceneLifecycleProtocol.GetSceneInfoToolName,
+                    AkioSceneLifecycleProtocol.CreateGetActiveSceneInfoInput(),
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+            var activeBefore = AkioSceneLifecycleProtocol.ParseSceneInfo(
+                activeBeforeResult,
+                ToolCallStage);
+
+            if (!activeBefore.IsLoaded
+                || !activeBefore.IsActive
+                || string.IsNullOrWhiteSpace(activeBefore.ScenePath))
+            {
+                throw new EditorException(
+                    ErrorCodes.PreconditionFailed,
+                    "未命名场景不能直接保存。",
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["stage"] = ToolCallStage,
+                        ["reason"] = "untitled_or_no_active_scene"
+                    });
+            }
+
+            if (!string.IsNullOrWhiteSpace(saveRequest.ScenePath)
+                && !string.Equals(
+                    saveRequest.ScenePath,
+                    activeBefore.ScenePath,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                throw new EditorException(
+                    ErrorCodes.PreconditionFailed,
+                    "Akio 只支持保存当前活动场景，不自动另存为。",
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["stage"] = ToolCallStage,
+                        ["reason"] = "non_active_scene_save_unsupported"
+                    });
+            }
+
+            if (saveRequest.EffectiveDryRun)
+            {
+                return new EditorOperationResult
+                {
+                    Handle = job.CreateHandle(OperationStatus.Completed),
+                    Status = OperationStatus.Completed,
+                    OutputJson = AkioSceneLifecycleProtocol.SerializeSaveData(new UnitySceneSaveData
+                    {
+                        ScenePath = activeBefore.ScenePath,
+                        SceneName = activeBefore.SceneName,
+                        WasDirty = activeBefore.IsDirty,
+                        IsDirtyAfter = activeBefore.IsDirty,
+                        DryRun = true,
+                        Saved = false,
+                        Verified = false,
+                        PreviousSha256 = null,
+                        NewSha256 = null
+                    })
+                };
+            }
+
+            writeStarted = true;
+            var saveResult = await InvokeToolAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    AkioSceneLifecycleProtocol.SaveSceneToolName,
+                    AkioSceneLifecycleProtocol.CreateSaveSceneInput(activeBefore.ScenePath),
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+            AkioSceneLifecycleProtocol.ValidateSaveSceneResult(saveResult, ToolCallStage);
+
+            AkioSceneLifecycleProtocol.SceneInfoSnapshot activeAfter;
+            try
+            {
+                var activeAfterResult = await InvokeToolAsync(
+                        projectPath,
+                        timeoutMilliseconds,
+                        AkioSceneLifecycleProtocol.GetSceneInfoToolName,
+                        AkioSceneLifecycleProtocol.CreateGetActiveSceneInfoInput(),
+                        job.CancellationToken)
+                    .ConfigureAwait(false);
+                activeAfter = AkioSceneLifecycleProtocol.ParseSceneInfo(
+                    activeAfterResult,
+                    ToolCallStage);
+            }
+            catch (Exception exception) when (exception is not EditorException { Code: ErrorCodes.ExecutionUncertain })
+            {
+                throw CreateSceneUncertainException(
+                    "场景保存后回读状态失败，无法确认是否已完整落盘。",
+                    "scene_save_readback_failed",
+                    exception);
+            }
+
+            if (!activeAfter.IsLoaded
+                || !activeAfter.IsActive
+                || activeAfter.IsDirty
+                || !string.Equals(
+                    activeAfter.ScenePath,
+                    activeBefore.ScenePath,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                throw CreateSceneUncertainException(
+                    "场景保存后回读仍显示未保存变更或活动场景不一致，禁止自动重试。",
+                    "scene_save_verification_failed");
+            }
+
+            return new EditorOperationResult
+            {
+                Handle = job.CreateHandle(OperationStatus.Completed),
+                Status = OperationStatus.Completed,
+                OutputJson = AkioSceneLifecycleProtocol.SerializeSaveData(new UnitySceneSaveData
+                {
+                    ScenePath = activeAfter.ScenePath,
+                    SceneName = !string.IsNullOrWhiteSpace(activeAfter.SceneName)
+                        ? activeAfter.SceneName
+                        : activeBefore.SceneName,
+                    WasDirty = activeBefore.IsDirty,
+                    IsDirtyAfter = false,
+                    DryRun = false,
+                    Saved = true,
+                    Verified = true,
+                    PreviousSha256 = null,
+                    NewSha256 = null
+                })
+            };
+        }
+        catch (Exception exception)
+        {
+            return MapSceneLifecycleFailure(job, writeStarted, exception);
+        }
+    }
+
+    private EditorOperationResult MapSceneLifecycleFailure(
+        EditorJob job,
+        bool writeStarted,
+        Exception exception)
+    {
+        if (exception is EditorException uncertain && uncertain.Code == ErrorCodes.ExecutionUncertain)
+        {
+            return CreateErrorResult(job, OperationStatus.Uncertain, uncertain);
+        }
+
+        if (exception is OperationCanceledException)
+        {
+            var mapped = MapException(exception, ToolCallStage, job.CancellationToken, job.ToolName);
+            return writeStarted && job.HasWriteRisk
+                ? CreateUncertainResult(job, mapped)
+                : CreateCancelledResult(job, mapped);
+        }
+
+        if (exception is TimeoutException)
+        {
+            var mapped = MapException(exception, ToolCallStage, job.CancellationToken, job.ToolName);
+            return writeStarted && job.HasWriteRisk
+                ? CreateUncertainResult(job, mapped)
+                : CreateFailedResult(job, mapped);
+        }
+
+        var error = MapException(exception, ToolCallStage, job.CancellationToken, job.ToolName);
+        return CreateFailedResult(job, error);
+    }
+
+    private static EditorException CreateSceneUncertainException(
+        string message,
+        string reason,
+        Exception? innerException = null)
+    {
+        var details = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["stage"] = ToolCallStage,
+            ["reason"] = reason,
+            ["sideEffectRisk"] = "possible"
+        };
+        if (innerException is EditorException editorException)
+        {
+            details["causeCode"] = editorException.Code;
+        }
+        else if (innerException is not null)
+        {
+            details["causeType"] = innerException.GetType().Name;
+        }
+
+        return new EditorException(ErrorCodes.ExecutionUncertain, message, details);
+    }
+
+    private Task<UnityCliProcessResult> InvokeToolAsync(
+        string projectPath,
+        int timeoutMilliseconds,
+        string toolName,
+        string inputJson,
+        CancellationToken cancellationToken)
+    {
+        var invocation = CreateInvocation(
+            projectPath,
+            timeoutMilliseconds,
+            "tool",
+            "call",
+            toolName,
+            "--json",
+            inputJson);
+        return _runner.RunAsync(invocation, cancellationToken);
+    }
+
     /// <summary>既有操作继续使用原来的输出协议，不共享正向依赖的投影策略。</summary>
     private static string ReadExistingToolOutput(string toolName, UnityCliProcessResult processResult)
     {
@@ -544,7 +964,8 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         string projectPath,
         int timeoutMilliseconds,
         CancellationToken cancellationToken,
-        bool validateDependencyEnvelope = false)
+        bool validateDependencyEnvelope = false,
+        bool rejectPlayMode = false)
     {
         var invocation = CreateInvocation(
             projectPath,
@@ -559,7 +980,27 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             AkioAssetDependenciesProtocol.ValidateStatusEnvelope(document.RootElement, StatusStage);
         }
 
-        return ParseStatus(document.RootElement, projectPath);
+        var status = ParseStatus(document.RootElement, projectPath);
+        if (rejectPlayMode
+            && status.State == "ready"
+            && document.RootElement.TryGetProperty("data", out var data)
+            && data.ValueKind == JsonValueKind.Object
+            && data.TryGetProperty("editor", out var editor)
+            && editor.ValueKind == JsonValueKind.Object
+            && editor.TryGetProperty("isPlaying", out var isPlaying)
+            && isPlaying.ValueKind == JsonValueKind.True)
+        {
+            throw new EditorException(
+                ErrorCodes.PreconditionFailed,
+                "Play Mode 下不允许打开或保存场景。",
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["stage"] = StatusStage,
+                    ["reason"] = "editor_in_play_mode"
+                });
+        }
+
+        return status;
     }
 
     /// <summary>
@@ -915,6 +1356,42 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 {
                     ["stage"] = "input",
                     ["reason"] = "invalid_json"
+                });
+        }
+    }
+
+    private static void ValidateSceneOperationRequest(
+        EditorOperationRequest request,
+        bool effectiveDryRun,
+        bool requireWriteScope)
+    {
+        if (!effectiveDryRun && !request.Mutating)
+        {
+            throw new EditorException(
+                ErrorCodes.InvalidArgument,
+                "请求的 Mutating 标记与操作声明不一致。",
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["stage"] = "input",
+                    ["reason"] = "mutating_request_mismatch",
+                    ["operationId"] = request.OperationId ?? string.Empty,
+                    ["expectedMutating"] = "true",
+                    ["requestMutating"] = "false"
+                });
+        }
+
+        if (requireWriteScope
+            && (request.WriteScope is null
+                || !request.WriteScope.Any(static scope => !string.IsNullOrWhiteSpace(scope))))
+        {
+            throw new EditorException(
+                ErrorCodes.InvalidArgument,
+                "写操作必须声明非空 WriteScope。",
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["stage"] = "input",
+                    ["reason"] = "write_scope_required",
+                    ["operationId"] = request.OperationId ?? string.Empty
                 });
         }
     }

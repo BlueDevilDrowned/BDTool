@@ -1612,6 +1612,109 @@
       "milestone": "M1",
       "availability": "available",
       "notes": "content 必填，缺失不等于空串（显式 content=\"\" 才表示清空）；编码后内容最大 1 MiB，dryRun 同样受限；覆盖已有文件必须提供 expectedSha256，陈旧 CAS 返回 PRECONDITION_FAILED 且无副作用；创建使用非覆盖提交，二次预检后目标被创建返回 PRECONDITION_FAILED；父链某段是普通文件返回 INVALID_ARGUMENT/parent-not-directory；更新仍有已承认的 CAS→Move 窗口。输入不含 projectPath，项目边界由 --project/绑定根决定。"
+    },
+    {
+      "id": "unity.scene.open",
+      "description": "在脏状态安全门禁与 dry-run 预览下打开一个现有 Unity 场景资产，并回读加载与活动状态。",
+      "effect": "editor-write",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.scene.open"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["scenePath", "dryRun"],
+        "properties": {
+          "scenePath": { "type": "string", "pattern": "^Assets/.+\\.unity$" },
+          "additive": { "type": "boolean", "default": false },
+          "allowDiscardUnsaved": { "type": "boolean", "default": false },
+          "dryRun": { "type": "boolean" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["scenePath", "sceneName", "additive", "isLoaded", "isDirty", "dryRun", "wouldChange", "activeScenePathBefore", "activeSceneDirtyBefore", "verified"],
+            "properties": {
+              "scenePath": { "type": "string" },
+              "sceneName": { "type": "string" },
+              "additive": { "type": "boolean" },
+              "isLoaded": { "type": "boolean" },
+              "isDirty": { "type": "boolean" },
+              "dryRun": { "type": "boolean" },
+              "wouldChange": { "type": "boolean" },
+              "activeScenePathBefore": { "type": "string" },
+              "activeSceneDirtyBefore": { "type": "boolean" },
+              "verified": { "type": "boolean" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "P2",
+      "availability": "available",
+      "notes": "非叠加模式下若当前活动场景有未保存变更且未显式允许丢弃，则返回 PRECONDITION_FAILED。"
+    },
+    {
+      "id": "unity.scene.save",
+      "description": "预览或保存一个已打开的 Unity 场景（默认活动场景），并回读脏状态与磁盘 SHA-256 指纹。",
+      "effect": "editor-write",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.scene.save"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["dryRun"],
+        "properties": {
+          "scenePath": { "type": "string", "pattern": "^Assets/.+\\.unity$" },
+          "dryRun": { "type": "boolean" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["scenePath", "sceneName", "wasDirty", "isDirtyAfter", "dryRun", "saved", "verified"],
+            "properties": {
+              "scenePath": { "type": "string" },
+              "sceneName": { "type": "string" },
+              "wasDirty": { "type": "boolean" },
+              "isDirtyAfter": { "type": "boolean" },
+              "dryRun": { "type": "boolean" },
+              "saved": { "type": "boolean" },
+              "verified": { "type": "boolean" },
+              "previousSha256": { "type": ["string", "null"] },
+              "newSha256": { "type": ["string", "null"] }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "P2",
+      "availability": "available",
+      "notes": "不保存无路径的未命名场景；提交后无法确认结果返回 EXECUTION_UNCERTAIN。"
     }
   ]
 }

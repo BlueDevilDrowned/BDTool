@@ -25,6 +25,9 @@ internal sealed class OfficialPipelineStatusSnapshot
     public string UnityVersion { get; set; } = string.Empty;
     public int? ProcessId { get; set; }
     public string Message { get; set; } = string.Empty;
+    public bool? IsCompiling { get; set; }
+    public bool? IsDomainReloading { get; set; }
+    public DateTimeOffset? SampledAtUtc { get; set; }
 }
 
 /// <summary>官方 Pipeline 请求失败。错误码始终映射到公共 Editor 错误词表。</summary>
