@@ -29,7 +29,10 @@ public sealed class OfficialEditorKernel : IEditorKernel, IDisposable
             ["project.asset-snapshot"] = new("script eval", ExpectedMutating: false),
             ["project.prefab-set-active"] = new("script eval", ExpectedMutating: true),
             [CapabilityIds.UnitySceneOpen] = new("scene open", ExpectedMutating: true),
-            [CapabilityIds.UnitySceneSave] = new("scene save", ExpectedMutating: true)
+            [CapabilityIds.UnitySceneSave] = new("scene save", ExpectedMutating: true),
+            [CapabilityIds.UnityGameObjectCreate] = new("gameobject create", ExpectedMutating: true),
+            [CapabilityIds.UnityGameObjectModify] = new("gameobject modify", ExpectedMutating: true),
+            [CapabilityIds.UnityGameObjectDelete] = new("gameobject delete", ExpectedMutating: true)
         };
 
     private readonly OfficialEditorOptions _options;
@@ -101,6 +104,9 @@ public sealed class OfficialEditorKernel : IEditorKernel, IDisposable
                 [CapabilityIds.UnitySceneInspect] = true,
                 [CapabilityIds.UnitySceneOpen] = true,
                 [CapabilityIds.UnitySceneSave] = true,
+                [CapabilityIds.UnityGameObjectCreate] = true,
+                [CapabilityIds.UnityGameObjectModify] = true,
+                [CapabilityIds.UnityGameObjectDelete] = true,
                 [CapabilityIds.EditorJob] = true,
                 [CapabilityIds.EditorCancel] = true
             },

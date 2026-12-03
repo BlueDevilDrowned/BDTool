@@ -27,6 +27,8 @@ internal static class Program
             "--verify-akio-diagnosis" => AkioDiagnosisVerifier.Run(),
             "--verify-p2-scenes" => SceneLifecycleVerifier.Run(),
             "--verify-p2-akio-scenes" => SceneLifecycleVerifier.RunAkioOnly(),
+            "--verify-p2-gameobjects" => GameObjectAuthoringVerifier.Run(),
+            "--verify-p2-akio-gameobjects" => GameObjectAuthoringVerifier.RunAkioOnly(),
             _ => throw new ArgumentException("Unknown mode: " + args[0])
         };
     }

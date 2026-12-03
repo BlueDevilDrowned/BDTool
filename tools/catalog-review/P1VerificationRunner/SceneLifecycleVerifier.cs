@@ -241,7 +241,7 @@ internal static class SceneLifecycleVerifier
         return result;
     }
 
-    private static void RunSceneSetup(string editorExe, string projectDir, string runDir, string runId)
+    internal static void RunSceneSetup(string editorExe, string projectDir, string runDir, string runId)
     {
         IsolatedEditorGate.AssertUnityProcessGate(null, null, null, null);
         var setupDir = Path.Combine(runDir, "scene-setup");
@@ -400,7 +400,7 @@ internal static class SceneLifecycleVerifier
         return calls;
     }
 
-    private static (int ExitCode, JsonDocument Document) InvokeCli(
+    internal static (int ExitCode, JsonDocument Document) InvokeCli(
         string dllPath,
         string provider,
         string projectDir,
@@ -444,7 +444,7 @@ internal static class SceneLifecycleVerifier
         return (proc.ExitCode, JsonDocument.Parse(stdout));
     }
 
-    private static List<JsonDocument> InvokeMcpBatch(
+    internal static List<JsonDocument> InvokeMcpBatch(
         string dllPath,
         string provider,
         string projectDir,

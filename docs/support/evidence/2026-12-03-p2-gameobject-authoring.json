@@ -1,0 +1,65 @@
+{
+  "slice": "Stage2-S2.2-gameobject-authoring",
+  "date": "2026-12-03",
+  "adr": "docs/support/decisions/0032-p2-gameobject-authoring.md",
+  "unityVersion": "6000.6.0f1",
+  "projectTemplate": "blank-unity-createProject",
+  "externalMcpResources": "unavailable / unverified",
+  "targetedDotnetTests": {
+    "filter": "AkioGameObjectAuthoringTests|OfficialGameObjectAuthoringTests|UnityGameObjectAuthoringHandlerTests",
+    "passed": 174,
+    "failed": 0,
+    "skipped": 0,
+    "exitCode": 0
+  },
+  "official": {
+    "runId": "097c6a5f00274ae9a4926dedbd45c2f7",
+    "pipelinePackage": "com.unity.pipeline@0.10.0-exp.1",
+    "binding": {
+      "editorPid": 47756,
+      "port": 7800,
+      "ownedImportWorkers": 1,
+      "ignoredHubHelpers": 1
+    },
+    "calls": [
+      { "source": "cli", "operationId": "unity.scene.open", "case": "open_scene_a", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "unity.gameobject.create", "case": "dry_run_create_root", "exitCode": 0, "status": "completed", "hierarchyPath": "/VerifyRoot", "verified": false },
+      { "source": "cli", "operationId": "unity.gameobject.create", "case": "create_root", "exitCode": 0, "status": "completed", "hierarchyPath": "/VerifyRoot", "verified": true, "changedAssetsCount": 0 },
+      { "source": "cli", "operationId": "unity.gameobject.create", "case": "create_inactive_child", "exitCode": 0, "status": "completed", "hierarchyPath": "/VerifyRoot/VerifyChild", "verified": true, "changedAssetsCount": 0 },
+      { "source": "cli", "operationId": "unity.gameobject.modify", "case": "dry_run_modify", "exitCode": 0, "status": "completed", "hierarchyPath": "/VerifyRenamed", "verified": false },
+      { "source": "mcp", "operationId": "unity.gameobject.modify", "case": "modify_rename_layer", "exitCode": 0, "status": "completed", "hierarchyPath": "/VerifyRenamed", "verified": true, "changedAssetsCount": 0 },
+      { "source": "mcp", "operationId": "unity.scene.open", "case": "dirty_scene_open_blocked", "exitCode": 0, "status": "failed", "errorCodes": ["PRECONDITION_FAILED"] },
+      { "source": "mcp", "operationId": "unity.scene.save", "case": "save_dirty_scene_a", "exitCode": 0, "status": "completed", "verified": true, "changedAssetsCount": 1 },
+      { "source": "mcp", "operationId": "unity.gameobject.delete", "case": "delete_renamed_root", "exitCode": 0, "status": "completed", "hierarchyPath": "/VerifyRenamed", "verified": true, "changedAssetsCount": 0 },
+      { "source": "cli", "operationId": "unity.gameobject.delete", "case": "delete_missing_rejected", "exitCode": 2, "status": "failed", "errorCodes": ["NOT_FOUND"] }
+    ],
+    "editorExitedCleanly": true,
+    "postExitEditorProcesses": 0,
+    "localReceiptSha256": "0be650479fa7a1e678318e47aa7ce1a04dccf023a07ca883ba23f27d18b0b673"
+  },
+  "akio": {
+    "runId": "bd86c7c399eb4393b08e9ae802cd3a04",
+    "bridgePackage": "com.akiojin.unity-cli-bridge@0.19.1",
+    "binding": {
+      "editorPid": 48008,
+      "port": 56396,
+      "ownedImportWorkers": 1,
+      "ignoredHubHelpers": 1
+    },
+    "calls": [
+      { "source": "cli", "operationId": "unity.scene.open", "case": "open_scene_a", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "unity.gameobject.create", "case": "dry_run_create_root", "exitCode": 0, "status": "completed", "hierarchyPath": "/VerifyRoot", "verified": false },
+      { "source": "cli", "operationId": "unity.gameobject.create", "case": "create_root", "exitCode": 0, "status": "completed", "hierarchyPath": "/VerifyRoot", "verified": true, "changedAssetsCount": 0 },
+      { "source": "cli", "operationId": "unity.gameobject.create", "case": "create_inactive_child", "exitCode": 0, "status": "completed", "hierarchyPath": "/VerifyRoot/VerifyChild", "verified": true, "changedAssetsCount": 0 },
+      { "source": "cli", "operationId": "unity.gameobject.modify", "case": "dry_run_modify", "exitCode": 0, "status": "completed", "hierarchyPath": "/VerifyRenamed", "verified": false },
+      { "source": "mcp", "operationId": "unity.gameobject.modify", "case": "modify_rename_layer", "exitCode": 0, "status": "completed", "hierarchyPath": "/VerifyRenamed", "verified": true, "changedAssetsCount": 0 },
+      { "source": "mcp", "operationId": "unity.scene.open", "case": "dirty_scene_open_blocked", "exitCode": 0, "status": "failed", "errorCodes": ["PRECONDITION_FAILED"] },
+      { "source": "mcp", "operationId": "unity.scene.save", "case": "save_dirty_scene_a", "exitCode": 0, "status": "completed", "verified": true, "changedAssetsCount": 1 },
+      { "source": "mcp", "operationId": "unity.gameobject.delete", "case": "delete_renamed_root", "exitCode": 0, "status": "completed", "hierarchyPath": "/VerifyRenamed", "verified": true, "changedAssetsCount": 0 },
+      { "source": "cli", "operationId": "unity.gameobject.delete", "case": "delete_missing_rejected", "exitCode": 2, "status": "failed", "errorCodes": ["NOT_FOUND"] }
+    ],
+    "editorExitedCleanly": true,
+    "postExitEditorProcesses": 0,
+    "localReceiptSha256": "d2c767faa72a1a634801fb7fc3f002390648b1e337d74d0b961205e3c6004d72"
+  }
+}

@@ -53,6 +53,18 @@ internal sealed class OfficialOperationExecutor
         {
             OfficialSceneLifecycleProtocol.ValidateSaveInput(root);
         }
+        else if (request.OperationId == CapabilityIds.UnityGameObjectCreate)
+        {
+            OfficialGameObjectAuthoringProtocol.ValidateCreateInput(root);
+        }
+        else if (request.OperationId == CapabilityIds.UnityGameObjectModify)
+        {
+            OfficialGameObjectAuthoringProtocol.ValidateModifyInput(root);
+        }
+        else if (request.OperationId == CapabilityIds.UnityGameObjectDelete)
+        {
+            OfficialGameObjectAuthoringProtocol.ValidateDeleteInput(root);
+        }
         else if (request.OperationId == "project.prefab-set-active")
         {
             var assetPath = RequireString(root, "assetPath");
@@ -132,6 +144,39 @@ internal sealed class OfficialOperationExecutor
                 return await OfficialSceneLifecycleProtocol.SaveAsync(
                         _client,
                         request,
+                        input,
+                        projectPath,
+                        timeoutMilliseconds,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+            case CapabilityIds.UnityGameObjectCreate:
+                return await OfficialGameObjectAuthoringProtocol.CreateAsync(
+                        _client,
+                        request,
+                        status,
+                        input,
+                        projectPath,
+                        timeoutMilliseconds,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+            case CapabilityIds.UnityGameObjectModify:
+                return await OfficialGameObjectAuthoringProtocol.ModifyAsync(
+                        _client,
+                        request,
+                        status,
+                        input,
+                        projectPath,
+                        timeoutMilliseconds,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+            case CapabilityIds.UnityGameObjectDelete:
+                return await OfficialGameObjectAuthoringProtocol.DeleteAsync(
+                        _client,
+                        request,
+                        status,
                         input,
                         projectPath,
                         timeoutMilliseconds,

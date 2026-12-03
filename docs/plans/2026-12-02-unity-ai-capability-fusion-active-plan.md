@@ -61,16 +61,16 @@ Activity 附件声明、项目检查一致性、正向资产依赖等已有切�
 | 阶段 | 范围 | 状态 | 关键门禁与产出 |
 | --- | --- | --- | --- |
 | Stage 1 (P1 收口) | `/api/editor_status` 实机采样、ADR 0030 产品接入、六次诊断矩阵 | `passed` | [ADR 0030](../support/decisions/0030-p1-official-editor-status.md)、两份脱敏收据、137/137 定向回归 |
-| Stage 2 (P2 编辑) | S2.1 `unity.scene.open`/`save`（`passed`）；S2.2 `unity.gameobject.create`/`modify`/`delete`（`in-progress`） | `in-progress` | [ADR 0031](../support/decisions/0031-p2-scene-open-save.md)、[ADR 0032](../support/decisions/0032-p2-gameobject-authoring.md)、[S2.1 收据](../support/evidence/2026-12-03-p2-scene-lifecycle.json) |
-| Stage 3 (P3 Prefab) | `unity.prefab.create`、`apply-instance`、`revert-instance` 与 `ai-adapter-akio` 工具补齐 | `pending` | 实例化/覆盖回滚、CAS 与安全校验 |
+| Stage 2 (P2 编辑) | S2.1 `unity.scene.open`/`save`（`passed`）；S2.2 `unity.gameobject.create`/`modify`/`delete`（`passed`） | `passed` | [ADR 0031](../support/decisions/0031-p2-scene-open-save.md)、[ADR 0032](../support/decisions/0032-p2-gameobject-authoring.md)、[S2.1 收据](../support/evidence/2026-12-03-p2-scene-lifecycle.json)、[S2.2 收据](../support/evidence/2026-12-03-p2-gameobject-authoring.json) |
+| Stage 3 (P3 Prefab) | `unity.prefab.create`、`instantiate`、`apply-instance`、`revert-instance` | `in-progress` | [ADR 0033](../support/decisions/0033-p3-prefab-authoring.md)、CAS/覆写门禁与双 Provider 实机验收 |
 | Stage 4 (M12 闭环) | 公共 `job.*` 持久化查询/取消、`unity.tests.run`/`status`、`unity.screenshot.capture`、Artifact/Proof 关联 | `pending` | 启动不等于通过、仅终态成功进 Proof、PNG/XML 入库 |
 | Stage 5 (M13–M15 & 交付) | `unity.build.validate`/`status`、Trace/Replay、Desktop 实装页、M8 真窗口/缩放/Codex 宿主核验 | `pending` | 全端同源一致、主线与远端 SHA 一致 |
 
-### 3.1 当前进行项：Stage 2 / S2.2 `unity.gameobject.create`、`modify`、`delete`
+### 3.1 当前进行项：Stage 3 (P3) Prefab 创建、实例化与实例覆盖应用/回退
 
-当前状态：`active / implementing`（S2.1 `unity.scene.open` / `save` 已完成双 Provider 10/10 实机验收，见 [`2026-12-03-p2-scene-lifecycle.json`](../support/evidence/2026-12-03-p2-scene-lifecycle.json)）。
+当前状态：`active / implementing`（Stage 2 S2.1 与 S2.2 已全部完成双 Provider 实机验收，见 [`2026-12-03-p2-scene-lifecycle.json`](../support/evidence/2026-12-03-p2-scene-lifecycle.json) 与 [`2026-12-03-p2-gameobject-authoring.json`](../support/evidence/2026-12-03-p2-gameobject-authoring.json)）。
 
-依据 [ADR 0032](../support/decisions/0032-p2-gameobject-authoring.md) 推进实现并完成双 Provider（Official 与 Akio）空白工程实机验收。
+依据 [ADR 0033](../support/decisions/0033-p3-prefab-authoring.md) 推进实现并完成双 Provider（Official 与 Akio）空白工程实机验收。
 
 现场最低门禁（继续适用）：
 
@@ -87,8 +87,7 @@ Activity 附件声明、项目检查一致性、正向资产依赖等已有切�
 
 ### 3.3 当前尚未完成范围
 
-- Stage 2（S2.2 GameObject 创建/修改/删除）；
-- Stage 3（P3 Prefab 扩展与 `ai-adapter-akio` 补齐）；
+- Stage 3（P3 Prefab 创建/实例化/应用/回退）；
 - Stage 4–5（M12–M15、Desktop 实装页、M8 真窗口与发布核验）。
 
 ## 4. 当前交付与回写规则

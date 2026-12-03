@@ -38,6 +38,9 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             [CapabilityIds.UnityComponentAdd] = new(AkioComponentAddProtocol.ToolName, true),
             [CapabilityIds.UnitySceneOpen] = new(AkioSceneLifecycleProtocol.LoadSceneToolName, true),
             [CapabilityIds.UnitySceneSave] = new(AkioSceneLifecycleProtocol.SaveSceneToolName, true),
+            [CapabilityIds.UnityGameObjectCreate] = new(AkioGameObjectAuthoringProtocol.CreateToolName, true),
+            [CapabilityIds.UnityGameObjectModify] = new(AkioGameObjectAuthoringProtocol.ModifyToolName, true),
+            [CapabilityIds.UnityGameObjectDelete] = new(AkioGameObjectAuthoringProtocol.DeleteToolName, true),
             [PrefabSetActiveOperationId] = new("bdtool_core_prefab_set_active", true)
         };
 
@@ -112,6 +115,9 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 [CapabilityIds.UnityComponentAdd] = true,
                 [CapabilityIds.UnitySceneOpen] = true,
                 [CapabilityIds.UnitySceneSave] = true,
+                [CapabilityIds.UnityGameObjectCreate] = true,
+                [CapabilityIds.UnityGameObjectModify] = true,
+                [CapabilityIds.UnityGameObjectDelete] = true,
                 [CapabilityIds.EditorJob] = true,
                 [CapabilityIds.EditorCancel] = true
             },
@@ -183,6 +189,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
 
         AkioSceneLifecycleProtocol.SceneOpenRequest? sceneOpenRequest = null;
         AkioSceneLifecycleProtocol.SceneSaveRequest? sceneSaveRequest = null;
+        AkioGameObjectAuthoringProtocol.AuthoringRequest? gameObjectAuthoringRequest = null;
         bool inputDryRun;
         if (string.Equals(operationId, CapabilityIds.UnitySceneOpen, StringComparison.Ordinal))
         {
@@ -202,6 +209,24 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 requireWriteScope: !sceneSaveRequest.EffectiveDryRun
                     && sceneSaveRequest.ScenePath is not null);
             inputDryRun = sceneSaveRequest.InputDryRun;
+        }
+        else if (string.Equals(operationId, CapabilityIds.UnityGameObjectCreate, StringComparison.Ordinal))
+        {
+            gameObjectAuthoringRequest = AkioGameObjectAuthoringProtocol.ParseCreateRequest(request, inputJson);
+            ValidateOperationRequest(request, operation, inputJson);
+            inputDryRun = gameObjectAuthoringRequest.InputDryRun;
+        }
+        else if (string.Equals(operationId, CapabilityIds.UnityGameObjectModify, StringComparison.Ordinal))
+        {
+            gameObjectAuthoringRequest = AkioGameObjectAuthoringProtocol.ParseModifyRequest(request, inputJson);
+            ValidateOperationRequest(request, operation, inputJson);
+            inputDryRun = gameObjectAuthoringRequest.InputDryRun;
+        }
+        else if (string.Equals(operationId, CapabilityIds.UnityGameObjectDelete, StringComparison.Ordinal))
+        {
+            gameObjectAuthoringRequest = AkioGameObjectAuthoringProtocol.ParseDeleteRequest(request, inputJson);
+            ValidateOperationRequest(request, operation, inputJson);
+            inputDryRun = gameObjectAuthoringRequest.InputDryRun;
         }
         else
         {
@@ -253,11 +278,13 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         }
 
         var isSceneLifecycle = sceneOpenRequest is not null || sceneSaveRequest is not null;
+        var isGameObjectAuthoring = gameObjectAuthoringRequest is not null;
         var timeoutMilliseconds = ResolveTimeoutMilliseconds(request.TimeoutSeconds);
 
         // 进程启动前完成项目身份、Editor 就绪状态与工具预期写入性检查。
         // 任何一项失败都不创建 Job，也不执行 tool call。
         var preflightStage = StatusStage;
+        EditorStatus preflightStatus;
         try
         {
             if (dependencyRequest is not null)
@@ -265,14 +292,14 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 cancellationToken.ThrowIfCancellationRequested();
             }
 
-            var status = await QueryStatusAsync(
+            preflightStatus = await QueryStatusAsync(
                     projectPath,
                     timeoutMilliseconds,
                     cancellationToken,
                     validateDependencyEnvelope: dependencyRequest is not null,
-                    rejectPlayMode: isSceneLifecycle)
+                    rejectPlayMode: isSceneLifecycle || isGameObjectAuthoring)
                 .ConfigureAwait(false);
-            EnsureReadyForToolCall(status);
+            EnsureReadyForToolCall(preflightStatus);
 
             preflightStage = ToolSchemaStage;
             if (dependencyRequest is not null)
@@ -309,7 +336,9 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         // 场景生命周期支持外层或内层任意 dryRun 触发只读预览；既有写操作继续要求双端一致。
         var isDryRun = isSceneLifecycle
             ? (sceneOpenRequest?.EffectiveDryRun ?? sceneSaveRequest!.EffectiveDryRun)
-            : (request.DryRun && inputDryRun);
+            : gameObjectAuthoringRequest is not null
+                ? gameObjectAuthoringRequest.EffectiveDryRun
+                : (request.DryRun && inputDryRun);
         var hasWriteRisk = operation.ExpectedMutating && !isDryRun;
         var job = new EditorJob(
             "akio-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture),
@@ -334,7 +363,9 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             timeoutMilliseconds,
             dependencyRequest,
             sceneOpenRequest,
-            sceneSaveRequest);
+            sceneSaveRequest,
+            gameObjectAuthoringRequest,
+            preflightStatus.ProcessId);
         return job.CreateHandle(OperationStatus.Running);
     }
 
@@ -470,7 +501,9 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         int timeoutMilliseconds,
         AkioAssetDependenciesProtocol.Request? dependencyRequest,
         AkioSceneLifecycleProtocol.SceneOpenRequest? sceneOpenRequest,
-        AkioSceneLifecycleProtocol.SceneSaveRequest? sceneSaveRequest)
+        AkioSceneLifecycleProtocol.SceneSaveRequest? sceneSaveRequest,
+        AkioGameObjectAuthoringProtocol.AuthoringRequest? gameObjectAuthoringRequest,
+        int? preflightEditorProcessId)
     {
         if (sceneOpenRequest is not null)
         {
@@ -494,6 +527,40 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                     timeoutMilliseconds)
                 .ConfigureAwait(false);
             job.Complete(sceneResult);
+            await RetainCompletedJobAsync(job).ConfigureAwait(false);
+            return;
+        }
+
+        if (gameObjectAuthoringRequest is not null)
+        {
+            var authoringResult = gameObjectAuthoringRequest switch
+            {
+                AkioGameObjectAuthoringProtocol.CreateRequest createRequest =>
+                    await ExecuteGameObjectCreateAsync(
+                            job,
+                            projectPath,
+                            createRequest,
+                            timeoutMilliseconds)
+                        .ConfigureAwait(false),
+                AkioGameObjectAuthoringProtocol.ModifyRequest modifyRequest =>
+                    await ExecuteGameObjectModifyAsync(
+                            job,
+                            projectPath,
+                            modifyRequest,
+                            preflightEditorProcessId,
+                            timeoutMilliseconds)
+                        .ConfigureAwait(false),
+                AkioGameObjectAuthoringProtocol.DeleteRequest deleteRequest =>
+                    await ExecuteGameObjectDeleteAsync(
+                            job,
+                            projectPath,
+                            deleteRequest,
+                            preflightEditorProcessId,
+                            timeoutMilliseconds)
+                        .ConfigureAwait(false),
+                _ => throw new EditorException(ErrorCodes.InternalError, "未知的 GameObject 创作请求。")
+            };
+            job.Complete(authoringResult);
             await RetainCompletedJobAsync(job).ConfigureAwait(false);
             return;
         }
@@ -911,6 +978,961 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         return new EditorException(ErrorCodes.ExecutionUncertain, message, details);
     }
 
+    private sealed record ResolvedGameObjectTarget(
+        AkioGameObjectAuthoringProtocol.SceneInfoSnapshot SceneInfo,
+        AkioGameObjectAuthoringProtocol.HierarchySnapshot Hierarchy,
+        AkioGameObjectAuthoringProtocol.HierarchyNode TargetNode,
+        string InstanceId);
+
+    private async Task<EditorOperationResult> ExecuteGameObjectCreateAsync(
+        EditorJob job,
+        string projectPath,
+        AkioGameObjectAuthoringProtocol.CreateRequest createRequest,
+        int timeoutMilliseconds)
+    {
+        var writeStarted = false;
+        try
+        {
+            var sceneInfoResult = await InvokeToolAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    AkioGameObjectAuthoringProtocol.GetSceneInfoToolName,
+                    AkioGameObjectAuthoringProtocol.CreateGetSceneInfoInput(),
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+            var sceneInfo = AkioGameObjectAuthoringProtocol.ParseSceneInfo(
+                sceneInfoResult,
+                ToolCallStage);
+            if (!sceneInfo.IsLoaded)
+            {
+                throw new EditorException(
+                    ErrorCodes.PreconditionFailed,
+                    "当前没有已加载的活动场景，无法创建 GameObject。",
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["stage"] = ToolCallStage,
+                        ["reason"] = "no_active_scene"
+                    });
+            }
+
+            if (createRequest.ParentPath is not null)
+            {
+                var hierarchyBeforeResult = await InvokeToolAsync(
+                        projectPath,
+                        timeoutMilliseconds,
+                        AkioGameObjectAuthoringProtocol.GetHierarchyToolName,
+                        AkioGameObjectAuthoringProtocol.CreateGetHierarchyInput(),
+                        job.CancellationToken)
+                    .ConfigureAwait(false);
+                var hierarchyBefore = AkioGameObjectAuthoringProtocol.ParseHierarchy(
+                    hierarchyBeforeResult,
+                    ToolCallStage);
+
+                var parentMatches = AkioGameObjectAuthoringProtocol.FindNodesByPath(
+                    hierarchyBefore,
+                    createRequest.ParentPath);
+                if (parentMatches.Count == 0)
+                {
+                    throw new EditorException(
+                        ErrorCodes.NotFound,
+                        "指定的父级 GameObject 不存在。",
+                        new Dictionary<string, string>(StringComparer.Ordinal)
+                        {
+                            ["stage"] = ToolCallStage,
+                            ["reason"] = "parent_not_found",
+                            ["parentPath"] = createRequest.ParentPath
+                        });
+                }
+
+                if (parentMatches.Count > 1)
+                {
+                    throw new EditorException(
+                        ErrorCodes.PreconditionFailed,
+                        "场景中存在多个相同路径的父级 GameObject，无法唯一确定父节点。",
+                        new Dictionary<string, string>(StringComparer.Ordinal)
+                        {
+                            ["stage"] = ToolCallStage,
+                            ["reason"] = "ambiguous_parent_path",
+                            ["parentPath"] = createRequest.ParentPath
+                        });
+                }
+
+                if (!hierarchyBefore.IsPrefabMode && !parentMatches[0].ActiveInHierarchy)
+                {
+                    throw new EditorException(
+                        ErrorCodes.PreconditionFailed,
+                        "Akio 在场景模式下无法直接寻址未激活的父级 GameObject。",
+                        new Dictionary<string, string>(StringComparer.Ordinal)
+                        {
+                            ["stage"] = ToolCallStage,
+                            ["reason"] = "akio_inactive_parent_unsupported",
+                            ["parentPath"] = createRequest.ParentPath
+                        });
+                }
+            }
+
+            var resolvedName = createRequest.Name ?? "GameObject";
+            if (createRequest.EffectiveDryRun)
+            {
+                return new EditorOperationResult
+                {
+                    Handle = job.CreateHandle(OperationStatus.Completed),
+                    Status = OperationStatus.Completed,
+                    OutputJson = AkioGameObjectAuthoringProtocol.SerializeCreateData(
+                        new UnityGameObjectCreateData
+                        {
+                            SceneName = sceneInfo.SceneName,
+                            ScenePath = sceneInfo.ScenePath,
+                            InstanceId = string.Empty,
+                            HierarchyPath = AkioGameObjectAuthoringProtocol.CombineHierarchyPath(
+                                createRequest.ParentPath,
+                                resolvedName),
+                            Name = resolvedName,
+                            Primitive = createRequest.Primitive,
+                            ParentPath = createRequest.ParentPath,
+                            ActiveSelf = createRequest.Active ?? true,
+                            Tag = createRequest.Tag ?? string.Empty,
+                            Layer = createRequest.Layer ?? 0,
+                            DryRun = true,
+                            Created = false,
+                            Verified = false
+                        })
+                };
+            }
+
+            writeStarted = true;
+            var createResult = await InvokeToolAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    AkioGameObjectAuthoringProtocol.CreateToolName,
+                    AkioGameObjectAuthoringProtocol.CreateCreateToolInput(createRequest),
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+            var created = AkioGameObjectAuthoringProtocol.ParseCreateToolResult(
+                createResult,
+                ToolCallStage);
+
+            if (createRequest.Tag is not null
+                && !string.Equals(created.Tag, createRequest.Tag, StringComparison.Ordinal))
+            {
+                throw CreateGameObjectUncertainException(
+                    "create_gameobject 创建对象后 tag 未生效（可能标签不存在），无法确认对象状态，禁止自动重试。",
+                    "create_tag_mismatch");
+            }
+
+            if (createRequest.Layer.HasValue && created.Layer != createRequest.Layer.Value)
+            {
+                throw CreateGameObjectUncertainException(
+                    "create_gameobject 创建对象后 layer 未生效，无法确认对象状态，禁止自动重试。",
+                    "create_layer_mismatch");
+            }
+
+            var expectedActive = createRequest.Active ?? true;
+            if (!expectedActive)
+            {
+                try
+                {
+                    var setActiveResult = await InvokeToolAsync(
+                            projectPath,
+                            timeoutMilliseconds,
+                            AkioGameObjectAuthoringProtocol.ModifyToolName,
+                            AkioGameObjectAuthoringProtocol.CreateSetActiveInput(created.Path, false),
+                            job.CancellationToken)
+                        .ConfigureAwait(false);
+                    var modified = AkioGameObjectAuthoringProtocol.ParseModifyToolResult(
+                        setActiveResult,
+                        ToolCallStage);
+                    if (modified.IsActive)
+                    {
+                        throw CreateGameObjectUncertainException(
+                            "create_gameobject 已创建对象，但设置 active=false 后返回状态仍为激活，禁止自动重试。",
+                            "create_set_active_mismatch");
+                    }
+                }
+                catch (Exception exception) when (exception is not EditorException { Code: ErrorCodes.ExecutionUncertain })
+                {
+                    throw CreateGameObjectUncertainException(
+                        "create_gameobject 已创建对象，但设置 active=false 失败，无法确认最终对象状态，禁止自动重试。",
+                        "create_set_active_failed",
+                        exception);
+                }
+            }
+
+            AkioGameObjectAuthoringProtocol.HierarchySnapshot hierarchyAfter;
+            try
+            {
+                var hierarchyAfterResult = await InvokeToolAsync(
+                        projectPath,
+                        timeoutMilliseconds,
+                        AkioGameObjectAuthoringProtocol.GetHierarchyToolName,
+                        AkioGameObjectAuthoringProtocol.CreateGetHierarchyInput(),
+                        job.CancellationToken)
+                    .ConfigureAwait(false);
+                hierarchyAfter = AkioGameObjectAuthoringProtocol.ParseHierarchy(
+                    hierarchyAfterResult,
+                    ToolCallStage);
+            }
+            catch (Exception exception) when (exception is not EditorException { Code: ErrorCodes.ExecutionUncertain })
+            {
+                throw CreateGameObjectUncertainException(
+                    "创建 GameObject 后回读场景层级失败，无法确认对象状态，禁止自动重试。",
+                    "create_readback_failed",
+                    exception);
+            }
+
+            var postMatches = AkioGameObjectAuthoringProtocol.FindNodesByPath(
+                hierarchyAfter,
+                created.Path);
+            if (postMatches.Count == 0)
+            {
+                throw CreateGameObjectUncertainException(
+                    "创建 GameObject 后回读层级未找到目标对象，禁止自动重试。",
+                    "create_verification_not_found");
+            }
+
+            AkioGameObjectAuthoringProtocol.HierarchyNode? verifiedNode = null;
+            for (var i = postMatches.Count - 1; i >= 0; i--)
+            {
+                var candidate = postMatches[i];
+                if (candidate.IsActive == expectedActive
+                    && (createRequest.Name is null || string.Equals(candidate.Name, createRequest.Name, StringComparison.Ordinal))
+                    && (createRequest.Tag is null || !candidate.HasTag || string.Equals(candidate.Tag, createRequest.Tag, StringComparison.Ordinal))
+                    && (!createRequest.Layer.HasValue || !candidate.HasLayer || candidate.Layer == createRequest.Layer.Value))
+                {
+                    verifiedNode = candidate;
+                    break;
+                }
+            }
+
+            if (verifiedNode is null)
+            {
+                throw CreateGameObjectUncertainException(
+                    "创建 GameObject 后回读属性与预期不一致，禁止自动重试。",
+                    "create_verification_mismatch");
+            }
+
+            return new EditorOperationResult
+            {
+                Handle = job.CreateHandle(OperationStatus.Completed),
+                Status = OperationStatus.Completed,
+                OutputJson = AkioGameObjectAuthoringProtocol.SerializeCreateData(
+                    new UnityGameObjectCreateData
+                    {
+                        SceneName = sceneInfo.SceneName,
+                        ScenePath = sceneInfo.ScenePath,
+                        InstanceId = created.Id,
+                        HierarchyPath = verifiedNode.Path,
+                        Name = verifiedNode.Name,
+                        Primitive = createRequest.Primitive,
+                        ParentPath = createRequest.ParentPath,
+                        ActiveSelf = verifiedNode.IsActive,
+                        Tag = verifiedNode.HasTag ? verifiedNode.Tag : created.Tag,
+                        Layer = verifiedNode.HasLayer ? verifiedNode.Layer : created.Layer,
+                        DryRun = false,
+                        Created = true,
+                        Verified = true
+                    })
+            };
+        }
+        catch (Exception exception)
+        {
+            return MapGameObjectAuthoringFailure(job, writeStarted, exception);
+        }
+    }
+
+    private async Task<EditorOperationResult> ExecuteGameObjectModifyAsync(
+        EditorJob job,
+        string projectPath,
+        AkioGameObjectAuthoringProtocol.ModifyRequest modifyRequest,
+        int? preflightEditorProcessId,
+        int timeoutMilliseconds)
+    {
+        var writeStarted = false;
+        try
+        {
+            var resolved = await ResolveGameObjectTargetAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    modifyRequest.Target,
+                    preflightEditorProcessId,
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+
+            if (modifyRequest.ParentPath is { Length: > 0 } newParentPath)
+            {
+                if (string.Equals(newParentPath, resolved.TargetNode.Path, StringComparison.Ordinal))
+                {
+                    throw new EditorException(
+                        ErrorCodes.InvalidArgument,
+                        "不能将 GameObject 的父级设为其自身。",
+                        new Dictionary<string, string>(StringComparer.Ordinal)
+                        {
+                            ["stage"] = ToolCallStage,
+                            ["reason"] = "parent_is_self",
+                            ["targetPath"] = resolved.TargetNode.Path
+                        });
+                }
+
+                if (AkioGameObjectAuthoringProtocol.IsNodeInSubtree(resolved.TargetNode, newParentPath)
+                    || newParentPath.StartsWith(resolved.TargetNode.Path + "/", StringComparison.Ordinal))
+                {
+                    throw new EditorException(
+                        ErrorCodes.InvalidArgument,
+                        "不能将 GameObject 的父级设为其子孙节点。",
+                        new Dictionary<string, string>(StringComparer.Ordinal)
+                        {
+                            ["stage"] = ToolCallStage,
+                            ["reason"] = "parent_is_descendant",
+                            ["targetPath"] = resolved.TargetNode.Path,
+                            ["parentPath"] = newParentPath
+                        });
+                }
+
+                var parentMatches = AkioGameObjectAuthoringProtocol.FindNodesByPath(
+                    resolved.Hierarchy,
+                    newParentPath);
+                if (parentMatches.Count == 0)
+                {
+                    throw new EditorException(
+                        ErrorCodes.NotFound,
+                        "指定的新父级 GameObject 不存在。",
+                        new Dictionary<string, string>(StringComparer.Ordinal)
+                        {
+                            ["stage"] = ToolCallStage,
+                            ["reason"] = "parent_not_found",
+                            ["parentPath"] = newParentPath
+                        });
+                }
+
+                if (parentMatches.Count > 1)
+                {
+                    throw new EditorException(
+                        ErrorCodes.PreconditionFailed,
+                        "场景中存在多个相同路径的新父级 GameObject，无法唯一确定父节点。",
+                        new Dictionary<string, string>(StringComparer.Ordinal)
+                        {
+                            ["stage"] = ToolCallStage,
+                            ["reason"] = "ambiguous_parent_path",
+                            ["parentPath"] = newParentPath
+                        });
+                }
+
+                if (!resolved.Hierarchy.IsPrefabMode && !parentMatches[0].ActiveInHierarchy)
+                {
+                    throw new EditorException(
+                        ErrorCodes.PreconditionFailed,
+                        "Akio 在场景模式下无法直接寻址未激活的新父级 GameObject。",
+                        new Dictionary<string, string>(StringComparer.Ordinal)
+                        {
+                            ["stage"] = ToolCallStage,
+                            ["reason"] = "akio_inactive_parent_unsupported",
+                            ["parentPath"] = newParentPath
+                        });
+                }
+            }
+
+            var wouldChange = AkioGameObjectAuthoringProtocol.ComputeWouldChange(
+                modifyRequest,
+                resolved.TargetNode);
+            var currentParentPath = AkioGameObjectAuthoringProtocol.ResolveParentPath(
+                resolved.TargetNode.Path);
+            var expectedParentPath = modifyRequest.ParentPath ?? currentParentPath;
+            var expectedName = modifyRequest.Name ?? resolved.TargetNode.Name;
+            var predictedPath = AkioGameObjectAuthoringProtocol.CombineHierarchyPath(
+                expectedParentPath,
+                expectedName);
+
+            if (modifyRequest.EffectiveDryRun)
+            {
+                return new EditorOperationResult
+                {
+                    Handle = job.CreateHandle(OperationStatus.Completed),
+                    Status = OperationStatus.Completed,
+                    OutputJson = AkioGameObjectAuthoringProtocol.SerializeModifyData(
+                        new UnityGameObjectModifyData
+                        {
+                            SceneName = resolved.SceneInfo.SceneName,
+                            ScenePath = resolved.SceneInfo.ScenePath,
+                            InstanceId = resolved.InstanceId,
+                            HierarchyPath = predictedPath,
+                            PreviousHierarchyPath = resolved.TargetNode.Path,
+                            Name = expectedName,
+                            ActiveSelf = modifyRequest.Active ?? resolved.TargetNode.IsActive,
+                            Tag = modifyRequest.Tag ?? resolved.TargetNode.Tag,
+                            Layer = modifyRequest.Layer
+                                ?? (resolved.TargetNode.HasLayer ? resolved.TargetNode.Layer : 0),
+                            Modified = false,
+                            DryRun = true,
+                            WouldChange = wouldChange,
+                            Verified = false
+                        })
+                };
+            }
+
+            writeStarted = true;
+            var modifyResult = await InvokeToolAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    AkioGameObjectAuthoringProtocol.ModifyToolName,
+                    AkioGameObjectAuthoringProtocol.CreateModifyToolInput(
+                        resolved.TargetNode.Path,
+                        modifyRequest),
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+            var modified = AkioGameObjectAuthoringProtocol.ParseModifyToolResult(
+                modifyResult,
+                ToolCallStage);
+
+            if (modifyRequest.Tag is not null
+                && !string.Equals(modified.Tag, modifyRequest.Tag, StringComparison.Ordinal))
+            {
+                throw CreateGameObjectUncertainException(
+                    "modify_gameobject 修改后 tag 未生效（可能标签不存在），无法确认对象状态，禁止自动重试。",
+                    "modify_tag_mismatch");
+            }
+
+            if (modifyRequest.Layer.HasValue && modified.Layer != modifyRequest.Layer.Value)
+            {
+                throw CreateGameObjectUncertainException(
+                    "modify_gameobject 修改后 layer 未生效，无法确认对象状态，禁止自动重试。",
+                    "modify_layer_mismatch");
+            }
+
+            AkioGameObjectAuthoringProtocol.HierarchySnapshot hierarchyAfter;
+            try
+            {
+                var hierarchyAfterResult = await InvokeToolAsync(
+                        projectPath,
+                        timeoutMilliseconds,
+                        AkioGameObjectAuthoringProtocol.GetHierarchyToolName,
+                        AkioGameObjectAuthoringProtocol.CreateGetHierarchyInput(),
+                        job.CancellationToken)
+                    .ConfigureAwait(false);
+                hierarchyAfter = AkioGameObjectAuthoringProtocol.ParseHierarchy(
+                    hierarchyAfterResult,
+                    ToolCallStage);
+            }
+            catch (Exception exception) when (exception is not EditorException { Code: ErrorCodes.ExecutionUncertain })
+            {
+                throw CreateGameObjectUncertainException(
+                    "修改 GameObject 后回读场景层级失败，无法确认对象状态，禁止自动重试。",
+                    "modify_readback_failed",
+                    exception);
+            }
+
+            var expectedPathAfter = !string.IsNullOrWhiteSpace(modified.Path)
+                ? modified.Path
+                : predictedPath;
+            var postMatches = AkioGameObjectAuthoringProtocol.FindNodesByPath(
+                hierarchyAfter,
+                expectedPathAfter);
+            if (postMatches.Count == 0)
+            {
+                throw CreateGameObjectUncertainException(
+                    "修改 GameObject 后回读层级未找到目标对象，禁止自动重试。",
+                    "modify_verification_not_found");
+            }
+
+            AkioGameObjectAuthoringProtocol.HierarchyNode? verifiedNode = null;
+            for (var i = postMatches.Count - 1; i >= 0; i--)
+            {
+                var candidate = postMatches[i];
+                var parentMatchesExpected = modifyRequest.ParentPath is null
+                    || string.Equals(
+                        AkioGameObjectAuthoringProtocol.ResolveParentPath(candidate.Path),
+                        modifyRequest.ParentPath,
+                        StringComparison.Ordinal);
+                var nameMatchesExpected = modifyRequest.Name is null
+                    || string.Equals(candidate.Name, modifyRequest.Name, StringComparison.Ordinal);
+                var activeMatchesExpected = !modifyRequest.Active.HasValue
+                    || candidate.IsActive == modifyRequest.Active.Value;
+                var tagMatchesExpected = modifyRequest.Tag is null
+                    || !candidate.HasTag
+                    || string.Equals(candidate.Tag, modifyRequest.Tag, StringComparison.Ordinal);
+                var layerMatchesExpected = !modifyRequest.Layer.HasValue
+                    || !candidate.HasLayer
+                    || candidate.Layer == modifyRequest.Layer.Value;
+
+                if (parentMatchesExpected
+                    && nameMatchesExpected
+                    && activeMatchesExpected
+                    && tagMatchesExpected
+                    && layerMatchesExpected)
+                {
+                    verifiedNode = candidate;
+                    break;
+                }
+            }
+
+            if (verifiedNode is null)
+            {
+                throw CreateGameObjectUncertainException(
+                    "修改 GameObject 后回读属性与预期不一致，禁止自动重试。",
+                    "modify_verification_mismatch");
+            }
+
+            return new EditorOperationResult
+            {
+                Handle = job.CreateHandle(OperationStatus.Completed),
+                Status = OperationStatus.Completed,
+                OutputJson = AkioGameObjectAuthoringProtocol.SerializeModifyData(
+                    new UnityGameObjectModifyData
+                    {
+                        SceneName = resolved.SceneInfo.SceneName,
+                        ScenePath = resolved.SceneInfo.ScenePath,
+                        InstanceId = !string.IsNullOrEmpty(modified.Id) ? modified.Id : resolved.InstanceId,
+                        HierarchyPath = verifiedNode.Path,
+                        PreviousHierarchyPath = resolved.TargetNode.Path,
+                        Name = verifiedNode.Name,
+                        ActiveSelf = verifiedNode.IsActive,
+                        Tag = verifiedNode.HasTag ? verifiedNode.Tag : modified.Tag,
+                        Layer = verifiedNode.HasLayer ? verifiedNode.Layer : modified.Layer,
+                        Modified = modified.Modified,
+                        DryRun = false,
+                        WouldChange = wouldChange,
+                        Verified = true
+                    })
+            };
+        }
+        catch (Exception exception)
+        {
+            return MapGameObjectAuthoringFailure(job, writeStarted, exception);
+        }
+    }
+
+    private async Task<EditorOperationResult> ExecuteGameObjectDeleteAsync(
+        EditorJob job,
+        string projectPath,
+        AkioGameObjectAuthoringProtocol.DeleteRequest deleteRequest,
+        int? preflightEditorProcessId,
+        int timeoutMilliseconds)
+    {
+        var writeStarted = false;
+        try
+        {
+            var resolved = await ResolveGameObjectTargetAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    deleteRequest.Target,
+                    preflightEditorProcessId,
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+
+            if (deleteRequest.EffectiveDryRun)
+            {
+                return new EditorOperationResult
+                {
+                    Handle = job.CreateHandle(OperationStatus.Completed),
+                    Status = OperationStatus.Completed,
+                    OutputJson = AkioGameObjectAuthoringProtocol.SerializeDeleteData(
+                        new UnityGameObjectDeleteData
+                        {
+                            SceneName = resolved.SceneInfo.SceneName,
+                            ScenePath = resolved.SceneInfo.ScenePath,
+                            InstanceId = resolved.InstanceId,
+                            HierarchyPath = resolved.TargetNode.Path,
+                            Name = resolved.TargetNode.Name,
+                            DryRun = true,
+                            WouldDelete = true,
+                            Deleted = false,
+                            Verified = false
+                        })
+                };
+            }
+
+            writeStarted = true;
+            var deleteResult = await InvokeToolAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    AkioGameObjectAuthoringProtocol.DeleteToolName,
+                    AkioGameObjectAuthoringProtocol.CreateDeleteToolInput(resolved.TargetNode.Path),
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+            var deleted = AkioGameObjectAuthoringProtocol.ParseDeleteToolResult(
+                deleteResult,
+                ToolCallStage);
+
+            if (deleted.DeletedCount == 0 && deleted.NotFoundCount > 0)
+            {
+                throw new EditorException(
+                    ErrorCodes.NotFound,
+                    "目标 GameObject 不存在。",
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["stage"] = ToolCallStage,
+                        ["reason"] = "gameobject_not_found",
+                        ["hierarchyPath"] = resolved.TargetNode.Path,
+                        [AkioGameObjectAuthoringProtocol.HandlerReportedDetailKey] = "true"
+                    });
+            }
+
+            if (deleted.DeletedCount < 1)
+            {
+                throw CreateGameObjectUncertainException(
+                    "delete_gameobject 未确认删除计数，无法确认对象状态，禁止自动重试。",
+                    "delete_not_confirmed");
+            }
+
+            AkioGameObjectAuthoringProtocol.HierarchySnapshot hierarchyAfter;
+            try
+            {
+                var hierarchyAfterResult = await InvokeToolAsync(
+                        projectPath,
+                        timeoutMilliseconds,
+                        AkioGameObjectAuthoringProtocol.GetHierarchyToolName,
+                        AkioGameObjectAuthoringProtocol.CreateGetHierarchyInput(),
+                        job.CancellationToken)
+                    .ConfigureAwait(false);
+                hierarchyAfter = AkioGameObjectAuthoringProtocol.ParseHierarchy(
+                    hierarchyAfterResult,
+                    ToolCallStage);
+            }
+            catch (Exception exception) when (exception is not EditorException { Code: ErrorCodes.ExecutionUncertain })
+            {
+                throw CreateGameObjectUncertainException(
+                    "删除 GameObject 后回读场景层级失败，无法确认对象是否已移除，禁止自动重试。",
+                    "delete_readback_failed",
+                    exception);
+            }
+
+            var remainingMatches = AkioGameObjectAuthoringProtocol.FindNodesByPath(
+                hierarchyAfter,
+                resolved.TargetNode.Path);
+            if (remainingMatches.Count > 0)
+            {
+                throw CreateGameObjectUncertainException(
+                    "删除 GameObject 后回读仍检测到目标对象存在于场景中，禁止自动重试。",
+                    "delete_verification_still_exists");
+            }
+
+            return new EditorOperationResult
+            {
+                Handle = job.CreateHandle(OperationStatus.Completed),
+                Status = OperationStatus.Completed,
+                OutputJson = AkioGameObjectAuthoringProtocol.SerializeDeleteData(
+                    new UnityGameObjectDeleteData
+                    {
+                        SceneName = resolved.SceneInfo.SceneName,
+                        ScenePath = resolved.SceneInfo.ScenePath,
+                        InstanceId = resolved.InstanceId,
+                        HierarchyPath = resolved.TargetNode.Path,
+                        Name = resolved.TargetNode.Name,
+                        DryRun = false,
+                        WouldDelete = true,
+                        Deleted = true,
+                        Verified = true
+                    })
+            };
+        }
+        catch (Exception exception)
+        {
+            return MapGameObjectAuthoringFailure(job, writeStarted, exception);
+        }
+    }
+
+    private async Task<ResolvedGameObjectTarget> ResolveGameObjectTargetAsync(
+        string projectPath,
+        int timeoutMilliseconds,
+        UnityObjectSelector target,
+        int? preflightEditorProcessId,
+        CancellationToken cancellationToken)
+    {
+        var sceneInfoResult = await InvokeToolAsync(
+                projectPath,
+                timeoutMilliseconds,
+                AkioGameObjectAuthoringProtocol.GetSceneInfoToolName,
+                AkioGameObjectAuthoringProtocol.CreateGetSceneInfoInput(),
+                cancellationToken)
+            .ConfigureAwait(false);
+        var sceneInfo = AkioGameObjectAuthoringProtocol.ParseSceneInfo(
+            sceneInfoResult,
+            ToolCallStage);
+        if (!sceneInfo.IsLoaded)
+        {
+            throw new EditorException(
+                ErrorCodes.PreconditionFailed,
+                "当前没有已加载的活动场景，无法定位 GameObject。",
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["stage"] = ToolCallStage,
+                    ["reason"] = "no_active_scene"
+                });
+        }
+
+        if (target.HierarchyPath is not null)
+        {
+            if (target.ScenePath is not null
+                && !string.Equals(target.ScenePath, sceneInfo.ScenePath, StringComparison.Ordinal))
+            {
+                throw new EditorException(
+                    ErrorCodes.PreconditionFailed,
+                    "目标对象所属场景与当前活动场景不一致。",
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["stage"] = ToolCallStage,
+                        ["reason"] = "scene_path_mismatch",
+                        ["expectedScenePath"] = target.ScenePath,
+                        ["actualScenePath"] = sceneInfo.ScenePath
+                    });
+            }
+        }
+        else
+        {
+            if (!preflightEditorProcessId.HasValue
+                || preflightEditorProcessId.Value != target.EditorProcessId.GetValueOrDefault())
+            {
+                throw new EditorException(
+                    ErrorCodes.PreconditionFailed,
+                    "目标对象的 Editor 进程引用已失效或与当前进程不一致。",
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["stage"] = ToolCallStage,
+                        ["reason"] = "editor_process_mismatch"
+                    });
+            }
+
+            if (!string.Equals(target.ScenePath, sceneInfo.ScenePath, StringComparison.Ordinal))
+            {
+                throw new EditorException(
+                    ErrorCodes.PreconditionFailed,
+                    "目标对象所属场景与当前活动场景不一致。",
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["stage"] = ToolCallStage,
+                        ["reason"] = "scene_path_mismatch",
+                        ["expectedScenePath"] = target.ScenePath ?? string.Empty,
+                        ["actualScenePath"] = sceneInfo.ScenePath
+                    });
+            }
+        }
+
+        var hierarchyResult = await InvokeToolAsync(
+                projectPath,
+                timeoutMilliseconds,
+                AkioGameObjectAuthoringProtocol.GetHierarchyToolName,
+                AkioGameObjectAuthoringProtocol.CreateGetHierarchyInput(),
+                cancellationToken)
+            .ConfigureAwait(false);
+        var hierarchy = AkioGameObjectAuthoringProtocol.ParseHierarchy(
+            hierarchyResult,
+            ToolCallStage);
+
+        if (target.HierarchyPath is not null)
+        {
+            var pathMatches = AkioGameObjectAuthoringProtocol.FindNodesByPath(
+                hierarchy,
+                target.HierarchyPath);
+            if (pathMatches.Count == 0)
+            {
+                throw new EditorException(
+                    ErrorCodes.NotFound,
+                    "当前活动场景中不存在目标 GameObject。",
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["stage"] = ToolCallStage,
+                        ["reason"] = "target_not_found",
+                        ["hierarchyPath"] = target.HierarchyPath
+                    });
+            }
+
+            if (pathMatches.Count > 1)
+            {
+                throw new EditorException(
+                    ErrorCodes.PreconditionFailed,
+                    "当前活动场景中存在多个相同层级路径的 GameObject，无法唯一确定目标。",
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["stage"] = ToolCallStage,
+                        ["reason"] = "ambiguous_hierarchy_path",
+                        ["hierarchyPath"] = target.HierarchyPath
+                    });
+            }
+
+            var targetNode = pathMatches[0];
+            if (!hierarchy.IsPrefabMode && !targetNode.ActiveInHierarchy)
+            {
+                throw new EditorException(
+                    ErrorCodes.PreconditionFailed,
+                    "Akio 在场景模式下无法直接寻址未激活的 GameObject。",
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["stage"] = ToolCallStage,
+                        ["reason"] = "akio_inactive_gameobject_unsupported",
+                        ["hierarchyPath"] = targetNode.Path
+                    });
+            }
+
+            var findResult = await InvokeToolAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    AkioGameObjectAuthoringProtocol.FindGameObjectsToolName,
+                    AkioGameObjectAuthoringProtocol.CreateFindGameObjectsByNameInput(targetNode.Name),
+                    cancellationToken)
+                .ConfigureAwait(false);
+            var foundObjects = AkioGameObjectAuthoringProtocol.ParseFoundGameObjects(
+                findResult,
+                ToolCallStage);
+            var idMatches = foundObjects
+                .Where(item => string.Equals(item.Path, targetNode.Path, StringComparison.Ordinal))
+                .ToList();
+            var instanceId = idMatches.Count == 1 ? idMatches[0].Id : string.Empty;
+
+            return new ResolvedGameObjectTarget(sceneInfo, hierarchy, targetNode, instanceId);
+        }
+        else
+        {
+            var findResult = await InvokeToolAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    AkioGameObjectAuthoringProtocol.FindGameObjectsToolName,
+                    AkioGameObjectAuthoringProtocol.CreateFindAllGameObjectsInput(),
+                    cancellationToken)
+                .ConfigureAwait(false);
+            var foundObjects = AkioGameObjectAuthoringProtocol.ParseFoundGameObjects(
+                findResult,
+                ToolCallStage);
+            var idMatches = foundObjects
+                .Where(item => string.Equals(item.Id, target.InstanceId, StringComparison.Ordinal))
+                .ToList();
+            if (idMatches.Count == 0)
+            {
+                throw new EditorException(
+                    ErrorCodes.NotFound,
+                    "当前编辑器中不存在指定的 instanceId GameObject。",
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["stage"] = ToolCallStage,
+                        ["reason"] = "target_not_found",
+                        ["instanceId"] = target.InstanceId ?? string.Empty
+                    });
+            }
+
+            if (idMatches.Count > 1)
+            {
+                throw new EditorException(
+                    ErrorCodes.PreconditionFailed,
+                    "检测到重复的 instanceId，无法唯一确定目标 GameObject。",
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["stage"] = ToolCallStage,
+                        ["reason"] = "ambiguous_instance_id",
+                        ["instanceId"] = target.InstanceId ?? string.Empty
+                    });
+            }
+
+            var found = idMatches[0];
+            var pathMatches = AkioGameObjectAuthoringProtocol.FindNodesByPath(hierarchy, found.Path);
+            if (pathMatches.Count == 0)
+            {
+                throw new EditorException(
+                    ErrorCodes.NotFound,
+                    "目标 instanceId 未出现在当前活动场景层级中。",
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["stage"] = ToolCallStage,
+                        ["reason"] = "target_not_in_active_scene",
+                        ["instanceId"] = found.Id,
+                        ["hierarchyPath"] = found.Path
+                    });
+            }
+
+            if (pathMatches.Count > 1)
+            {
+                throw new EditorException(
+                    ErrorCodes.PreconditionFailed,
+                    "当前活动场景中存在多个相同层级路径的 GameObject，无法唯一确定目标。",
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["stage"] = ToolCallStage,
+                        ["reason"] = "ambiguous_hierarchy_path",
+                        ["hierarchyPath"] = found.Path
+                    });
+            }
+
+            var targetNode = pathMatches[0];
+            if (!hierarchy.IsPrefabMode && !targetNode.ActiveInHierarchy)
+            {
+                throw new EditorException(
+                    ErrorCodes.PreconditionFailed,
+                    "Akio 在场景模式下无法直接寻址未激活的 GameObject。",
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["stage"] = ToolCallStage,
+                        ["reason"] = "akio_inactive_gameobject_unsupported",
+                        ["hierarchyPath"] = targetNode.Path
+                    });
+            }
+
+            return new ResolvedGameObjectTarget(sceneInfo, hierarchy, targetNode, found.Id);
+        }
+    }
+
+    private EditorOperationResult MapGameObjectAuthoringFailure(
+        EditorJob job,
+        bool writeStarted,
+        Exception exception)
+    {
+        if (exception is EditorException uncertain && uncertain.Code == ErrorCodes.ExecutionUncertain)
+        {
+            return CreateErrorResult(job, OperationStatus.Uncertain, uncertain);
+        }
+
+        if (exception is OperationCanceledException)
+        {
+            var mapped = MapException(exception, ToolCallStage, job.CancellationToken, job.ToolName);
+            return writeStarted && job.HasWriteRisk
+                ? CreateUncertainResult(job, mapped)
+                : CreateCancelledResult(job, mapped);
+        }
+
+        if (exception is TimeoutException)
+        {
+            var mapped = MapException(exception, ToolCallStage, job.CancellationToken, job.ToolName);
+            return writeStarted && job.HasWriteRisk
+                ? CreateUncertainResult(job, mapped)
+                : CreateFailedResult(job, mapped);
+        }
+
+        var error = MapException(exception, ToolCallStage, job.CancellationToken, job.ToolName);
+        var isConfirmedHandlerError = error.Details.TryGetValue(
+            AkioGameObjectAuthoringProtocol.HandlerReportedDetailKey,
+            out var reported)
+            && string.Equals(reported, "true", StringComparison.Ordinal);
+
+        if (writeStarted
+            && job.HasWriteRisk
+            && !IsConfirmedPreWriteRefusal(error)
+            && !isConfirmedHandlerError)
+        {
+            return CreateUncertainWriteResult(job, error);
+        }
+
+        return CreateFailedResult(job, error);
+    }
+
+    private static EditorException CreateGameObjectUncertainException(
+        string message,
+        string reason,
+        Exception? innerException = null)
+    {
+        var details = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["stage"] = ToolCallStage,
+            ["reason"] = reason,
+            ["sideEffectRisk"] = "possible"
+        };
+        if (innerException is EditorException editorException)
+        {
+            details["causeCode"] = editorException.Code;
+        }
+        else if (innerException is not null)
+        {
+            details["causeType"] = innerException.GetType().Name;
+        }
+
+        return new EditorException(ErrorCodes.ExecutionUncertain, message, details);
+    }
+
     private Task<UnityCliProcessResult> InvokeToolAsync(
         string projectPath,
         int timeoutMilliseconds,
@@ -992,7 +2014,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         {
             throw new EditorException(
                 ErrorCodes.PreconditionFailed,
-                "Play Mode 下不允许打开或保存场景。",
+                "Play Mode 下不允许修改场景结构或打开/保存场景。",
                 new Dictionary<string, string>(StringComparer.Ordinal)
                 {
                     ["stage"] = StatusStage,

@@ -1502,3 +1502,9 @@ trace.session.start(
 - 冻结并实施 [0031](../decisions/0031-p2-scene-open-save.md)：新增 `unity.scene.open` 与 `unity.scene.save` 公开契约、`catalog/operations.json`（升至 31 个操作）、`CapabilityRegistryFactory`、Operations Handler（含统一 `Mutating=true`、非空 `WriteScope`、`ProofData` 与 `EXECUTION_UNCERTAIN` 收敛）及 Official/Akio 双 Provider 协议。
 - 回归测试：`UnitySceneLifecycleHandlerTests|OfficialSceneLifecycleTests|AkioSceneLifecycleTests|McpToolCatalogTests|ArchitectureTests` **147/147** 通过，退出 `0`。
 - 实机验收（`unity-verification` 空白 `6000.6.0f1` 工程）：Official（`4a1c670fa255485d83158829c5edc52d`，收据 SHA-256 `96a11f0978f111e5c5d35cc41ff53183d9c274449431de58ba98781ba0eea253`）与 Akio（`c496cad7d97c45578aaaf730bb3b4527`，收据 SHA-256 `1ed94d76148d359bdc82eb5630a1ed5570efb70d0687ec7fbb2779d4c701417d`）各自 10/10 CLI 与 stdio MCP 调用全部通过，退出后 Editor 进程归零。脱敏收据见 [`2026-12-03-p2-scene-lifecycle.json`](../evidence/2026-12-03-p2-scene-lifecycle.json)。
+
+## Stage 2 / S2.2 收口：`unity.gameobject.create` / `modify` / `delete`（2026-12-03）
+
+- 冻结并实施 [0032](../decisions/0032-p2-gameobject-authoring.md)：新增 `unity.gameobject.create`、`unity.gameobject.modify`、`unity.gameobject.delete` 公开契约、`catalog/operations.json`（升至 34 个操作）、`CapabilityRegistryFactory`、Operations Handler 及 Official/Akio 双 Provider 协议（含 Akio `find_gameobject` 单数工具名修正、未激活子对象创建/拦截及写后层级回读）。
+- 回归测试：`AkioGameObjectAuthoringTests|OfficialGameObjectAuthoringTests|UnityGameObjectAuthoringHandlerTests` **174/174** 通过（扩域 S2.1+S2.2+Catalog+Architecture 共 **393/393** 通过），退出 `0`。
+- 实机验收（`unity-verification` 空白 `6000.6.0f1` 工程）：Official（`097c6a5f00274ae9a4926dedbd45c2f7`，收据 SHA-256 `0be650479fa7a1e678318e47aa7ce1a04dccf023a07ca883ba23f27d18b0b673`）与 Akio（`bd86c7c399eb4393b08e9ae802cd3a04`，收据 SHA-256 `d2c767faa72a1a634801fb7fc3f002390648b1e337d74d0b961205e3c6004d72`）各自 10/10 CLI 与 stdio MCP 调用全部通过（含脏场景阻止切换与保存 `changedAssets=1`），退出后 Editor 进程归零。脱敏收据见 [`2026-12-03-p2-gameobject-authoring.json`](../evidence/2026-12-03-p2-gameobject-authoring.json)。
