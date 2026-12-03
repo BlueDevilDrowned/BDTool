@@ -14,10 +14,10 @@
 
 持续推进 Unity AI 能力融合计划：按历史计划的完成定义逐项实现、审核、验证和回写。每个已授权切片必须经过主代理审核，并记录真实命令、退出码、证据等级、限制和下一项。
 
-本轮只做工作区文档与目录职责整理、历史记录归档和 `codex/fusion-plan` 同步；不启动新的 Unity 验收，不推进 P1/B2/M12。以下路径永久不触碰：
+本轮只做工作区清理、文档职责整理和主线同步；不启动新的 Unity 验收，不推进 P1/B2/M12。后续真实 Unity 验收只能使用专门新建的空白隔离项目。以下路径永久不触碰：
 
 - `E:/AI/BDTools/BDTool`：主开发树，保留用户脏改动；不切换、不重置、不覆盖、不批量暂存；
-- `D:/UnityHub/Project/TitanFall2验证`：原始工程，不读取、不写入、不驱动。
+- `D:/UnityHub/Project/TitanFall2验证`：原始工程及其任何副本，永不读取、写入或驱动。
 
 ## 2. 已确认完成的切片
 
@@ -46,7 +46,7 @@ Activity 附件声明、项目检查一致性、正向资产依赖等已有切�
 
 当前状态：`unverified / blocked-by-binding-gate`。
 
-恢复 P1 时，必须先在 E 盘隔离 Unity 6 测试项目中证明 Official Editor 唯一绑定，再以同一实例、同一事件序列取得非阻塞编译窗口样本。未证明绑定前不得向任何 Editor 发送测试操作，也不得以离线模拟、单次 `false` 或事后进程归零推导真实 Editor 结论。
+恢复 P1 时，必须先在 `E:/AI/BDTools/unity-verification/` 下专门新建一个空白 Unity 6 测试项目，并证明 Official Editor 唯一绑定到这个新项目，再以同一实例、同一事件序列取得非阻塞编译窗口样本。禁止使用 `D:/UnityHub/Project/TitanFall2验证` 或其副本。未证明绑定前不得向任何 Editor 发送测试操作，也不得以离线模拟、单次 `false` 或事后进程归零推导真实 Editor 结论。
 
 现场最低门禁：
 
@@ -54,12 +54,12 @@ Activity 附件声明、项目检查一致性、正向资产依赖等已有切�
 2. 唯一 `Unity.exe` PID、启动 PID、目标项目 `-projectPath`、项目描述符、心跳、端口所有权相互一致；
 3. 只有 `begin` 已出现且 `end` 尚未出现时才可取窗口样本；越过窗口即报告未命中；
 4. 区分客户端 deadline、HTTP/协议失败、dispatcher 忙、Editor 未绑定和真实编译状态；
-5. 所有临时项目、日志和证据仍放 E 盘测试区，不读取原始 TitanFall2 工程。
+5. 测试项目必须从空白模板在 `E:/AI/BDTools/unity-verification/` 下新建；日志、临时文件和证据也只放 E 盘测试区，不复制或读取原始 TitanFall2 工程。
 
 ### 3.2 主线同步事实
 
 - 阶段完成后的主线合并要求已生效：A、B1、B2、M11 检查点均已由 git merge-base --is-ancestor 核验为 origin/main 祖先。
-- origin/codex/* 阶段分支继续保留用于审计；本地已无依赖且已合并的阶段 worktree 已清理。
+- origin/codex/* 阶段分支继续保留用于审计；本地阶段分支和无依赖的阶段 worktree 已清理，不以本地副本作为后续验收环境。
 - 本轮文档结构和主线状态同步必须在干净 worktree/审核合并流程中完成，不得操作脏的 E:/AI/BDTools/BDTool。
 
 ### 3.3 明确不在本轮
