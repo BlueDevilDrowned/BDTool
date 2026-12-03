@@ -6,8 +6,25 @@ using UnityEditor;
 using UnityEngine;
 
 /// <summary>仅在新建 Akio 验收工程显式启动，确认实际缓存并为本次批处理提供正常退出通道。</summary>
+[InitializeOnLoad]
 public static class P1AkioGuard
 {
+    private const string QuitSessionKey = "P1AkioGuard_QuitFile";
+
+    static P1AkioGuard()
+    {
+        var quit = SessionState.GetString(QuitSessionKey, string.Empty);
+        if (!string.IsNullOrEmpty(quit))
+        {
+            AttachQuitWatcher(quit);
+        }
+    }
+
+    private static void AttachQuitWatcher(string quit)
+    {
+        EditorApplication.update += () => { if (File.Exists(quit)) EditorApplication.Exit(0); };
+    }
+
     /// <summary>显式验证工程与实际缓存后，仅监听本轮退出文件。</summary>
     public static void Begin()
     {
@@ -24,7 +41,8 @@ public static class P1AkioGuard
             Path.GetFullPath(Path.Combine(run, "gi")), StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Effective GI path not confirmed");
         string quit = Path.Combine(run, "end-test");
+        SessionState.SetString(QuitSessionKey, quit);
         Debug.Log("P1_AKIO_BOUND gi=verified");
-        EditorApplication.update += () => { if (File.Exists(quit)) EditorApplication.Exit(0); };
+        AttachQuitWatcher(quit);
     }
 }

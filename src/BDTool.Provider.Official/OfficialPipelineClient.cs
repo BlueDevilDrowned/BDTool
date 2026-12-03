@@ -192,7 +192,7 @@ internal sealed class OfficialPipelineClient : IOfficialPipelineClient
         }
 
         if (!body.TryGetProperty("result", out var result)
-            || result.ValueKind != JsonValueKind.Object)
+            || result.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
         {
             throw new OfficialPipelineException(
                 ErrorCodes.ExecutionFailed,

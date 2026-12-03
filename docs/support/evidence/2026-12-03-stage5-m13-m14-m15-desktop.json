@@ -1,0 +1,113 @@
+{
+  "slice": "Stage5-M13-M14-M15-Desktop",
+  "date": "2026-12-03",
+  "adrs": [
+    "docs/support/decisions/0035-m13-build-validation.md",
+    "docs/support/decisions/0036-m14-trace-replay.md",
+    "docs/support/decisions/0037-m15-advanced-domains-desktop.md"
+  ],
+  "unityVersion": "6000.6.0f1",
+  "projectTemplate": "blank-unity-createProject",
+  "externalMcpResources": "unavailable / unverified",
+  "targetedDotnetTests": {
+    "filter": "Stage5M13M14M15DesktopTests|M12TestsScreenshotJobsTests|PresentationTests|ActivityLookupTests|ArchitectureTests|McpToolCatalogTests|OfficialEditorKernelTests|AkioEditorKernelTests|OfficialPipelineClientTests|PrefabAuthoring|GameObjectAuthoring|SceneLifecycle|ApplicationGatewayTests",
+    "passed": 729,
+    "failed": 0,
+    "skipped": 0,
+    "exitCode": 0
+  },
+  "offlineSelfTest": {
+    "command": "P1VerificationRunner.dll --offline-self-test",
+    "passedCases": 60,
+    "exitCode": 0
+  },
+  "desktopVerification": {
+    "offscreenCaptures": [
+      "overview-dark-1440.png (1440x900@96dpi, exit=0)",
+      "overview-light-1440.png (1440x900@96dpi, exit=0)",
+      "unity-dark-1440.png (1440x900@96dpi, exit=0)",
+      "operations-dark-1100.png (1100x720@96dpi, exit=0)",
+      "artifacts-dark-144dpi.png (1440x900@144dpi, exit=0)",
+      "codex-dark-1440.png (1440x900@96dpi, exit=0)",
+      "formation-dark-1440.png (1440x900@96dpi, exit=0)",
+      "settings-light-1440.png (1440x900@96dpi, exit=0)",
+      "activity-dark-1440.png (1440x900@96dpi, exit=0)"
+    ],
+    "visibleWindowSmokeTest": {
+      "windowTitle": "BDTool Studio",
+      "exitedCleanly": true
+    },
+    "uiaScriptNote": "Test-DesktopActivityLookup.ps1 requires PowerShell 7.5 (not installed on host; Windows PowerShell 5.1 only)."
+  },
+  "official": {
+    "runId": "5c67311712464afdb028bbc7d72d2cc6",
+    "pipelinePackage": "com.unity.pipeline@0.10.0-exp.1",
+    "binding": {
+      "editorPid": 44060,
+      "port": 7800,
+      "ownedImportWorkers": 1,
+      "ignoredHubHelpers": 1
+    },
+    "calls": [
+      { "source": "cli", "operationId": "unity.scene.open", "case": "open_scene_a", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "unity.build.validate", "case": "dry_run_valid", "exitCode": 0, "status": "completed", "artifactsCount": 1 },
+      { "source": "cli", "operationId": "unity.build.validate", "case": "protected_output_rejected", "exitCode": 5, "status": "failed", "errorCodes": ["PRECONDITION_FAILED"], "artifactsCount": 1 },
+      { "source": "cli", "operationId": "workflow.validate-build", "case": "dry_run_no_tests", "exitCode": 0, "status": "completed", "artifactsCount": 1 },
+      { "source": "mcp", "operationId": "workflow.validate-build", "case": "dry_run_with_passing_tests", "exitCode": 0, "status": "completed", "artifactsCount": 1 },
+      { "source": "cli", "operationId": "unity.build.validate", "case": "real_player_build", "exitCode": 0, "status": "completed", "artifactsCount": 1 },
+      { "source": "mcp", "operationId": "unity.build.status", "case": "query_real_build_status", "exitCode": 0, "status": "completed", "artifactsCount": 1 },
+      { "source": "cli", "operationId": "unity.trace.session", "case": "capture_capped_max_events", "exitCode": 0, "status": "completed", "artifactsCount": 1 },
+      { "source": "mcp", "operationId": "unity.trace.query", "case": "query_session_by_id", "exitCode": 0, "status": "completed", "artifactsCount": 0 },
+      { "source": "cli", "operationId": "unity.trace.replay", "case": "replay_matching_env", "exitCode": 0, "status": "completed", "artifactsCount": 1 },
+      { "source": "mcp", "operationId": "unity.trace.compare", "case": "compare_baseline_vs_replay", "exitCode": 0, "status": "completed", "artifactsCount": 1 },
+      { "source": "cli", "operationId": "unity.trace.replay", "case": "replay_scene_mismatch_rejected", "exitCode": 5, "status": "failed", "errorCodes": ["PRECONDITION_FAILED"], "artifactsCount": 1 },
+      { "source": "cli", "operationId": "unity.animator.controller", "case": "create_dry_run", "exitCode": 0, "status": "completed", "verified": false },
+      { "source": "cli", "operationId": "workflow.verify-animator", "case": "create_and_verify_sha256", "exitCode": 0, "status": "completed", "verified": true, "artifactsCount": 1 },
+      { "source": "cli", "operationId": "unity.animator.controller", "case": "add_parameter_completed", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "mcp", "operationId": "unity.profiler.snapshot", "case": "snapshot_with_timing", "exitCode": 0, "status": "completed", "verified": true, "artifactsCount": 1 },
+      { "source": "cli", "operationId": "workflow.profile-performance", "case": "profile_and_trace", "exitCode": 0, "status": "completed", "verified": true, "artifactsCount": 1 },
+      { "source": "cli", "operationId": "unity.runtime.playmode", "case": "playmode_start", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "unity.runtime.playmode", "case": "playmode_stop", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "mcp", "operationId": "workflow.runtime-debug", "case": "closed_loop_runtime_debug", "exitCode": 0, "status": "completed", "verified": true, "artifactsCount": 1 }
+    ],
+    "editorExitedCleanly": true,
+    "postExitEditorProcesses": 0,
+    "localReceiptSha256": "8ada6dd3bbd66f564e65f7990c285e167bd47b11285a1d8e7616e16db9767c81"
+  },
+  "akio": {
+    "runId": "315512e85a57472f8ec7619a67126999",
+    "bridgePackage": "com.akiojin.unity-cli-bridge@0.19.1",
+    "unityCliVersion": "0.19.1",
+    "binding": {
+      "editorPid": 14848,
+      "port": 56059,
+      "ownedImportWorkers": 1,
+      "ignoredHubHelpers": 1
+    },
+    "calls": [
+      { "source": "cli", "operationId": "unity.scene.open", "case": "open_scene_a", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "unity.build.validate", "case": "dry_run_valid", "exitCode": 0, "status": "completed", "artifactsCount": 1 },
+      { "source": "cli", "operationId": "unity.build.validate", "case": "protected_output_rejected", "exitCode": 5, "status": "failed", "errorCodes": ["PRECONDITION_FAILED"], "artifactsCount": 1 },
+      { "source": "cli", "operationId": "workflow.validate-build", "case": "dry_run_no_tests", "exitCode": 0, "status": "completed", "artifactsCount": 1 },
+      { "source": "mcp", "operationId": "workflow.validate-build", "case": "dry_run_with_passing_tests", "exitCode": 0, "status": "completed", "artifactsCount": 1 },
+      { "source": "cli", "operationId": "unity.build.validate", "case": "real_player_build", "exitCode": 0, "status": "completed", "artifactsCount": 1 },
+      { "source": "mcp", "operationId": "unity.build.status", "case": "query_real_build_status", "exitCode": 0, "status": "completed", "artifactsCount": 1 },
+      { "source": "cli", "operationId": "unity.trace.session", "case": "capture_capped_max_events", "exitCode": 0, "status": "completed", "artifactsCount": 1 },
+      { "source": "mcp", "operationId": "unity.trace.query", "case": "query_session_by_id", "exitCode": 0, "status": "completed", "artifactsCount": 0 },
+      { "source": "cli", "operationId": "unity.trace.replay", "case": "replay_matching_env", "exitCode": 0, "status": "completed", "artifactsCount": 1 },
+      { "source": "mcp", "operationId": "unity.trace.compare", "case": "compare_baseline_vs_replay", "exitCode": 0, "status": "completed", "artifactsCount": 1 },
+      { "source": "cli", "operationId": "unity.trace.replay", "case": "replay_scene_mismatch_rejected", "exitCode": 5, "status": "failed", "errorCodes": ["PRECONDITION_FAILED"], "artifactsCount": 1 },
+      { "source": "cli", "operationId": "unity.animator.controller", "case": "create_dry_run", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "workflow.verify-animator", "case": "create_and_verify_sha256", "exitCode": 0, "status": "completed", "verified": true, "artifactsCount": 1 },
+      { "source": "cli", "operationId": "unity.animator.controller", "case": "add_parameter_unsupported", "exitCode": 3, "status": "failed", "errorCodes": ["CAPABILITY_UNSUPPORTED"], "verified": false },
+      { "source": "mcp", "operationId": "unity.profiler.snapshot", "case": "snapshot_with_timing", "exitCode": 0, "status": "completed", "verified": true, "artifactsCount": 1 },
+      { "source": "cli", "operationId": "workflow.profile-performance", "case": "profile_and_trace", "exitCode": 0, "status": "completed", "verified": true, "artifactsCount": 1 },
+      { "source": "cli", "operationId": "unity.runtime.playmode", "case": "playmode_start", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "unity.runtime.playmode", "case": "playmode_stop", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "mcp", "operationId": "workflow.runtime-debug", "case": "closed_loop_runtime_debug", "exitCode": 0, "status": "completed", "verified": true, "artifactsCount": 1 }
+    ],
+    "editorExitedCleanly": true,
+    "postExitEditorProcesses": 0,
+    "localReceiptSha256": "f3b23c32c45f9a4de39f2d5e17f424b7b49b2c7fbf626626316ddac392fcd14b"
+  }
+}

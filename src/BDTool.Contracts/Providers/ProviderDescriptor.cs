@@ -69,6 +69,19 @@ namespace BDTool.Contracts.Providers
         public const string UnityTestsRun = "unity.tests.run";
         public const string UnityTestsStatus = "unity.tests.status";
         public const string UnityScreenshotCapture = "unity.screenshot.capture";
+        public const string UnityBuildValidate = "unity.build.validate";
+        public const string UnityBuildStatus = "unity.build.status";
+        public const string UnityTraceSession = "unity.trace.session";
+        public const string UnityTraceQuery = "unity.trace.query";
+        public const string UnityTraceCompare = "unity.trace.compare";
+        public const string UnityTraceReplay = "unity.trace.replay";
+        public const string UnityAnimatorController = "unity.animator.controller";
+        public const string UnityProfilerSnapshot = "unity.profiler.snapshot";
+        public const string UnityRuntimePlayMode = "unity.runtime.playmode";
+        public const string UnityTimelineManage = "unity.timeline.manage";
+        public const string UnityAddressablesBuild = "unity.addressables.build";
+        public const string UnityVfxManage = "unity.vfx.manage";
+        public const string UnityInputManage = "unity.input.manage";
         public const string EditorJob = "editor.job";
         public const string EditorCancel = "editor.cancel";
     }

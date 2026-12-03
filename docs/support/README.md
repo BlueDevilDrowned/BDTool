@@ -22,6 +22,7 @@
 - P2 场景 GameObject 编辑实机收据：[`2026-12-03-p2-gameobject-authoring.json`](evidence/2026-12-03-p2-gameobject-authoring.json)。
 - P3 Prefab 创建/实例化/应用/回退实机收据：[`2026-12-03-p3-prefab-authoring.json`](evidence/2026-12-03-p3-prefab-authoring.json)。
 - Stage 4 (M12) 测试执行/截图采样/Job 治理实机收据：[`2026-12-03-m12-tests-screenshot-jobs.json`](evidence/2026-12-03-m12-tests-screenshot-jobs.json)。
+- Stage 5 (M13–M15 & Desktop) Build/Trace/Animator/Profiler/PlayMode 与桌面实装收据：[`2026-12-03-stage5-m13-m14-m15-desktop.json`](evidence/2026-12-03-stage5-m13-m14-m15-desktop.json)。
 - 其他诊断与 Activity 收据按文件名日期检索；证据等级仍以当前计划和交接文档为准。
 
 ## 维护规则

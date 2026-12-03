@@ -37,6 +37,13 @@ public static class M12VerifySetup
             throw new InvalidOperationException("Failed to save Assets/Scenes/SceneA.unity.");
         }
 
+        var sceneB = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+        _ = new GameObject("Stage5SceneBMarker");
+        if (!EditorSceneManager.SaveScene(sceneB, "Assets/Scenes/SceneB.unity"))
+        {
+            throw new InvalidOperationException("Failed to save Assets/Scenes/SceneB.unity.");
+        }
+
         AssetDatabase.SaveAssets();
         AssetDatabase.Refresh(ImportAssetOptions.ForceSynchronousImport);
         _ = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);

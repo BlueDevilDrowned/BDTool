@@ -44,10 +44,11 @@ E:/AI/BDTools/
 - 已完成 Stage 2 / S2.2 `unity.gameobject.create`/`modify`/`delete`（[ADR 0032](../support/decisions/0032-p2-gameobject-authoring.md)）：Official（`097c6a5f00274ae9a4926dedbd45c2f7`）与 Akio（`bd86c7c399eb4393b08e9ae802cd3a04`）各自 10/10 CLI/MCP 实机调用全部通过，脱敏收据见 [`2026-12-03-p2-gameobject-authoring.json`](../support/evidence/2026-12-03-p2-gameobject-authoring.json)。
 - 已完成 Stage 3 (P3) `unity.prefab.create`/`instantiate`/`apply-instance`/`revert-instance`（[ADR 0033](../support/decisions/0033-p3-prefab-authoring.md)）：Official（`5755667dbd2248a996beceb74e47d26c`）与 Akio（`354d082eebf6401bb05da46b5a2cdd95`）各自 13/13 CLI/MCP 实机调用全部通过，脱敏收据见 [`2026-12-03-p3-prefab-authoring.json`](../support/evidence/2026-12-03-p3-prefab-authoring.json)。
 - 已完成 Stage 4 (M12) `job.list`/`status`/`cancel`、`unity.tests.run`/`status`、`unity.screenshot.capture`（[ADR 0034](../support/decisions/0034-m12-tests-screenshot-jobs.md)）：Official（`d3b860e439194f4abd12abc7f400f3ae`）与 Akio（`c91e65ba18294421ba8ec5fd686097f4`）各自 11/11 CLI/MCP 实机调用全部通过，脱敏收据见 [`2026-12-03-m12-tests-screenshot-jobs.json`](../support/evidence/2026-12-03-m12-tests-screenshot-jobs.json)。
+- 已完成 Stage 5 (M13–M15 & Desktop)（[ADR 0035](../support/decisions/0035-m13-build-validation.md)、[ADR 0036](../support/decisions/0036-m14-trace-replay.md)、[ADR 0037](../support/decisions/0037-m15-advanced-domains-desktop.md)）：Official（`5c67311712464afdb028bbc7d72d2cc6`）与 Akio（`315512e85a57472f8ec7619a67126999`）各自 20/20 CLI/MCP 实机调用全部通过（含真实 Player 构建、Trace 限额与场景漂移检测、Animator SHA-256、Profiler、PlayMode 与三大闭环工作流），Desktop 全部 8 个模块页面通过离屏渲染（Dark/Light、1440x900/1100x720、96/144 DPI）与真窗口启动退出检查，定向 `.NET` 测试 729/729 通过，脱敏收据见 [`2026-12-03-stage5-m13-m14-m15-desktop.json`](../support/evidence/2026-12-03-stage5-m13-m14-m15-desktop.json)。
 
 ## 3. 当前未完成与阻塞
 
-- Stage 5（M13–M15、`unity.build.validate`/`status`、Trace/Replay、Desktop 实装页与 M8 真窗口/宿主核验）：按计划推进。
+- Stage 1–5 均已闭环；仅扩展域（Timeline / Addressables / VFX / Input）保持显式能力门禁；主机未安装 PowerShell 7.5，故 `Test-DesktopActivityLookup.ps1` UIA 脚本待具备 `pwsh 7.5` 时复跑。
 
 ## 4. 禁止触碰的边界
 

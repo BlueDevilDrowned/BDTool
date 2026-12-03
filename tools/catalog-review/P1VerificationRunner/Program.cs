@@ -33,6 +33,9 @@ internal static class Program
             "--verify-p3-akio-prefabs" => PrefabAuthoringVerifier.RunAkioOnly(),
             "--verify-m12" => M12Verifier.Run(),
             "--verify-m12-akio" => M12Verifier.RunAkioOnly(),
+            "--verify-stage5" => Stage5Verifier.Run(),
+            "--verify-stage5-akio" => Stage5Verifier.RunAkioOnly(),
+            "--verify-stage5-official" => Stage5Verifier.RunOfficialOnly(),
             _ => throw new ArgumentException("Unknown mode: " + args[0])
         };
     }

@@ -3,36 +3,35 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <Style TargetType="TextBlock">
         <Setter Property="FontFamily" Value="{StaticResource font.ui}" />
-        <Setter Property="Foreground" Value="{StaticResource brush.text.primary}" />
         <Setter Property="TextOptions.TextFormattingMode" Value="Display" />
     </Style>
     <Style x:Key="PageTitleText" TargetType="TextBlock">
         <Setter Property="FontFamily" Value="{StaticResource font.ui}" />
-        <Setter Property="Foreground" Value="{StaticResource brush.text.primary}" />
+        <Setter Property="Foreground" Value="{DynamicResource brush.text.primary}" />
         <Setter Property="FontSize" Value="20" />
         <Setter Property="FontWeight" Value="SemiBold" />
     </Style>
     <Style x:Key="SectionTitleText" TargetType="TextBlock">
         <Setter Property="FontFamily" Value="{StaticResource font.ui}" />
-        <Setter Property="Foreground" Value="{StaticResource brush.text.primary}" />
+        <Setter Property="Foreground" Value="{DynamicResource brush.text.primary}" />
         <Setter Property="FontSize" Value="16" />
         <Setter Property="FontWeight" Value="SemiBold" />
     </Style>
     <Style x:Key="SecondaryText" TargetType="TextBlock">
         <Setter Property="FontFamily" Value="{StaticResource font.ui}" />
-        <Setter Property="Foreground" Value="{StaticResource brush.text.secondary}" />
+        <Setter Property="Foreground" Value="{DynamicResource brush.text.secondary}" />
         <Setter Property="FontSize" Value="12" />
     </Style>
     <Style x:Key="CaptionText" TargetType="TextBlock">
         <Setter Property="FontFamily" Value="{StaticResource font.ui}" />
-        <Setter Property="Foreground" Value="{StaticResource brush.text.tertiary}" />
+        <Setter Property="Foreground" Value="{DynamicResource brush.text.tertiary}" />
         <Setter Property="FontSize" Value="10" />
     </Style>
     <Style TargetType="Button">
         <Setter Property="FontFamily" Value="{StaticResource font.ui}" />
-        <Setter Property="Foreground" Value="{StaticResource brush.text.primary}" />
-        <Setter Property="Background" Value="{StaticResource brush.background.secondary}" />
-        <Setter Property="BorderBrush" Value="{StaticResource brush.border.default}" />
+        <Setter Property="Foreground" Value="{DynamicResource brush.text.primary}" />
+        <Setter Property="Background" Value="{DynamicResource brush.background.secondary}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource brush.border.default}" />
         <Setter Property="BorderThickness" Value="1" />
         <Setter Property="Padding" Value="12,7" />
         <Setter Property="Cursor" Value="Hand" />
@@ -49,11 +48,11 @@
                     </Border>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
-                            <Setter TargetName="ButtonBorder" Property="Background" Value="{StaticResource brush.background.hover}" />
-                            <Setter TargetName="ButtonBorder" Property="BorderBrush" Value="{StaticResource brush.border.strong}" />
+                            <Setter TargetName="ButtonBorder" Property="Background" Value="{DynamicResource brush.background.hover}" />
+                            <Setter TargetName="ButtonBorder" Property="BorderBrush" Value="{DynamicResource brush.border.strong}" />
                         </Trigger>
                         <Trigger Property="IsKeyboardFocused" Value="True">
-                            <Setter TargetName="ButtonBorder" Property="BorderBrush" Value="{StaticResource brush.accent.default}" />
+                            <Setter TargetName="ButtonBorder" Property="BorderBrush" Value="{DynamicResource brush.accent.default}" />
                         </Trigger>
                         <Trigger Property="IsEnabled" Value="False">
                             <Setter Property="Opacity" Value="0.45" />
@@ -64,18 +63,23 @@
         </Setter>
     </Style>
     <Style x:Key="PrimaryButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
-        <Setter Property="Background" Value="{StaticResource brush.accent.default}" />
-        <Setter Property="BorderBrush" Value="{StaticResource brush.accent.default}" />
+        <Style.Resources>
+            <Style TargetType="TextBlock">
+                <Setter Property="Foreground" Value="White" />
+            </Style>
+        </Style.Resources>
+        <Setter Property="Background" Value="{DynamicResource brush.accent.default}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource brush.accent.default}" />
         <Setter Property="Foreground" Value="White" />
     </Style>
     <Style TargetType="TextBox">
         <Setter Property="FontFamily" Value="{StaticResource font.ui}" />
-        <Setter Property="Foreground" Value="{StaticResource brush.text.primary}" />
-        <Setter Property="Background" Value="{StaticResource brush.background.primary}" />
-        <Setter Property="BorderBrush" Value="{StaticResource brush.border.default}" />
+        <Setter Property="Foreground" Value="{DynamicResource brush.text.primary}" />
+        <Setter Property="Background" Value="{DynamicResource brush.background.primary}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource brush.border.default}" />
         <Setter Property="BorderThickness" Value="1" />
         <Setter Property="Padding" Value="10,8" />
-        <Setter Property="CaretBrush" Value="{StaticResource brush.text.primary}" />
+        <Setter Property="CaretBrush" Value="{DynamicResource brush.text.primary}" />
     </Style>
     <Style TargetType="ListBox">
         <Setter Property="Background" Value="Transparent" />
@@ -85,7 +89,7 @@
         <Setter Property="VirtualizingPanel.VirtualizationMode" Value="Recycling" />
     </Style>
     <Style TargetType="ListBoxItem">
-        <Setter Property="Foreground" Value="{StaticResource brush.text.secondary}" />
+        <Setter Property="Foreground" Value="{DynamicResource brush.text.secondary}" />
         <Setter Property="FontFamily" Value="{StaticResource font.ui}" />
         <Setter Property="Padding" Value="12,9" />
         <Setter Property="Margin" Value="6,2" />
@@ -101,14 +105,14 @@
                     </Border>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
-                            <Setter TargetName="ItemBorder" Property="Background" Value="{StaticResource brush.background.hover}" />
+                            <Setter TargetName="ItemBorder" Property="Background" Value="{DynamicResource brush.background.hover}" />
                         </Trigger>
                         <Trigger Property="IsSelected" Value="True">
-                            <Setter TargetName="ItemBorder" Property="Background" Value="{StaticResource brush.accent.subtle}" />
-                            <Setter Property="Foreground" Value="{StaticResource brush.text.primary}" />
+                            <Setter TargetName="ItemBorder" Property="Background" Value="{DynamicResource brush.accent.subtle}" />
+                            <Setter Property="Foreground" Value="{DynamicResource brush.text.primary}" />
                         </Trigger>
                         <Trigger Property="IsKeyboardFocused" Value="True">
-                            <Setter TargetName="ItemBorder" Property="BorderBrush" Value="{StaticResource brush.accent.default}" />
+                            <Setter TargetName="ItemBorder" Property="BorderBrush" Value="{DynamicResource brush.accent.default}" />
                             <Setter TargetName="ItemBorder" Property="BorderThickness" Value="1" />
                         </Trigger>
                     </ControlTemplate.Triggers>
@@ -117,8 +121,8 @@
         </Setter>
     </Style>
     <Style x:Key="SurfaceBorder" TargetType="Border">
-        <Setter Property="Background" Value="{StaticResource brush.background.primary}" />
-        <Setter Property="BorderBrush" Value="{StaticResource brush.border.default}" />
+        <Setter Property="Background" Value="{DynamicResource brush.background.primary}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource brush.border.default}" />
         <Setter Property="BorderThickness" Value="1" />
         <Setter Property="CornerRadius" Value="{StaticResource radius.md}" />
     </Style>

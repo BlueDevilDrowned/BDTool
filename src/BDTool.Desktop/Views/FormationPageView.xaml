@@ -1,0 +1,43 @@
+<UserControl x:Class="BDTool.Desktop.Views.FormationPageView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="clr-namespace:BDTool.Desktop.Controls">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="24,20">
+            <DockPanel>
+                <Button DockPanel.Dock="Right" VerticalAlignment="Top" Command="{Binding RefreshCommand}" Content="刷新 Formation" />
+                <controls:PageHeader Title="{Binding Title}" Subtitle="{Binding Subtitle}" />
+            </DockPanel>
+            <TextBlock Style="{StaticResource SectionTitleText}" Text="{Binding StateTitle}" />
+            <TextBlock Margin="0,4,0,10" Style="{StaticResource SecondaryText}" Text="{Binding StateMessage}" TextWrapping="Wrap" />
+            <ListBox MaxHeight="200" ItemsSource="{Binding Formations}" SelectedItem="{Binding SelectedFormation}" VirtualizingPanel.IsVirtualizing="False">
+                <ListBox.ItemTemplate>
+                    <DataTemplate>
+                        <DockPanel Margin="2">
+                            <controls:StatusBadge DockPanel.Dock="Right" Semantic="{Binding Semantic}" Text="{Binding StatusText}" />
+                            <StackPanel>
+                                <TextBlock FontWeight="SemiBold" Text="{Binding FormationId}" />
+                                <TextBlock Style="{StaticResource SecondaryText}" Text="{Binding Title}" TextWrapping="Wrap" />
+                            </StackPanel>
+                        </DockPanel>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+            <GroupBox Header="任务与审核状态" Margin="0,14,0,0" Foreground="{DynamicResource brush.text.primary}">
+                <ListBox MaxHeight="220" ItemsSource="{Binding Tasks}" VirtualizingPanel.IsVirtualizing="False">
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <DockPanel Margin="2">
+                                <controls:StatusBadge DockPanel.Dock="Right" Semantic="{Binding Semantic}" Text="{Binding StatusText}" />
+                                <StackPanel>
+                                    <TextBlock FontWeight="SemiBold" Text="{Binding TaskId}" />
+                                    <TextBlock Style="{StaticResource SecondaryText}" Text="{Binding Title}" TextWrapping="Wrap" />
+                                </StackPanel>
+                            </DockPanel>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+            </GroupBox>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

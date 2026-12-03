@@ -40,7 +40,12 @@ public sealed class OfficialEditorKernel : IEditorKernel, IDisposable
             [CapabilityIds.UnityTestsRun] = new("test run", ExpectedMutating: false),
             [CapabilityIds.UnityTestsStatus] = new("test status", ExpectedMutating: false),
             ["unity.tests.cancel"] = new("test cancel", ExpectedMutating: false),
-            [CapabilityIds.UnityScreenshotCapture] = new("capture game_view", ExpectedMutating: false)
+            [CapabilityIds.UnityScreenshotCapture] = new("capture game_view", ExpectedMutating: false),
+            [CapabilityIds.UnityBuildValidate] = new("build run", ExpectedMutating: true),
+            [CapabilityIds.UnityBuildStatus] = new("build status", ExpectedMutating: false),
+            [CapabilityIds.UnityAnimatorController] = new("animation.animator create_controller", ExpectedMutating: true),
+            [CapabilityIds.UnityProfilerSnapshot] = new("diagnostics get_performance", ExpectedMutating: false),
+            [CapabilityIds.UnityRuntimePlayMode] = new("editor.playmode start", ExpectedMutating: false)
         };
 
     private readonly OfficialEditorOptions _options;
@@ -122,6 +127,12 @@ public sealed class OfficialEditorKernel : IEditorKernel, IDisposable
                 [CapabilityIds.UnityTestsRun] = true,
                 [CapabilityIds.UnityTestsStatus] = true,
                 [CapabilityIds.UnityScreenshotCapture] = true,
+                [CapabilityIds.UnityBuildValidate] = true,
+                [CapabilityIds.UnityBuildStatus] = true,
+                [CapabilityIds.UnityAnimatorController] = true,
+                [CapabilityIds.UnityProfilerSnapshot] = true,
+                [CapabilityIds.UnityRuntimePlayMode] = true,
+                [CapabilityIds.UnityTimelineManage] = true,
                 [CapabilityIds.EditorJob] = true,
                 [CapabilityIds.EditorCancel] = true
             },

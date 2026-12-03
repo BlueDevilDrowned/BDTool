@@ -18,6 +18,7 @@ using BDTool.Contracts.Operations;
 using BDTool.Contracts.Providers;
 using BDTool.Contracts.Skills;
 using BDTool.Contracts.Settings;
+using BDTool.Contracts.Traces;
 using BDTool.Core.Agents;
 using BDTool.Core.Capabilities;
 using BDTool.Core.Codex;
@@ -30,6 +31,7 @@ using BDTool.Operations.Handlers;
 using BDTool.Operations.Jobs;
 using BDTool.Operations.Operations;
 using BDTool.Operations.Projects;
+using BDTool.Operations.Traces;
 using BDTool.Operations.Unity;
 using BDTool.Operations.Workspace;
 using BDTool.Orchestration;
@@ -92,6 +94,7 @@ public static class BDToolComposition
         IActivitySink activitySink = capture is null ? activityStore : capture;
         var artifactStore = new FileArtifactStore(projectPath);
         var jobStore = new FileJobStore(projectPath);
+        var traceStore = new FileTraceStore(projectPath);
         var settingsStore = new FileProjectSettingsStore(projectPath);
 
         // 唯一允许直接依赖 Provider.Local 的位置。Provider 绑定项目根，
@@ -195,6 +198,19 @@ public static class BDToolComposition
         handlers.Register(new UnityTestsRunHandler(jobStore));
         handlers.Register(new UnityTestsStatusHandler(jobStore));
         handlers.Register(new UnityScreenshotCaptureHandler());
+        handlers.Register(new UnityBuildValidateHandler(jobStore));
+        handlers.Register(new UnityBuildStatusHandler(jobStore));
+        handlers.Register(new ValidateBuildWorkflowHandler(jobStore));
+        handlers.Register(new UnityTraceSessionHandler(traceStore));
+        handlers.Register(new UnityTraceQueryHandler(traceStore));
+        handlers.Register(new UnityTraceCompareHandler(traceStore));
+        handlers.Register(new UnityTraceReplayHandler(traceStore));
+        handlers.Register(new UnityAnimatorControllerHandler());
+        handlers.Register(new VerifyAnimatorWorkflowHandler());
+        handlers.Register(new UnityProfilerSnapshotHandler());
+        handlers.Register(new ProfilePerformanceWorkflowHandler(traceStore));
+        handlers.Register(new UnityRuntimePlayModeHandler());
+        handlers.Register(new RuntimeDebugWorkflowHandler(traceStore));
         // 隔离移除没有普通 Handler，由同一绑定的专用路由执行；基础目录仍须与注册表完全一致。
         handlers.EnsureConsistent(baseCatalog);
 
@@ -240,7 +256,9 @@ public static class BDToolComposition
             capabilityRegistry,
             projectPath,
             catalogPath,
-            codexMcpRegistration);
+            codexMcpRegistration,
+            jobStore,
+            traceStore);
     }
 
     /// <summary>

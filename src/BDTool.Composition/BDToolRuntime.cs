@@ -4,8 +4,10 @@ using BDTool.Contracts.Artifacts;
 using BDTool.Contracts.Capabilities;
 using BDTool.Contracts.Codex;
 using BDTool.Contracts.Formation;
+using BDTool.Contracts.Jobs;
 using BDTool.Contracts.Operations;
 using BDTool.Contracts.Settings;
+using BDTool.Contracts.Traces;
 using BDTool.Operations.Handlers;
 
 namespace BDTool.Composition;
@@ -31,7 +33,9 @@ public sealed class BDToolRuntime
         ICapabilityRegistry capabilityRegistry,
         string projectPath,
         string catalogPath,
-        ICodexMcpRegistration? codexMcpRegistration = null)
+        ICodexMcpRegistration? codexMcpRegistration = null,
+        IJobStore? jobStore = null,
+        ITraceStore? traceStore = null)
     {
         Catalog = catalog;
         Handlers = handlers;
@@ -48,6 +52,8 @@ public sealed class BDToolRuntime
         ProjectPath = projectPath;
         CatalogPath = catalogPath;
         CodexMcpRegistration = codexMcpRegistration;
+        JobStore = jobStore;
+        TraceStore = traceStore;
     }
 
     /// <summary>冻结的操作目录快照。</summary>
@@ -100,4 +106,10 @@ public sealed class BDToolRuntime
 
     /// <summary>实际使用的操作目录路径，用于诊断。</summary>
     public string CatalogPath { get; }
+
+    /// <summary>项目持久化 Job 存储端口（只读查询与治理经 Gateway）。</summary>
+    public IJobStore? JobStore { get; }
+
+    /// <summary>项目持久化 Trace 会话存储端口。</summary>
+    public ITraceStore? TraceStore { get; }
 }

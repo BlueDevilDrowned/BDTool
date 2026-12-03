@@ -5,7 +5,7 @@
     <ScrollViewer VerticalScrollBarVisibility="Auto">
         <StackPanel Margin="24,20">
             <controls:PageHeader Title="{Binding Title}" Subtitle="{Binding Subtitle}" />
-            <Label Target="{Binding ElementName=IdInput}" Content="调用关联号" Margin="0,12,0,2" Padding="0" Foreground="{StaticResource brush.text.primary}" />
+            <Label Target="{Binding ElementName=IdInput}" Content="调用关联号" Margin="0,12,0,2" Padding="0" Foreground="{DynamicResource brush.text.primary}" />
             <DockPanel>
                 <Button DockPanel.Dock="Right" Margin="10,0,0,0" AutomationProperties.AutomationId="ActivityLookupSubmit"
                     Command="{Binding LookupCommand}" Content="读取摘要" />
@@ -42,7 +42,7 @@
                 <TextBlock Grid.Row="4" Grid.Column="1" Margin="0,3" AutomationProperties.AutomationId="ActivityLookupExitCode" Text="{Binding ExitCode}" TextWrapping="Wrap" />
             </Grid>
             <GroupBox Header="记录的附件声明" Margin="0,18,0,0"
-                      Foreground="{StaticResource brush.text.primary}"
+                      Foreground="{DynamicResource brush.text.primary}"
                       AutomationProperties.AutomationId="ActivityAttachments">
                 <GroupBox.Style>
                     <Style TargetType="GroupBox">

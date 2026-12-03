@@ -2448,6 +2448,723 @@
       "milestone": "M12",
       "availability": "available",
       "notes": "-nographics 或无可用视图时返回 PRECONDITION_FAILED，绝不生成空白占位图。"
+    },
+    {
+      "id": "unity.build.validate",
+      "description": "校验 Player 构建配置（支持 dryRun 预览）并在确认后执行构建，绑定持久化 Job、BuildReport 与环境指纹。",
+      "effect": "editor-write",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.build.validate"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "target": { "type": "string" },
+          "scenes": { "type": "array", "items": { "type": "string" } },
+          "outputPath": { "type": "string" },
+          "development": { "type": "boolean" },
+          "dryRun": { "type": "boolean" },
+          "waitForCompletion": { "type": "boolean" },
+          "timeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 3600 }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["target", "dryRun", "valid", "buildState", "isTerminal", "outputVerified", "runtimeQualityVerified", "environmentFingerprint"],
+            "properties": {
+              "jobId": { "type": ["string", "null"] },
+              "remoteBuildId": { "type": ["string", "null"] },
+              "target": { "type": "string" },
+              "scenes": { "type": "array" },
+              "outputPath": { "type": "string" },
+              "development": { "type": "boolean" },
+              "dryRun": { "type": "boolean" },
+              "valid": { "type": "boolean" },
+              "buildState": { "type": "string" },
+              "isTerminal": { "type": "boolean" },
+              "reportResult": { "type": ["string", "null"] },
+              "totalErrors": { "type": "integer" },
+              "totalWarnings": { "type": "integer" },
+              "durationSeconds": { "type": "number" },
+              "outputVerified": { "type": "boolean" },
+              "runtimeQualityVerified": { "type": "boolean" },
+              "validationErrors": { "type": "array" },
+              "errors": { "type": "array" },
+              "warnings": { "type": "array" },
+              "artifacts": { "type": "array" },
+              "changedProjectSettings": { "type": "array" },
+              "reportArtifact": { "type": ["object", "null"] },
+              "environmentFingerprint": { "type": "object" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 600,
+      "artifacts": ["application/json"],
+      "implemented": true,
+      "milestone": "M13",
+      "availability": "available",
+      "notes": "构建成功不等于运行时质量通过（runtimeQualityVerified 保持 false）。"
+    },
+    {
+      "id": "unity.build.status",
+      "description": "查询当前或指定 buildId/jobId 的 Player Build 状态、BuildReport 产物与环境指纹。",
+      "effect": "read",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.build.status"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "buildId": { "type": "string" },
+          "jobId": { "type": "string" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["target", "buildState", "isTerminal", "outputVerified", "runtimeQualityVerified", "environmentFingerprint"],
+            "properties": {
+              "jobId": { "type": ["string", "null"] },
+              "remoteBuildId": { "type": ["string", "null"] },
+              "target": { "type": "string" },
+              "outputPath": { "type": "string" },
+              "buildState": { "type": "string" },
+              "isTerminal": { "type": "boolean" },
+              "reportResult": { "type": ["string", "null"] },
+              "totalErrors": { "type": "integer" },
+              "totalWarnings": { "type": "integer" },
+              "durationSeconds": { "type": "number" },
+              "outputVerified": { "type": "boolean" },
+              "runtimeQualityVerified": { "type": "boolean" },
+              "artifacts": { "type": "array" },
+              "errors": { "type": "array" },
+              "warnings": { "type": "array" },
+              "changedProjectSettings": { "type": "array" },
+              "reportArtifact": { "type": ["object", "null"] },
+              "environmentFingerprint": { "type": "object" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": ["application/json"],
+      "implemented": true,
+      "milestone": "M13",
+      "availability": "available"
+    },
+    {
+      "id": "workflow.validate-build",
+      "description": "按 environment → compilation → console → scenes → tests → build 分阶段执行综合验证并生成报告 Artifact。",
+      "effect": "editor-write",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.build.validate"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "target": { "type": "string" },
+          "scenes": { "type": "array", "items": { "type": "string" } },
+          "outputPath": { "type": "string" },
+          "development": { "type": "boolean" },
+          "dryRun": { "type": "boolean" },
+          "runTests": { "type": "boolean" },
+          "testMode": { "type": "string", "enum": ["EditMode", "PlayMode", "All"] },
+          "testFilter": { "type": "string" },
+          "waitForCompletion": { "type": "boolean" },
+          "timeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 3600 }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["dryRun", "runTests", "overallPassed", "runtimeQualityVerified", "environmentFingerprint", "stages"],
+            "properties": {
+              "dryRun": { "type": "boolean" },
+              "runTests": { "type": "boolean" },
+              "target": { "type": "string" },
+              "overallPassed": { "type": "boolean" },
+              "runtimeQualityVerified": { "type": "boolean" },
+              "failedStage": { "type": ["string", "null"] },
+              "environmentFingerprint": { "type": "object" },
+              "stages": { "type": "array" },
+              "warnings": { "type": "array" },
+              "errors": { "type": "array" },
+              "reportArtifact": { "type": ["object", "null"] },
+              "build": { "type": ["object", "null"] },
+              "tests": { "type": ["object", "null"] },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 600,
+      "artifacts": ["application/json"],
+      "implemented": true,
+      "milestone": "M13",
+      "availability": "available"
+    },
+    {
+      "id": "unity.trace.session",
+      "description": "按时间窗、采样间隔、断点规则与数据上限执行配置驱动的 Runtime Trace 采样并落盘 .bdtool/state/traces/。",
+      "effect": "runtime",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string" },
+          "mode": { "type": "string", "enum": ["capture", "watch"] },
+          "enterPlayMode": { "type": "boolean" },
+          "timeWindowSeconds": { "type": "number", "minimum": 0.1, "maximum": 120 },
+          "sampleIntervalMs": { "type": "integer", "minimum": 50, "maximum": 10000 },
+          "maxEvents": { "type": "integer", "minimum": 1, "maximum": 500 },
+          "maxSnapshots": { "type": "integer", "minimum": 1, "maximum": 100 },
+          "watchPaths": { "type": "array", "items": { "type": "string" } },
+          "breakpoints": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": { "type": "string" },
+                "kind": { "type": "string", "enum": ["always", "consoleError", "sceneChange", "objectCountThreshold"] },
+                "pattern": { "type": "string" }
+              }
+            }
+          }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["session", "eventsCaptured", "snapshotsCaptured", "limitReached", "stopReason"],
+            "properties": {
+              "session": { "type": "object" },
+              "eventsCaptured": { "type": "integer" },
+              "snapshotsCaptured": { "type": "integer" },
+              "limitReached": { "type": "boolean" },
+              "stopReason": { "type": "string" },
+              "reportArtifact": { "type": ["object", "null"] },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 180,
+      "artifacts": ["application/json"],
+      "implemented": true,
+      "milestone": "M14",
+      "availability": "available"
+    },
+    {
+      "id": "unity.trace.query",
+      "description": "查询项目中保存的 Runtime Trace 会话列表、事件时间线或断点快照。",
+      "effect": "read",
+      "environment": ["workspace"],
+      "requiredCapabilities": ["workspace.read"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "sessionId": { "type": "string" },
+          "offset": { "type": "integer", "minimum": 0 },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["total", "offset", "limit", "sessions", "events", "snapshots"],
+            "properties": {
+              "total": { "type": "integer" },
+              "offset": { "type": "integer" },
+              "limit": { "type": "integer" },
+              "sessions": { "type": "array" },
+              "session": { "type": ["object", "null"] },
+              "events": { "type": "array" },
+              "snapshots": { "type": "array" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "M14",
+      "availability": "available"
+    },
+    {
+      "id": "unity.trace.compare",
+      "description": "对比两次 Runtime Trace 会话的环境指纹、指标计数与差异报告。",
+      "effect": "read",
+      "environment": ["workspace"],
+      "requiredCapabilities": ["workspace.read"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["baselineSessionId", "candidateSessionId"],
+        "properties": {
+          "baselineSessionId": { "type": "string", "minLength": 1 },
+          "candidateSessionId": { "type": "string", "minLength": 1 }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["baselineSessionId", "candidateSessionId", "environmentMatched", "environmentMismatches", "eventsDelta", "snapshotsDelta", "consoleErrorsDelta", "differences"],
+            "properties": {
+              "baselineSessionId": { "type": "string" },
+              "candidateSessionId": { "type": "string" },
+              "environmentMatched": { "type": "boolean" },
+              "environmentMismatches": { "type": "array" },
+              "eventsDelta": { "type": "integer" },
+              "snapshotsDelta": { "type": "integer" },
+              "consoleErrorsDelta": { "type": "integer" },
+              "differences": { "type": "array" },
+              "reportArtifact": { "type": ["object", "null"] },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": ["application/json"],
+      "implemented": true,
+      "milestone": "M14",
+      "availability": "available"
+    },
+    {
+      "id": "unity.trace.replay",
+      "description": "按基准 Trace 配置在当前 Editor 重放采样，显式核验环境一致性并输出差异与审查 Artifact。",
+      "effect": "runtime",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["baselineSessionId"],
+        "properties": {
+          "baselineSessionId": { "type": "string", "minLength": 1 },
+          "failOnEnvironmentMismatch": { "type": "boolean" },
+          "maxEvents": { "type": "integer", "minimum": 1, "maximum": 500 },
+          "maxSnapshots": { "type": "integer", "minimum": 1, "maximum": 100 },
+          "timeWindowSeconds": { "type": "number", "minimum": 0.1, "maximum": 120 }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["baselineSessionId", "replaySessionId", "environmentMatched", "environmentMismatches", "limitReached", "stopReason", "replaySession", "comparison"],
+            "properties": {
+              "baselineSessionId": { "type": "string" },
+              "replaySessionId": { "type": "string" },
+              "environmentMatched": { "type": "boolean" },
+              "environmentMismatches": { "type": "array" },
+              "limitReached": { "type": "boolean" },
+              "stopReason": { "type": "string" },
+              "replaySession": { "type": "object" },
+              "comparison": { "type": "object" },
+              "reportArtifact": { "type": ["object", "null"] },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 180,
+      "artifacts": ["application/json"],
+      "implemented": true,
+      "milestone": "M14",
+      "availability": "available"
+    },
+    {
+      "id": "unity.animator.controller",
+      "description": "预览、创建、检查或更新 AnimatorController 资产并核验磁盘 SHA-256。",
+      "effect": "editor-write",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.animator.controller"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["assetPath"],
+        "properties": {
+          "action": { "type": "string", "enum": ["create", "add_parameter", "add_state", "inspect"] },
+          "assetPath": { "type": "string", "pattern": "^Assets/.+\\.controller$" },
+          "overwrite": { "type": "boolean" },
+          "dryRun": { "type": "boolean" },
+          "parameterName": { "type": "string" },
+          "parameterType": { "type": "string", "enum": ["Float", "Int", "Bool", "Trigger"] },
+          "stateName": { "type": "string" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["assetPath", "action", "dryRun", "saved", "verified"],
+            "properties": {
+              "assetPath": { "type": "string" },
+              "action": { "type": "string" },
+              "dryRun": { "type": "boolean" },
+              "saved": { "type": "boolean" },
+              "verified": { "type": "boolean" },
+              "previousSha256": { "type": ["string", "null"] },
+              "newSha256": { "type": ["string", "null"] },
+              "parameterName": { "type": ["string", "null"] },
+              "parameterType": { "type": ["string", "null"] },
+              "stateName": { "type": ["string", "null"] },
+              "layerIndex": { "type": "integer" },
+              "parametersCount": { "type": "integer" },
+              "statesCount": { "type": "integer" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "M15",
+      "availability": "available"
+    },
+    {
+      "id": "workflow.verify-animator",
+      "description": "闭环执行 AnimatorController 创建/预览、Workspace 指纹校验与证据报告落盘。",
+      "effect": "editor-write",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.animator.controller"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["assetPath"],
+        "properties": {
+          "assetPath": { "type": "string", "pattern": "^Assets/.+\\.controller$" },
+          "parameterName": { "type": "string" },
+          "parameterType": { "type": "string", "enum": ["Float", "Int", "Bool", "Trigger"] },
+          "stateName": { "type": "string" },
+          "overwrite": { "type": "boolean" },
+          "dryRun": { "type": "boolean" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["assetPath", "dryRun", "verified", "steps"],
+            "properties": {
+              "assetPath": { "type": "string" },
+              "dryRun": { "type": "boolean" },
+              "verified": { "type": "boolean" },
+              "sha256": { "type": ["string", "null"] },
+              "reportArtifact": { "type": ["object", "null"] },
+              "steps": { "type": "array" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": ["application/json"],
+      "implemented": true,
+      "milestone": "M15",
+      "availability": "available"
+    },
+    {
+      "id": "unity.profiler.snapshot",
+      "description": "采集 Unity 渲染计数器、内存占用与帧时间性能快照，并落盘 Artifact 与 Proof。",
+      "effect": "read",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.profiler.snapshot"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "includeFrameTiming": { "type": "boolean" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["sampleSource", "isPlaying", "drawCalls", "batches", "totalAllocatedBytes", "verified"],
+            "properties": {
+              "sampleSource": { "type": "string" },
+              "isPlaying": { "type": "boolean" },
+              "drawCalls": { "type": "integer" },
+              "batches": { "type": "integer" },
+              "setPassCalls": { "type": "integer" },
+              "triangles": { "type": "integer" },
+              "vertices": { "type": "integer" },
+              "totalAllocatedBytes": { "type": "integer" },
+              "totalReservedBytes": { "type": "integer" },
+              "monoUsedBytes": { "type": "integer" },
+              "monoHeapBytes": { "type": "integer" },
+              "frameTimingAvailable": { "type": "boolean" },
+              "cpuFrameTimeMs": { "type": "number" },
+              "gpuFrameTimeMs": { "type": "number" },
+              "cpuMainThreadFrameTimeMs": { "type": "number" },
+              "profilerDataPath": { "type": ["string", "null"] },
+              "reportArtifact": { "type": ["object", "null"] },
+              "verified": { "type": "boolean" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": ["application/json"],
+      "implemented": true,
+      "milestone": "M15",
+      "availability": "available"
+    },
+    {
+      "id": "workflow.profile-performance",
+      "description": "闭环执行 Profiler 性能快照采集与可选 Runtime Trace，并写盘性能报告 Artifact。",
+      "effect": "runtime",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.profiler.snapshot"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "includeFrameTiming": { "type": "boolean" },
+          "captureTrace": { "type": "boolean" },
+          "timeWindowSeconds": { "type": "number", "minimum": 0.2, "maximum": 30 }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["verified", "steps"],
+            "properties": {
+              "verified": { "type": "boolean" },
+              "snapshot": { "type": ["object", "null"] },
+              "traceSessionId": { "type": ["string", "null"] },
+              "reportArtifact": { "type": ["object", "null"] },
+              "steps": { "type": "array" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 120,
+      "artifacts": ["application/json"],
+      "implemented": true,
+      "milestone": "M15",
+      "availability": "available"
+    },
+    {
+      "id": "unity.runtime.playmode",
+      "description": "查询或安全切换 Editor PlayMode（status/start/stop/pause），编译或报错时拒绝进入。",
+      "effect": "runtime",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.runtime.playmode"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action"],
+        "properties": {
+          "action": { "type": "string", "enum": ["status", "start", "stop", "pause"] }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["action", "isPlaying", "isPaused", "isCompiling", "hasCompilationErrors", "changed", "verified"],
+            "properties": {
+              "action": { "type": "string" },
+              "isPlaying": { "type": "boolean" },
+              "isPaused": { "type": "boolean" },
+              "isCompiling": { "type": "boolean" },
+              "hasCompilationErrors": { "type": "boolean" },
+              "changed": { "type": "boolean" },
+              "verified": { "type": "boolean" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "M15",
+      "availability": "available"
+    },
+    {
+      "id": "workflow.runtime-debug",
+      "description": "按配置执行 PlayMode 进入、Runtime Trace 采集、Profiler 快照与 Console 检查闭环并写盘报告。",
+      "effect": "runtime",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.runtime.playmode", "unity.profiler.snapshot"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "enterPlayMode": { "type": "boolean" },
+          "exitPlayModeOnComplete": { "type": "boolean" },
+          "timeWindowSeconds": { "type": "number", "minimum": 0.2, "maximum": 30 },
+          "sampleIntervalMs": { "type": "integer", "minimum": 50, "maximum": 10000 },
+          "maxEvents": { "type": "integer", "minimum": 1, "maximum": 500 },
+          "maxSnapshots": { "type": "integer", "minimum": 1, "maximum": 100 },
+          "watchPaths": { "type": "array", "items": { "type": "string" } }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["enteredPlayMode", "exitedPlayMode", "profilerCaptured", "consoleErrorCount", "consoleWarningCount", "verified", "steps"],
+            "properties": {
+              "enteredPlayMode": { "type": "boolean" },
+              "exitedPlayMode": { "type": "boolean" },
+              "traceSessionId": { "type": ["string", "null"] },
+              "profilerCaptured": { "type": "boolean" },
+              "consoleErrorCount": { "type": "integer" },
+              "consoleWarningCount": { "type": "integer" },
+              "verified": { "type": "boolean" },
+              "reportArtifact": { "type": ["object", "null"] },
+              "steps": { "type": "array" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 180,
+      "artifacts": ["application/json"],
+      "implemented": true,
+      "milestone": "M15",
+      "availability": "available"
     }
   ]
 }

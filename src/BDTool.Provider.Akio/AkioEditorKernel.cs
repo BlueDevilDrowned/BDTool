@@ -48,6 +48,11 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             [CapabilityIds.UnityTestsRun] = new(AkioTestsAndScreenshotProtocol.RunTestsToolName, true),
             [CapabilityIds.UnityTestsStatus] = new(AkioTestsAndScreenshotProtocol.GetTestStatusToolName, false),
             [CapabilityIds.UnityScreenshotCapture] = new(AkioTestsAndScreenshotProtocol.CaptureScreenshotToolName, true),
+            [CapabilityIds.UnityBuildValidate] = new(AkioStage5Protocol.BuildPlayerToolName, true),
+            [CapabilityIds.UnityBuildStatus] = new(AkioStage5Protocol.GetBuildStatusToolName, false),
+            [CapabilityIds.UnityAnimatorController] = new(AkioStage5Protocol.CreateAnimatorControllerToolName, true),
+            [CapabilityIds.UnityProfilerSnapshot] = new(AkioStage5Protocol.ProfilerGetMetricsToolName, false),
+            [CapabilityIds.UnityRuntimePlayMode] = new(AkioStage5Protocol.GetEditorStateToolName, false),
             [PrefabSetActiveOperationId] = new("bdtool_core_prefab_set_active", true)
         };
 
@@ -132,6 +137,15 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 [CapabilityIds.UnityTestsRun] = true,
                 [CapabilityIds.UnityTestsStatus] = true,
                 [CapabilityIds.UnityScreenshotCapture] = true,
+                [CapabilityIds.UnityBuildValidate] = true,
+                [CapabilityIds.UnityBuildStatus] = true,
+                [CapabilityIds.UnityAnimatorController] = true,
+                [CapabilityIds.UnityProfilerSnapshot] = true,
+                [CapabilityIds.UnityRuntimePlayMode] = true,
+                [CapabilityIds.UnityTimelineManage] = true,
+                [CapabilityIds.UnityAddressablesBuild] = true,
+                [CapabilityIds.UnityVfxManage] = true,
+                [CapabilityIds.UnityInputManage] = true,
                 [CapabilityIds.EditorJob] = true,
                 [CapabilityIds.EditorCancel] = true
             },
@@ -208,6 +222,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         AkioTestsAndScreenshotProtocol.TestsRunRequest? testsRunRequest = null;
         AkioTestsAndScreenshotProtocol.TestsStatusRequest? testsStatusRequest = null;
         AkioTestsAndScreenshotProtocol.ScreenshotCaptureRequest? screenshotCaptureRequest = null;
+        object? stage5Request = null;
         bool inputDryRun;
         if (string.Equals(operationId, CapabilityIds.UnitySceneOpen, StringComparison.Ordinal))
         {
@@ -285,6 +300,38 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         else if (string.Equals(operationId, CapabilityIds.UnityScreenshotCapture, StringComparison.Ordinal))
         {
             screenshotCaptureRequest = AkioTestsAndScreenshotProtocol.ParseScreenshotRequest(request, inputJson);
+            ValidateNonMutatingPublicRequest(request);
+            inputDryRun = false;
+        }
+        else if (string.Equals(operationId, CapabilityIds.UnityBuildValidate, StringComparison.Ordinal))
+        {
+            var buildReq = AkioStage5Protocol.ParseBuildValidateRequest(inputJson);
+            stage5Request = buildReq;
+            ValidateOperationRequest(request, operation, inputJson);
+            inputDryRun = buildReq.DryRun;
+        }
+        else if (string.Equals(operationId, CapabilityIds.UnityBuildStatus, StringComparison.Ordinal))
+        {
+            stage5Request = AkioStage5Protocol.ParseBuildStatusRequest(inputJson);
+            ValidateNonMutatingPublicRequest(request);
+            inputDryRun = false;
+        }
+        else if (string.Equals(operationId, CapabilityIds.UnityAnimatorController, StringComparison.Ordinal))
+        {
+            var animReq = AkioStage5Protocol.ParseAnimatorRequest(inputJson);
+            stage5Request = animReq;
+            ValidateOperationRequest(request, operation, inputJson);
+            inputDryRun = animReq.DryRun;
+        }
+        else if (string.Equals(operationId, CapabilityIds.UnityProfilerSnapshot, StringComparison.Ordinal))
+        {
+            stage5Request = AkioStage5Protocol.ParseProfilerRequest(inputJson);
+            ValidateNonMutatingPublicRequest(request);
+            inputDryRun = false;
+        }
+        else if (string.Equals(operationId, CapabilityIds.UnityRuntimePlayMode, StringComparison.Ordinal))
+        {
+            stage5Request = AkioStage5Protocol.ParsePlayModeRequest(inputJson);
             ValidateNonMutatingPublicRequest(request);
             inputDryRun = false;
         }
@@ -408,14 +455,21 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         // 场景生命周期支持外层或内层任意 dryRun 触发只读预览；既有写操作继续要求双端一致。
         var isNonAssetObservation = testsRunRequest is not null
             || testsStatusRequest is not null
-            || screenshotCaptureRequest is not null;
+            || screenshotCaptureRequest is not null
+            || stage5Request is AkioStage5Protocol.BuildStatusRequest
+            || stage5Request is AkioStage5Protocol.ProfilerRequest
+            || stage5Request is AkioStage5Protocol.PlayModeRequest;
         var isDryRun = isSceneLifecycle
             ? (sceneOpenRequest?.EffectiveDryRun ?? sceneSaveRequest!.EffectiveDryRun)
             : gameObjectAuthoringRequest is not null
                 ? gameObjectAuthoringRequest.EffectiveDryRun
                 : prefabAuthoringRequest is not null
                     ? prefabAuthoringRequest.EffectiveDryRun
-                    : (request.DryRun && inputDryRun);
+                    : stage5Request is AkioStage5Protocol.BuildValidateRequest bv
+                        ? (request.DryRun || bv.DryRun)
+                        : stage5Request is AkioStage5Protocol.AnimatorRequest ar
+                            ? (request.DryRun || ar.DryRun)
+                            : (request.DryRun && inputDryRun);
         var hasWriteRisk = !isNonAssetObservation && operation.ExpectedMutating && !isDryRun;
         var job = new EditorJob(
             "akio-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture),
@@ -446,6 +500,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             testsRunRequest,
             testsStatusRequest,
             screenshotCaptureRequest,
+            stage5Request,
             preflightStatus.ProcessId);
         return job.CreateHandle(OperationStatus.Running);
     }
@@ -588,6 +643,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         AkioTestsAndScreenshotProtocol.TestsRunRequest? testsRunRequest,
         AkioTestsAndScreenshotProtocol.TestsStatusRequest? testsStatusRequest,
         AkioTestsAndScreenshotProtocol.ScreenshotCaptureRequest? screenshotCaptureRequest,
+        object? stage5Request,
         int? preflightEditorProcessId)
     {
         if (sceneOpenRequest is not null)
@@ -727,6 +783,19 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                     timeoutMilliseconds)
                 .ConfigureAwait(false);
             job.Complete(screenshotResult);
+            await RetainCompletedJobAsync(job).ConfigureAwait(false);
+            return;
+        }
+
+        if (stage5Request is not null)
+        {
+            var stage5Result = await ExecuteStage5Async(
+                    job,
+                    projectPath,
+                    stage5Request,
+                    timeoutMilliseconds)
+                .ConfigureAwait(false);
+            job.Complete(stage5Result);
             await RetainCompletedJobAsync(job).ConfigureAwait(false);
             return;
         }
@@ -2864,6 +2933,52 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 Handle = job.CreateHandle(OperationStatus.Completed),
                 Status = OperationStatus.Completed,
                 OutputJson = payloadJson
+            };
+        }
+        catch (OperationCanceledException exception)
+        {
+            var mapped = MapException(exception, ToolCallStage, job.CancellationToken, job.ToolName);
+            return CreateCancelledResult(job, mapped);
+        }
+        catch (TimeoutException exception)
+        {
+            var mapped = MapException(exception, ToolCallStage, job.CancellationToken, job.ToolName);
+            return CreateFailedResult(job, mapped);
+        }
+        catch (Exception exception)
+        {
+            var mapped = MapException(exception, ToolCallStage, job.CancellationToken, job.ToolName);
+            return CreateFailedResult(job, mapped);
+        }
+    }
+
+    private async Task<EditorOperationResult> ExecuteStage5Async(
+        EditorJob job,
+        string projectPath,
+        object stage5Request,
+        int timeoutMilliseconds)
+    {
+        try
+        {
+            async Task<string> InvokeJsonAsync(string toolName, string toolInput, int ms, CancellationToken ct)
+            {
+                var res = await InvokeToolAsync(projectPath, ms, toolName, toolInput, ct).ConfigureAwait(false);
+                return ReadExistingToolOutput(toolName, res);
+            }
+
+            return stage5Request switch
+            {
+                AkioStage5Protocol.BuildValidateRequest bv =>
+                    await AkioStage5Protocol.ExecuteBuildValidateAsync(InvokeJsonAsync, job.CreateHandle(OperationStatus.Running), projectPath, bv, timeoutMilliseconds, job.CancellationToken).ConfigureAwait(false),
+                AkioStage5Protocol.BuildStatusRequest bs =>
+                    await AkioStage5Protocol.ExecuteBuildStatusAsync(InvokeJsonAsync, job.CreateHandle(OperationStatus.Running), bs, timeoutMilliseconds, job.CancellationToken).ConfigureAwait(false),
+                AkioStage5Protocol.AnimatorRequest ar =>
+                    await AkioStage5Protocol.ExecuteAnimatorAsync(InvokeJsonAsync, job.CreateHandle(OperationStatus.Running), projectPath, ar, timeoutMilliseconds, job.CancellationToken).ConfigureAwait(false),
+                AkioStage5Protocol.ProfilerRequest =>
+                    await AkioStage5Protocol.ExecuteProfilerAsync(InvokeJsonAsync, job.CreateHandle(OperationStatus.Running), timeoutMilliseconds, job.CancellationToken).ConfigureAwait(false),
+                AkioStage5Protocol.PlayModeRequest pm =>
+                    await AkioStage5Protocol.ExecutePlayModeAsync(InvokeJsonAsync, job.CreateHandle(OperationStatus.Running), pm, timeoutMilliseconds, job.CancellationToken).ConfigureAwait(false),
+                _ => throw new EditorException(ErrorCodes.InternalError, "未知的 Stage 5 请求。")
             };
         }
         catch (OperationCanceledException exception)

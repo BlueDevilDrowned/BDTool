@@ -56,7 +56,7 @@ internal static class M12Verifier
         return 0;
     }
 
-    private static (string CliDll, string McpDll, string UnityCliExe, string FixturesDir) ResolveBinaries()
+    internal static (string CliDll, string McpDll, string UnityCliExe, string FixturesDir) ResolveBinaries()
     {
         var repoRoot = Program.FindRepoRoot();
         var cliDll = Path.Combine(repoRoot, "src", "BDTool.Cli", "bin", "Release", "net10.0", "bdtool.dll");
@@ -81,7 +81,7 @@ internal static class M12Verifier
         return (cliDll, mcpDll, unityCliExe, fixturesDir);
     }
 
-    private static void InstallM12Fixtures(string projectDir, string fixturesDir)
+    internal static void InstallM12Fixtures(string projectDir, string fixturesDir)
     {
         var manifestPath = Path.Combine(projectDir, "Packages", "manifest.json");
         var manifestNode = JsonNode.Parse(File.ReadAllText(manifestPath))?.AsObject()
@@ -111,7 +111,7 @@ internal static class M12Verifier
             overwrite: false);
     }
 
-    private static void RunM12SceneSetup(string editorExe, string projectDir, string runDir, string runId)
+    internal static void RunM12SceneSetup(string editorExe, string projectDir, string runDir, string runId)
     {
         IsolatedEditorGate.AssertUnityProcessGate(null, null, null, null);
         var setupDir = Path.Combine(runDir, "m12-setup");

@@ -4,10 +4,10 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:controls="clr-namespace:BDTool.Desktop.Controls"
     xmlns:vm="clr-namespace:BDTool.Presentation.ViewModels;assembly=BDTool.Presentation"
-    Background="{StaticResource brush.background.canvas}">
+    Background="{DynamicResource brush.background.canvas}">
     <Grid
         Margin="24,20"
-        Background="{StaticResource brush.background.canvas}">
+        Background="{DynamicResource brush.background.canvas}">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />

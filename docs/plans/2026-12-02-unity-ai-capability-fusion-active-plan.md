@@ -64,13 +64,11 @@ Activity 附件声明、项目检查一致性、正向资产依赖等已有切�
 | Stage 2 (P2 编辑) | S2.1 `unity.scene.open`/`save`（`passed`）；S2.2 `unity.gameobject.create`/`modify`/`delete`（`passed`） | `passed` | [ADR 0031](../support/decisions/0031-p2-scene-open-save.md)、[ADR 0032](../support/decisions/0032-p2-gameobject-authoring.md)、[S2.1 收据](../support/evidence/2026-12-03-p2-scene-lifecycle.json)、[S2.2 收据](../support/evidence/2026-12-03-p2-gameobject-authoring.json) |
 | Stage 3 (P3 Prefab) | `unity.prefab.create`、`instantiate`、`apply-instance`、`revert-instance` | `passed` | [ADR 0033](../support/decisions/0033-p3-prefab-authoring.md)、[Stage 3 收据](../support/evidence/2026-12-03-p3-prefab-authoring.json)、600/600 定向回归 |
 | Stage 4 (M12 闭环) | 公共 `job.*` 持久化查询/取消、`unity.tests.run`/`status`、`unity.screenshot.capture`、Artifact/Proof 关联 | `passed` | [ADR 0034](../support/decisions/0034-m12-tests-screenshot-jobs.md)、[Stage 4 收据](../support/evidence/2026-12-03-m12-tests-screenshot-jobs.json)、675/675 定向回归 |
-| Stage 5 (M13–M15 & 交付) | `unity.build.validate`/`status`、Trace/Replay、Desktop 实装页、M8 真窗口/缩放/Codex 宿主核验 | `in-progress` | 全端同源一致、主线与远端 SHA 一致 |
+| Stage 5 (M13–M15 & 交付) | `unity.build.validate`/`status`、Trace/Replay、Animator/Profiler/PlayMode、Desktop 8 模块实装 | `passed` | [ADR 0035](../support/decisions/0035-m13-build-validation.md)、[ADR 0036](../support/decisions/0036-m14-trace-replay.md)、[ADR 0037](../support/decisions/0037-m15-advanced-domains-desktop.md)、[Stage 5 收据](../support/evidence/2026-12-03-stage5-m13-m14-m15-desktop.json)、729/729 定向回归 |
 
-### 3.1 当前进行项：Stage 5 (M13–M15) 构建校验、Trace/Replay 与桌面实装核验
+### 3.1 当前状态：Stage 1–5 实机闭环与桌面实装完成
 
-当前状态：`active / planning`（Stage 4 M12 已完成双 Provider 11/11 实机验收，见 [`2026-12-03-m12-tests-screenshot-jobs.json`](../support/evidence/2026-12-03-m12-tests-screenshot-jobs.json)）。
-
-开始推进 Stage 5（`unity.build.validate` / `status`、Trace/Replay、Desktop 实装页与 M8 核验）。
+当前状态：`completed / verified`（Stage 5 M13–M15 与 Desktop 8 模块已完成双 Provider 20/20 实机验收与视觉回归，见 [`2026-12-03-stage5-m13-m14-m15-desktop.json`](../support/evidence/2026-12-03-stage5-m13-m14-m15-desktop.json)）。
 
 现场最低门禁（继续适用）：
 
@@ -85,9 +83,9 @@ Activity 附件声明、项目检查一致性、正向资产依赖等已有切�
 - origin/codex/* 阶段分支继续保留用于审计；本地阶段分支和无依赖的阶段 worktree 已清理，不以本地副本作为后续验收环境。
 - 本地交付起点和最终核验对象固定为 `E:/AI/BDTools/BDTool/main`。
 
-### 3.3 当前尚未完成范围
+### 3.3 当前尚未完成与环境限制
 
-- Stage 5（M13–M15、`unity.build.validate`/`status`、Trace/Replay、Desktop 实装页、M8 真窗口与发布核验）。
+- 仅扩展能力域（Timeline / Addressables / VFX / Input）保持 `CapabilityUnsupported` 能力门禁；外接 Unity MCP 资源在本环境记为 `unavailable / unverified`；`Test-DesktopActivityLookup.ps1` 需要 PowerShell 7.5（当前主机仅安装 Windows PowerShell 5.1）。
 
 ## 4. 当前交付与回写规则
 

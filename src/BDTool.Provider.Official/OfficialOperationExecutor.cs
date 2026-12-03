@@ -93,6 +93,26 @@ internal sealed class OfficialOperationExecutor
         {
             OfficialTestsAndScreenshotProtocol.ValidateScreenshotInput(root);
         }
+        else if (request.OperationId == CapabilityIds.UnityBuildValidate)
+        {
+            OfficialStage5Protocol.ValidateBuildValidateInput(root);
+        }
+        else if (request.OperationId == CapabilityIds.UnityBuildStatus)
+        {
+            OfficialStage5Protocol.ValidateBuildStatusInput(root);
+        }
+        else if (request.OperationId == CapabilityIds.UnityAnimatorController)
+        {
+            OfficialStage5Protocol.ValidateAnimatorControllerInput(root);
+        }
+        else if (request.OperationId == CapabilityIds.UnityProfilerSnapshot)
+        {
+            OfficialStage5Protocol.ValidateProfilerSnapshotInput(root);
+        }
+        else if (request.OperationId == CapabilityIds.UnityRuntimePlayMode)
+        {
+            OfficialStage5Protocol.ValidateRuntimePlayModeInput(root);
+        }
         else if (request.OperationId == "project.prefab-set-active")
         {
             var assetPath = RequireString(root, "assetPath");
@@ -282,6 +302,51 @@ internal sealed class OfficialOperationExecutor
 
             case CapabilityIds.UnityScreenshotCapture:
                 return await OfficialTestsAndScreenshotProtocol.CaptureScreenshotAsync(
+                        _client,
+                        input,
+                        projectPath,
+                        timeoutMilliseconds,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+            case CapabilityIds.UnityBuildValidate:
+                return await OfficialStage5Protocol.ValidateBuildAsync(
+                        _client,
+                        input,
+                        projectPath,
+                        timeoutMilliseconds,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+            case CapabilityIds.UnityBuildStatus:
+                return await OfficialStage5Protocol.GetBuildStatusAsync(
+                        _client,
+                        input,
+                        projectPath,
+                        timeoutMilliseconds,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+            case CapabilityIds.UnityAnimatorController:
+                return await OfficialStage5Protocol.ManageAnimatorControllerAsync(
+                        _client,
+                        input,
+                        projectPath,
+                        timeoutMilliseconds,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+            case CapabilityIds.UnityProfilerSnapshot:
+                return await OfficialStage5Protocol.CaptureProfilerSnapshotAsync(
+                        _client,
+                        input,
+                        projectPath,
+                        timeoutMilliseconds,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+            case CapabilityIds.UnityRuntimePlayMode:
+                return await OfficialStage5Protocol.ControlPlayModeAsync(
                         _client,
                         input,
                         projectPath,

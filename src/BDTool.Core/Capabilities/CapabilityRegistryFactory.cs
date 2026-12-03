@@ -147,7 +147,36 @@ public static class CapabilityRegistryFactory
         },
         Definition(CapabilityIds.UnityTestsRun, "Run Unity tests", "tests", "run", "运行 Unity EditMode/PlayMode 测试，关联持久化 Job 与测试报告 Artifact；仅终态全部通过才标记通过。", CapabilityEffects.Observe, CapabilityRiskLevels.R1, ProviderKinds.Editor, CapabilityIds.UnityTestsRun, requiresEditor: true, supportsDryRun: false),
         Definition(CapabilityIds.UnityTestsStatus, "Get Unity test status", "tests", "status", "读取当前 Unity Test Runner 执行状态与最近测试摘要。", CapabilityEffects.Observe, CapabilityRiskLevels.R0, ProviderKinds.Editor, CapabilityIds.UnityTestsStatus, requiresEditor: true, supportsDryRun: false),
-        Definition(CapabilityIds.UnityScreenshotCapture, "Capture screenshot", "proof", "capture", "采集 Unity Editor Game/Scene 视图真实 PNG 截图并写入项目 Artifact 与 SHA-256 Proof。", CapabilityEffects.Observe, CapabilityRiskLevels.R0, ProviderKinds.Editor, CapabilityIds.UnityScreenshotCapture, requiresEditor: true, supportsDryRun: false)
+        Definition(CapabilityIds.UnityScreenshotCapture, "Capture screenshot", "proof", "capture", "采集 Unity Editor Game/Scene 视图真实 PNG 截图并写入项目 Artifact 与 SHA-256 Proof。", CapabilityEffects.Observe, CapabilityRiskLevels.R0, ProviderKinds.Editor, CapabilityIds.UnityScreenshotCapture, requiresEditor: true, supportsDryRun: false),
+        Definition(CapabilityIds.UnityBuildValidate, "Validate or run Player build", "build", "validate", "校验 Player 构建配置并在确认后执行构建，绑定持久化 Job、BuildReport 与环境指纹。", CapabilityEffects.Observe, CapabilityRiskLevels.R2, ProviderKinds.Editor, CapabilityIds.UnityBuildValidate, requiresEditor: true, supportsDryRun: true),
+        Definition(CapabilityIds.UnityBuildStatus, "Get Player build status", "build", "status", "查询当前或指定 Player 构建的状态、警告、错误与产物路径。", CapabilityEffects.Read, CapabilityRiskLevels.R0, ProviderKinds.Editor, CapabilityIds.UnityBuildStatus, requiresEditor: true, supportsDryRun: false),
+        Definition("workflow.validate-build", "Validate project build readiness", "build", "validate", "联合检查 Editor、编译、Console、场景、可选测试与构建配置并产出综合报告。", CapabilityEffects.Observe, CapabilityRiskLevels.R1, ProviderKinds.Editor, CapabilityIds.UnityBuildValidate, requiresEditor: true, supportsDryRun: true) with
+        {
+            AdditionalRequirements = new[] { CapabilityIds.EditorStatus }
+        },
+        Definition(CapabilityIds.UnityTraceSession, "Capture config-driven runtime trace", "trace", "capture", "按时间窗、采样间隔与数据上限采集配置驱动的 Runtime Trace 会话与断点快照。", CapabilityEffects.Observe, CapabilityRiskLevels.R1, ProviderKinds.Editor, CapabilityIds.EditorStatus, requiresEditor: true, supportsDryRun: false),
+        Definition(CapabilityIds.UnityTraceQuery, "Query persisted trace sessions", "trace", "query", "分页查询项目中已保存的 Trace 会话、事件和断点快照。", CapabilityEffects.Read, CapabilityRiskLevels.R0, ProviderKinds.Workspace, CapabilityIds.WorkspaceRead, requiresEditor: false, supportsDryRun: false),
+        Definition(CapabilityIds.UnityTraceCompare, "Compare two trace sessions", "trace", "compare", "对比两次 Trace 会话的环境指纹、指标与快照差异并写出差异报告。", CapabilityEffects.Read, CapabilityRiskLevels.R0, ProviderKinds.Workspace, CapabilityIds.WorkspaceRead, requiresEditor: false, supportsDryRun: false),
+        Definition(CapabilityIds.UnityTraceReplay, "Replay a trace configuration", "trace", "replay", "复用已有 Trace 配置在当前 Editor 上下文中重放采样并输出环境一致性与差异报告。", CapabilityEffects.Observe, CapabilityRiskLevels.R1, ProviderKinds.Editor, CapabilityIds.EditorStatus, requiresEditor: true, supportsDryRun: false),
+        Definition(CapabilityIds.UnityAnimatorController, "Manage AnimatorController asset", "animator", "author", "预览、创建或更新 AnimatorController 资产及其参数与状态，并核验磁盘 SHA-256。", CapabilityEffects.Write, CapabilityRiskLevels.R2, ProviderKinds.Editor, CapabilityIds.UnityAnimatorController, requiresEditor: true, supportsDryRun: true),
+        Definition("workflow.verify-animator", "Verify AnimatorController workflow", "animator", "verify", "执行 Animator 能力检查、控制器预览/创建与盘面校验并生成证据报告。", CapabilityEffects.Write, CapabilityRiskLevels.R1, ProviderKinds.Editor, CapabilityIds.UnityAnimatorController, requiresEditor: true, supportsDryRun: true) with
+        {
+            AdditionalRequirements = new[] { CapabilityIds.EditorStatus }
+        },
+        Definition(CapabilityIds.UnityProfilerSnapshot, "Capture Profiler snapshot", "profiler", "snapshot", "采集 Unity 渲染、内存、帧时间或 Profiler 采样快照并落盘 Artifact 与 Proof。", CapabilityEffects.Observe, CapabilityRiskLevels.R0, ProviderKinds.Editor, CapabilityIds.UnityProfilerSnapshot, requiresEditor: true, supportsDryRun: false),
+        Definition("workflow.profile-performance", "Profile performance workflow", "profiler", "profile", "检查 Editor 状态、采集性能快照与可选 Trace 关联，并写盘性能验证报告。", CapabilityEffects.Observe, CapabilityRiskLevels.R0, ProviderKinds.Editor, CapabilityIds.UnityProfilerSnapshot, requiresEditor: true, supportsDryRun: false) with
+        {
+            AdditionalRequirements = new[] { CapabilityIds.EditorStatus }
+        },
+        Definition(CapabilityIds.UnityRuntimePlayMode, "Control Editor PlayMode", "runtime", "control", "查询或安全切换 Editor PlayMode（start/stop/pause/status），编译失败时拒绝进入。", CapabilityEffects.Observe, CapabilityRiskLevels.R1, ProviderKinds.Editor, CapabilityIds.UnityRuntimePlayMode, requiresEditor: true, supportsDryRun: false),
+        Definition("workflow.runtime-debug", "Runtime debug loop", "runtime", "debug", "按可控配置执行 PlayMode、Runtime Trace、Profiler 快照与 Console 检查闭环。", CapabilityEffects.Observe, CapabilityRiskLevels.R1, ProviderKinds.Editor, CapabilityIds.UnityRuntimePlayMode, requiresEditor: true, supportsDryRun: false) with
+        {
+            AdditionalRequirements = new[] { CapabilityIds.EditorStatus, CapabilityIds.UnityProfilerSnapshot }
+        },
+        Definition(CapabilityIds.UnityTimelineManage, "Manage Timeline assets", "timeline", "author", "高级 Timeline 资产通道（按当前 Provider 与项目包装配情况决定可用性）。", CapabilityEffects.Write, CapabilityRiskLevels.R2, ProviderKinds.Editor, CapabilityIds.UnityTimelineManage, requiresEditor: true, supportsDryRun: true),
+        Definition(CapabilityIds.UnityAddressablesBuild, "Manage Addressables groups and builds", "addressables", "build", "高级 Addressables 分析与构建通道（需项目安装 Addressables 且由支持 Provider 声明）。", CapabilityEffects.Write, CapabilityRiskLevels.R2, ProviderKinds.Editor, CapabilityIds.UnityAddressablesBuild, requiresEditor: true, supportsDryRun: true),
+        Definition(CapabilityIds.UnityVfxManage, "Manage VFX Graph assets", "vfx", "author", "高级 VFX Graph 通道（需项目安装 Visual Effect Graph 且由支持 Provider 声明）。", CapabilityEffects.Write, CapabilityRiskLevels.R2, ProviderKinds.Editor, CapabilityIds.UnityVfxManage, requiresEditor: true, supportsDryRun: true),
+        Definition(CapabilityIds.UnityInputManage, "Manage Input System actions", "input", "author", "高级 Input System Action 通道（需项目安装 InputSystem 且由支持 Provider 声明）。", CapabilityEffects.Write, CapabilityRiskLevels.R2, ProviderKinds.Editor, CapabilityIds.UnityInputManage, requiresEditor: true, supportsDryRun: true)
     };
 
     private static CapabilityDefinition Definition(

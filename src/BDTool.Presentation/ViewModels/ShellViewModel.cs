@@ -1,11 +1,21 @@
+using System.Collections.ObjectModel;
 using BDTool.Contracts.Capabilities;
 using BDTool.Presentation.Commands;
+using BDTool.Presentation.Modules;
 using BDTool.Presentation.Navigation;
+using BDTool.Presentation.States;
 
 namespace BDTool.Presentation.ViewModels;
 
+public sealed record UiSessionActivityRow(
+    string ActivityId,
+    string OperationId,
+    string StatusText,
+    StatusSemantic Semantic,
+    string Detail);
+
 /// <summary>
-/// 主壳状态：模块、当前页、全局项目摘要和命令面板骨架。壳不包含页面业务分支。
+/// 主壳状态：模块、当前页、全局项目摘要、UI 会话实时 Activity 抽屉与命令面板。壳不包含页面业务分支。
 /// </summary>
 public sealed class ShellViewModel : ObservableObject
 {
@@ -27,6 +37,7 @@ public sealed class ShellViewModel : ObservableObject
         string globalError = "")
     {
         NavigationItems = registry.CreateNavigation(capabilities);
+        FilteredNavigationItems = new ObservableCollection<NavigationItemViewModel>(NavigationItems);
         _projectPath = projectPath;
         _unityStatus = unityStatus;
         _providerStatus = providerStatus;
@@ -34,7 +45,13 @@ public sealed class ShellViewModel : ObservableObject
         ToggleCommandPaletteCommand = new RelayCommand(
             () => IsCommandPaletteOpen = !IsCommandPaletteOpen);
         CloseCommandPaletteCommand = new RelayCommand(() => IsCommandPaletteOpen = false);
-        RefreshCommand = new RelayCommand(() => { });
+        RefreshCommand = new RelayCommand(() =>
+        {
+            if (CurrentPage is IRefreshablePage refreshable)
+            {
+                _ = refreshable.RefreshAsync();
+            }
+        });
         if (NavigationItems.Count > 0)
         {
             SelectedNavigation = NavigationItems[0];
@@ -42,6 +59,19 @@ public sealed class ShellViewModel : ObservableObject
     }
 
     public IReadOnlyList<NavigationItemViewModel> NavigationItems { get; }
+
+    public ObservableCollection<NavigationItemViewModel> FilteredNavigationItems { get; }
+
+    public ObservableCollection<UiSessionActivityRow> SessionActivities { get; } = new();
+
+    public bool HasSessionActivities => SessionActivities.Count > 0;
+
+    public void RecordUiSessionActivity(string activityId, string operationId, string status, string detail)
+    {
+        var sem = StatusSemantics.FromText(status);
+        SessionActivities.Insert(0, new UiSessionActivityRow(activityId, operationId, status, sem, detail));
+        OnPropertyChanged(nameof(HasSessionActivities));
+    }
 
     public NavigationItemViewModel? SelectedNavigation
     {
@@ -51,6 +81,10 @@ public sealed class ShellViewModel : ObservableObject
             if (SetProperty(ref _selectedNavigation, value))
             {
                 CurrentPage = value?.Page;
+                if (value?.Page is IRefreshablePage refreshable)
+                {
+                    _ = refreshable.RefreshAsync();
+                }
             }
         }
     }
@@ -70,7 +104,23 @@ public sealed class ShellViewModel : ObservableObject
     public string CommandSearch
     {
         get => _commandSearch;
-        set => SetProperty(ref _commandSearch, value);
+        set
+        {
+            if (SetProperty(ref _commandSearch, value))
+            {
+                FilteredNavigationItems.Clear();
+                var term = value.Trim();
+                foreach (var item in NavigationItems)
+                {
+                    if (string.IsNullOrEmpty(term)
+                        || item.Title.Contains(term, StringComparison.OrdinalIgnoreCase)
+                        || item.Id.Contains(term, StringComparison.OrdinalIgnoreCase))
+                    {
+                        FilteredNavigationItems.Add(item);
+                    }
+                }
+            }
+        }
     }
 
     public string ProjectPath

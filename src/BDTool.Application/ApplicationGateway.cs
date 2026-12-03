@@ -16,6 +16,7 @@ using BDTool.Contracts.Gateway;
 using BDTool.Contracts.Jobs;
 using BDTool.Contracts.Operations;
 using BDTool.Contracts.Providers;
+using BDTool.Contracts.Traces;
 using BDTool.Contracts.Unity;
 using BDTool.Core.Activity;
 using BDTool.Core.Operations;
@@ -538,6 +539,11 @@ public sealed class ApplicationGateway : IApplicationGateway
             return testRunData.JobId;
         }
 
+        if (result is OperationResult<UnityBuildValidateData> { Data: { JobId.Length: > 0 } buildData })
+        {
+            return buildData.JobId;
+        }
+
         return "job-" + activity.ActivityId;
     }
 
@@ -548,6 +554,20 @@ public sealed class ApplicationGateway : IApplicationGateway
             return string.IsNullOrWhiteSpace(testRun.Data.Message)
                 ? $"{operationId} ({testRun.Data.Mode}: {testRun.Data.RunState})"
                 : testRun.Data.Message;
+        }
+
+        if (result is OperationResult<UnityBuildValidateData> { Data: not null } buildValidate)
+        {
+            return string.IsNullOrWhiteSpace(buildValidate.Data.Message)
+                ? $"{operationId} ({buildValidate.Data.Target}: {buildValidate.Data.BuildState})"
+                : buildValidate.Data.Message;
+        }
+
+        if (result is OperationResult<UnityTraceSessionData> { Data: not null } traceSession)
+        {
+            return string.IsNullOrWhiteSpace(traceSession.Data.Message)
+                ? $"{operationId} ({traceSession.Data.Session.SessionId})"
+                : traceSession.Data.Message;
         }
 
         if (result is OperationResult<UnityScreenshotCaptureData> { Data: not null } screenshot)

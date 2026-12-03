@@ -1,0 +1,105 @@
+<UserControl x:Class="BDTool.Desktop.Views.UnityPageView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="clr-namespace:BDTool.Desktop.Controls">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="24,20">
+            <DockPanel>
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top">
+                    <Button Margin="0,0,8,0" Command="{Binding RunBuildValidateDryRunCommand}" Content="Build Dry-Run" />
+                    <Button AutomationProperties.AutomationId="UnityRefreshButton" Command="{Binding RefreshCommand}" Content="刷新状态" />
+                </StackPanel>
+                <controls:PageHeader Title="{Binding Title}" Subtitle="{Binding Subtitle}" />
+            </DockPanel>
+            <TextBlock Style="{StaticResource SectionTitleText}" Text="{Binding StateTitle}" />
+            <TextBlock Margin="0,4,0,8" Style="{StaticResource SecondaryText}" Text="{Binding StateMessage}" TextWrapping="Wrap" />
+            <TextBlock Margin="0,0,0,10" Style="{StaticResource SecondaryText}" Text="{Binding ActionFeedback}" TextWrapping="Wrap" />
+
+            <Border Padding="14" Style="{StaticResource SurfaceBorder}">
+                <StackPanel>
+                    <TextBlock Style="{StaticResource SectionTitleText}" Text="Runtime Trace / Replay (M14)" />
+                    <WrapPanel Margin="0,10,0,0">
+                        <StackPanel Margin="0,0,12,8" Width="110">
+                            <TextBlock Style="{StaticResource CaptionText}" Text="时间窗(秒)" />
+                            <TextBox Text="{Binding TraceWindowSeconds, UpdateSourceTrigger=PropertyChanged}" />
+                        </StackPanel>
+                        <StackPanel Margin="0,0,12,8" Width="100">
+                            <TextBlock Style="{StaticResource CaptionText}" Text="事件上限" />
+                            <TextBox Text="{Binding TraceMaxEvents, UpdateSourceTrigger=PropertyChanged}" />
+                        </StackPanel>
+                        <StackPanel Margin="0,0,12,8" Width="100">
+                            <TextBlock Style="{StaticResource CaptionText}" Text="快照上限" />
+                            <TextBox Text="{Binding TraceMaxSnapshots, UpdateSourceTrigger=PropertyChanged}" />
+                        </StackPanel>
+                        <Button Margin="0,14,8,8" Style="{StaticResource PrimaryButton}" Command="{Binding RunTraceCaptureCommand}" Content="启动 Trace 采样" />
+                    </WrapPanel>
+                    <WrapPanel Margin="0,6,0,0">
+                        <StackPanel Margin="0,0,12,8" Width="210">
+                            <TextBlock Style="{StaticResource CaptionText}" Text="基准 SessionId" />
+                            <TextBox Text="{Binding BaselineSessionId, UpdateSourceTrigger=PropertyChanged}" />
+                        </StackPanel>
+                        <StackPanel Margin="0,0,12,8" Width="210">
+                            <TextBlock Style="{StaticResource CaptionText}" Text="候选 SessionId" />
+                            <TextBox Text="{Binding CandidateSessionId, UpdateSourceTrigger=PropertyChanged}" />
+                        </StackPanel>
+                        <Button Margin="0,14,8,8" Command="{Binding RunTraceReplayCommand}" Content="重放基准 Trace" />
+                        <Button Margin="0,14,0,8" Command="{Binding CompareTracesCommand}" Content="对比 Trace 差异" />
+                    </WrapPanel>
+                    <TextBlock Margin="0,4,0,0" Style="{StaticResource SecondaryText}" Text="{Binding CompareSummary}" TextWrapping="Wrap" />
+                    <TextBlock Margin="0,2,0,0" Style="{StaticResource CaptionText}" Text="{Binding EnvironmentCompareDetail}" TextWrapping="Wrap" />
+                </StackPanel>
+            </Border>
+
+            <GroupBox Header="Trace 会话列表 (.bdtool/state/traces/)" Margin="0,16,0,0" Foreground="{DynamicResource brush.text.primary}">
+                <ListBox MaxHeight="180" ItemsSource="{Binding TraceSessions}" SelectedItem="{Binding SelectedTraceSession}" VirtualizingPanel.IsVirtualizing="False">
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <DockPanel Margin="2">
+                                <TextBlock DockPanel.Dock="Right" Style="{StaticResource CaptionText}" Text="{Binding StopReason}" />
+                                <StackPanel>
+                                    <TextBlock FontWeight="SemiBold" Text="{Binding SessionId}" />
+                                    <TextBlock Style="{StaticResource SecondaryText}" Text="{Binding Name}" />
+                                </StackPanel>
+                            </DockPanel>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+            </GroupBox>
+
+            <GroupBox Header="选中 Trace 快照与事件" Margin="0,12,0,0" Foreground="{DynamicResource brush.text.primary}">
+                <StackPanel Margin="6">
+                    <ListBox MaxHeight="120" ItemsSource="{Binding SelectedSnapshots}" VirtualizingPanel.IsVirtualizing="False">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <TextBlock Style="{StaticResource SecondaryText}" Text="{Binding SnapshotId}" />
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                    <ListBox MaxHeight="140" Margin="0,6,0,0" ItemsSource="{Binding SelectedEvents}" VirtualizingPanel.IsVirtualizing="False">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <TextBlock Style="{StaticResource SecondaryText}" Text="{Binding Summary}" TextWrapping="Wrap" />
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </StackPanel>
+            </GroupBox>
+
+            <GroupBox Header="持久化 Job (.bdtool/state/jobs/)" Margin="0,16,0,0" Foreground="{DynamicResource brush.text.primary}">
+                <ListBox MaxHeight="200" ItemsSource="{Binding Jobs}" VirtualizingPanel.IsVirtualizing="False">
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <DockPanel Margin="2">
+                                <controls:StatusBadge DockPanel.Dock="Right" Semantic="{Binding Semantic}" Text="{Binding StatusText}" />
+                                <StackPanel>
+                                    <TextBlock FontWeight="SemiBold" Text="{Binding OperationId}" />
+                                    <TextBlock Style="{StaticResource SecondaryText}" Text="{Binding Summary}" TextWrapping="Wrap" />
+                                </StackPanel>
+                            </DockPanel>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+            </GroupBox>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>
