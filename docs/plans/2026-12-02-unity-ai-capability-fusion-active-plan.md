@@ -3,7 +3,7 @@
 - 文档角色：**当前唯一的执行计划入口**
 - 当前状态：`active / gate-blocked`
 - 当前分支：`codex/fusion-plan`
-- 当前计划分支：`codex/fusion-plan`；本轮末远端 SHA 以 `git ls-remote` 核验结果为准。`origin/main` 本轮开始时为 `cf5ae114092d14e35f1a6d3fb609d71db7d94273`
+- 当前计划分支：`codex/fusion-plan`；本轮末远端 SHA 以 `git ls-remote` 核验结果为准。`origin/main` 本轮已更新为 `57f24c245713717b455aeb9ad938e714cb89925e`
 - 历史完成记录：[`../support/history/2026-11-27-unity-ai-capability-fusion-history.md`](../support/history/2026-11-27-unity-ai-capability-fusion-history.md)
 - 快速交接：[`../handoffs/2026-12-03-unity-ai-capability-fusion-handoff.md`](../handoffs/2026-12-03-unity-ai-capability-fusion-handoff.md)
 - 可选支持资料索引：[`../support/README.md`](../support/README.md)

@@ -1459,3 +1459,9 @@ trace.session.start(
 - 本轮未启动 Unity、未发送 MCP/Editor 操作；因此没有新增真实 Editor 证据。
 
 剩余项：完成当前分支 diff 审核、提交并推送 `codex/fusion-plan`；随后使用独立干净 worktree 将审核后的文档状态合并到 `main`，再核验 `main` 与计划分支远端 SHA。P1 仍受 Official Editor 绑定门禁阻塞；B2/M12 不在本轮推进范围。
+
+## 主线同步完成回执（2026-12-03）
+
+主代理审核了 `codex/fusion-plan` 的文档与目录职责差异，在独立 detached worktree `E:/AI/BDTools/worktrees/main-sync-20261203` 合并 `origin/codex/fusion-plan`，提交 `57f24c245713717b455aeb9ad938e714cb89925e`，并推送到 `origin/main`。合并前后均未切换、暂存、提交或写入 `E:/AI/BDTools/BDTool`；没有读取或驱动 `D:/UnityHub/Project/TitanFall2验证`，没有启动 Unity 或发送 MCP/Editor 操作。
+
+远端核验：`origin/main=57f24c245713717b455aeb9ad938e714cb89925e`；当时 `origin/codex/fusion-plan=8f728edec813cfa9dd78c4e0249dfc298fd67bc5`。合并 worktree `git diff --check` 退出 `0`，主线文档树已包含 `docs/plans/`、`docs/handoffs/` 和 `docs/support/{history,decisions,evidence}/`。后续仅需将本回执随计划分支推送并再次合并/核验，不改变 P1、B2、Proof、P2/P3 或 M12 状态。
