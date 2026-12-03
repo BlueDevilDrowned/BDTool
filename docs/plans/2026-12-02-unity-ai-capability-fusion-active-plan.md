@@ -2,8 +2,10 @@
 
 - 文档角色：**当前唯一的执行计划入口**
 - 当前状态：`active / gate-blocked`
-- 当前分支：`codex/fusion-plan`
-- 当前计划分支：`codex/fusion-plan`；本轮最终计划提交为 `de447cc`，已推送；`origin/main` 已通过独立干净 worktree 同步包含该提交，最终远端 SHA 以交付前核验为准。
+- 本地主线仓库：`E:/AI/BDTools/BDTool`
+- 当前主线分支：`main`
+- 当前计划已随主线文档提交进入 `E:/AI/BDTools/BDTool/main`；`codex/fusion-plan` 仅作为可选编辑/审核工作树，不是主线事实来源。
+- 本计划的同步闭环：先更新本地 `BDTool/main`，再推送 `origin/main`，最后 fetch 并核验两者 SHA 完全一致。
 - 历史完成记录：[`../support/history/2026-11-27-unity-ai-capability-fusion-history.md`](../support/history/2026-11-27-unity-ai-capability-fusion-history.md)
 - 快速交接：[`../handoffs/2026-12-03-unity-ai-capability-fusion-handoff.md`](../handoffs/2026-12-03-unity-ai-capability-fusion-handoff.md)
 - 可选支持资料索引：[`../support/README.md`](../support/README.md)
@@ -14,9 +16,8 @@
 
 持续推进 Unity AI 能力融合计划：按历史计划的完成定义逐项实现、审核、验证和回写。每个已授权切片必须经过主代理审核，并记录真实命令、退出码、证据等级、限制和下一项。
 
-本轮只做工作区清理、文档职责整理和主线同步；不启动新的 Unity 验收，不推进 P1/B2/M12。后续真实 Unity 验收只能使用专门新建的空白隔离项目。以下路径永久不触碰：
+本轮只做工作区清理、文档职责整理和主线同步；不启动新的 Unity 验收，不推进 P1/B2/M12。后续真实 Unity 验收只能使用专门新建的空白隔离项目。以下路径仍永久不触碰：
 
-- `E:/AI/BDTools/BDTool`：主开发树，保留用户脏改动；不切换、不重置、不覆盖、不批量暂存；
 - `D:/UnityHub/Project/TitanFall2验证`：原始工程及其任何副本，永不读取、写入或驱动。
 
 ## 2. 已确认完成的切片
@@ -60,7 +61,7 @@ Activity 附件声明、项目检查一致性、正向资产依赖等已有切�
 
 - 阶段完成后的主线合并要求已生效：A、B1、B2、M11 检查点均已由 git merge-base --is-ancestor 核验为 origin/main 祖先。
 - origin/codex/* 阶段分支继续保留用于审计；本地阶段分支和无依赖的阶段 worktree 已清理，不以本地副本作为后续验收环境。
-- 本轮文档结构和主线状态同步必须在干净 worktree/审核合并流程中完成，不得操作脏的 E:/AI/BDTools/BDTool。
+- 本轮已直接在 `E:/AI/BDTools/BDTool/main` 完成旧版本覆盖和文档修正；今后主线交付必须以该本地目录为起点和最终核验对象。
 
 ### 3.3 明确不在本轮
 
@@ -80,13 +81,16 @@ Activity 附件声明、项目检查一致性、正向资产依赖等已有切�
 ## 5. 恢复入口
 
 ```powershell
-$repo = 'E:\AI\BDTools\fusion-plan'
+$repo = 'E:\AI\BDTools\BDTool'
 git -C $repo status --short --branch
 git -C $repo fetch origin
  git -C $repo ls-remote origin refs/heads/main refs/heads/codex/fusion-plan
 git -C $repo log --oneline -5 --decorate
+git -C $repo rev-parse HEAD
+git -C $repo rev-parse origin/main
 Get-Content -Raw "$repo\docs\plans\2026-12-02-unity-ai-capability-fusion-active-plan.md"
 Get-Content -Raw "$repo\docs\handoffs\2026-12-03-unity-ai-capability-fusion-handoff.md"
 ```
 
 恢复后先读本计划和交接文档，再按适用的 `project-refactor-review` 与 `unity-mcp-orchestrator` 约束决定是否具备真实 Unity 验收条件；不要直接从历史支持文档跳过当前门禁。
+

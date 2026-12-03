@@ -13,8 +13,8 @@
 
 ```text
 E:/AI/BDTools/
-├─ BDTool/                         # 主开发树；用户脏改动，禁止触碰
-├─ fusion-plan/                    # 当前计划 Git worktree；本轮唯一允许提交/推送
+├─ BDTool/                         # 本地主线 canonical checkout；必须保持最新并可直接覆盖旧版本
+├─ fusion-plan/                    # 可选计划编辑/审核 worktree；不是主线事实来源
 │  └─ docs/
 │     ├─ plans/                   # 只放当前执行计划
 │     ├─ handoffs/                # 当前现状快照与恢复入口
@@ -51,9 +51,9 @@ E:/AI/BDTools/
 
 - 不读取、写入或驱动 `D:/UnityHub/Project/TitanFall2验证`，也不使用其任何副本；
 - 不从历史项目复制测试环境；真实 Unity 验收只能使用 `E:/AI/BDTools/unity-verification/` 下新建的空白项目；
-- 不切换、重置、覆盖、批量暂存或提交 `E:/AI/BDTools/BDTool`；
+- 本地主线固定为 `E:/AI/BDTools/BDTool`；本轮已直接覆盖旧版本并对齐 `origin/main`。今后新版本必须先同步到这里，再提交/推送 GitHub；交付后必须再次核验本地 HEAD 与 `origin/main` 相同。
 - 不向未证明绑定的 Unity Editor 发送测试操作；
-- 主线必须保持最新，但只能通过审核后的干净 worktree/合并流程更新；不在 `BDTool` 脏树上操作，也不批量重放或合并未审核的冻结验收分支；
+- 主线必须保持最新；`fusion-plan` 或阶段分支完成审核后，必须回写并更新 `E:/AI/BDTools/BDTool/main`，再推送 `origin/main`；不把阶段分支当作主线；
 - 不把模拟数据、回归测试或历史日志写成新的真实 Editor 证据；
 - 不创建额外对话、线程或下级代理。
 
@@ -61,13 +61,16 @@ E:/AI/BDTools/
 
 ```powershell
 $root = 'E:\AI\BDTools'
-$repo = "$root\fusion-plan"
+$repo = "$root\BDTool"
 git -C $repo status --short --branch
 git -C $repo diff --check
 git -C $repo fetch origin
 git -C $repo log --oneline -5 --decorate
 Get-Content -Raw "$repo\docs\plans\2026-12-02-unity-ai-capability-fusion-active-plan.md"
 Get-Content -Raw "$repo\docs\support\README.md"
+git -C $repo rev-parse HEAD
+git -C $repo rev-parse origin/main
+git -C $repo diff --exit-code origin/main
 ```
 
 执行新的 Unity 相关工作前，先按 `project-refactor-review` 绑定持续目标、检查项目 AGENTS 约束，并按适用范围读取 `unity-mcp-orchestrator`；本轮不因整理文档自动启动任何验收。

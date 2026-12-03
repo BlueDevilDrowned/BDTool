@@ -4,6 +4,14 @@ BDTool 是面向个人 AI 工作流的本地 Unity 工具链。主线同时维�
 
 > 本文件是主线事实摘要，不替代当前执行计划。`available` 只表示 Catalog/路由声明，不等同于每个阶段都已完成真实 Unity Editor 验收。
 
+## 本地主线与 Git 同步闭环
+
+- 本地 canonical 主线位置：`E:/AI/BDTools/BDTool`，固定分支为 `main`。该目录不是历史备份，必须保持与 GitHub `origin/main` 的最新状态一致。
+- 新版本代码、测试或文档改动必须先同步到本地 `BDTool/main` 并完成审核，再提交、推送到 GitHub `origin/main`；不得只更新远端而让本地 `BDTool` 停留在旧版本。
+- 交付完成的最低条件是：本地工作树干净；本地 `HEAD` 等于 `origin/main`；GitHub `origin/main` 已包含本次提交。必要时使用 `git merge-base --is-ancestor <stage-sha> origin/main` 核验阶段检查点。
+- `fusion-plan` 是可选的计划编辑/审核工作树，不替代 `E:/AI/BDTools/BDTool`；计划或阶段工作完成后必须回写本地主线并再次核验。
+
+
 ## 当前主线事实（2026-12-03）
 
 | 项目 | 当前事实 | 权威入口 |
@@ -87,8 +95,9 @@ dotnet format BDTool.sln --verify-no-changes --no-restore
 
 - 不读取、写入或驱动 `D:/UnityHub/Project/TitanFall2验证`，也不使用其任何副本。
 - 后续真实 Unity 验收只能使用 `E:/AI/BDTools/unity-verification/` 下新建的空白项目。
-- 不在有用户脏改动的 `E:/AI/BDTools/BDTool` 上切换、重置、覆盖、批量暂存、提交或推送。
-- 主线同步只能使用干净 worktree 或已审核的合并流程；不能以阶段分支长期替代 `main`。
+- 本地 `E:/AI/BDTools/BDTool` 是主线交付目录；如其中仍是过去版本，按用户授权可直接覆盖为目标主线，然后在该目录完成提交/推送和 SHA 核验。
+- 主线同步必须形成“本地 BDTool/main → GitHub origin/main → 本地再次 fetch/核验”的闭环；不能只在阶段分支或 GitHub 上完成。
+- 阶段远端分支仅用于审计，不能替代 `main`；无依赖的本地阶段分支/worktree 可清理。
 - 阶段远端分支保留用于审计；本地已合并且无依赖的阶段分支和 worktree 应清理，但不得删除远端审计分支。
 - 不创建额外对话、线程或下级代理。
 - 不把 A、B1、B2 或任一 M11 切片写成 P1、M12 或整份融合计划完成。

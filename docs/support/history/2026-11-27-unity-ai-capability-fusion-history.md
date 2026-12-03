@@ -1473,3 +1473,10 @@ trace.session.start(
 - 后续真实 Unity 验收环境改为 `E:/AI/BDTools/unity-verification/` 下按次新建的空白 Unity 6 项目；禁止使用 `D:/UnityHub/Project/TitanFall2验证` 或其任何副本。历史 `M2TestArea`–`M7TestArea` 项目只作为历史证据，不作为新的验收来源。
 - 本次未启动 Unity、未调用 MCP/Editor、未读取原始工程，也未改变 P1/B2/M12 状态。
 - 检查结果：`git worktree list --porcelain` 在清理前仅保留 `BDTool` 脏树和 `fusion-plan` 当前工作树；合并用的临时 worktree 在推送后已移除；`git branch -vv` 仅保留本地 `main` 与 `codex/fusion-plan`；远端阶段分支未删除。
+
+
+## 本地主线直接覆盖与同步闭环（2026-12-03）
+
+- 用户明确授权将过去版本直接覆盖；已在 `E:/AI/BDTools/BDTool` 执行 `git fetch origin --prune`、`git reset --hard origin/main` 和 `git clean -fd`，清除旧版本及未保留的本地改动。覆盖后本地 `main` 与当时的 `origin/main` 均为 `a465dc75529e5a5ccd548cea5fd51bc304a49252`，工作树干净。
+- 主线文档已补充 canonical 本地位置和交付闭环：新版本必须先同步本地 `E:/AI/BDTools/BDTool/main`，再推送 GitHub `origin/main`，最后 fetch 并核验本地 `HEAD == origin/main`；`fusion-plan` 仅是可选计划编辑/审核工作树。
+- 本次只修改主线文档，不启动 Unity、不调用 MCP/Editor、不读取或驱动 `D:/UnityHub/Project/TitanFall2验证`；不推进 P1、B2、M12。远端阶段审计分支保留。
