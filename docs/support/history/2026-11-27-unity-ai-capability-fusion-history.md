@@ -1443,3 +1443,19 @@ trace.session.start(
 在先前工作区层级整理基础上，主代理再次核对 `E:/AI/BDTools` 的目录内容、计划引用和冻结 worktree 状态。仅删除三个无证据价值的残留：空的 `M7TestArea/p1-akio-offline/`、只含空 `Assets/` 的 `M7TestArea/probe-mcp-77f2700b27be410fad2724c8efbb0ee1/`，以及因 PowerShell 表达式未展开而形成的 `M7TestArea/fusion-build/activity-projection-tests-20261202-$(Get-Date -Format yyyyMMdd-HHmmss)/`。B1/B2/P1 的可复跑工程、历史收据和 `fusion-build` 有效产物保留。
 
 本轮发现的路径门禁诊断临时改动不属于工作区清理，已撤销并删除未跟踪测试文件。主开发树 `E:/AI/BDTools/BDTool` 未切换、重置、批量暂存或提交；原始工程 `D:/UnityHub/Project/TitanFall2验证` 未访问；未启动 Unity。Git 仅更新 `codex/fusion-plan` 的计划/交接文档，不合并冻结验收分支、不推 `main`。这次回执只说明工作区和计划入口同步，不改变 P1、B2、Proof、P2/P3 或 M12 的验收状态。
+
+## 历史回执：阶段检查点与主线同步审核（2026-12-03）
+
+本轮主代理在不读取 `E:/AI/BDTools/BDTool` 脏开发树和 `D:/UnityHub/Project/TitanFall2验证` 的前提下，核对了 `origin/main`、`origin/codex/*` 阶段分支、Catalog 和当前文档层级。实时 `git ls-remote` 得到：`main=cf5ae114092d14e35f1a6d3fb609d71db7d94273`、`codex/fusion-plan=1e402cb0ba44d0438788c83962df45ae8a40ff3c`、A=`291d60c`、B1=`085d59b`、B2=`462ad73`、M11=`50de426`。使用 `git merge-base --is-ancestor` 核验 A/B1/B2/M11 均已进入 `main`；阶段远端分支保留用于审计，本地已合并且无依赖的阶段 worktree 已清理，A 的实际验收构建 `286241a` 冻结检查点仍保留。
+
+主线代码审核确认 `catalog/operations.json` 当前为 29 个操作，Provider/CLI/MCP/Activity 代码和 M10/M11 决策记录已在主线；但主线 README 与旧 `docs/decisions`、`docs/plans/evidence` 布局仍描述 M7/M8 或旧路径。本轮将以当前 `codex/fusion-plan` 作为文档整理和状态修正来源，更新主线 README、计划入口、交接入口及 `support/` 分类；不把 `available`、源码集成或局部收据升级为 P1/M12 完成。
+
+实际检查命令与结果：
+
+- `git ls-remote origin refs/heads/main refs/heads/codex/fusion-plan refs/heads/codex/public-catalog-parity refs/heads/codex/b1-console-get refs/heads/codex/b2-editor-status refs/heads/codex/m11-acceptance-checkpoint`：退出 `0`，返回上述远端 SHA。
+- `git merge-base --is-ancestor <stage-sha> origin/main`：A/B1/B2/M11 均退出 `0`。
+- `ConvertFrom-Json catalog/operations.json`：29 个操作，29 个 `available`；这只是目录状态检查。
+- `git diff --check`：文档修正完成后必须再次执行并记录结果。
+- 本轮未启动 Unity、未发送 MCP/Editor 操作；因此没有新增真实 Editor 证据。
+
+剩余项：完成当前分支 diff 审核、提交并推送 `codex/fusion-plan`；随后使用独立干净 worktree 将审核后的文档状态合并到 `main`，再核验 `main` 与计划分支远端 SHA。P1 仍受 Official Editor 绑定门禁阻塞；B2/M12 不在本轮推进范围。

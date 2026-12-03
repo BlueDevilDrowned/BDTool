@@ -3,7 +3,7 @@
 - 文档角色：**当前唯一的执行计划入口**
 - 当前状态：`active / gate-blocked`
 - 当前分支：`codex/fusion-plan`
-- 本轮基线远端 SHA：`29301ba6c04cf105dd083ca8904c25b6b219fa99`
+- 当前计划分支：`codex/fusion-plan`；本轮末远端 SHA 以 `git ls-remote` 核验结果为准。`origin/main` 本轮开始时为 `cf5ae114092d14e35f1a6d3fb609d71db7d94273`
 - 历史完成记录：[`../support/history/2026-11-27-unity-ai-capability-fusion-history.md`](../support/history/2026-11-27-unity-ai-capability-fusion-history.md)
 - 快速交接：[`../handoffs/2026-12-03-unity-ai-capability-fusion-handoff.md`](../handoffs/2026-12-03-unity-ai-capability-fusion-handoff.md)
 - 可选支持资料索引：[`../support/README.md`](../support/README.md)
@@ -56,7 +56,13 @@ Activity 附件声明、项目检查一致性、正向资产依赖等已有切�
 4. 区分客户端 deadline、HTTP/协议失败、dispatcher 忙、Editor 未绑定和真实编译状态；
 5. 所有临时项目、日志和证据仍放 E 盘测试区，不读取原始 TitanFall2 工程。
 
-### 3.2 明确不在本轮
+### 3.2 主线同步事实
+
+- 阶段完成后的主线合并要求已生效：A、B1、B2、M11 检查点均已由 git merge-base --is-ancestor 核验为 origin/main 祖先。
+- origin/codex/* 阶段分支继续保留用于审计；本地已无依赖且已合并的阶段 worktree 已清理。
+- 本轮文档结构和主线状态同步必须在干净 worktree/审核合并流程中完成，不得操作脏的 E:/AI/BDTools/BDTool。
+
+### 3.3 明确不在本轮
 
 - 不推进 `codex/b2-editor-status` 或 B2；
 - 不打开 Proof、P2/P3 或 M12；
@@ -77,6 +83,7 @@ Activity 附件声明、项目检查一致性、正向资产依赖等已有切�
 $repo = 'E:\AI\BDTools\fusion-plan'
 git -C $repo status --short --branch
 git -C $repo fetch origin
+ git -C $repo ls-remote origin refs/heads/main refs/heads/codex/fusion-plan
 git -C $repo log --oneline -5 --decorate
 Get-Content -Raw "$repo\docs\plans\2026-12-02-unity-ai-capability-fusion-active-plan.md"
 Get-Content -Raw "$repo\docs\handoffs\2026-12-03-unity-ai-capability-fusion-handoff.md"

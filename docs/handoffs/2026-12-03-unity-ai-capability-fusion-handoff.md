@@ -5,9 +5,9 @@
 - 计划入口：[`当前执行计划`](../plans/2026-12-02-unity-ai-capability-fusion-active-plan.md)
 - 支持资料：[`support/README.md`](../support/README.md)
 - 当前分支：`codex/fusion-plan`
-- 整理前远端 SHA：`29301ba6c04cf105dd083ca8904c25b6b219fa99`
-- 本轮提交与当前远端 SHA：83f9be8da1e34610707069acaaae13fb7b968e8a（已用 git ls-remote 核验）
-- 本轮目标：整理 `E:/AI/BDTools` 文档层级并同步计划分支；不推进 P1/B2/M12
+- 整理前计划分支远端 SHA：`29301ba6c04cf105dd083ca8904c25b6b219fa99`
+- 本轮末计划分支与 `origin/main` 的远端 SHA 以交付前 `git ls-remote` 核验结果为准；本轮开始时 `codex/fusion-plan=1e402cb0ba44d0438788c83962df45ae8a40ff3c`、`origin/main=cf5ae114092d14e35f1a6d3fb609d71db7d94273`。
+- 本轮目标：整理 `E:/AI/BDTools` 文档层级，审查主线代码/文档/计划状态，并让主线同步已完成阶段；不推进 P1/B2/M12
 
 ## 1. 当前工作区结构
 
@@ -35,20 +35,21 @@ E:/AI/BDTools/
 - 已将脱敏收据迁入 `docs/support/evidence/`；
 - 已新增本交接文档，并将 active plan 缩减为当前计划入口；
 - 已清理确认无用/错误的三个 M7 测试区残留目录，具体清单见历史支持文档；
-- A 与 B1 仍分别是各自范围内的局部 `passed`，不代表整份计划或 P1/M12 完成。
+- A、B1、B2 与 M11 检查点均已分别保留其局部范围和证据边界；它们不代表整份计划、P1 或 M12 完成。
+- `origin/main` 已包含上述阶段提交，但旧版主线 README 和 `docs/` 布局曾落后于代码；本轮需把这类主线状态差异一并修正。
 
 ## 3. 当前未完成与阻塞
 
 - P1 真实编译状态采样：`unverified / blocked-by-binding-gate`；恢复时必须先证明 E 盘隔离项目的 Official Editor 唯一绑定；
 - B2、Proof、P2/P3、M12：本轮明确不推进；
-- 计划分支文档重排完成后，仍需主代理审核 diff、提交并推送 `codex/fusion-plan`，再以 `git ls-remote` 核验远端 SHA。
+- 文档重排和主线状态同步后，由主代理审核完整 diff、分阶段提交并推送 `codex/fusion-plan`；随后在干净 worktree 中以合并流程更新 `main`，并核验两个远端 SHA。
 
 ## 4. 禁止触碰的边界
 
 - 不读取、写入或驱动 `D:/UnityHub/Project/TitanFall2验证`；
 - 不切换、重置、覆盖、批量暂存或提交 `E:/AI/BDTools/BDTool`；
 - 不向未证明绑定的 Unity Editor 发送测试操作；
-- 不推送 `main`，不批量合并冻结验收分支；
+- 主线必须保持最新，但只能通过审核后的干净 worktree/合并流程更新；不在 `BDTool` 脏树上操作，也不批量重放或合并未审核的冻结验收分支；
 - 不把模拟数据、回归测试或历史日志写成新的真实 Editor 证据；
 - 不创建额外对话、线程或下级代理。
 
