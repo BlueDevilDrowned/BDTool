@@ -81,6 +81,18 @@ internal sealed class OfficialOperationExecutor
         {
             OfficialPrefabAuthoringProtocol.ValidateRevertInstanceInput(root);
         }
+        else if (request.OperationId == CapabilityIds.UnityTestsRun)
+        {
+            OfficialTestsAndScreenshotProtocol.ValidateTestsRunInput(root);
+        }
+        else if (request.OperationId == CapabilityIds.UnityTestsStatus)
+        {
+            OfficialTestsAndScreenshotProtocol.ValidateTestsStatusInput(root);
+        }
+        else if (request.OperationId == CapabilityIds.UnityScreenshotCapture)
+        {
+            OfficialTestsAndScreenshotProtocol.ValidateScreenshotInput(root);
+        }
         else if (request.OperationId == "project.prefab-set-active")
         {
             var assetPath = RequireString(root, "assetPath");
@@ -236,6 +248,41 @@ internal sealed class OfficialOperationExecutor
                         _client,
                         request,
                         status,
+                        input,
+                        projectPath,
+                        timeoutMilliseconds,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+            case CapabilityIds.UnityTestsRun:
+                return await OfficialTestsAndScreenshotProtocol.RunTestsAsync(
+                        _client,
+                        input,
+                        projectPath,
+                        timeoutMilliseconds,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+            case CapabilityIds.UnityTestsStatus:
+                return await OfficialTestsAndScreenshotProtocol.GetTestsStatusAsync(
+                        _client,
+                        input,
+                        projectPath,
+                        timeoutMilliseconds,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+            case "unity.tests.cancel":
+                return await OfficialTestsAndScreenshotProtocol.CancelTestsAsync(
+                        _client,
+                        projectPath,
+                        timeoutMilliseconds,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+            case CapabilityIds.UnityScreenshotCapture:
+                return await OfficialTestsAndScreenshotProtocol.CaptureScreenshotAsync(
+                        _client,
                         input,
                         projectPath,
                         timeoutMilliseconds,

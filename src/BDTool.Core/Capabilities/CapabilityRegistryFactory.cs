@@ -145,8 +145,9 @@ public static class CapabilityRegistryFactory
         {
             AdditionalRequirements = new[] { CapabilityIds.EditorStatus, CapabilityIds.UnityPrefabInspect }
         },
-        Planned("unity.tests.run", "Run Unity tests", "tests", "run", "Unity Test Runner 公共操作尚未实现。", CapabilityEffects.Observe, CapabilityRiskLevels.R1, "editor.job"),
-        Planned("unity.screenshot.capture", "Capture screenshot", "proof", "capture", "Unity 截图公共操作尚未实现。", CapabilityEffects.Observe, CapabilityRiskLevels.R1)
+        Definition(CapabilityIds.UnityTestsRun, "Run Unity tests", "tests", "run", "运行 Unity EditMode/PlayMode 测试，关联持久化 Job 与测试报告 Artifact；仅终态全部通过才标记通过。", CapabilityEffects.Observe, CapabilityRiskLevels.R1, ProviderKinds.Editor, CapabilityIds.UnityTestsRun, requiresEditor: true, supportsDryRun: false),
+        Definition(CapabilityIds.UnityTestsStatus, "Get Unity test status", "tests", "status", "读取当前 Unity Test Runner 执行状态与最近测试摘要。", CapabilityEffects.Observe, CapabilityRiskLevels.R0, ProviderKinds.Editor, CapabilityIds.UnityTestsStatus, requiresEditor: true, supportsDryRun: false),
+        Definition(CapabilityIds.UnityScreenshotCapture, "Capture screenshot", "proof", "capture", "采集 Unity Editor Game/Scene 视图真实 PNG 截图并写入项目 Artifact 与 SHA-256 Proof。", CapabilityEffects.Observe, CapabilityRiskLevels.R0, ProviderKinds.Editor, CapabilityIds.UnityScreenshotCapture, requiresEditor: true, supportsDryRun: false)
     };
 
     private static CapabilityDefinition Definition(

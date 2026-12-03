@@ -51,5 +51,14 @@ public static class ProjectLayout
             "formations");
     }
 
+    /// <summary>返回 &lt;project&gt;/.bdtool/state/jobs。</summary>
+    public static string GetJobsRoot(string projectPath)
+    {
+        return Path.Combine(
+            GetStateRoot(projectPath),
+            "state",
+            "jobs");
+    }
+
     private const string ActivityPolicyDirectoryName = ".bdtool";
 }

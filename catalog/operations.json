@@ -2141,6 +2141,313 @@
       "milestone": "P3",
       "availability": "available",
       "notes": "回退仅作用于场景中的实例对象，不改写磁盘资产，因此 changedAssets 为空。"
+    },
+    {
+      "id": "job.list",
+      "description": "分页查询项目 .bdtool/state/jobs/ 中保存的持久化 Job 索引。",
+      "effect": "read",
+      "environment": ["workspace"],
+      "requiredCapabilities": [],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "operationId": { "type": "string" },
+          "status": {
+            "type": "string",
+            "enum": ["queued", "running", "completed", "partial", "failed", "cancelled", "unsupported", "uncertain"]
+          },
+          "offset": { "type": "integer", "minimum": 0 },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["projectPath", "jobs", "total", "offset", "limit"],
+            "properties": {
+              "projectPath": { "type": "string" },
+              "jobs": { "type": "array" },
+              "total": { "type": "integer" },
+              "offset": { "type": "integer" },
+              "limit": { "type": "integer" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "M12",
+      "availability": "available"
+    },
+    {
+      "id": "job.status",
+      "description": "按 jobId 查询单个持久化 Job 的状态、产物引用与 Proof；若仍在运行则尝试刷新最新状态。",
+      "effect": "read",
+      "environment": ["workspace", "editor"],
+      "requiredCapabilities": [],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["jobId"],
+        "properties": {
+          "jobId": { "type": "string", "minLength": 1 }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["job", "isTerminal"],
+            "properties": {
+              "job": { "type": "object" },
+              "isTerminal": { "type": "boolean" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "M12",
+      "availability": "available"
+    },
+    {
+      "id": "job.cancel",
+      "description": "对未终结的持久化 Job 发出安全取消请求；未确认停止时保持 uncertain（DELIVERY_UNKNOWN），禁止伪装成功。",
+      "effect": "workspace-write",
+      "environment": ["workspace", "editor"],
+      "requiredCapabilities": [],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["jobId"],
+        "properties": {
+          "jobId": { "type": "string", "minLength": 1 }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["job", "cancelRequested", "cancelApplied", "alreadyTerminal", "isTerminal", "message"],
+            "properties": {
+              "job": { "type": "object" },
+              "cancelRequested": { "type": "boolean" },
+              "cancelApplied": { "type": "boolean" },
+              "alreadyTerminal": { "type": "boolean" },
+              "isTerminal": { "type": "boolean" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "M12",
+      "availability": "available"
+    },
+    {
+      "id": "unity.tests.run",
+      "description": "执行 Unity EditMode/PlayMode 测试，写入 XML 报告 Artifact 并绑定持久化 Job；仅终态全部通过才报告通过。",
+      "effect": "runtime",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.tests.run"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "mode": { "type": "string", "enum": ["EditMode", "PlayMode", "All"] },
+          "filter": { "type": "string" },
+          "filterType": { "type": "string", "enum": ["testName", "assembly", "category"] },
+          "includeExplicit": { "type": "boolean" },
+          "waitForCompletion": { "type": "boolean" },
+          "timeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 3600 }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["jobId", "mode", "runState", "isTerminal", "allPassed", "total", "passed", "failed", "skipped", "inconclusive"],
+            "properties": {
+              "jobId": { "type": "string" },
+              "remoteRunId": { "type": ["string", "null"] },
+              "mode": { "type": "string" },
+              "filter": { "type": ["string", "null"] },
+              "filterType": { "type": "string" },
+              "waitForCompletion": { "type": "boolean" },
+              "runState": { "type": "string" },
+              "isTerminal": { "type": "boolean" },
+              "allPassed": { "type": "boolean" },
+              "total": { "type": "integer" },
+              "passed": { "type": "integer" },
+              "failed": { "type": "integer" },
+              "skipped": { "type": "integer" },
+              "inconclusive": { "type": "integer" },
+              "durationSeconds": { "type": "number" },
+              "reportArtifact": { "type": ["object", "null"] },
+              "failures": { "type": "array" },
+              "tests": { "type": "array" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 600,
+      "artifacts": ["application/xml"],
+      "implemented": true,
+      "milestone": "M12",
+      "availability": "available",
+      "notes": "启动不等于通过：waitForCompletion=false 时返回 running；failed>0 或超时返回 failed。"
+    },
+    {
+      "id": "unity.tests.status",
+      "description": "查询当前 Unity Test Runner 状态与最新结果摘要；若传入 jobId 且到达终态则同步收敛 Job 记录与 XML 报告。",
+      "effect": "read",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.tests.status"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "jobId": { "type": "string" },
+          "includeDetails": { "type": "boolean" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["mode", "runState", "isTerminal", "allPassed", "total", "passed", "failed", "skipped", "inconclusive"],
+            "properties": {
+              "jobId": { "type": ["string", "null"] },
+              "remoteRunId": { "type": ["string", "null"] },
+              "mode": { "type": "string" },
+              "runState": { "type": "string" },
+              "isTerminal": { "type": "boolean" },
+              "allPassed": { "type": "boolean" },
+              "total": { "type": "integer" },
+              "passed": { "type": "integer" },
+              "failed": { "type": "integer" },
+              "skipped": { "type": "integer" },
+              "inconclusive": { "type": "integer" },
+              "durationSeconds": { "type": "number" },
+              "reportArtifact": { "type": ["object", "null"] },
+              "failures": { "type": "array" },
+              "tests": { "type": "array" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": ["application/xml"],
+      "implemented": true,
+      "milestone": "M12",
+      "availability": "available"
+    },
+    {
+      "id": "unity.screenshot.capture",
+      "description": "采集 Unity Editor Game 或 Scene 视图的真实 PNG 截图，校验 PNG 魔数并写入项目 .bdtool/artifacts/ 与 SHA-256 Proof。",
+      "effect": "read",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.screenshot.capture"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "view": { "type": "string", "enum": ["game", "scene"] },
+          "source": { "type": "string", "enum": ["screen", "camera"] },
+          "camera": { "type": "string" },
+          "width": { "type": "integer", "minimum": 1, "maximum": 4096 },
+          "height": { "type": "integer", "minimum": 1, "maximum": 4096 },
+          "includeUi": { "type": "boolean" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["view", "source", "width", "height", "encoding", "sha256", "sizeBytes", "verified"],
+            "properties": {
+              "view": { "type": "string" },
+              "source": { "type": "string" },
+              "width": { "type": "integer" },
+              "height": { "type": "integer" },
+              "encoding": { "type": "string" },
+              "sha256": { "type": "string" },
+              "sizeBytes": { "type": "integer" },
+              "artifact": { "type": ["object", "null"] },
+              "verified": { "type": "boolean" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": ["image/png"],
+      "implemented": true,
+      "milestone": "M12",
+      "availability": "available",
+      "notes": "-nographics 或无可用视图时返回 PRECONDITION_FAILED，绝不生成空白占位图。"
     }
   ]
 }

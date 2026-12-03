@@ -13,8 +13,10 @@ using BDTool.Contracts.Capabilities;
 using BDTool.Contracts.Editor;
 using BDTool.Contracts.Errors;
 using BDTool.Contracts.Gateway;
+using BDTool.Contracts.Jobs;
 using BDTool.Contracts.Operations;
 using BDTool.Contracts.Providers;
+using BDTool.Contracts.Unity;
 using BDTool.Core.Activity;
 using BDTool.Core.Operations;
 using BDTool.Core.Workspace;
@@ -53,6 +55,7 @@ public sealed class ApplicationGateway : IApplicationGateway
     private readonly string _appVersion;
     private readonly string _executionProviderId;
     private readonly IIsolatedPrefabRemovalRoute? _prefabRemovalRoute;
+    private readonly IJobStore? _jobStore;
 
     /// <summary>显式构造函数；所有依赖由组合根传入，网关不自行创建基础设施。</summary>
     public ApplicationGateway(
@@ -66,7 +69,8 @@ public sealed class ApplicationGateway : IApplicationGateway
         IReadOnlyList<ProviderDescriptor>? providers = null,
         IArtifactStore? artifacts = null,
         string? executionProviderId = null,
-        IIsolatedPrefabRemovalRoute? prefabRemovalRoute = null)
+        IIsolatedPrefabRemovalRoute? prefabRemovalRoute = null,
+        IJobStore? jobStore = null)
     {
         _catalog = catalog ?? throw new ArgumentNullException(nameof(catalog));
         _handlers = handlers ?? throw new ArgumentNullException(nameof(handlers));
@@ -76,6 +80,7 @@ public sealed class ApplicationGateway : IApplicationGateway
         _activitySink = activitySink ?? throw new ArgumentNullException(nameof(activitySink));
         _artifacts = artifacts;
         _prefabRemovalRoute = prefabRemovalRoute;
+        _jobStore = jobStore;
         _providers = providers is null
             ? Array.Empty<ProviderDescriptor>()
             : new List<ProviderDescriptor>(providers);
@@ -147,6 +152,7 @@ public sealed class ApplicationGateway : IApplicationGateway
         var dispatch = await DispatchAsync(request, cancellationToken).ConfigureAwait(false);
 
         await TryRecordActivityAsync(record, dispatch.Result, dispatch.ProviderId, inputSummary).ConfigureAwait(false);
+        await TryRecordJobAsync(record, dispatch.Result, dispatch.ProviderId).ConfigureAwait(false);
 
         return dispatch.Result;
     }
@@ -468,6 +474,92 @@ public sealed class ApplicationGateway : IApplicationGateway
                 });
             return null;
         }
+    }
+
+    private async Task TryRecordJobAsync(
+        ActivityRecord activity,
+        OperationResult result,
+        string providerId)
+    {
+        if (_jobStore is null
+            || activity.OperationId.StartsWith("job.", StringComparison.Ordinal)
+            || _projectPath.Length == 0
+            || !Directory.Exists(_projectPath))
+        {
+            return;
+        }
+
+        try
+        {
+            var jobId = ResolveJobId(activity, result);
+            var existing = await _jobStore.TryGetAsync(jobId, CancellationToken.None).ConfigureAwait(false);
+            var now = DateTimeOffset.UtcNow;
+            var terminal = result.Status is not (OperationStatus.Queued or OperationStatus.Running);
+
+            var record = existing ?? new JobRecord
+            {
+                JobId = jobId,
+                CreatedAtUtc = activity.StartedAt
+            };
+            record.OperationId = activity.OperationId;
+            record.ProviderId = providerId ?? string.Empty;
+            record.ProjectPath = _projectPath;
+            record.ActivityId = activity.ActivityId;
+            record.TraceId = activity.TraceId;
+            record.Status = result.Status;
+            record.CanCancel = !terminal;
+            record.UpdatedAtUtc = now;
+            record.CompletedAtUtc = terminal ? (record.CompletedAtUtc ?? now) : null;
+            record.Summary = BuildJobSummary(activity.OperationId, result);
+            record.ErrorCode = result.Errors.Count > 0 ? result.Errors[0].Code : null;
+            record.ErrorMessage = result.Errors.Count > 0 ? result.Errors[0].Message : null;
+            record.Artifacts = new List<ArtifactReference>(result.Artifacts);
+            record.Proof = result.Proof;
+
+            await _jobStore.UpsertAsync(record, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            AddWarning(
+                result,
+                "JOB_RECORD_WRITE_FAILED",
+                "Job 索引写入失败，业务结果仍然有效。",
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["exceptionType"] = exception.GetType().Name
+                });
+        }
+    }
+
+    private static string ResolveJobId(ActivityRecord activity, OperationResult result)
+    {
+        if (result is OperationResult<UnityTestsRunData> { Data: { JobId.Length: > 0 } testRunData })
+        {
+            return testRunData.JobId;
+        }
+
+        return "job-" + activity.ActivityId;
+    }
+
+    private static string BuildJobSummary(string operationId, OperationResult result)
+    {
+        if (result is OperationResult<UnityTestsRunData> { Data: not null } testRun)
+        {
+            return string.IsNullOrWhiteSpace(testRun.Data.Message)
+                ? $"{operationId} ({testRun.Data.Mode}: {testRun.Data.RunState})"
+                : testRun.Data.Message;
+        }
+
+        if (result is OperationResult<UnityScreenshotCaptureData> { Data: not null } screenshot)
+        {
+            return string.IsNullOrWhiteSpace(screenshot.Data.Message)
+                ? $"{operationId} ({screenshot.Data.View} {screenshot.Data.Width}x{screenshot.Data.Height})"
+                : screenshot.Data.Message;
+        }
+
+        return result.Errors.Count > 0
+            ? $"{operationId}: {result.Errors[0].Code}"
+            : $"{operationId}: {result.Status}";
     }
 
     private static void AddWarning(

@@ -13,6 +13,7 @@ using BDTool.Contracts.Agents;
 using BDTool.Contracts.Capabilities;
 using BDTool.Contracts.Editor;
 using BDTool.Contracts.Errors;
+using BDTool.Contracts.Jobs;
 using BDTool.Contracts.Operations;
 using BDTool.Contracts.Providers;
 using BDTool.Contracts.Skills;
@@ -26,6 +27,7 @@ using BDTool.Operations.Catalog;
 using BDTool.Operations.Capabilities;
 using BDTool.Operations.Diagnostics;
 using BDTool.Operations.Handlers;
+using BDTool.Operations.Jobs;
 using BDTool.Operations.Operations;
 using BDTool.Operations.Projects;
 using BDTool.Operations.Unity;
@@ -89,6 +91,7 @@ public static class BDToolComposition
         capture = captureMcpActivity ? new McpActivityCapture(activityStore) : null;
         IActivitySink activitySink = capture is null ? activityStore : capture;
         var artifactStore = new FileArtifactStore(projectPath);
+        var jobStore = new FileJobStore(projectPath);
         var settingsStore = new FileProjectSettingsStore(projectPath);
 
         // 唯一允许直接依赖 Provider.Local 的位置。Provider 绑定项目根，
@@ -186,6 +189,12 @@ public static class BDToolComposition
         handlers.Register(new WorkspaceSearchHandler());
         handlers.Register(new WorkspaceFingerprintHandler());
         handlers.Register(new WorkspaceApplyHandler());
+        handlers.Register(new JobListHandler(jobStore));
+        handlers.Register(new JobStatusHandler(jobStore));
+        handlers.Register(new JobCancelHandler(jobStore));
+        handlers.Register(new UnityTestsRunHandler(jobStore));
+        handlers.Register(new UnityTestsStatusHandler(jobStore));
+        handlers.Register(new UnityScreenshotCaptureHandler());
         // 隔离移除没有普通 Handler，由同一绑定的专用路由执行；基础目录仍须与注册表完全一致。
         handlers.EnsureConsistent(baseCatalog);
 
@@ -207,7 +216,8 @@ public static class BDToolComposition
             providers: providers,
             artifacts: artifactStore,
             executionProviderId: workspaceProvider.Id,
-            prefabRemovalRoute: prefabReview?.Route);
+            prefabRemovalRoute: prefabReview?.Route,
+            jobStore: jobStore);
 
         var formation = new FileFormationService(projectPath);
         // 文件态查询和受控写入是独立端口；未指定本机服务位置时不开放写入。

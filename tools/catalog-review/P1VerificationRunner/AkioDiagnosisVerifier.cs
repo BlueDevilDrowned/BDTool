@@ -221,21 +221,34 @@ internal static class AkioDiagnosisVerifier
         string editorsDir,
         int port,
         string runId,
-        Func<Process, DateTimeOffset, AkioBinding, string, string, TResult> action)
+        Func<Process, DateTimeOffset, AkioBinding, string, string, TResult> action,
+        bool useGraphics = false,
+        bool useBatchMode = true)
     {
         IsolatedEditorGate.AssertUnityProcessGate(null, null, null, null);
 
-        var editorLogPath = Path.Combine(runDir, "logs", "editor.log");
+        var endTestPath = Path.Combine(runDir, "end-test");
+        if (File.Exists(endTestPath))
+        {
+            File.Delete(endTestPath);
+        }
+
+        var logName = useBatchMode ? (useGraphics ? "editor-gpu.log" : "editor.log") : "editor-gui.log";
+        var editorLogPath = Path.Combine(runDir, "logs", logName);
+        var modeFlags = useBatchMode
+            ? (useGraphics ? "-batchmode " : "-batchmode -nographics ")
+            : string.Empty;
+        var entryMethod = useBatchMode ? "P1AkioGuard.Begin" : "M12VerifySetup.BeginAkioGui";
         var start = NewIsolatedUnityStartInfo(
             editorExe,
             runDir,
             workingDir: projectDir,
-            $"-batchmode -nographics -projectPath \"{projectDir}\" " +
+            $"{modeFlags}-projectPath \"{projectDir}\" " +
             $"-logFile \"{editorLogPath}\" " +
             $"-upmLogFile \"{Path.Combine(runDir, "logs", "upm.log")}\" " +
             $"-crash-report-folder \"{Path.Combine(runDir, "logs", "crash")}\" " +
             $"-giCustomCacheLocation \"{Path.Combine(runDir, "gi")}\" " +
-            "-disable-assembly-updater -executeMethod P1AkioGuard.Begin -refreshImportMode InProcess");
+            $"-disable-assembly-updater -executeMethod {entryMethod} -refreshImportMode InProcess");
 
         start.Environment.Remove("UNITY_LOG_FILE");
         start.Environment["UNITY_CLI_EDITORS_DIR"] = editorsDir;

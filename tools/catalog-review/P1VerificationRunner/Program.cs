@@ -31,6 +31,8 @@ internal static class Program
             "--verify-p2-akio-gameobjects" => GameObjectAuthoringVerifier.RunAkioOnly(),
             "--verify-p3-prefabs" => PrefabAuthoringVerifier.Run(),
             "--verify-p3-akio-prefabs" => PrefabAuthoringVerifier.RunAkioOnly(),
+            "--verify-m12" => M12Verifier.Run(),
+            "--verify-m12-akio" => M12Verifier.RunAkioOnly(),
             _ => throw new ArgumentException("Unknown mode: " + args[0])
         };
     }
@@ -343,16 +345,25 @@ internal static class Program
         string runDir,
         string runId,
         bool directRun,
-        Func<Process, VerifiedOfficialBinding, T> action)
+        Func<Process, VerifiedOfficialBinding, T> action,
+        bool useGraphics = false)
     {
         IsolatedEditorGate.AssertUnityProcessGate(null, null, null, null);
 
+        var endTestPath = Path.Combine(runDir, "end-test");
+        if (File.Exists(endTestPath))
+        {
+            File.Delete(endTestPath);
+        }
+
+        var graphicsFlag = useGraphics ? string.Empty : "-nographics ";
+        var logName = useGraphics ? "editor-gpu.log" : "editor.log";
         var start = NewIsolatedUnityStartInfo(
             editorExe,
             runDir,
             workingDir: projectDir,
-            $"-batchmode -nographics -projectPath \"{projectDir}\" " +
-            $"-logFile \"{Path.Combine(runDir, "logs", "editor.log")}\" " +
+            $"-batchmode {graphicsFlag}-projectPath \"{projectDir}\" " +
+            $"-logFile \"{Path.Combine(runDir, "logs", logName)}\" " +
             $"-upmLogFile \"{Path.Combine(runDir, "logs", "upm.log")}\" " +
             $"-crash-report-folder \"{Path.Combine(runDir, "logs", "crash")}\" " +
             $"-giCustomCacheLocation \"{Path.Combine(runDir, "gi")}\" " +

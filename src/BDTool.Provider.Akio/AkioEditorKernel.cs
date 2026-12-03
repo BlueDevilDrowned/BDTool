@@ -45,6 +45,9 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             [CapabilityIds.UnityPrefabInstantiate] = new(AkioPrefabAuthoringProtocol.InstantiateToolName, true),
             [CapabilityIds.UnityPrefabApplyInstance] = new(AkioPrefabAuthoringProtocol.ManageOverridesToolName, true),
             [CapabilityIds.UnityPrefabRevertInstance] = new(AkioPrefabAuthoringProtocol.ManageOverridesToolName, true),
+            [CapabilityIds.UnityTestsRun] = new(AkioTestsAndScreenshotProtocol.RunTestsToolName, true),
+            [CapabilityIds.UnityTestsStatus] = new(AkioTestsAndScreenshotProtocol.GetTestStatusToolName, false),
+            [CapabilityIds.UnityScreenshotCapture] = new(AkioTestsAndScreenshotProtocol.CaptureScreenshotToolName, true),
             [PrefabSetActiveOperationId] = new("bdtool_core_prefab_set_active", true)
         };
 
@@ -126,6 +129,9 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 [CapabilityIds.UnityGameObjectCreate] = true,
                 [CapabilityIds.UnityGameObjectModify] = true,
                 [CapabilityIds.UnityGameObjectDelete] = true,
+                [CapabilityIds.UnityTestsRun] = true,
+                [CapabilityIds.UnityTestsStatus] = true,
+                [CapabilityIds.UnityScreenshotCapture] = true,
                 [CapabilityIds.EditorJob] = true,
                 [CapabilityIds.EditorCancel] = true
             },
@@ -199,6 +205,9 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         AkioSceneLifecycleProtocol.SceneSaveRequest? sceneSaveRequest = null;
         AkioGameObjectAuthoringProtocol.AuthoringRequest? gameObjectAuthoringRequest = null;
         AkioPrefabAuthoringProtocol.PrefabAuthoringRequest? prefabAuthoringRequest = null;
+        AkioTestsAndScreenshotProtocol.TestsRunRequest? testsRunRequest = null;
+        AkioTestsAndScreenshotProtocol.TestsStatusRequest? testsStatusRequest = null;
+        AkioTestsAndScreenshotProtocol.ScreenshotCaptureRequest? screenshotCaptureRequest = null;
         bool inputDryRun;
         if (string.Equals(operationId, CapabilityIds.UnitySceneOpen, StringComparison.Ordinal))
         {
@@ -260,6 +269,24 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             prefabAuthoringRequest = AkioPrefabAuthoringProtocol.ParseRevertInstanceRequest(request, inputJson);
             ValidateOperationRequest(request, operation, inputJson);
             inputDryRun = prefabAuthoringRequest.InputDryRun;
+        }
+        else if (string.Equals(operationId, CapabilityIds.UnityTestsRun, StringComparison.Ordinal))
+        {
+            testsRunRequest = AkioTestsAndScreenshotProtocol.ParseTestsRunRequest(request, inputJson);
+            ValidateNonMutatingPublicRequest(request);
+            inputDryRun = false;
+        }
+        else if (string.Equals(operationId, CapabilityIds.UnityTestsStatus, StringComparison.Ordinal))
+        {
+            testsStatusRequest = AkioTestsAndScreenshotProtocol.ParseTestsStatusRequest(request, inputJson);
+            ValidateNonMutatingPublicRequest(request);
+            inputDryRun = false;
+        }
+        else if (string.Equals(operationId, CapabilityIds.UnityScreenshotCapture, StringComparison.Ordinal))
+        {
+            screenshotCaptureRequest = AkioTestsAndScreenshotProtocol.ParseScreenshotRequest(request, inputJson);
+            ValidateNonMutatingPublicRequest(request);
+            inputDryRun = false;
         }
         else
         {
@@ -349,6 +376,17 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                     cancellationToken,
                     validateDependencySchema: dependencyRequest is not null)
                 .ConfigureAwait(false);
+            if (testsRunRequest is { WaitForCompletion: true })
+            {
+                await EnsureToolSchemaAsync(
+                        AkioTestsAndScreenshotProtocol.GetTestStatusToolName,
+                        false,
+                        projectPath,
+                        timeoutMilliseconds,
+                        cancellationToken,
+                        validateDependencySchema: false)
+                    .ConfigureAwait(false);
+            }
             if (dependencyRequest is not null)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -368,6 +406,9 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
 
         // 只有非 dry-run 的写操作才会在进程启动后形成副作用风险。
         // 场景生命周期支持外层或内层任意 dryRun 触发只读预览；既有写操作继续要求双端一致。
+        var isNonAssetObservation = testsRunRequest is not null
+            || testsStatusRequest is not null
+            || screenshotCaptureRequest is not null;
         var isDryRun = isSceneLifecycle
             ? (sceneOpenRequest?.EffectiveDryRun ?? sceneSaveRequest!.EffectiveDryRun)
             : gameObjectAuthoringRequest is not null
@@ -375,7 +416,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 : prefabAuthoringRequest is not null
                     ? prefabAuthoringRequest.EffectiveDryRun
                     : (request.DryRun && inputDryRun);
-        var hasWriteRisk = operation.ExpectedMutating && !isDryRun;
+        var hasWriteRisk = !isNonAssetObservation && operation.ExpectedMutating && !isDryRun;
         var job = new EditorJob(
             "akio-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture),
             operationId,
@@ -402,6 +443,9 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             sceneSaveRequest,
             gameObjectAuthoringRequest,
             prefabAuthoringRequest,
+            testsRunRequest,
+            testsStatusRequest,
+            screenshotCaptureRequest,
             preflightStatus.ProcessId);
         return job.CreateHandle(OperationStatus.Running);
     }
@@ -541,6 +585,9 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         AkioSceneLifecycleProtocol.SceneSaveRequest? sceneSaveRequest,
         AkioGameObjectAuthoringProtocol.AuthoringRequest? gameObjectAuthoringRequest,
         AkioPrefabAuthoringProtocol.PrefabAuthoringRequest? prefabAuthoringRequest,
+        AkioTestsAndScreenshotProtocol.TestsRunRequest? testsRunRequest,
+        AkioTestsAndScreenshotProtocol.TestsStatusRequest? testsStatusRequest,
+        AkioTestsAndScreenshotProtocol.ScreenshotCaptureRequest? screenshotCaptureRequest,
         int? preflightEditorProcessId)
     {
         if (sceneOpenRequest is not null)
@@ -641,6 +688,45 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 _ => throw new EditorException(ErrorCodes.InternalError, "未知的 Prefab 创作请求。")
             };
             job.Complete(prefabResult);
+            await RetainCompletedJobAsync(job).ConfigureAwait(false);
+            return;
+        }
+
+        if (testsRunRequest is not null)
+        {
+            var testsRunResult = await ExecuteTestsRunAsync(
+                    job,
+                    projectPath,
+                    testsRunRequest,
+                    timeoutMilliseconds)
+                .ConfigureAwait(false);
+            job.Complete(testsRunResult);
+            await RetainCompletedJobAsync(job).ConfigureAwait(false);
+            return;
+        }
+
+        if (testsStatusRequest is not null)
+        {
+            var testsStatusResult = await ExecuteTestsStatusAsync(
+                    job,
+                    projectPath,
+                    testsStatusRequest,
+                    timeoutMilliseconds)
+                .ConfigureAwait(false);
+            job.Complete(testsStatusResult);
+            await RetainCompletedJobAsync(job).ConfigureAwait(false);
+            return;
+        }
+
+        if (screenshotCaptureRequest is not null)
+        {
+            var screenshotResult = await ExecuteScreenshotCaptureAsync(
+                    job,
+                    projectPath,
+                    screenshotCaptureRequest,
+                    timeoutMilliseconds)
+                .ConfigureAwait(false);
+            job.Complete(screenshotResult);
             await RetainCompletedJobAsync(job).ConfigureAwait(false);
             return;
         }
@@ -2571,6 +2657,232 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         }
     }
 
+    private async Task<EditorOperationResult> ExecuteTestsRunAsync(
+        EditorJob job,
+        string projectPath,
+        AkioTestsAndScreenshotProtocol.TestsRunRequest request,
+        int timeoutMilliseconds)
+    {
+        try
+        {
+            var startResult = await InvokeToolAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    AkioTestsAndScreenshotProtocol.RunTestsToolName,
+                    AkioTestsAndScreenshotProtocol.CreateRunTestsToolInput(request),
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+            var remoteRunId = AkioTestsAndScreenshotProtocol.ExtractRemoteRunId(startResult, ToolCallStage);
+
+            if (!request.WaitForCompletion)
+            {
+                var startedData = new UnityTestsRunData
+                {
+                    RemoteRunId = remoteRunId,
+                    Mode = request.Mode,
+                    Filter = request.Filter,
+                    FilterType = request.FilterType,
+                    WaitForCompletion = false,
+                    RunState = "running",
+                    IsTerminal = false,
+                    AllPassed = false,
+                    Message = "Test execution started. Use unity.tests.status or job.status to check progress."
+                };
+                return new EditorOperationResult
+                {
+                    Handle = job.CreateHandle(OperationStatus.Completed),
+                    Status = OperationStatus.Completed,
+                    OutputJson = AkioTestsAndScreenshotProtocol.SerializeTestsRunData(startedData)
+                };
+            }
+
+            var deadline = DateTimeOffset.UtcNow.AddMilliseconds(Math.Max(1000, timeoutMilliseconds));
+            while (true)
+            {
+                job.CancellationToken.ThrowIfCancellationRequested();
+                if (DateTimeOffset.UtcNow >= deadline)
+                {
+                    var timedOutData = new UnityTestsRunData
+                    {
+                        RemoteRunId = remoteRunId,
+                        Mode = request.Mode,
+                        Filter = request.Filter,
+                        FilterType = request.FilterType,
+                        WaitForCompletion = true,
+                        RunState = "timeout",
+                        IsTerminal = true,
+                        AllPassed = false,
+                        Message = $"Unity 测试在 {timeoutMilliseconds}ms 超时窗口内未到达终态。"
+                    };
+                    return new EditorOperationResult
+                    {
+                        Handle = job.CreateHandle(OperationStatus.Completed),
+                        Status = OperationStatus.Completed,
+                        OutputJson = AkioTestsAndScreenshotProtocol.SerializeTestsRunData(timedOutData)
+                    };
+                }
+
+                await Task.Delay(AkioTestsAndScreenshotProtocol.PollIntervalMilliseconds, job.CancellationToken)
+                    .ConfigureAwait(false);
+
+                UnityCliProcessResult statusResult;
+                try
+                {
+                    statusResult = await InvokeToolAsync(
+                            projectPath,
+                            Math.Min(timeoutMilliseconds, 30_000),
+                            AkioTestsAndScreenshotProtocol.GetTestStatusToolName,
+                            AkioTestsAndScreenshotProtocol.CreateGetTestStatusToolInput(includeDetails: true),
+                            job.CancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (EditorException exception) when (exception.Code == ErrorCodes.EditorDisconnected
+                    || exception.Code == ErrorCodes.EditorNotReady)
+                {
+                    continue;
+                }
+
+                var statusData = AkioTestsAndScreenshotProtocol.ParseTestStatus(
+                    statusResult,
+                    ToolCallStage,
+                    includeDetails: true);
+                if (!statusData.IsTerminal
+                    || string.Equals(statusData.RunState, "no_tests", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var finalData = new UnityTestsRunData
+                {
+                    RemoteRunId = statusData.RemoteRunId ?? remoteRunId,
+                    Mode = string.IsNullOrWhiteSpace(statusData.Mode) ? request.Mode : statusData.Mode,
+                    Filter = request.Filter,
+                    FilterType = request.FilterType,
+                    WaitForCompletion = true,
+                    RunState = statusData.RunState,
+                    IsTerminal = true,
+                    AllPassed = statusData.AllPassed,
+                    Total = statusData.Total,
+                    Passed = statusData.Passed,
+                    Failed = statusData.Failed,
+                    Skipped = statusData.Skipped,
+                    Inconclusive = statusData.Inconclusive,
+                    DurationSeconds = statusData.DurationSeconds,
+                    Failures = statusData.Failures,
+                    Tests = statusData.Tests,
+                    Message = statusData.Message
+                };
+                return new EditorOperationResult
+                {
+                    Handle = job.CreateHandle(OperationStatus.Completed),
+                    Status = OperationStatus.Completed,
+                    OutputJson = AkioTestsAndScreenshotProtocol.SerializeTestsRunData(finalData)
+                };
+            }
+        }
+        catch (OperationCanceledException exception)
+        {
+            var mapped = MapException(exception, ToolCallStage, job.CancellationToken, job.ToolName);
+            return CreateCancelledResult(job, mapped);
+        }
+        catch (TimeoutException exception)
+        {
+            var mapped = MapException(exception, ToolCallStage, job.CancellationToken, job.ToolName);
+            return CreateFailedResult(job, mapped);
+        }
+        catch (Exception exception)
+        {
+            var mapped = MapException(exception, ToolCallStage, job.CancellationToken, job.ToolName);
+            return CreateFailedResult(job, mapped);
+        }
+    }
+
+    private async Task<EditorOperationResult> ExecuteTestsStatusAsync(
+        EditorJob job,
+        string projectPath,
+        AkioTestsAndScreenshotProtocol.TestsStatusRequest request,
+        int timeoutMilliseconds)
+    {
+        try
+        {
+            var statusResult = await InvokeToolAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    AkioTestsAndScreenshotProtocol.GetTestStatusToolName,
+                    AkioTestsAndScreenshotProtocol.CreateGetTestStatusToolInput(request.IncludeDetails),
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+            var statusData = AkioTestsAndScreenshotProtocol.ParseTestStatus(
+                statusResult,
+                ToolCallStage,
+                request.IncludeDetails);
+            return new EditorOperationResult
+            {
+                Handle = job.CreateHandle(OperationStatus.Completed),
+                Status = OperationStatus.Completed,
+                OutputJson = AkioTestsAndScreenshotProtocol.SerializeTestsStatusData(statusData)
+            };
+        }
+        catch (OperationCanceledException exception)
+        {
+            var mapped = MapException(exception, ToolCallStage, job.CancellationToken, job.ToolName);
+            return CreateCancelledResult(job, mapped);
+        }
+        catch (TimeoutException exception)
+        {
+            var mapped = MapException(exception, ToolCallStage, job.CancellationToken, job.ToolName);
+            return CreateFailedResult(job, mapped);
+        }
+        catch (Exception exception)
+        {
+            var mapped = MapException(exception, ToolCallStage, job.CancellationToken, job.ToolName);
+            return CreateFailedResult(job, mapped);
+        }
+    }
+
+    private async Task<EditorOperationResult> ExecuteScreenshotCaptureAsync(
+        EditorJob job,
+        string projectPath,
+        AkioTestsAndScreenshotProtocol.ScreenshotCaptureRequest request,
+        int timeoutMilliseconds)
+    {
+        try
+        {
+            var captureResult = await InvokeToolAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    AkioTestsAndScreenshotProtocol.CaptureScreenshotToolName,
+                    AkioTestsAndScreenshotProtocol.CreateCaptureScreenshotToolInput(request),
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+            var payloadJson = AkioTestsAndScreenshotProtocol.ParseAndSerializeScreenshotPayload(
+                captureResult,
+                request,
+                ToolCallStage);
+            return new EditorOperationResult
+            {
+                Handle = job.CreateHandle(OperationStatus.Completed),
+                Status = OperationStatus.Completed,
+                OutputJson = payloadJson
+            };
+        }
+        catch (OperationCanceledException exception)
+        {
+            var mapped = MapException(exception, ToolCallStage, job.CancellationToken, job.ToolName);
+            return CreateCancelledResult(job, mapped);
+        }
+        catch (TimeoutException exception)
+        {
+            var mapped = MapException(exception, ToolCallStage, job.CancellationToken, job.ToolName);
+            return CreateFailedResult(job, mapped);
+        }
+        catch (Exception exception)
+        {
+            var mapped = MapException(exception, ToolCallStage, job.CancellationToken, job.ToolName);
+            return CreateFailedResult(job, mapped);
+        }
+    }
+
     private async Task<AkioGameObjectAuthoringProtocol.HierarchySnapshot> ReadHierarchyAfterWriteAsync(
         string projectPath,
         int timeoutMilliseconds,
@@ -3151,6 +3463,24 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 {
                     ["stage"] = "input",
                     ["reason"] = "invalid_json"
+                });
+        }
+    }
+
+    private static void ValidateNonMutatingPublicRequest(EditorOperationRequest request)
+    {
+        if (request.Mutating)
+        {
+            throw new EditorException(
+                ErrorCodes.InvalidArgument,
+                "请求的 Mutating 标记与操作声明不一致。",
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["stage"] = "input",
+                    ["reason"] = "mutating_request_mismatch",
+                    ["operationId"] = request.OperationId ?? string.Empty,
+                    ["expectedMutating"] = "false",
+                    ["requestMutating"] = "true"
                 });
         }
     }

@@ -36,7 +36,11 @@ public sealed class OfficialEditorKernel : IEditorKernel, IDisposable
             [CapabilityIds.UnityPrefabCreate] = new("prefab create", ExpectedMutating: true),
             [CapabilityIds.UnityPrefabInstantiate] = new("prefab instantiate", ExpectedMutating: true),
             [CapabilityIds.UnityPrefabApplyInstance] = new("prefab apply_overrides", ExpectedMutating: true),
-            [CapabilityIds.UnityPrefabRevertInstance] = new("prefab revert_overrides", ExpectedMutating: true)
+            [CapabilityIds.UnityPrefabRevertInstance] = new("prefab revert_overrides", ExpectedMutating: true),
+            [CapabilityIds.UnityTestsRun] = new("test run", ExpectedMutating: false),
+            [CapabilityIds.UnityTestsStatus] = new("test status", ExpectedMutating: false),
+            ["unity.tests.cancel"] = new("test cancel", ExpectedMutating: false),
+            [CapabilityIds.UnityScreenshotCapture] = new("capture game_view", ExpectedMutating: false)
         };
 
     private readonly OfficialEditorOptions _options;
@@ -115,6 +119,9 @@ public sealed class OfficialEditorKernel : IEditorKernel, IDisposable
                 [CapabilityIds.UnityPrefabInstantiate] = true,
                 [CapabilityIds.UnityPrefabApplyInstance] = true,
                 [CapabilityIds.UnityPrefabRevertInstance] = true,
+                [CapabilityIds.UnityTestsRun] = true,
+                [CapabilityIds.UnityTestsStatus] = true,
+                [CapabilityIds.UnityScreenshotCapture] = true,
                 [CapabilityIds.EditorJob] = true,
                 [CapabilityIds.EditorCancel] = true
             },

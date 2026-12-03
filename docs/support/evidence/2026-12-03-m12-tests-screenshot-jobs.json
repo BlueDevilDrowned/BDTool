@@ -1,0 +1,80 @@
+{
+  "slice": "Stage4-M12-tests-screenshot-jobs",
+  "date": "2026-12-03",
+  "adr": "docs/support/decisions/0034-m12-tests-screenshot-jobs.md",
+  "unityVersion": "6000.6.0f1",
+  "projectTemplate": "blank-unity-createProject",
+  "externalMcpResources": "unavailable / unverified",
+  "targetedDotnetTests": {
+    "filter": "M12TestsScreenshotJobsTests|ArchitectureTests|McpToolCatalogTests|OfficialEditorKernelTests|AkioEditorKernelTests|OfficialPipelineClientTests|PrefabAuthoring|GameObjectAuthoring|SceneLifecycle|ApplicationGatewayTests",
+    "passed": 675,
+    "failed": 0,
+    "skipped": 0,
+    "exitCode": 0
+  },
+  "official": {
+    "runId": "d3b860e439194f4abd12abc7f400f3ae",
+    "pipelinePackage": "com.unity.pipeline@0.10.0-exp.1",
+    "headlessBinding": {
+      "editorPid": 48092,
+      "port": 7800,
+      "ownedImportWorkers": 1,
+      "ignoredHubHelpers": 1
+    },
+    "gpuBinding": {
+      "editorPid": 36408,
+      "port": 7800,
+      "ownedImportWorkers": 1,
+      "ignoredHubHelpers": 1
+    },
+    "calls": [
+      { "source": "cli", "operationId": "unity.scene.open", "case": "open_scene_a", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "unity.screenshot.capture", "case": "nographics_rejected", "exitCode": 5, "status": "failed", "errorCodes": ["PRECONDITION_FAILED"], "verified": false },
+      { "source": "cli", "operationId": "unity.tests.run", "case": "editmode_pass_sync", "exitCode": 0, "status": "completed", "allPassed": true, "artifactsCount": 1 },
+      { "source": "cli", "operationId": "unity.tests.run", "case": "editmode_fail_sync", "exitCode": 5, "status": "failed", "errorCodes": ["EXECUTION_FAILED"], "allPassed": false, "artifactsCount": 1 },
+      { "source": "mcp", "operationId": "unity.tests.run", "case": "editmode_async_start", "exitCode": 0, "status": "running", "allPassed": false, "artifactsCount": 0 },
+      { "source": "cli", "operationId": "job.status", "case": "converge_async_job", "exitCode": 0, "status": "completed", "artifactsCount": 1 },
+      { "source": "mcp", "operationId": "job.list", "case": "list_persisted_jobs", "exitCode": 0, "status": "completed" },
+      { "source": "cli", "operationId": "job.cancel", "case": "cancel_terminal_idempotent", "exitCode": 0, "status": "completed" },
+      { "source": "cli", "operationId": "unity.scene.open", "case": "open_scene_a_gpu", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "unity.screenshot.capture", "case": "gpu_cli_capture", "exitCode": 0, "status": "completed", "verified": true, "artifactsCount": 1 },
+      { "source": "mcp", "operationId": "unity.screenshot.capture", "case": "gpu_mcp_capture", "exitCode": 0, "status": "completed", "verified": true, "artifactsCount": 1 }
+    ],
+    "editorExitedCleanly": true,
+    "postExitEditorProcesses": 0,
+    "localReceiptSha256": "e08a06096435422174331a1bc7b3f1a1fe0872fcd4c0175421105319559152e1"
+  },
+  "akio": {
+    "runId": "c91e65ba18294421ba8ec5fd686097f4",
+    "bridgePackage": "com.akiojin.unity-cli-bridge@0.19.1",
+    "unityCliVersion": "0.19.1",
+    "headlessBinding": {
+      "editorPid": 47756,
+      "port": 52210,
+      "ownedImportWorkers": 1,
+      "ignoredHubHelpers": 1
+    },
+    "guiBinding": {
+      "editorPid": 48044,
+      "port": 65432,
+      "ownedImportWorkers": 1,
+      "ignoredHubHelpers": 1
+    },
+    "calls": [
+      { "source": "cli", "operationId": "unity.scene.open", "case": "open_scene_a", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "unity.screenshot.capture", "case": "nographics_rejected", "exitCode": 5, "status": "failed", "errorCodes": ["PRECONDITION_FAILED"], "verified": false },
+      { "source": "cli", "operationId": "unity.tests.run", "case": "editmode_pass_sync", "exitCode": 0, "status": "completed", "allPassed": true, "artifactsCount": 1 },
+      { "source": "cli", "operationId": "unity.tests.run", "case": "editmode_fail_sync", "exitCode": 5, "status": "failed", "errorCodes": ["EXECUTION_FAILED"], "allPassed": false, "artifactsCount": 1 },
+      { "source": "mcp", "operationId": "unity.tests.run", "case": "editmode_async_start", "exitCode": 0, "status": "running", "allPassed": false, "artifactsCount": 0 },
+      { "source": "cli", "operationId": "job.status", "case": "converge_async_job", "exitCode": 0, "status": "completed", "artifactsCount": 1 },
+      { "source": "mcp", "operationId": "job.list", "case": "list_persisted_jobs", "exitCode": 0, "status": "completed" },
+      { "source": "cli", "operationId": "job.cancel", "case": "cancel_terminal_idempotent", "exitCode": 0, "status": "completed" },
+      { "source": "cli", "operationId": "unity.scene.open", "case": "open_scene_a_gpu", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "unity.screenshot.capture", "case": "gpu_cli_capture", "exitCode": 0, "status": "completed", "verified": true, "artifactsCount": 1 },
+      { "source": "mcp", "operationId": "unity.screenshot.capture", "case": "gpu_mcp_capture", "exitCode": 0, "status": "completed", "verified": true, "artifactsCount": 1 }
+    ],
+    "editorExitedCleanly": true,
+    "postExitEditorProcesses": 0,
+    "localReceiptSha256": "34a8046ea2d2323efa7e6beec9a0bbf59424691f3910494f36005d6171c707d0"
+  }
+}
