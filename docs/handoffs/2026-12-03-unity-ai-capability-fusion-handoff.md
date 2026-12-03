@@ -19,14 +19,15 @@ E:/AI/BDTools/
 │     ├─ plans/                   # 只放当前执行计划
 │     ├─ handoffs/                # 当前现状快照与恢复入口
 │     └─ support/                 # 可选参考：历史、决策、脱敏证据
-├─ worktrees/                     # 冻结验收检查点，不是主开发树镜像
-├─ M2TestArea ... M7TestArea/     # Unity 测试项目、运行产物、历史证据
+├─ worktrees/                     # 临时干净合并树；无依赖时清理
+├─ unity-verification/            # 后续专用空白 Unity 验收项目（按运行新建）
+├─ M2TestArea ... M7TestArea/     # 历史隔离测试项目、运行产物、历史证据
 ├─ unity-cli/、unity-mcp/ 等       # 外部参考仓库
 ├─ MyUnityAI/、releases/           # 设计资料和发布归档
 └─ README.md                      # 工作区总览
 ```
 
-`M7TestArea` 只保存测试项目、运行产物和证据，不承载计划、交接或支持文档。
+`M7TestArea` 只保存历史测试项目、运行产物和证据，不承载计划、交接或支持文档。后续真实 Unity 验收不再使用其中从既有工程复制出的项目；统一在 `E:/AI/BDTools/unity-verification/` 下新建空白项目。
 
 ## 2. 已完成范围
 
@@ -35,6 +36,8 @@ E:/AI/BDTools/
 - 已将脱敏收据迁入 `docs/support/evidence/`；
 - 已新增本交接文档，并将 active plan 缩减为当前计划入口；
 - 已清理确认无用/错误的三个 M7 测试区残留目录，具体清单见历史支持文档；
+- 已删除本地 `codex/m11-7-isolated-removal` 阶段分支和 A 冻结 detached worktree；对应远端审计分支保留；
+- 后续 Unity 验收环境改为 `E:/AI/BDTools/unity-verification/` 下按次新建的空白 Unity 6 项目，不使用 TitanFall2 工程或其任何副本；
 - A、B1、B2 与 M11 检查点均已分别保留其局部范围和证据边界；它们不代表整份计划、P1 或 M12 完成。
 - `origin/main` 已包含上述阶段提交，但旧版主线 README 和 `docs/` 布局曾落后于代码；本轮需把这类主线状态差异一并修正。
 
@@ -46,7 +49,8 @@ E:/AI/BDTools/
 
 ## 4. 禁止触碰的边界
 
-- 不读取、写入或驱动 `D:/UnityHub/Project/TitanFall2验证`；
+- 不读取、写入或驱动 `D:/UnityHub/Project/TitanFall2验证`，也不使用其任何副本；
+- 不从历史项目复制测试环境；真实 Unity 验收只能使用 `E:/AI/BDTools/unity-verification/` 下新建的空白项目；
 - 不切换、重置、覆盖、批量暂存或提交 `E:/AI/BDTools/BDTool`；
 - 不向未证明绑定的 Unity Editor 发送测试操作；
 - 主线必须保持最新，但只能通过审核后的干净 worktree/合并流程更新；不在 `BDTool` 脏树上操作，也不批量重放或合并未审核的冻结验收分支；

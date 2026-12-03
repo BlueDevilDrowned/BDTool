@@ -71,7 +71,7 @@ unity/         # Unity 端包与桥接源码
 docs/          # 当前计划、交接和可选支持文档
 ```
 
-外部参考仓库、Unity 测试项目和冻结验收检查点位于仓库外的 `E:/AI/BDTools` 工作区，不属于本仓库源码。工作区层级、隔离测试项目和冻结 worktree 边界以交接文档为准。
+外部参考仓库、历史 Unity 测试项目和临时合并 worktree 位于仓库外的 `E:/AI/BDTools` 工作区，不属于本仓库源码。后续真实 Unity 验收项目统一在 `E:/AI/BDTools/unity-verification/` 下按次新建为空白项目；工作区层级和边界以交接文档为准。
 
 ## 构建与测试
 
@@ -81,14 +81,15 @@ dotnet test tests/BDTool.Tests/BDTool.Tests.csproj -c Release --no-restore
 dotnet format BDTool.sln --verify-no-changes --no-restore
 ```
 
-执行真实 Unity 验收前，必须先证明测试项目位于 E 盘隔离区、Official Editor 唯一绑定到该项目，并遵循 `project-refactor-review` 与 `unity-mcp-orchestrator` 的适用约束。没有执行的检查不得写成通过。
+执行真实 Unity 验收前，必须先在 `E:/AI/BDTools/unity-verification/` 下新建空白 Unity 6 项目，证明 Official Editor 唯一绑定到该项目，并遵循 `project-refactor-review` 与 `unity-mcp-orchestrator` 的适用约束。不得使用 `D:/UnityHub/Project/TitanFall2验证` 或其任何副本；没有执行的检查不得写成通过。
 
 ## 关键边界
 
-- 不读取、写入或驱动 `D:/UnityHub/Project/TitanFall2验证`。
+- 不读取、写入或驱动 `D:/UnityHub/Project/TitanFall2验证`，也不使用其任何副本。
+- 后续真实 Unity 验收只能使用 `E:/AI/BDTools/unity-verification/` 下新建的空白项目。
 - 不在有用户脏改动的 `E:/AI/BDTools/BDTool` 上切换、重置、覆盖、批量暂存、提交或推送。
 - 主线同步只能使用干净 worktree 或已审核的合并流程；不能以阶段分支长期替代 `main`。
-- 阶段远端分支保留用于审计；合并后本地无依赖的冻结 worktree 可以清理，但不得删除远端审计分支。
+- 阶段远端分支保留用于审计；本地已合并且无依赖的阶段分支和 worktree 应清理，但不得删除远端审计分支。
 - 不创建额外对话、线程或下级代理。
 - 不把 A、B1、B2 或任一 M11 切片写成 P1、M12 或整份融合计划完成。
 
