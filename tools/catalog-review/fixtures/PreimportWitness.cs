@@ -18,7 +18,7 @@ public static class OfficialPreimportWitness
         if (!Application.isBatchMode || Application.unityVersion != "6000.6.0f1" ||
             Array.FindAll(args, arg => string.Equals(arg, "-quit", StringComparison.OrdinalIgnoreCase)).Length != 1 ||
             ReadArgument(args, "-executeMethod") != "OfficialPreimportWitness.Run" ||
-            !Regex.IsMatch(project, @"\AE:/AI/BDTools/M7TestArea/p1-console-sample/[0-9a-f]{32}/UnityProject\z", RegexOptions.CultureInvariant) ||
+            !Regex.IsMatch(project, @"\AE:/AI/BDTools/unity-verification/[0-9a-f]{32}/UnityProject\z", RegexOptions.CultureInvariant) ||
             !SamePath(Normalize(ReadArgument(args, "-projectPath")), project) ||
             !SamePath(Normalize(Application.dataPath), project + "/Assets"))
         {

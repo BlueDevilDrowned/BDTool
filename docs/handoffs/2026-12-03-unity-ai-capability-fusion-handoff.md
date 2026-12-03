@@ -39,13 +39,13 @@ E:/AI/BDTools/
 - 已删除本地 `codex/m11-7-isolated-removal` 阶段分支和 A 冻结 detached worktree；对应远端审计分支保留；
 - 后续 Unity 验收环境改为 `E:/AI/BDTools/unity-verification/` 下按次新建的空白 Unity 6 项目，不使用 TitanFall2 工程或其任何副本；
 - A、B1、B2 与 M11 检查点均已分别保留其局部范围和证据边界；它们不代表整份计划、P1 或 M12 完成。
-- `origin/main` 已包含上述阶段提交，但旧版主线 README 和 `docs/` 布局曾落后于代码；本轮需把这类主线状态差异一并修正。
+- 已完成 P1 真实编译状态采样（`9ed1572af3cd4622b0964fe14b45ca68`，`GET /api/editor_status` 在真实 `[begin, end)` 编译窗口内返回 `200 / compiling=true`）及 Official 在线/离线 `workflow.diagnose-editor` CLI/MCP 验收（`cf149290d9a4439f86d6bf9840217e6e`），均在 `E:/AI/BDTools/unity-verification/` 空白项目执行；脱敏收据见 [`2026-12-03-p1-direct-compilation-sample.json`](../support/evidence/2026-12-03-p1-direct-compilation-sample.json)。
 
 ## 3. 当前未完成与阻塞
 
-- P1 真实编译状态采样：`unverified / blocked-by-binding-gate`；恢复时必须先证明 E 盘隔离项目的 Official Editor 唯一绑定；
-- B2、Proof、P2/P3、M12：本轮明确不推进；
-- 文档重排和主线状态同步已由主代理审核：最终计划提交 `codex/fusion-plan=de447cc` 已推送，随后在独立干净 worktree 合并并推送 `main`；最终远端 SHA 以交付前核验为准。
+- P1 产品侧接入：需冻结 `/api/editor_status` 四态/未知/新鲜度 ADR 后接入 `BDTool.Provider.Official` 并补齐测试；
+- Akio 在线 `workflow.diagnose-editor` 2 次对照尚未补跑；
+- Proof、P2/P3、M12–M15：尚未推进。
 
 ## 4. 禁止触碰的边界
 

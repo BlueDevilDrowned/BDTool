@@ -1,0 +1,113 @@
+{
+  "slice": "P1-direct-compilation-sampling-and-official-diagnosis",
+  "date": "2026-12-03",
+  "baseRevision": "1f8c795128c7bc1d5cb9b572ef793994f2af3d1e",
+  "unityVersion": "6000.6.0f1",
+  "pipelinePackage": "com.unity.pipeline@0.10.0-exp.1",
+  "projectTemplate": "blank-unity-createProject",
+  "externalMcpResources": "unavailable / unverified",
+  "offlineSelfTest": {
+    "runner": "tools/catalog-review/P1VerificationRunner/P1VerificationRunner.csproj",
+    "classificationCases": 43,
+    "windowDecisions": 7,
+    "invalidStreams": 5,
+    "processGateCases": 5,
+    "exitCode": 0
+  },
+  "directStatusSample": {
+    "runId": "9ed1572af3cd4622b0964fe14b45ca68",
+    "route": "GET /api/editor_status",
+    "binding": {
+      "editorPid": 45908,
+      "port": 7800,
+      "heartbeatAgeSeconds": 0.682,
+      "ownedImportWorkers": 1,
+      "ignoredHubHelpers": 1
+    },
+    "baseline": {
+      "kind": "status",
+      "httpStatus": 200,
+      "compiling": false
+    },
+    "window": {
+      "kind": "status",
+      "httpStatus": 200,
+      "compiling": true
+    },
+    "eventsObserved": 3,
+    "compilingWitnessed": true,
+    "editorExitedCleanly": true,
+    "postExitEditorProcesses": 0,
+    "localReceiptSha256": "0afcc141b47d9169b51fdc5745b17a70257df262c2bb2a4d2d602e2e690fd9ef"
+  },
+  "officialDiagnosis": {
+    "runId": "cf149290d9a4439f86d6bf9840217e6e",
+    "operation": "workflow.diagnose-editor",
+    "provider": "official",
+    "binding": {
+      "editorPid": 45248,
+      "port": 7800,
+      "ownedImportWorkers": 1,
+      "ignoredHubHelpers": 1
+    },
+    "online": {
+      "cli": {
+        "exitCode": 0,
+        "status": "completed",
+        "connectionState": "ready",
+        "connected": true,
+        "hasConsole": true,
+        "errorCodes": []
+      },
+      "mcp": {
+        "exitCode": 0,
+        "status": "completed",
+        "connectionState": "ready",
+        "connected": true,
+        "hasConsole": true,
+        "errorCodes": [],
+        "invocationIdRecorded": true
+      }
+    },
+    "offline": {
+      "cli": {
+        "exitCode": 5,
+        "status": "partial",
+        "connectionState": "not-found",
+        "connected": false,
+        "hasConsole": false,
+        "errorCodes": [
+          "EDITOR_NOT_FOUND",
+          "PRECONDITION_FAILED"
+        ]
+      },
+      "mcp": {
+        "exitCode": 0,
+        "status": "partial",
+        "connectionState": "not-found",
+        "connected": false,
+        "hasConsole": false,
+        "errorCodes": [
+          "EDITOR_NOT_FOUND",
+          "PRECONDITION_FAILED"
+        ],
+        "invocationIdRecorded": true
+      }
+    },
+    "editorExitedCleanly": true,
+    "localReceiptSha256": "6c7937ce873cd733d17718955f9dc0e5cc5554740fb99e091dc66592449ea393"
+  },
+  "targetedDotnetTests": {
+    "filter": "OfficialEditorKernelTests|OfficialConsoleKernelTests|OfficialConsoleSampleTests|OfficialPipelineClientTests|DiagnoseEditorWorkflowTests|ProjectInspectionConsistencyTests|ArchitectureTests",
+    "passed": 124,
+    "failed": 0,
+    "skipped": 0,
+    "exitCode": 0
+  },
+  "scopeLimits": [
+    "Candidate GET /api/editor_status is verified by P1VerificationRunner; OfficialPipelineClient.GetStatusAsync still uses /api/status pending P1 product ADR and integration.",
+    "Akio online workflow.diagnose-editor 2-call verification was not executed in this slice (sixCallAcceptance remains Official online + Offline only).",
+    "Unity Hub helper process (unity.exe serve) was distinguished by exact executable path and arguments; Editor Unity.exe process count was strictly 0 before/after and 1 main + 1 strictly parent-owned -adb2 AssetImportWorker during execution.",
+    "No P2, P3, M12, Proof, or Desktop acceptance is claimed."
+  ]
+}

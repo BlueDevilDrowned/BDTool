@@ -1,7 +1,7 @@
 # BDTool Unity AI 能力融合计划：当前执行计划
 
 - 文档角色：**当前唯一的执行计划入口**
-- 当前状态：`active / gate-blocked`
+- 当前状态：`active / in-progress`
 - 本地主线仓库：`E:/AI/BDTools/BDTool`
 - 当前主线分支：`main`
 - 当前计划已随主线文档提交进入 `E:/AI/BDTools/BDTool/main`；`codex/fusion-plan` 仅作为可选编辑/审核工作树，不是主线事实来源。
@@ -16,7 +16,7 @@
 
 持续推进 Unity AI 能力融合计划：按历史计划的完成定义逐项实现、审核、验证和回写。每个已授权切片必须经过主代理审核，并记录真实命令、退出码、证据等级、限制和下一项。
 
-本轮只做工作区清理、文档职责整理和主线同步；不启动新的 Unity 验收，不推进 P1/B2/M12。后续真实 Unity 验收只能使用专门新建的空白隔离项目。以下路径仍永久不触碰：
+后续真实 Unity 验收只能使用在 `E:/AI/BDTools/unity-verification/` 下按次新建的空白隔离项目。以下路径仍永久不触碰：
 
 - `D:/UnityHub/Project/TitanFall2验证`：原始工程及其任何副本，永不读取、写入或驱动。
 
@@ -37,23 +37,39 @@
 - 可复跑脚本：[`Test-OfficialConsoleFollow.ps1`](../../tools/catalog-review/Test-OfficialConsoleFollow.ps1)。
 - 最近定向回归：`50/50`，退出码 `0`；其中模拟上游形状测试与真实 Editor 证据严格区分。
 
-### 2.3 其他已完成基础
+### 2.3 P1 真实编译状态采样与 Official 在线诊断
 
-Activity 附件声明、项目检查一致性、正向资产依赖等已有切片的详细范围与限制，见 [`support/decisions/`](../support/decisions/) 和历史收据。它们不改变本计划当前门禁，也不等同于 P1 或 M12 完成。
+- 范围状态：`passed`（候选数据源 `GET /api/editor_status` 实机采样 + Official 在线/离线 `workflow.diagnose-editor` CLI/MCP）。
+- 验收环境：在 `E:/AI/BDTools/unity-verification/` 下按次由 `Unity.exe -createProject` 新建空白 `6000.6.0f1` 项目并挂载独立 `com.unity.pipeline@0.10.0-exp.1` 包，未复制历史测试工程或原始工程。
+- 实机结果：
+  - `9ed1572af3cd4622b0964fe14b45ca68`：`GET /api/editor_status` 基线 `200 / compiling=false`，并在 `CompilationPipeline.RequestScriptCompilation(CleanBuildCache)` 的 `[begin, end)` 真实编译窗口内非阻塞取得 `200 / compiling=true`，3 条同轮事件完整闭合；
+  - `cf149290d9a4439f86d6bf9840217e6e`：`workflow.diagnose-editor` Official 在线 CLI/MCP 均返回 `completed / ready / connected=true`，离线空白对照均返回 `partial / not-found`（`EDITOR_NOT_FOUND` + `PRECONDITION_FAILED`）；
+  - 离线自测：`P1VerificationRunner --offline-self-test` 通过 43 例分类、7 个窗口判定、5 个非法流、5 个进程门禁用例；定向 `.NET` 回归 `124/124` 通过。
+- 脱敏收据：[`2026-12-03-p1-direct-compilation-sample.json`](../support/evidence/2026-12-03-p1-direct-compilation-sample.json)。
+- 验证工具：[`P1VerificationRunner`](../../tools/catalog-review/P1VerificationRunner/P1VerificationRunner.csproj)。
+- 限制：外接 Unity MCP 资源在本环境不可用（记为 `unavailable / unverified`）；`OfficialPipelineClient.GetStatusAsync` 尚未切换至 `/api/editor_status`；Akio 在线 `workflow.diagnose-editor` 尚未在此轮补跑。
+
+### 2.4 其他已完成基础
+
+Activity 附件声明、项目检查一致性、正向资产依赖等已有切片的详细范围与限制，见 [`support/decisions/`](../support/decisions/) 和历史收据。它们不改变本计划当前门禁，也不等同于 P1 全部收口或 M12 完成。
 
 ## 3. 当前门禁与下一项
 
-### 3.1 下一项：P1 真实编译状态采样
+### 3.1 下一项：P1 编译状态产品接入与 Akio 诊断对照
 
-当前状态：`unverified / blocked-by-binding-gate`。
+当前状态：`active / next-slice`。
 
-恢复 P1 时，必须先在 `E:/AI/BDTools/unity-verification/` 下专门新建一个空白 Unity 6 测试项目，并证明 Official Editor 唯一绑定到这个新项目，再以同一实例、同一事件序列取得非阻塞编译窗口样本。禁止使用 `D:/UnityHub/Project/TitanFall2验证` 或其副本。未证明绑定前不得向任何 Editor 发送测试操作，也不得以离线模拟、单次 `false` 或事后进程归零推导真实 Editor 结论。
+`GET /api/editor_status` 已通过实机非阻塞编译窗口验证后，下一步推进顺序：
 
-现场最低门禁：
+1. 编写并冻结 P1 编译状态产品接入 ADR（明确样本新鲜度、`compiling` / `reloading` / `ready` / `blocked_by_dialog` / `unknown` 语义，不把单次 `false` 当成恢复或把响应时间当作源采样时间）；
+2. 在 `BDTool.Provider.Official` 接入并补齐契约/回归测试，再用 `E:/AI/BDTools/unity-verification/` 空白项目复验；
+3. 补齐 Akio 隔离空白项目的 `workflow.diagnose-editor` 在线 CLI/MCP 对照，闭合 6 次诊断矩阵。
+
+现场最低门禁（继续适用）：
 
 1. 优先检查可用 MCP 资源；资源不可用时明确记为未验证；
-2. 唯一 `Unity.exe` PID、启动 PID、目标项目 `-projectPath`、项目描述符、心跳、端口所有权相互一致；
-3. 只有 `begin` 已出现且 `end` 尚未出现时才可取窗口样本；越过窗口即报告未命中；
+2. 唯一主 `Unity.exe` Editor PID、启动 PID、目标项目 `-projectPath`、项目描述符、心跳、端口所有权相互一致；若存在 `-adb2` 导入 worker，仅允许由本轮主 Editor PID 派生且绑定同一隔离工程的 worker，发现任何外部 Editor 立即拒绝；
+3. 只有 `begin` 已出现且 `end` 尚未出现时才可取编译窗口样本；越过窗口即报告未命中；
 4. 区分客户端 deadline、HTTP/协议失败、dispatcher 忙、Editor 未绑定和真实编译状态；
 5. 测试项目必须从空白模板在 `E:/AI/BDTools/unity-verification/` 下新建；日志、临时文件和证据也只放 E 盘测试区，不复制或读取原始 TitanFall2 工程。
 
@@ -61,14 +77,13 @@ Activity 附件声明、项目检查一致性、正向资产依赖等已有切�
 
 - 阶段完成后的主线合并要求已生效：A、B1、B2、M11 检查点均已由 git merge-base --is-ancestor 核验为 origin/main 祖先。
 - origin/codex/* 阶段分支继续保留用于审计；本地阶段分支和无依赖的阶段 worktree 已清理，不以本地副本作为后续验收环境。
-- 本轮已直接在 `E:/AI/BDTools/BDTool/main` 完成旧版本覆盖和文档修正；今后主线交付必须以该本地目录为起点和最终核验对象。
+- 本地交付起点和最终核验对象固定为 `E:/AI/BDTools/BDTool/main`。
 
-### 3.3 明确不在本轮
+### 3.3 当前尚未完成范围
 
-- 不推进 `codex/b2-editor-status` 或 B2；
-- 不打开 Proof、P2/P3 或 M12；
-- 不新增操作别名，不把工作区整理写成产品里程碑完成；
-- 不把 A/B1 的局部通过写成 P1、M12 或整份计划完成。
+- P1 产品侧 `/api/editor_status` 接入与 Akio 在线 `workflow.diagnose-editor` 对照；
+- P2/P3（Scene/GameObject/Component/Prefab 扩展编辑）；
+- M12–M15（Test Runner、Screenshot、Job/Proof、Build 验证、Runtime Trace/Replay）。
 
 ## 4. 当前交付与回写规则
 

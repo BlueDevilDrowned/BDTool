@@ -38,7 +38,7 @@ internal static class P1DirectCompilationWitness
         string assets = SlashPath(Application.dataPath);
         if (!assets.EndsWith("/Assets", StringComparison.Ordinal)) return;
         string project = assets.Substring(0, assets.Length - "/Assets".Length);
-        if (!Regex.IsMatch(project, @"\AE:/AI/BDTools/M7TestArea/p1-console-sample/[0-9a-f]{32}/UnityProject\z",
+        if (!Regex.IsMatch(project, @"\AE:/AI/BDTools/unity-verification/[0-9a-f]{32}/UnityProject\z",
                 RegexOptions.CultureInvariant) ||
             !string.Equals(project, SlashPath(Environment.GetEnvironmentVariable("BDTOOL_B2_WITNESS_ROOT")), StringComparison.Ordinal))
             return;
