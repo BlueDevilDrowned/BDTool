@@ -1464,7 +1464,7 @@ trace.session.start(
 
 主代理审核了 `codex/fusion-plan` 的文档与目录职责差异，在独立 detached worktree `E:/AI/BDTools/worktrees/main-sync-20261203` 合并 `origin/codex/fusion-plan`，提交 `57f24c245713717b455aeb9ad938e714cb89925e`，并推送到 `origin/main`；随后对计划分支的最终回执修正继续执行同样的干净 worktree 合并流程。合并前后均未切换、暂存、提交或写入 `E:/AI/BDTools/BDTool`；没有读取或驱动 `D:/UnityHub/Project/TitanFall2验证`，没有启动 Unity 或发送 MCP/Editor 操作。
 
-前一轮远端核验：`origin/main=57f24c245713717b455aeb9ad938e714cb89925e`；当时 `origin/codex/fusion-plan=8f728edec813cfa9dd78c4e0249dfc298fd67bc5`。本轮回执修正后，最终 `origin/main` 与 `origin/codex/fusion-plan` 以交付前 `git ls-remote` 输出为准。合并 worktree `git diff --check` 退出 `0`，主线文档树已包含 `docs/plans/`、`docs/handoffs/` 和 `docs/support/{history,decisions,evidence}/`。本回执修正将随计划分支推送并再次合并/核验，不改变 P1、B2、Proof、P2/P3 或 M12 状态。
+前一轮远端核验：`origin/main=57f24c245713717b455aeb9ad938e714cb89925e`；本轮计划分支提交 `c0a9810` 已推送，独立合并 worktree `git diff --check` 退出 `0`，并将 `origin/main` 更新为 `1963bb3`。主线文档树已包含 `docs/plans/`、`docs/handoffs/` 和 `docs/support/{history,decisions,evidence}/`。本回执不改变 P1、B2、Proof、P2/P3 或 M12 状态。
 
 ## 本地阶段环境清理与 Unity 验收环境调整（2026-12-03）
 
@@ -1472,4 +1472,4 @@ trace.session.start(
 - 已删除本地 detached 冻结 worktree `E:/AI/BDTools/worktrees/public-catalog-parity-clean-checkout`；A 的 `286241a` / `291d60c` 仍由脱敏收据和 Git 历史引用，不依赖本地检出目录。
 - 后续真实 Unity 验收环境改为 `E:/AI/BDTools/unity-verification/` 下按次新建的空白 Unity 6 项目；禁止使用 `D:/UnityHub/Project/TitanFall2验证` 或其任何副本。历史 `M2TestArea`–`M7TestArea` 项目只作为历史证据，不作为新的验收来源。
 - 本次未启动 Unity、未调用 MCP/Editor、未读取原始工程，也未改变 P1/B2/M12 状态。
-- 检查结果：`git worktree list --porcelain` 仅保留 `BDTool` 脏树和 `fusion-plan` 当前工作树；`git branch -vv` 仅保留本地 `main` 与 `codex/fusion-plan`；远端阶段分支未删除。
+- 检查结果：`git worktree list --porcelain` 在清理前仅保留 `BDTool` 脏树和 `fusion-plan` 当前工作树；合并用的临时 worktree 在推送后已移除；`git branch -vv` 仅保留本地 `main` 与 `codex/fusion-plan`；远端阶段分支未删除。
