@@ -6,7 +6,7 @@
 - 支持资料：[`support/README.md`](../support/README.md)
 - 当前分支：`codex/fusion-plan`
 - 整理前计划分支远端 SHA：`29301ba6c04cf105dd083ca8904c25b6b219fa99`
-- 本轮末计划分支与 `origin/main` 的远端 SHA 以交付前 `git ls-remote` 核验结果为准；本轮开始时 `codex/fusion-plan=1e402cb0ba44d0438788c83962df45ae8a40ff3c`、`origin/main=cf5ae114092d14e35f1a6d3fb609d71db7d94273`。
+- 本轮末计划分支与 `origin/main` 的远端 SHA 以交付前 `git ls-remote` 核验结果为准；本轮开始时 `codex/fusion-plan=1e402cb0ba44d0438788c83962df45ae8a40ff3c`、`origin/main=cf5ae114092d14e35f1a6d3fb609d71db7d94273`；主线同步后 `origin/main=57f24c245713717b455aeb9ad938e714cb89925e`。
 - 本轮目标：整理 `E:/AI/BDTools` 文档层级，审查主线代码/文档/计划状态，并让主线同步已完成阶段；不推进 P1/B2/M12
 
 ## 1. 当前工作区结构
@@ -42,7 +42,7 @@ E:/AI/BDTools/
 
 - P1 真实编译状态采样：`unverified / blocked-by-binding-gate`；恢复时必须先证明 E 盘隔离项目的 Official Editor 唯一绑定；
 - B2、Proof、P2/P3、M12：本轮明确不推进；
-- 文档重排和主线状态同步后，由主代理审核完整 diff、分阶段提交并推送 `codex/fusion-plan`；随后在干净 worktree 中以合并流程更新 `main`，并核验两个远端 SHA。
+- 文档重排和主线状态同步已由主代理审核：`codex/fusion-plan` 已推送，随后在独立干净 worktree 合并并推送 `main`；交付前仍需再核验两个远端 SHA。
 
 ## 4. 禁止触碰的边界
 
