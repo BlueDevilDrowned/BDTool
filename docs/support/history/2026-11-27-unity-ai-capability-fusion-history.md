@@ -1,18 +1,19 @@
 # BDTool Unity AI 能力融合与后续优化计划
 
-- 文档版本：`1.6`
-- 制定日期：`2026-11-27`；本轮更新：`2026-12-01`
-- 状态：`M8` 实现基线已冻结；`M9.1` 已完成；`M10` 只读切片、`M11.1` 至 `M11.9` 的受限 Prefab/组件功能已通过各自的工作树验收（未发布）。后续公共入口、诊断及 M12 等计划项未据此勾销。
+> **文档角色已调整（2026-12-02）：历史完成记录、设计基线与证据索引。** 当前真正待推进的任务、门禁、下一项和最近状态只维护在 [`2026-12-02-unity-ai-capability-fusion-active-plan.md`](../../plans/2026-12-02-unity-ai-capability-fusion-active-plan.md)。本文件不再作为当前任务队列；后续切片通过后在此追加精简历史回执和详细证据，但不要复制 active plan 全文。
+- 文档版本：`1.7`
+- 制定日期：`2026-11-27`；本轮更新：`2026-12-02`
+- 状态：历史归档；`M8` 实现基线已冻结；`M9.1` 已完成；`M10` 只读切片、`M11.1` 至 `M11.9` 的受限 Prefab/组件功能已通过各自的工作树验收（未发布）。后续公共入口、诊断及 M12 等计划项未据此勾销；当前执行状态见 active plan。
 - 适用项目：`E:\AI\BDTools\BDTool`
 - 关联方案：Akio `unity-cli`、Unity Official Pipeline/CLI、`unity-mcp`、BDTool 当前 Application/Gateway/Catalog/Provider/Activity/Formation/Desktop
 
-> 本文档是持续目标的任务清单和验收基线。计划、源码集成验收、Git 同步和发行是独立状态；不得覆盖当前工作区已有的用户修改。
+> 本文档保存历史任务定义、完成记录、详细验收证据和边界。当前持续目标、下一项和门禁以 active plan 为准；计划、源码集成验收、Git 同步和发行仍是独立状态，不得覆盖当前工作区已有的用户修改。
 
 ## 0. 当前基线事实
 
 本版本计划以以下事实为准：
 
-- M8 的实现基线已冻结；历史计划引用的 `docs/decisions/0015-bdtool-m8-acceptance.md` 不随本隔离分支检出，不能作为本轮复验。原生窗口、辅助功能、系统缩放及宿主实际加载仍按下列未验项跟踪。
+- M8 的实现基线已冻结；历史计划引用的 `../decisions/0015-bdtool-m8-acceptance.md` 不随本隔离分支检出，不能作为本轮复验。原生窗口、辅助功能、系统缩放及宿主实际加载仍按下列未验项跟踪。
 - M8 的 Git 回滚基线为 `8d6fc93dbb28e2c4ff825b9849ca9dba36fa4831`（`v1.3.0-m8.1`）；历史计划将 M8.2–M8.4 记录为开发工作树中的未提交改动；此处不以隔离分支推断原树或其远端现状。
 - M8 的离屏视觉证据位于 `E:\AI\BDTools\M7TestArea\visual-m8`；真实 Unity 验证使用隔离目录，未修改 `D:\UnityHub\Project\TitanFall2验证`。
 - 截至 2026-12-01，`codex/fusion-plan` 随包默认目录为 29 个操作：A 的 27 个包括 M8 基线 14 个，M9.1 查询 2 个，M10 检查 4 个，M11.2–M11.6 底层受限操作 5 个，M11.8–M11.9 编排工作流 2 个；其后加入正向资产依赖和 Editor 诊断各 1 个。目录存在不等于两种 Provider 都已现场验收。M11.7 的隔离副本删除仅在可信宿主显式绑定时提供，不计入默认目录；Provider 的底层工具也不计入。
@@ -724,7 +725,7 @@ BDTool.Orchestration
 
 | 顺序 | 完成条件 | 状态与接手位置 |
 | --- | --- | --- |
-| A：默认公共目录 | 同一构建运行 CLI 和 stdio MCP，动态对照所有默认公开操作的输入/输出 schema；以代表性成功/失败检查状态、错误和 Activity 来源。打包 Skill 通过真实 CLI 查询目录与 Provider 能力；固定命令示例逐条验证契约，绝不直接执行文档给出的写操作。 | 2026-11-30 已通过本切片；干净检出 `286241a`，见下方复跑步骤和[验收收据](./evidence/2026-11-30-public-catalog-parity.json)。 |
+| A：默认公共目录 | 同一构建运行 CLI 和 stdio MCP，动态对照所有默认公开操作的输入/输出 schema；以代表性成功/失败检查状态、错误和 Activity 来源。打包 Skill 通过真实 CLI 查询目录与 Provider 能力；固定命令示例逐条验证契约，绝不直接执行文档给出的写操作。 | 2026-11-30 已通过本切片；干净检出 `286241a`，见下方复跑步骤和[验收收据](../evidence/2026-11-30-public-catalog-parity.json)。 |
 | B：P1 诊断 | 盘点既有操作、Provider 支持和等价入口；以真实隔离 Editor 验收尚未覆盖的能力及 `workflow.diagnose-editor`，列出 Activity/错误/Proof 与 M12 的边界。 | B1 已通过；B2 已验收三个既有入口及其能力边界（见下），不是完整编译健康判定；正向依赖有隔离实机证据；诊断工作流已过定向回归，现场结果单列。项目级快照一致性、Desktop 证据关联与 §15 不能据此判定完成。 |
 
 执行约束：主代理遵循 `project-refactor-review`，负责最终差异、验收证据及 Git；子代理各有唯一写入范围，不得创建新对话、线程、下层代理或自行提交推送。测试项目、临时文件和日志只放 E 盘工作区，不读取或修改 `D:/UnityHub/Project/TitanFall2验证`。使用合成项目和显式路径；不将写操作枚举等同于执行，不记录票据、密钥或私有账本。保留用户改动，不做全树暂存；每次通过验收后在此卡记录实际命令/退出结果/限制，按职责提交并推送检查点，再核对远端 SHA。未通过保留具体缺口，不勾销、不发版。
@@ -750,7 +751,7 @@ pwsh -NoProfile -File tools/catalog-review/Test-PackagedSkillExamples.ps1 -CliPa
 
 本地原始证据：`E:/AI/BDTools/M7TestArea/public-catalog-parity/final-286241a/`。Git 仅保存脱敏摘要与原始收据哈希。工具/资源本次各返回一页，不证明多页实测；Activity 是 CLI 查询与文件复核，不代表 MCP 有查询入口。安装和示例校验不代表 Codex 宿主实际加载；27 项 schema 对齐不代表逐项运行 Unity 业务。未测试真实 Editor、Desktop、发布包或 M12 Job/Proof。
 
-**B1 已验收：复用 `project.console-get`，没有新增别名。** 基线为 A 的远端检查点 `291d60c`（A 的实际构建仍是 `286241a`）。本轮从该点新建独立工作树和 `codex/b1-console-get`。`9164a0b` 修正畸形页；`b61d752` 是修复审计续读字段后实际构建和验收的干净源码。见[脱敏收据](./evidence/2026-11-30-official-console-follow.json)和[可复跑的真实 Editor 验收脚本](../../tools/catalog-review/Test-OfficialConsoleFollow.ps1)。
+**B1 已验收：复用 `project.console-get`，没有新增别名。** 基线为 A 的远端检查点 `291d60c`（A 的实际构建仍是 `286241a`）。本轮从该点新建独立工作树和 `codex/b1-console-get`。`9164a0b` 修正畸形页；`b61d752` 是修复审计续读字段后实际构建和验收的干净源码。见[脱敏收据](../evidence/2026-11-30-official-console-follow.json)和[可复跑的真实 Editor 验收脚本](../../../tools/catalog-review/Test-OfficialConsoleFollow.ps1)。
 
 | 证据 | 实际结果与边界 |
 | --- | --- |
@@ -788,7 +789,7 @@ if ($LASTEXITCODE) { throw '真实 Editor 未通过' }
 
 **B1 收尾时的剩余项：** 当时 B2 及后续仍须独立授权和验收；本轮不验其他 Provider、重启/跨会话、缓冲区丢失、Desktop、发布或 M12 Job/Proof。
 
-**B2：既有状态和 Console 摘要验收（2026-12-01）。** 分支 `codex/b2-editor-status`，从已核对的 B1 远端 `085d59b` 起步。实际构建/夹具 `81552bc`；无产品代码、公共 schema、操作别名或 workflow 变更。见[脱敏收据](./evidence/2026-12-01-official-editor-status.json)、[真实验收脚本](../../tools/catalog-review/Test-OfficialEditorStatus.ps1)、[编译事件夹具](../../tools/catalog-review/fixtures/B2CompilationWitness.cs)。结论是**三个入口有不同的证据用途，不能独立组成可靠的四态编译诊断器**。
+**B2：既有状态和 Console 摘要验收（2026-12-01）。** 分支 `codex/b2-editor-status`，从已核对的 B1 远端 `085d59b` 起步。实际构建/夹具 `81552bc`；无产品代码、公共 schema、操作别名或 workflow 变更。见[脱敏收据](../evidence/2026-12-01-official-editor-status.json)、[真实验收脚本](../../../tools/catalog-review/Test-OfficialEditorStatus.ps1)、[编译事件夹具](../../../tools/catalog-review/fixtures/B2CompilationWitness.cs)。结论是**三个入口有不同的证据用途，不能独立组成可靠的四态编译诊断器**。
 
 | 同一隔离实例/离线对照 | `project.context.data.editor` | `system.doctor` 的 `unity.connection` | `project.console-status`：`errors` / `compilationFailed` |
 | --- | --- | --- | --- |
@@ -829,7 +830,7 @@ if ($LASTEXITCODE) { throw 'live B2 failed' }
 
 Official 类 20/20（含 6 个 B2 模拟摘要用例），不是全套测试绿。较宽过滤器 `FullyQualifiedName~OfficialEditorKernelTests|FullyQualifiedName~ProjectContext|FullyQualifiedName~Doctor` 为 45 过 / 4 失败；在干净 B1 工作树的既有 Release 测试程序集用 `--no-restore --no-build` 定向复现同四项：三个 doctor 用例期望 `M8.1`、实为 `M8`，一个 MCP 用例期望 12 个工具、实为 27。未为 B2 修改全局版本或目录测试。**剩余：** 公开判定“正在编译”以及样本新鲜度、完整诊断 workflow、其他 Provider 和 M12 均不在这份收据的通过范围。
 
-2. 状态复用 `project.context.data.editor` 与 `system.doctor`；摘要复用 `project.console-status`。场景、对象和项目浏览复用 M10（`docs/decisions/0017-bdtool-m10-unity-inspection.md`）：外层 `completed` 不代表 Editor 健康或每个子步骤成功。后续单独冻结编译中、失败、恢复、未知的语义及 `workflow.diagnose-editor`，只在实际证据支持时报告健康。
+2. 状态复用 `project.context.data.editor` 与 `system.doctor`；摘要复用 `project.console-status`。场景、对象和项目浏览复用 M10（`../decisions/0017-bdtool-m10-unity-inspection.md`）：外层 `completed` 不代表 Editor 健康或每个子步骤成功。后续单独冻结编译中、失败、恢复、未知的语义及 `workflow.diagnose-editor`，只在实际证据支持时报告健康。
 3. B2 收尾时 `unity.asset.dependencies` 尚无公开入口，先界定正向直接/传递依赖、预算与索引新鲜度，不承诺反向引用。`project.asset-snapshot` 只覆盖一个 Prefab，不是项目级资产快照。
 4. 进入 M12 前区分调用审计、实际执行 Provider、跨调用 Job ID 与最终 Proof。单次 Activity 或取消请求均不能证明 Job 终态；原始测试 XML 不能抵扣公共 Job 查询验收。截图、测试 Job、取消和完整诊断工作流仍待独立验收。
 
@@ -904,7 +905,7 @@ Official 在发送任何 HTTP 前校验描述符自报的绝对工程身份，�
 
 **Official 冷导入后重开（2026-12-01，真实 Editor，在线未验收）。** 用上述 `385d5cfa…` 构建执行 `pwsh -NoProfile -NonInteractive -File tools/catalog-review/Invoke-IsolatedConsoleSample.ps1 -VerifyDiagnosis -Preimport`，run `0236261a1a974a0986bde164d963c086`。首阶段在本次 E 工程实读实际路径、Unity 版本与 GI 缓存；`-executeMethod OfficialPreimportWitness.Run` 查到了本域 `Assembly-CSharp` 的 `B2Subject` 类型并写固定见证，主进程退出 0，全机无 Unity、无旧在线见证或描述符才允许重开。第二阶段同路径复用 Library，产生新的 `gi-verified`、`loaded` 及描述符，但运行器退出 1，报无法证明唯一已知实例。项目未见 Activity 目录，未取得 CLI/MCP 业务收据；最终异常没有标出具体是哪次身份复核，不能从 Activity 缺失推导零 HTTP 请求。收尾后单独枚举 Unity 为 0。结论：预导入可完成，不能保证重开后各请求前后的唯一性；不再重复等待或放宽绑定。后续如有可维持唯一实例的环境，再串行复验双 Provider；CLI 与 MCP 仍分别验绑定、DTO、Activity 和持久文件。
 
-当前构建的[诊断脱敏收据](./evidence/2026-12-01-editor-diagnosis-boundaries.json)分别记录离线双入口、Official 双阶段和 Akio 门禁；`requestsSent: null` 表示未证明，不等于 0。
+当前构建的[诊断脱敏收据](../evidence/2026-12-01-editor-diagnosis-boundaries.json)分别记录离线双入口、Official 双阶段和 Akio 门禁；`requestsSent: null` 表示未证明，不等于 0。
 
 **P1 可独立前进的证据项。** 沿既有只读调用的 Activity ID，用 CLI `activity list/show` 回查 CLI、MCP 各自的记录（两次调用不共用一个 TraceId）；审计大载荷从 `output.artifact` 比对完整字节的长度与历史 SHA，不把外置文件的完整性当业务 Proof。MCP 的即时结果和 Desktop 的占位页不是历史回读入口。暂不扩公共操作目录；真实 Editor 阻塞、§15 跨入口关联、P2/P3 提交后果和 M12 Job 各自保留门禁。
 
@@ -961,7 +962,7 @@ pwsh -NoProfile -NonInteractive -File tools/catalog-review/Test-PackagedSkillExa
 - 同次构建两宿主的 10 个共享程序集及 Catalog 字节一致，组合指纹 `89079c260819af76113d8bdb48036eb76a4c597572bb02e7043f88a29e86e7e6`。执行 `pwsh -NoProfile -NonInteractive -File tools/catalog-review/Test-IsolatedInvocationLink.ps1`，run `invocation-link-7af95c67c3784f099fabf01f285f5b97`、退出 0，仓外收据 SHA-256 `0ab131ddf2ff63d85ffd6cc935c1eb40a2ec01678f12241774298ba73b32a4b0`。实际 stdio 两个同名本地读取各按编号由 CLI 找回；第三次业务 completed 但审计写失败，CLI show 退出 2 `NOT_FOUND`。这条是**旧公共链路的兼容性回归**，不是 MCP 调用了新 reader；未运行 Unity 或 Desktop。
 - **下一项放行条件：** 组合根仅向绑定 stdio 宿主提供受限端口；成功写入与返回编号须在同一次分派中关联，不二次写审计。宿主只能登记本连接已回包且目录认可的工具调用，限定容量，明确并发、淘汰和进程退出行为。未知操作名、别会话 ID、普通资源读和专用隔离移除审计均不能借此授权。设计须保留原有审计：不能因「不适合签发摘要凭据」丢失原本可写的 Activity。然后实测同会话按编号读、不同会话持同一号被拒、损坏与缺失可区分、无自由文本和路径泄漏、回读零新增 Activity。未达这些条件前不发布历史查询；Desktop/Artifact/Proof、在线诊断与后续阶段分别验收。
 
-**MCP 同连接 Activity 摘要已验收（2026-12-01；真实 stdio，无 Editor）。** 上述存储和会话门槛在源码 `826fb2d9a552044ad24417afddac21754808be67` 上复验。只发布 `bdtool://activity/{invocationId}` 资源模板，不新增操作别名，也不提供全局历史检索。见[本次脱敏收据](./evidence/2026-12-01-session-activity.json)。
+**MCP 同连接 Activity 摘要已验收（2026-12-01；真实 stdio，无 Editor）。** 上述存储和会话门槛在源码 `826fb2d9a552044ad24417afddac21754808be67` 上复验。只发布 `bdtool://activity/{invocationId}` 资源模板，不新增操作别名，也不提供全局历史检索。见[本次脱敏收据](../evidence/2026-12-01-session-activity.json)。
 
 | 验收层 | 实际结果 | 证据边界 |
 | --- | --- | --- |
@@ -984,7 +985,7 @@ pwsh -NoProfile -NonInteractive -File tools/catalog-review/Invoke-IsolatedEditor
 
 **接手顺序：** B1 既有 Official Console 收据仍单列，不把本轮视为重验。在线诊断须先能持续证明 E 盘工程、唯一 PID、命令行项目路径、描述符与独占监听均匹配，再发业务请求；证据不足不重试。Desktop 关联查看须有实际页面可审查并与同一条 Activity 对照。以上均不由 stdio 摘要代验；P1、§15、M12 未完成，不自动开启后续写入阶段。
 
-**Desktop 同号回读（2026-12-01；真实窗口，不依赖 Editor）。** 源码 `9765eae0b4f1c34ece7ebf11ed5a76995ad92adc`；见[脱敏收据](./evidence/2026-12-01-desktop-activity-lookup.json)。先检查本地可达 Git 历史：没有可复用的 M8.2 页面提交，但 `BDToolRuntime.ActivityQuery` 已有查询端口。本次只将该端口接到显式选定项目的 Activity 页面，不新增操作、不另造存储。空闲不读；已知目录 ID、匹配的 ActivityId/TraceId、CLI/MCP 来源及合法状态才可显示。窗口不显示记录正文或路径错误。**这是本地操作者对可信项目的历史查询，不是跨进程继承 MCP 凭据**；`GetAsync` 读完整记录后投影，不保证防御恶意工程、别日同号冲突或审计原件篡改。
+**Desktop 同号回读（2026-12-01；真实窗口，不依赖 Editor）。** 源码 `9765eae0b4f1c34ece7ebf11ed5a76995ad92adc`；见[脱敏收据](../evidence/2026-12-01-desktop-activity-lookup.json)。先检查本地可达 Git 历史：没有可复用的 M8.2 页面提交，但 `BDToolRuntime.ActivityQuery` 已有查询端口。本次只将该端口接到显式选定项目的 Activity 页面，不新增操作、不另造存储。空闲不读；已知目录 ID、匹配的 ActivityId/TraceId、CLI/MCP 来源及合法状态才可显示。窗口不显示记录正文或路径错误。**这是本地操作者对可信项目的历史查询，不是跨进程继承 MCP 凭据**；`GetAsync` 读完整记录后投影，不保证防御恶意工程、别日同号冲突或审计原件篡改。
 
 - **模型与编译：** 47/47 项定向测试通过、跳过 0；包括无绑定、空闲、过期结果、后台读取、失败状态及模块架构。不把假端口测试计作窗口验收。Release Desktop 构建 0 错误、10 个既有 Local Provider 可空性警告。TRX SHA-256 `47b8c7f1709d616c663324e72833b6a981a30e3f1bd1f39bba54eca90475c1e3`。
 - **真实运行：** `desktop-activity-e1aa1accc6e74d448170298e08a33044`。在新建的 E 盘合成目录发一次真实 stdio `workspace.read`，从响应取 ID；同一连接读摘要、CLI `activity show` 读原记录；随后以非工程工作目录启动明确绑定该项目的 Desktop。系统 UI Automation 在其可见窗口选择 Activity、输入该号并点击读取，取出 `activityId / operationId / source / status / exitCode` 与前两端逐一核对；来源 `mcp`、实际 Provider `local`、状态 `completed`、退出码 `0`。CLI/MCP 和 Desktop 的 10 个共享程序集及目录一致。业务只新增一条审计和父目录；握手、回读、正常关闭均无额外文件变更。完整指纹在收据；不提交原始日志、TRX 或工程。
@@ -1005,7 +1006,7 @@ pwsh -NoProfile -NonInteractive -File tools/catalog-review/Test-DesktopActivityL
 - 同一 MCP stdio 连接对 E 盘合成文件实施真实 `workspace.read` 成功和缺文件失败，各以回包编号查 CLI 历史与本连接资源。两条实际 Provider 均为 `local`、来源 `mcp`；真实 WPF 同窗复用同一输入与按钮，五字段分别对齐 `completed/0`、`failed/2`。第二条是**成功查到业务失败的记录**。第三个从未签发的编号在 CLI 为 `NOT_FOUND`（退出 2）、MCP 为 `-32602`，窗口显示固定未找到解释；每次换号、未找到终态均无旧五字段可见。不是截图或像素差异测试。
 - 两次业务仅各新增一条审计；各读点比较整个合成工程的目录、类型和文件字节哈希，读前与退窗后清单相同。未开启 Unity。五字段不包含 Artifact：下一步以一次产生 `output.artifact` 的 MCP 业务读取，分开核对 CLI 所见引用、同号三端摘要、受控全文件校验和副本反例。`FileArtifactStore.ReadAsync` 会计算当前字节的哈希，不会自动与旧引用比较；预览和 Activity 自身的写入凭据亦不是附件完整性或业务 Proof。
 
-**阶段交接／暂停点（2026-12-01）：同号外置输出与原件相符；未发布附件读取接口。** 验收脚本 `18a2a14264294bf7bae4b154f7a3f35e15ba6d2e`，沿用上述 `7bbffbc` 的同一套 Release 宿主；[两种输入的脱敏收据](./evidence/2026-12-01-activity-external-output.json) 分别记录构建指纹和实际清单。每种输入使用各自新建的 E 盘工程；单次运行内 CLI、MCP 资源与 WPF 窗口使用同一业务编号，而非跨运行拼接。
+**阶段交接／暂停点（2026-12-01）：同号外置输出与原件相符；未发布附件读取接口。** 验收脚本 `18a2a14264294bf7bae4b154f7a3f35e15ba6d2e`，沿用上述 `7bbffbc` 的同一套 Release 宿主；[两种输入的脱敏收据](../evidence/2026-12-01-activity-external-output.json) 分别记录构建指纹和实际清单。每种输入使用各自新建的 E 盘工程；单次运行内 CLI、MCP 资源与 WPF 窗口使用同一业务编号，而非跨运行拼接。
 
 | 检查 | 实测 | 边界 |
 |---|---|---|
@@ -1024,11 +1025,11 @@ pwsh -NoProfile -NonInteractive -File tools/catalog-review/Test-DesktopActivityL
 
 **恢复时的第一项判断（未实施）：** 是否需要展示当前 Activity 附件的有限元数据；先定 CLI、会话内 MCP、显式绑定 Desktop 各自的读取权限和脱敏字段，再考虑实现。不把持有 ID、指纹一致或预览可读当作可公开正文的授权。Proof 语义另行定义。整份计划按用户要求停在这个检查点；B2、P2/P3、M12 的门禁不变。
 
-**2026-12-02 恢复：同号附件声明。** 接续上述判断，跨端契约见 `docs/decisions/0028-activity-attachment-declarations.md`。旧的五字段资源不变；独立资源仅提供声明。验收需区分原始历史、会话授权和可见窗口，不以存储测试代替三端实测。
+**2026-12-02 恢复：同号附件声明。** 接续上述判断，跨端契约见 `../decisions/0028-activity-attachment-declarations.md`。旧的五字段资源不变；独立资源仅提供声明。验收需区分原始历史、会话授权和可见窗口，不以存储测试代替三端实测。
 
 **2026-12-02 本阶段实际结果（附件声明切片，已完成本阶段验收，计划继续推进）：**
 
-- 决策与实现：`docs/decisions/0028-activity-attachment-declarations.md`；保留既有 `bdtool://activity/{id}` 五字段资源，不新增 Catalog 操作别名；新增不可枚举的同会话 `bdtool://activity/{id}/attachments` 资源模板，返回 `activityId` 与六字段声明行。CLI 的本地完整 `activity show` 仍是历史 oracle；MCP/Desktop 不读取附件正文、路径、文件名、预览或 Proof。
+- 决策与实现：`../decisions/0028-activity-attachment-declarations.md`；保留既有 `bdtool://activity/{id}` 五字段资源，不新增 Catalog 操作别名；新增不可枚举的同会话 `bdtool://activity/{id}/attachments` 资源模板，返回 `activityId` 与六字段声明行。CLI 的本地完整 `activity show` 仍是历史 oracle；MCP/Desktop 不读取附件正文、路径、文件名、预览或 Proof。
 - 本地实现（已完成交付审核）：`ActivityAttachmentProjection` 严格拒绝缺字段、错类型、重复属性和超限，不把损坏声明伪装成合法空数组；`FileActivityStore` 复用同一受限句柄/原件凭据读取摘要与附件投影；MCP 票据按连接、回包成功后晋升和 FIFO 淘汰；Desktop 组合读取保留五字段并区分旧端口、合法空和损坏声明。
 - 统一命令（每次在同一 PowerShell 调用先 source E 盘环境脚本）及结果：
   - `dotnet build BDTool.sln -c Release --no-restore --disable-build-servers -v:q`：退出 0，0 警告、0 错误。
@@ -1045,6 +1046,14 @@ pwsh -NoProfile -NonInteractive -File tools/catalog-review/Test-DesktopActivityL
 **恢复后的基线对照（2026-12-02）：** 从 `46306b7018c70f5c417123af8feb9366cf4c5513` 用 `git archive` 导出无工作树改动的源码，在 E 盘用本地 NuGet 缓存还原；从上述 full.trx 提取十个失败测试的全限定名称，在此源码重跑 `dotnet test tests/BDTool.Tests -c Release --no-restore --disable-build-servers --filter $filter --logger 'trx;LogFileName=base.trx'`。10/10 同名失败、退出 1，逐项对照断言消息完全一致。基线 TRX 在仓外 `fusion-build/base-compare-e108f6d712914dbe85ad28530b56ef9e`。这是针对十项的对照，不表示全量绿色；未修改断言、Catalog 或版本号来消除失败。
 
 **2026-12-02 全量回归基线复核（受控 E 盘环境）：** 之前未在同一 PowerShell 进程加载 `E:/AI/BDTools/M7TestArea/fusion-build/enter-run.ps1` 的运行只得到 50 个失败，其中资产依赖测试把系统临时目录误判为 C 盘；该数字不作为基线。随后在同一进程先加载该环境脚本，再执行 `dotnet test tests/BDTool.Tests -c Release --no-build --no-restore --disable-build-servers --logger 'trx;LogFileName=E:/AI/BDTools/M7TestArea/fusion-build/full-after-b1-env-20261202/full.trx'`，退出 1，**1060 项中 1050 通过、10 失败、0 跳过**。资产依赖失败全部消失；剩余 10 项与既有目录/身份基线一致：旧的 M8.1 期望、旧的 12 项目录/操作列表，以及旧输入/结果 schema 假设。该复核不修改 Catalog、产品版本或旧测试断言；定向切片仍以各自收据为准，不能据此宣称全量绿色或整份计划完成。
+
+**2026-12-02 按项目改造审核流程继续推进（本轮主代理复核）：** 先复核当前持续目标、接手卡、P0/P1 边界、工作树和远端，再按 `project-refactor-review` 先做现状/证据分层，不把 B1 或离线结果外推成整份计划完成。本轮没有委派子任务，也没有创建额外对话、线程或下级代理；主代理保留最终 diff、调用链、验证和计划回写责任。
+
+- 本次回写前，分支 `codex/fusion-plan` 工作树干净，远端 `origin/codex/fusion-plan` 与 `c72ec91177cc09ff90a042cbc4e88d5ef7f5f6a9` 一致；回写后的计划差异通过 `git diff --check`。未读取、写入或驱动 `D:/UnityHub/Project/TitanFall2验证`，未切换或批量暂存 `E:/AI/BDTools/BDTool`。
+- B1 回归复核使用实际源码：`dotnet test tests/BDTool.Tests -c Release --no-build --no-restore --disable-build-servers --filter 'FullyQualifiedName~OfficialEditorKernelTests|FullyQualifiedName~OfficialConsoleKernelTests|FullyQualifiedName~OfficialConsoleSampleTests'`，退出 0，50/50 通过；P1 诊断/巡检定向复核同样退出 0，85/85 通过。`project.console-get` 调用链、畸形 `entries` 拒绝和合法空数组语义没有新增入口或别名。
+- 受控全量回归在同一 E 盘环境脚本下为 1060 项中 1050 通过、10 失败、0 跳过；10 项均为已有 M8.1/旧 12 项目录/旧 schema 断言，与基线失败名称和消息一致。本轮不把它写成全量绿色，也不为消除历史基线红例修改产品版本、Catalog 或公共 schema。
+- 按 Unity MCP skill 先读资源；本次 `list_mcp_resources` 仍为空，当前 `Unity.exe` 数为 0。因此没有启动或驱动 Editor，也没有向任何 Editor 发送 P1 直接状态/编译请求。离线 `Test-OfficialDirectStatusClassification.ps1`（43 例）、`Test-DirectCompilationWindow.ps1`（7 个窗口判断/5 个非法流）和 `Test-ForwardDependencyIndex.ps1` 均退出 0；它们分别是分类/算法/原生索引夹具证据，不能替代唯一 E 盘 Editor 的 PID、`-projectPath`、描述符、心跳和独占监听证明。
+- 下一道门槛仍是**真实绑定后的编译状态采样**，而不是新增别名或直接替换 `/api/status`。在无法连续证明 E 盘隔离 Editor 唯一绑定前，保持候选源 `unverified`，不发请求、不改 Provider 路由、不勾销 P1/B2/§15，也不自动打开 Proof、P2/P3 或 M12 门禁。
 
 **2026-12-02 `workflow.diagnose-editor` Catalog 前置语义冻结：** 保持 `requiredCapabilities=["workspace.read"]`，不把 `editor.status` 或 `editor.console.status` 增加为 Gateway 硬前置。原因是 Catalog 的 required capability 会在 Handler 前直接拒绝；若声明 Editor 能力，缺 Provider、未连接或能力未上报时将无法进入已有 Handler 的分步诊断，丢失 `partial/not-found`、连接失败和“未读取 Console”的稳定结果。Editor 能力仍由 `DiagnoseEditorWorkflowHandler` 在连接步骤确认后按实际 Provider 逐步检查；这不是放宽执行门禁，也不新增别名或能力。新增 `OperationCatalogTests.RealCatalog_DiagnoseEditorKeepsWorkspaceGateAndRuntimeEditorChecks` 锁定该契约，配合既有 `DiagnoseEditorWorkflowTests` 的 Provider 缺失/能力缺失回归。该决策只解决 Catalog 与工作流内部前置的职责边界；真实 E 盘 Editor 在线绑定仍未通过，不能据此宣称 P1、B2 或 §15 完成。复跑命令 `dotnet test tests/BDTool.Tests -c Release --no-restore --disable-build-servers --filter 'FullyQualifiedName~RealCatalog_DiagnoseEditorKeepsWorkspaceGateAndRuntimeEditorChecks|FullyQualifiedName~DiagnoseEditorWorkflowTests'` 退出 0，31/31 通过。较宽的 `OperationCatalogTests|DiagnoseEditorWorkflowTests` 复跑为 40/43，3 项为现有目录演进基线失败（旧的 12 项列表、旧输入 schema 列表及旧结果 schema 假设），未修改其断言或目录版本；这不影响本次新增契约测试和诊断 Handler 定向结果。
 
@@ -1076,7 +1085,7 @@ M9.1 是当前已授权的首个实施切片，先建立“可发现、可解释
 3. `M9.1-C`：通过 Application/Catalog 暴露只读 `capabilities.list` 与 `capabilities.describe`，不让 Desktop 或 MCP 直接调用 Provider；
 4. `M9.1-D`：保留并回归当前 14 个操作，补充 Prefab/Scene 能力差异审计和契约测试。
 
-当前进度：`M9.1-A` 至 `M9.1-D` 已完成。Contracts/Core/Operation 定向测试 16/16、全量测试 680/680、Release 构建、格式检查和差异检查均通过；14 个既有操作保持兼容，Prefab/Scene/Console 的 Provider 差异已在隔离 Unity 6 区域完成证据复核。完整 Prefab/Scene 编辑仍保留为后续范围，详见决策记录 `docs/decisions/0016-bdtool-m9-1-capability-registry.md`。
+当前进度：`M9.1-A` 至 `M9.1-D` 已完成。Contracts/Core/Operation 定向测试 16/16、全量测试 680/680、Release 构建、格式检查和差异检查均通过；14 个既有操作保持兼容，Prefab/Scene/Console 的 Provider 差异已在隔离 Unity 6 区域完成证据复核。完整 Prefab/Scene 编辑仍保留为后续范围，详见决策记录 `../decisions/0016-bdtool-m9-1-capability-registry.md`。
 
 M9.1 的能力状态至少区分：
 
@@ -1409,7 +1418,44 @@ trace.session.start(
 ## 附录 B：与当前已有文档的关系
 
 - `README.md`：当前实现状态和已验证能力的事实来源；
-- `docs/decisions/0001...0015`：已经完成或正在验收的里程碑决策记录；
+- `../decisions/0001...0015`：已经完成或正在验收的里程碑决策记录；
 - `skills/`：当前可安装给 Codex 的 Skill；
 - `MyUnityAI/DESIGN.md` 等：较早的 MyUnityAI 产品设计参考；本计划以当前 BDTool 的实际产品名、Catalog 和 Provider 状态为准；
 - `unity-cli/docs/tools.md`：Akio 底层能力参考，不是 BDTool 公共 API 清单。
+
+---
+
+## 历史回执：双计划文档拆分（2026-12-02）
+
+为避免持续计划继续膨胀并失去当前上下文意义，当前执行清单已拆分为 [`2026-12-02-unity-ai-capability-fusion-active-plan.md`](../../plans/2026-12-02-unity-ai-capability-fusion-active-plan.md)。本文件保留历史完成事项、详细命令、验收收据、设计决策和证据边界；active plan 只保留当前任务、下一项、门禁和恢复入口。
+
+主代理完成了相对链接、职责边界和误报限制审核；`git diff --check` 退出 `0`。初始文档拆分提交为 `a445c88`（`docs(plan): split active and historical execution plans`）。本次仅修改计划文档，不修改产品源码、公共入口、Catalog 或 Provider；没有启动/驱动 Unity，也没有推进 B2、Proof、P2/P3 或 M12。随后按用户要求暂停持续目标。
+
+
+## 历史回执：工作区层级整理与清理（2026-12-03）
+
+工作区职责已从 `M7TestArea` 中分离：计划位于 `E:/AI/BDTools/fusion-plan/docs/plans/`，交接文档位于 `E:/AI/BDTools/fusion-plan/docs/handoffs/`，验收检查点位于 `E:/AI/BDTools/worktrees/`，`M7TestArea` 仅保留 Unity 测试项目、运行产物和证据。已删除 M7 生成缓存隔离区、旧 `_audit_m71*` 快照、`M7Recon` 原始日志、失败 Unity 创建残留和临时 `m7-inventory.json`；M2–M7 历史测试证据及脱敏收据保留。
+
+`BDTool` 主树仍保持用户脏改动不动。验收分支是冻结输入，不自动同步 `main`；本轮后续 Git 操作只针对主代理审核后的 `codex/fusion-plan` 计划检查点，不把结构整理写成 P1、M12 或整份计划完成。
+
+## 历史回执：工作区二次清理与 Git 同步（2026-12-03）
+
+在先前工作区层级整理基础上，主代理再次核对 `E:/AI/BDTools` 的目录内容、计划引用和冻结 worktree 状态。仅删除三个无证据价值的残留：空的 `M7TestArea/p1-akio-offline/`、只含空 `Assets/` 的 `M7TestArea/probe-mcp-77f2700b27be410fad2724c8efbb0ee1/`，以及因 PowerShell 表达式未展开而形成的 `M7TestArea/fusion-build/activity-projection-tests-20261202-$(Get-Date -Format yyyyMMdd-HHmmss)/`。B1/B2/P1 的可复跑工程、历史收据和 `fusion-build` 有效产物保留。
+
+本轮发现的路径门禁诊断临时改动不属于工作区清理，已撤销并删除未跟踪测试文件。主开发树 `E:/AI/BDTools/BDTool` 未切换、重置、批量暂存或提交；原始工程 `D:/UnityHub/Project/TitanFall2验证` 未访问；未启动 Unity。Git 仅更新 `codex/fusion-plan` 的计划/交接文档，不合并冻结验收分支、不推 `main`。这次回执只说明工作区和计划入口同步，不改变 P1、B2、Proof、P2/P3 或 M12 的验收状态。
+
+## 历史回执：阶段检查点与主线同步审核（2026-12-03）
+
+本轮主代理在不读取 `E:/AI/BDTools/BDTool` 脏开发树和 `D:/UnityHub/Project/TitanFall2验证` 的前提下，核对了 `origin/main`、`origin/codex/*` 阶段分支、Catalog 和当前文档层级。实时 `git ls-remote` 得到：`main=cf5ae114092d14e35f1a6d3fb609d71db7d94273`、`codex/fusion-plan=1e402cb0ba44d0438788c83962df45ae8a40ff3c`、A=`291d60c`、B1=`085d59b`、B2=`462ad73`、M11=`50de426`。使用 `git merge-base --is-ancestor` 核验 A/B1/B2/M11 均已进入 `main`；阶段远端分支保留用于审计，本地已合并且无依赖的阶段 worktree 已清理，A 的实际验收构建 `286241a` 冻结检查点仍保留。
+
+主线代码审核确认 `catalog/operations.json` 当前为 29 个操作，Provider/CLI/MCP/Activity 代码和 M10/M11 决策记录已在主线；但主线 README 与旧 `docs/decisions`、`docs/plans/evidence` 布局仍描述 M7/M8 或旧路径。本轮将以当前 `codex/fusion-plan` 作为文档整理和状态修正来源，更新主线 README、计划入口、交接入口及 `support/` 分类；不把 `available`、源码集成或局部收据升级为 P1/M12 完成。
+
+实际检查命令与结果：
+
+- `git ls-remote origin refs/heads/main refs/heads/codex/fusion-plan refs/heads/codex/public-catalog-parity refs/heads/codex/b1-console-get refs/heads/codex/b2-editor-status refs/heads/codex/m11-acceptance-checkpoint`：退出 `0`，返回上述远端 SHA。
+- `git merge-base --is-ancestor <stage-sha> origin/main`：A/B1/B2/M11 均退出 `0`。
+- `ConvertFrom-Json catalog/operations.json`：29 个操作，29 个 `available`；这只是目录状态检查。
+- `git diff --check`：文档修正完成后必须再次执行并记录结果。
+- 本轮未启动 Unity、未发送 MCP/Editor 操作；因此没有新增真实 Editor 证据。
+
+剩余项：完成当前分支 diff 审核、提交并推送 `codex/fusion-plan`；随后使用独立干净 worktree 将审核后的文档状态合并到 `main`，再核验 `main` 与计划分支远端 SHA。P1 仍受 Official Editor 绑定门禁阻塞；B2/M12 不在本轮推进范围。

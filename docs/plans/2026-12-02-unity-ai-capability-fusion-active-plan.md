@@ -1,0 +1,92 @@
+# BDTool Unity AI 能力融合计划：当前执行计划
+
+- 文档角色：**当前唯一的执行计划入口**
+- 当前状态：`active / gate-blocked`
+- 当前分支：`codex/fusion-plan`
+- 当前计划分支：`codex/fusion-plan`；本轮末远端 SHA 以 `git ls-remote` 核验结果为准。`origin/main` 本轮开始时为 `cf5ae114092d14e35f1a6d3fb609d71db7d94273`
+- 历史完成记录：[`../support/history/2026-11-27-unity-ai-capability-fusion-history.md`](../support/history/2026-11-27-unity-ai-capability-fusion-history.md)
+- 快速交接：[`../handoffs/2026-12-03-unity-ai-capability-fusion-handoff.md`](../handoffs/2026-12-03-unity-ai-capability-fusion-handoff.md)
+- 可选支持资料索引：[`../support/README.md`](../support/README.md)
+
+> 本文件只维护当前持续目标、当前门禁、验收定义、下一步和最近状态。已完成事项、详细设计、历史命令、收据和决策不在这里展开，而是通过 `support/` 链接引用。局部切片通过不等于整份计划、P1、M12 或发布完成。
+
+## 1. 持续目标与范围
+
+持续推进 Unity AI 能力融合计划：按历史计划的完成定义逐项实现、审核、验证和回写。每个已授权切片必须经过主代理审核，并记录真实命令、退出码、证据等级、限制和下一项。
+
+本轮只做工作区文档与目录职责整理、历史记录归档和 `codex/fusion-plan` 同步；不启动新的 Unity 验收，不推进 P1/B2/M12。以下路径永久不触碰：
+
+- `E:/AI/BDTools/BDTool`：主开发树，保留用户脏改动；不切换、不重置、不覆盖、不批量暂存；
+- `D:/UnityHub/Project/TitanFall2验证`：原始工程，不读取、不写入、不驱动。
+
+## 2. 已确认完成的切片
+
+### 2.1 A：默认公共目录
+
+- 范围状态：`passed`，仅代表 A 的目录/schema/代表性 CLI 与 stdio MCP 检查通过。
+- 实际验收构建：`286241a`；远端检查点：`291d60c`。
+- 脱敏收据：[`2026-11-30-public-catalog-parity.json`](../support/evidence/2026-11-30-public-catalog-parity.json)。
+- 详细历史与限制：[`融合历史计划`](../support/history/2026-11-27-unity-ai-capability-fusion-history.md)。
+
+### 2.2 B1：复用已有 `project.console-get`
+
+- 范围状态：`passed`，没有新增操作别名。
+- 回归契约：`entries` 缺失、非数组、数组内非对象均为受控失败；合法 `entries: []` 才表示正常空页。
+- 脱敏收据：[`2026-11-30-official-console-follow.json`](../support/evidence/2026-11-30-official-console-follow.json)。
+- 可复跑脚本：[`Test-OfficialConsoleFollow.ps1`](../../tools/catalog-review/Test-OfficialConsoleFollow.ps1)。
+- 最近定向回归：`50/50`，退出码 `0`；其中模拟上游形状测试与真实 Editor 证据严格区分。
+
+### 2.3 其他已完成基础
+
+Activity 附件声明、项目检查一致性、正向资产依赖等已有切片的详细范围与限制，见 [`support/decisions/`](../support/decisions/) 和历史收据。它们不改变本计划当前门禁，也不等同于 P1 或 M12 完成。
+
+## 3. 当前门禁与下一项
+
+### 3.1 下一项：P1 真实编译状态采样
+
+当前状态：`unverified / blocked-by-binding-gate`。
+
+恢复 P1 时，必须先在 E 盘隔离 Unity 6 测试项目中证明 Official Editor 唯一绑定，再以同一实例、同一事件序列取得非阻塞编译窗口样本。未证明绑定前不得向任何 Editor 发送测试操作，也不得以离线模拟、单次 `false` 或事后进程归零推导真实 Editor 结论。
+
+现场最低门禁：
+
+1. 优先检查可用 MCP 资源；资源不可用时明确记为未验证；
+2. 唯一 `Unity.exe` PID、启动 PID、目标项目 `-projectPath`、项目描述符、心跳、端口所有权相互一致；
+3. 只有 `begin` 已出现且 `end` 尚未出现时才可取窗口样本；越过窗口即报告未命中；
+4. 区分客户端 deadline、HTTP/协议失败、dispatcher 忙、Editor 未绑定和真实编译状态；
+5. 所有临时项目、日志和证据仍放 E 盘测试区，不读取原始 TitanFall2 工程。
+
+### 3.2 主线同步事实
+
+- 阶段完成后的主线合并要求已生效：A、B1、B2、M11 检查点均已由 git merge-base --is-ancestor 核验为 origin/main 祖先。
+- origin/codex/* 阶段分支继续保留用于审计；本地已无依赖且已合并的阶段 worktree 已清理。
+- 本轮文档结构和主线状态同步必须在干净 worktree/审核合并流程中完成，不得操作脏的 E:/AI/BDTools/BDTool。
+
+### 3.3 明确不在本轮
+
+- 不推进 `codex/b2-editor-status` 或 B2；
+- 不打开 Proof、P2/P3 或 M12；
+- 不新增操作别名，不把工作区整理写成产品里程碑完成；
+- 不把 A/B1 的局部通过写成 P1、M12 或整份计划完成。
+
+## 4. 当前交付与回写规则
+
+- 当前任务的快速恢复入口是 [`handoffs/`](../handoffs/)，不是本文件或测试区；
+- 已完成内容只在本文件保留短状态和链接，详细内容进入 [`support/history/`](../support/history/)；
+- 设计决策进入 [`support/decisions/`](../support/decisions/)，脱敏收据进入 [`support/evidence/`](../support/evidence/)；
+- 每次计划推进后，只更新本文件的当前状态/下一项，并在历史支持文档追加精简回执；
+- 原始日志、私有内容、整套 Unity `Library` 和不可复跑的临时输出不进入本仓库。
+
+## 5. 恢复入口
+
+```powershell
+$repo = 'E:\AI\BDTools\fusion-plan'
+git -C $repo status --short --branch
+git -C $repo fetch origin
+ git -C $repo ls-remote origin refs/heads/main refs/heads/codex/fusion-plan
+git -C $repo log --oneline -5 --decorate
+Get-Content -Raw "$repo\docs\plans\2026-12-02-unity-ai-capability-fusion-active-plan.md"
+Get-Content -Raw "$repo\docs\handoffs\2026-12-03-unity-ai-capability-fusion-handoff.md"
+```
+
+恢复后先读本计划和交接文档，再按适用的 `project-refactor-review` 与 `unity-mcp-orchestrator` 约束决定是否具备真实 Unity 验收条件；不要直接从历史支持文档跳过当前门禁。

@@ -23,9 +23,9 @@
 
 子代理完成只读调用链审查，主代理核对关键调用点；以下是源码结论，没有新增并发运行测试。
 
-- [`LocalWorkspaceKernel.ApplyAsync`](../../src/BDTool.Provider.Local/LocalWorkspaceKernel.cs#L551) 在提交前重验目标 SHA 和路径；[`AtomicFile.WriteAsync`](../../src/BDTool.Core/IO/AtomicFile.cs#L78) 随后写入临时文件并调用 `File.Move`。新建用 `overwrite:false`，能拒绝同名创建竞争；覆盖分支的 Move 不按预期 SHA 条件提交，最后一次校验和替换之间仍有窗口。不能将 `workspace.apply` 当作底层 CAS 或项目级提交门。
-- [`WorkspaceHandlers`](../../src/BDTool.Operations/Workspace/WorkspaceHandlers.cs#L259) 直接调用 Workspace，未参加 [`PrefabWriteLease`](../../src/BDTool.Operations/Projects/PrefabWriteLease.cs#L8) 的进程内路径租约。[`PathPolicy`](../../src/BDTool.Core/Workspace/PathPolicy.cs#L177) 与 [`PrefabInspectionPathGuard`](../../unity/com.bdtool.ai-core/Editor/Services/PrefabInspectionPathGuard.cs#L104) 的逐段检查可以拒绝已存在的重解析点，但没有按文件句柄核验物理身份或硬链接数，也不把检查和后续按路径打开绑定为一步。Unity 的 GUID 与本地 ID 用于标识导入对象，不是文件系统身份。
-- 现有 [`PrefabComponentAddService`](../../unity/com.bdtool.ai-core/Editor/Services/PrefabComponentAddService.cs#L253) 分开调用保存和同步导入，没有将回调隔离在临界区之外。这与上方 Unity 写入探针一致。即使为 Workspace 和 Editor 增加共同的合作锁，也仍需单独证明进程外写入、引用闭包和项目回调边界。
+- [`LocalWorkspaceKernel.ApplyAsync`](../../../src/BDTool.Provider.Local/LocalWorkspaceKernel.cs#L551) 在提交前重验目标 SHA 和路径；[`AtomicFile.WriteAsync`](../../../src/BDTool.Core/IO/AtomicFile.cs#L78) 随后写入临时文件并调用 `File.Move`。新建用 `overwrite:false`，能拒绝同名创建竞争；覆盖分支的 Move 不按预期 SHA 条件提交，最后一次校验和替换之间仍有窗口。不能将 `workspace.apply` 当作底层 CAS 或项目级提交门。
+- [`WorkspaceHandlers`](../../../src/BDTool.Operations/Workspace/WorkspaceHandlers.cs#L259) 直接调用 Workspace，未参加 [`PrefabWriteLease`](../../../src/BDTool.Operations/Projects/PrefabWriteLease.cs#L8) 的进程内路径租约。[`PathPolicy`](../../../src/BDTool.Core/Workspace/PathPolicy.cs#L177) 与 [`PrefabInspectionPathGuard`](../../../unity/com.bdtool.ai-core/Editor/Services/PrefabInspectionPathGuard.cs#L104) 的逐段检查可以拒绝已存在的重解析点，但没有按文件句柄核验物理身份或硬链接数，也不把检查和后续按路径打开绑定为一步。Unity 的 GUID 与本地 ID 用于标识导入对象，不是文件系统身份。
+- 现有 [`PrefabComponentAddService`](../../../unity/com.bdtool.ai-core/Editor/Services/PrefabComponentAddService.cs#L253) 分开调用保存和同步导入，没有将回调隔离在临界区之外。这与上方 Unity 写入探针一致。即使为 Workspace 和 Editor 增加共同的合作锁，也仍需单独证明进程外写入、引用闭包和项目回调边界。
 
 ## 已实现的内部目标字节候选
 
