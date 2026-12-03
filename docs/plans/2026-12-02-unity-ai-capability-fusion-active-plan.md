@@ -6,7 +6,7 @@
 - 历史记录：[`2026-11-27-unity-ai-capability-fusion-plan.md`](./2026-11-27-unity-ai-capability-fusion-plan.md)
 - 当前分支：`codex/fusion-plan`
 - 最新远端检查点：`2032172d4ca3cec978a0b3fa7ba49bc18984f6e7`；拆分前基线：`f658415759ba3546a609291fdd444ae27cb068a2`
-- 状态：`paused`（2026-12-02，按用户要求暂停）；恢复后继续以本清单为当前执行入口。本清单完成前不得把局部切片写成整份计划、P1、M12 或发布完成
+- 状态：`active`（2026-12-03，用户要求继续推进）；本清单仍是当前执行入口。本清单完成前不得把局部切片写成整份计划、P1、M12 或发布完成
 
 > 这份文档只维护“现在要做什么、做到什么算通过、最近证据和下一项”。已完成切片的详细背景、历史命令、证据边界和设计决策保留在历史计划中；两份文档不得互相复制成第二份长计划。
 
@@ -156,3 +156,46 @@ Get-Content -Raw docs/plans/2026-12-02-unity-ai-capability-fusion-active-plan.md
 ```
 
 然后重新执行 Unity MCP 资源优先检查和唯一 E 盘 Editor 绑定核验。只有同一轮连续证明唯一 PID、`-projectPath`、描述符、心跳和独占回环端口后，才可考虑 P1 直接状态采样；若门禁再次失败，更新本节和“当前下一项”，保留 `unverified`，不要降低门槛或把失败写成通过。
+
+
+## 10. 工作区整理与 Git 检查点策略（2026-12-03）
+
+本轮先完成工作区清理，再处理 Git 侧任务；清理没有推进 P1、B2、Proof、P2/P3 或 M12。
+
+### 10.1 已完成的清理
+
+以下内容确认是临时生成物、失败创建残留、旧原始日志或已被当前工作树取代的快照，已从 `E:/AI/BDTools` 删除：
+
+- `_workspace-quarantine/m7-generated-20261202/` 及其空目录、缓存、host 状态和构建临时物；
+- `_audit_m71/`、`_audit_m71b/` 两个旧源码/构建审计快照；
+- `M7Recon/recon-m72-m73.log` 原始重建日志；
+- `.m2-unity6-fixture/`、`.m2-unity6-create.log`、`BDTool_M2_Unity6_create.log` 失败/过期 Unity 创建残留；
+- `m7-inventory.json` 临时盘点清单。
+
+清理前通过计划、根 README 和非生成目录的定向引用检索确认没有当前恢复命令或收据依赖这些路径；历史验收证据未因此删除。
+
+### 10.2 当前工作区职责
+
+```text
+E:/AI/BDTools/
+├─ BDTool/                         # 主开发树；保留用户脏改动，不切换/重置/批量暂存
+├─ fusion-plan/                    # codex/fusion-plan；计划、脱敏收据和必要可复跑脚本
+├─ worktrees/                      # 冻结验收/检查点 worktree，不作为主开发树同步镜像
+├─ M2TestArea ... M7TestArea/      # 各阶段 Unity 测试项目、运行产物和历史证据
+├─ unity-cli/、unity-mcp/ 等        # 外部参考仓库
+└─ MyUnityAI、releases 等           # 设计参考和发布归档
+```
+
+交接文档位于 `fusion-plan/docs/plans/`：active plan 只维护当前队列、门禁、最近证据和恢复入口；历史 plan 保存详细背景、历史回执和证据边界。`M7TestArea` 不再承载计划或交接文档。
+
+### 10.3 Git 同步决策
+
+`codex/fusion-plan`、`codex/b1-console-get`、`codex/b2-editor-status`、`codex/m11-acceptance-checkpoint` 和 `codex/public-catalog-parity` 是不同验收时点的检查点，不能批量快进到 `main` 或互相覆盖。`origin/main` 当前包含已合并的计划历史，而 `codex/fusion-plan` 继续作为计划交接和后续阶段检查点；B1/B2/M11/A 分支保留为冻结输入，不因本次整理改写。
+
+本轮只允许在主代理审核后更新并推送 `codex/fusion-plan`；不推 `main`，不向其提交原始日志、TRX、私有内容或整个测试工程。
+
+### 10.4 本轮证据边界与剩余项
+
+- 已完成的是工作区结构整理和文档回写，不是新的 Unity 真实验收。
+- A 与 B1 仍分别是局部 `passed`；P1 真实编译状态仍为 `unverified / blocked-by-binding-gate`。
+- 恢复执行时仍必须从唯一 E 盘 Official Editor 绑定门禁开始；门禁未通过不得发送测试操作，也不得把离线或模拟结果升级为真实 Editor 证据。

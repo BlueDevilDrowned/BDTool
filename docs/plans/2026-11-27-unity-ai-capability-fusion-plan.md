@@ -1430,3 +1430,10 @@ trace.session.start(
 为避免持续计划继续膨胀并失去当前上下文意义，当前执行清单已拆分为 [`2026-12-02-unity-ai-capability-fusion-active-plan.md`](./2026-12-02-unity-ai-capability-fusion-active-plan.md)。本文件保留历史完成事项、详细命令、验收收据、设计决策和证据边界；active plan 只保留当前任务、下一项、门禁和恢复入口。
 
 主代理完成了相对链接、职责边界和误报限制审核；`git diff --check` 退出 `0`。初始文档拆分提交为 `a445c88`（`docs(plan): split active and historical execution plans`）。本次仅修改计划文档，不修改产品源码、公共入口、Catalog 或 Provider；没有启动/驱动 Unity，也没有推进 B2、Proof、P2/P3 或 M12。随后按用户要求暂停持续目标。
+
+
+## 历史回执：工作区层级整理与清理（2026-12-03）
+
+工作区职责已从 `M7TestArea` 中分离：计划与交接文档位于 `E:/AI/BDTools/fusion-plan/docs/plans/`，验收检查点位于 `E:/AI/BDTools/worktrees/`，`M7TestArea` 仅保留 Unity 测试项目、运行产物和证据。已删除 M7 生成缓存隔离区、旧 `_audit_m71*` 快照、`M7Recon` 原始日志、失败 Unity 创建残留和临时 `m7-inventory.json`；M2–M7 历史测试证据及脱敏收据保留。
+
+`BDTool` 主树仍保持用户脏改动不动。验收分支是冻结输入，不自动同步 `main`；本轮后续 Git 操作只针对主代理审核后的 `codex/fusion-plan` 计划检查点，不把结构整理写成 P1、M12 或整份计划完成。
