@@ -85,7 +85,7 @@ Activity 附件声明、项目检查一致性、正向资产依赖等已有切�
 
 ### 3.3 当前尚未完成与环境限制
 
-- 仅扩展能力域（Timeline / Addressables / VFX / Input）保持 `CapabilityUnsupported` 能力门禁；外接 Unity MCP 资源在本环境记为 `unavailable / unverified`；`Test-DesktopActivityLookup.ps1` 需要 PowerShell 7.5（当前主机仅安装 Windows PowerShell 5.1）。
+- 仅扩展能力域（Timeline / Addressables / VFX / Input）保持 `CapabilityUnsupported` 能力门禁；外接 Unity MCP 资源在本环境记为 `unavailable / unverified`；主机已安装 PowerShell `7.7.0` 并完成可见窗口 [DesktopActivityLookupUia.ps1](../../tools/catalog-review/DesktopActivityLookupUia.ps1) 三态 UIA 实测（`Test-DesktopActivityLookup.ps1` 外壳因 [IsolatedProbePaths.ps1](../../tools/catalog-review/IsolatedProbePaths.ps1) 硬编码历史 `M7TestArea` 而未直接触碰历史区）。
 
 ## 4. 当前交付与回写规则
 

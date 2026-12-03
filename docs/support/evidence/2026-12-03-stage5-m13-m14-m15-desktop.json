@@ -37,7 +37,16 @@
       "windowTitle": "BDTool Studio",
       "exitedCleanly": true
     },
-    "uiaScriptNote": "Test-DesktopActivityLookup.ps1 requires PowerShell 7.5 (not installed on host; Windows PowerShell 5.1 only)."
+    "liveUiaVerification": {
+      "powershellVersion": "7.7.0",
+      "helperScript": "tools/catalog-review/DesktopActivityLookupUia.ps1",
+      "exitCode": 0,
+      "state": "read",
+      "completedMatched": true,
+      "failedMatched": true,
+      "missingCleared": true,
+      "wrapperNote": "Test-DesktopActivityLookup.ps1 hardcodes legacy E:\\AI\\BDTools\\M7TestArea in IsolatedProbePaths.ps1, so UIA helper was invoked directly against a fresh temp project."
+    }
   },
   "official": {
     "runId": "5c67311712464afdb028bbc7d72d2cc6",

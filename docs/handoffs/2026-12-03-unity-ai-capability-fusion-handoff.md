@@ -48,7 +48,7 @@ E:/AI/BDTools/
 
 ## 3. 当前未完成与阻塞
 
-- Stage 1–5 均已闭环；仅扩展域（Timeline / Addressables / VFX / Input）保持显式能力门禁；主机未安装 PowerShell 7.5，故 `Test-DesktopActivityLookup.ps1` UIA 脚本待具备 `pwsh 7.5` 时复跑。
+- Stage 1–5 均已闭环；主机已安装 PowerShell `7.7.0`，真实可见窗口已通过 [DesktopActivityLookupUia.ps1](../../tools/catalog-review/DesktopActivityLookupUia.ps1)（`completed`/`failed`/`missingCleared` 退出 `0`）；仅扩展域（Timeline / Addressables / VFX / Input）保持显式能力门禁，`Test-DesktopActivityLookup.ps1` 外壳因硬编码历史 `M7TestArea` 保持未触碰。
 
 ## 4. 禁止触碰的边界
 
