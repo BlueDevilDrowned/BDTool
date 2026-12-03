@@ -6,6 +6,7 @@
 - 支持资料：[`support/README.md`](../support/README.md)
 - 当前分支：`codex/fusion-plan`
 - 整理前远端 SHA：`29301ba6c04cf105dd083ca8904c25b6b219fa99`
+- 本轮提交与当前远端 SHA：83f9be8da1e34610707069acaaae13fb7b968e8a（已用 git ls-remote 核验）
 - 本轮目标：整理 `E:/AI/BDTools` 文档层级并同步计划分支；不推进 P1/B2/M12
 
 ## 1. 当前工作区结构
