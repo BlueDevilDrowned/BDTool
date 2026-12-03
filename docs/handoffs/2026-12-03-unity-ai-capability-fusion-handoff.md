@@ -42,11 +42,12 @@ E:/AI/BDTools/
 - 已完成 P1 真实编译状态采样（`9ed1572af3cd4622b0964fe14b45ca68`）、[ADR 0030](../support/decisions/0030-p1-official-editor-status.md) Official `/api/editor_status` 产品接入与复验（`c4422336ebe74546bbe54085ad20a3e9`），以及 Akio 在线 `workflow.diagnose-editor` 对照（`0e4e2345f52d402ea19555f3c53ede34`），均在 `E:/AI/BDTools/unity-verification/` 空白项目执行；脱敏收据见 [`2026-12-03-p1-direct-compilation-sample.json`](../support/evidence/2026-12-03-p1-direct-compilation-sample.json) 与 [`2026-12-03-p1-diagnosis-six-call.json`](../support/evidence/2026-12-03-p1-diagnosis-six-call.json)。
 - 已完成 Stage 2 / S2.1 `unity.scene.open` 与 `unity.scene.save`（[ADR 0031](../support/decisions/0031-p2-scene-open-save.md)）：Official（`4a1c670fa255485d83158829c5edc52d`）与 Akio（`c496cad7d97c45578aaaf730bb3b4527`）各自 10/10 CLI/MCP 实机调用全部通过，脱敏收据见 [`2026-12-03-p2-scene-lifecycle.json`](../support/evidence/2026-12-03-p2-scene-lifecycle.json)。
 - 已完成 Stage 2 / S2.2 `unity.gameobject.create`/`modify`/`delete`（[ADR 0032](../support/decisions/0032-p2-gameobject-authoring.md)）：Official（`097c6a5f00274ae9a4926dedbd45c2f7`）与 Akio（`bd86c7c399eb4393b08e9ae802cd3a04`）各自 10/10 CLI/MCP 实机调用全部通过，脱敏收据见 [`2026-12-03-p2-gameobject-authoring.json`](../support/evidence/2026-12-03-p2-gameobject-authoring.json)。
+- 已完成 Stage 3 (P3) `unity.prefab.create`/`instantiate`/`apply-instance`/`revert-instance`（[ADR 0033](../support/decisions/0033-p3-prefab-authoring.md)）：Official（`5755667dbd2248a996beceb74e47d26c`）与 Akio（`354d082eebf6401bb05da46b5a2cdd95`）各自 13/13 CLI/MCP 实机调用全部通过，脱敏收据见 [`2026-12-03-p3-prefab-authoring.json`](../support/evidence/2026-12-03-p3-prefab-authoring.json)。
 
 ## 3. 当前未完成与阻塞
 
-- Stage 3（P3）：正在推进 `unity.prefab.create`/`instantiate`/`apply-instance`/`revert-instance`（已冻结 [ADR 0033](../support/decisions/0033-p3-prefab-authoring.md)）；
-- Stage 3–5（P3、M12–M15、Desktop 实装页与 M8 核验）：待按计划推进。
+- Stage 4（M12）：正在推进 `unity.tests.run`/`status`、`unity.screenshot.capture` 与公共 `job.*`（已冻结 [ADR 0034](../support/decisions/0034-m12-tests-screenshot-jobs.md)）；
+- Stage 5（M13–M15、Desktop 实装页与 M8 核验）：待按计划推进。
 
 ## 4. 禁止触碰的边界
 

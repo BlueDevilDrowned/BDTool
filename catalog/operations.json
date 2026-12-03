@@ -1907,6 +1907,240 @@
       "milestone": "P2",
       "availability": "available",
       "notes": "删除仅作用于内存中的活动场景，不自动保存 .unity 文件；changedAssets 为空。"
+    },
+    {
+      "id": "unity.prefab.create",
+      "description": "从活动场景中的 GameObject 预览或创建 Prefab 资产，支持 overwrite 与 expectedSha256 CAS 校验。",
+      "effect": "editor-write",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.prefab.create"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sourceTarget", "prefabPath", "dryRun"],
+        "properties": {
+          "sourceTarget": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "hierarchyPath": { "type": "string", "pattern": "^/.+" },
+              "instanceId": { "type": "string" },
+              "editorProcessId": { "type": "integer", "minimum": 1 },
+              "scenePath": { "type": "string" }
+            }
+          },
+          "prefabPath": { "type": "string", "pattern": "^Assets/.+\\.prefab$" },
+          "overwrite": { "type": "boolean", "default": false },
+          "expectedSha256": { "type": ["string", "null"], "pattern": "^[0-9a-fA-F]{64}$" },
+          "dryRun": { "type": "boolean" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["sceneName", "scenePath", "sourceHierarchyPath", "prefabPath", "instanceId", "overwrite", "dryRun", "created", "verified"],
+            "properties": {
+              "sceneName": { "type": "string" },
+              "scenePath": { "type": "string" },
+              "sourceHierarchyPath": { "type": "string" },
+              "prefabPath": { "type": "string" },
+              "instanceId": { "type": "string" },
+              "overwrite": { "type": "boolean" },
+              "previousSha256": { "type": ["string", "null"] },
+              "newSha256": { "type": ["string", "null"] },
+              "dryRun": { "type": "boolean" },
+              "created": { "type": "boolean" },
+              "verified": { "type": "boolean" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "P3",
+      "availability": "available",
+      "notes": "目标已存在且 overwrite=false 时返回 PRECONDITION_FAILED；覆盖时校验 expectedSha256 并在 changedAssets 记录 prefabPath。"
+    },
+    {
+      "id": "unity.prefab.instantiate",
+      "description": "将项目内现有 Prefab 资产预览或实例化到当前活动场景，并回读验证新实例节点。",
+      "effect": "editor-write",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.prefab.instantiate"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["prefabPath", "dryRun"],
+        "properties": {
+          "prefabPath": { "type": "string", "pattern": "^Assets/.+\\.prefab$" },
+          "name": { "type": "string", "minLength": 1 },
+          "parentPath": { "type": "string", "pattern": "^/.+" },
+          "dryRun": { "type": "boolean" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["sceneName", "scenePath", "prefabPath", "instanceId", "hierarchyPath", "name", "dryRun", "instantiated", "verified"],
+            "properties": {
+              "sceneName": { "type": "string" },
+              "scenePath": { "type": "string" },
+              "prefabPath": { "type": "string" },
+              "instanceId": { "type": "string" },
+              "hierarchyPath": { "type": "string" },
+              "name": { "type": "string" },
+              "parentPath": { "type": ["string", "null"] },
+              "dryRun": { "type": "boolean" },
+              "instantiated": { "type": "boolean" },
+              "verified": { "type": "boolean" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "P3",
+      "availability": "available",
+      "notes": "实例化仅改写内存中的活动场景，不自动保存 .unity 文件，因此 changedAssets 为空。"
+    },
+    {
+      "id": "unity.prefab.apply-instance",
+      "description": "将场景中 Prefab 实例的修改覆盖预览或应用写回源 Prefab 资产，并核验磁盘 SHA-256 指纹。",
+      "effect": "editor-write",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.prefab.apply-instance"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["target", "dryRun"],
+        "properties": {
+          "target": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "hierarchyPath": { "type": "string", "pattern": "^/.+" },
+              "instanceId": { "type": "string" },
+              "editorProcessId": { "type": "integer", "minimum": 1 },
+              "scenePath": { "type": "string" }
+            }
+          },
+          "expectedSha256": { "type": ["string", "null"], "pattern": "^[0-9a-fA-F]{64}$" },
+          "dryRun": { "type": "boolean" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["sceneName", "scenePath", "hierarchyPath", "sourcePrefabPath", "dryRun", "applied", "verified"],
+            "properties": {
+              "sceneName": { "type": "string" },
+              "scenePath": { "type": "string" },
+              "hierarchyPath": { "type": "string" },
+              "sourcePrefabPath": { "type": "string" },
+              "previousSha256": { "type": ["string", "null"] },
+              "newSha256": { "type": ["string", "null"] },
+              "dryRun": { "type": "boolean" },
+              "applied": { "type": "boolean" },
+              "verified": { "type": "boolean" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "P3",
+      "availability": "available",
+      "notes": "若指定 expectedSha256 与源 Prefab 磁盘指纹不匹配则返回 PRECONDITION_FAILED；应用后在 changedAssets 记录 sourcePrefabPath。"
+    },
+    {
+      "id": "unity.prefab.revert-instance",
+      "description": "将场景中 Prefab 实例的覆盖预览或回退至其源 Prefab 资产定义。",
+      "effect": "editor-write",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.prefab.revert-instance"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["target", "dryRun"],
+        "properties": {
+          "target": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "hierarchyPath": { "type": "string", "pattern": "^/.+" },
+              "instanceId": { "type": "string" },
+              "editorProcessId": { "type": "integer", "minimum": 1 },
+              "scenePath": { "type": "string" }
+            }
+          },
+          "dryRun": { "type": "boolean" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["sceneName", "scenePath", "hierarchyPath", "sourcePrefabPath", "dryRun", "reverted", "verified"],
+            "properties": {
+              "sceneName": { "type": "string" },
+              "scenePath": { "type": "string" },
+              "hierarchyPath": { "type": "string" },
+              "sourcePrefabPath": { "type": "string" },
+              "dryRun": { "type": "boolean" },
+              "reverted": { "type": "boolean" },
+              "verified": { "type": "boolean" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "P3",
+      "availability": "available",
+      "notes": "回退仅作用于场景中的实例对象，不改写磁盘资产，因此 changedAssets 为空。"
     }
   ]
 }

@@ -1,0 +1,71 @@
+{
+  "slice": "Stage3-P3-prefab-authoring",
+  "date": "2026-12-03",
+  "adr": "docs/support/decisions/0033-p3-prefab-authoring.md",
+  "unityVersion": "6000.6.0f1",
+  "projectTemplate": "blank-unity-createProject",
+  "externalMcpResources": "unavailable / unverified",
+  "targetedDotnetTests": {
+    "filter": "PrefabAuthoring|GameObjectAuthoring|SceneLifecycle|OfficialEditorKernelTests|AkioEditorKernelTests|OfficialPipelineClientTests|McpToolCatalogTests|ArchitectureTests",
+    "passed": 600,
+    "failed": 0,
+    "skipped": 0,
+    "exitCode": 0
+  },
+  "official": {
+    "runId": "5755667dbd2248a996beceb74e47d26c",
+    "pipelinePackage": "com.unity.pipeline@0.10.0-exp.1",
+    "binding": {
+      "editorPid": 15648,
+      "port": 7800,
+      "ownedImportWorkers": 1,
+      "ignoredHubHelpers": 1
+    },
+    "calls": [
+      { "source": "cli", "operationId": "unity.scene.open", "case": "open_scene_a", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "unity.gameobject.create", "case": "create_source", "exitCode": 0, "status": "completed", "hierarchyPath": "/PrefabSource", "verified": true },
+      { "source": "cli", "operationId": "unity.gameobject.create", "case": "create_group", "exitCode": 0, "status": "completed", "hierarchyPath": "/PrefabGroup", "verified": true },
+      { "source": "cli", "operationId": "unity.prefab.create", "case": "dry_run_create", "exitCode": 0, "status": "completed", "prefabPath": "Assets/VerifyProp.prefab", "verified": false },
+      { "source": "cli", "operationId": "unity.prefab.create", "case": "create_prefab", "exitCode": 0, "status": "completed", "prefabPath": "Assets/VerifyProp.prefab", "verified": true, "changedAssetsCount": 1 },
+      { "source": "cli", "operationId": "unity.prefab.create", "case": "overwrite_false_rejected", "exitCode": 5, "status": "failed", "errorCodes": ["PRECONDITION_FAILED"] },
+      { "source": "mcp", "operationId": "unity.prefab.instantiate", "case": "dry_run_instantiate", "exitCode": 0, "status": "completed", "hierarchyPath": "/PrefabGroup/VerifyInstance", "verified": false },
+      { "source": "mcp", "operationId": "unity.prefab.instantiate", "case": "instantiate_under_group", "exitCode": 0, "status": "completed", "hierarchyPath": "/PrefabGroup/VerifyInstance", "verified": true, "changedAssetsCount": 0 },
+      { "source": "mcp", "operationId": "unity.gameobject.modify", "case": "modify_instance_override", "exitCode": 0, "status": "completed", "hierarchyPath": "/PrefabGroup/VerifyInstance", "verified": true },
+      { "source": "mcp", "operationId": "unity.prefab.revert-instance", "case": "revert_instance", "exitCode": 0, "status": "completed", "hierarchyPath": "/PrefabGroup/VerifyInstance", "verified": true, "changedAssetsCount": 0 },
+      { "source": "mcp", "operationId": "unity.gameobject.modify", "case": "modify_instance_for_apply", "exitCode": 0, "status": "completed", "hierarchyPath": "/PrefabGroup/VerifyInstance", "verified": true },
+      { "source": "mcp", "operationId": "unity.prefab.apply-instance", "case": "apply_instance", "exitCode": 0, "status": "completed", "prefabPath": "Assets/VerifyProp.prefab", "verified": true, "changedAssetsCount": 1 },
+      { "source": "cli", "operationId": "unity.prefab.revert-instance", "case": "non_prefab_rejected", "exitCode": 5, "status": "failed", "errorCodes": ["PRECONDITION_FAILED"] }
+    ],
+    "editorExitedCleanly": true,
+    "postExitEditorProcesses": 0,
+    "localReceiptSha256": "f6ddfc0dd28c59fab7cba7a19bd73743c35170f405289b94dc07accfc0dd6370"
+  },
+  "akio": {
+    "runId": "354d082eebf6401bb05da46b5a2cdd95",
+    "bridgePackage": "com.akiojin.unity-cli-bridge@0.19.1",
+    "binding": {
+      "editorPid": 44184,
+      "port": 64424,
+      "ownedImportWorkers": 1,
+      "ignoredHubHelpers": 1
+    },
+    "calls": [
+      { "source": "cli", "operationId": "unity.scene.open", "case": "open_scene_a", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "unity.gameobject.create", "case": "create_source", "exitCode": 0, "status": "completed", "hierarchyPath": "/PrefabSource", "verified": true },
+      { "source": "cli", "operationId": "unity.gameobject.create", "case": "create_group", "exitCode": 0, "status": "completed", "hierarchyPath": "/PrefabGroup", "verified": true },
+      { "source": "cli", "operationId": "unity.prefab.create", "case": "dry_run_create", "exitCode": 0, "status": "completed", "prefabPath": "Assets/VerifyProp.prefab", "verified": false },
+      { "source": "cli", "operationId": "unity.prefab.create", "case": "create_prefab", "exitCode": 0, "status": "completed", "prefabPath": "Assets/VerifyProp.prefab", "verified": true, "changedAssetsCount": 1 },
+      { "source": "cli", "operationId": "unity.prefab.create", "case": "overwrite_false_rejected", "exitCode": 5, "status": "failed", "errorCodes": ["PRECONDITION_FAILED"] },
+      { "source": "mcp", "operationId": "unity.prefab.instantiate", "case": "dry_run_instantiate", "exitCode": 0, "status": "completed", "hierarchyPath": "/PrefabGroup/VerifyInstance", "verified": false },
+      { "source": "mcp", "operationId": "unity.prefab.instantiate", "case": "instantiate_under_group", "exitCode": 0, "status": "completed", "hierarchyPath": "/PrefabGroup/VerifyInstance", "verified": true, "changedAssetsCount": 0 },
+      { "source": "mcp", "operationId": "unity.gameobject.modify", "case": "modify_instance_override", "exitCode": 0, "status": "completed", "hierarchyPath": "/PrefabGroup/VerifyInstance", "verified": true },
+      { "source": "mcp", "operationId": "unity.prefab.revert-instance", "case": "revert_instance", "exitCode": 0, "status": "completed", "hierarchyPath": "/PrefabGroup/VerifyInstance", "verified": true, "changedAssetsCount": 0 },
+      { "source": "mcp", "operationId": "unity.gameobject.modify", "case": "modify_instance_for_apply", "exitCode": 0, "status": "completed", "hierarchyPath": "/PrefabGroup/VerifyInstance", "verified": true },
+      { "source": "mcp", "operationId": "unity.prefab.apply-instance", "case": "apply_instance", "exitCode": 0, "status": "completed", "prefabPath": "Assets/VerifyProp.prefab", "verified": true, "changedAssetsCount": 1 },
+      { "source": "cli", "operationId": "unity.prefab.revert-instance", "case": "non_prefab_rejected", "exitCode": 5, "status": "failed", "errorCodes": ["PRECONDITION_FAILED"] }
+    ],
+    "editorExitedCleanly": true,
+    "postExitEditorProcesses": 0,
+    "localReceiptSha256": "328be9c2e7db9ede1097577742a2d13f0a1cb9558d079e7653f14c136bc58f9c"
+  }
+}

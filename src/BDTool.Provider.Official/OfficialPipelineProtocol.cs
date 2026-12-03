@@ -65,6 +65,11 @@ internal static class OfficialErrorMapper
             && errorElement.ValueKind == JsonValueKind.String
                 ? errorElement.GetString() ?? string.Empty
                 : string.Empty;
+        var errorDetails = response is { ValueKind: JsonValueKind.Object }
+            && response.Value.TryGetProperty("errorDetails", out var detailsElement)
+            && detailsElement.ValueKind == JsonValueKind.String
+                ? detailsElement.GetString() ?? string.Empty
+                : string.Empty;
 
         var publicCode = httpStatus switch
         {
@@ -77,21 +82,34 @@ internal static class OfficialErrorMapper
                 "BUSY" or "NOT_READY" => ErrorCodes.EditorNotReady,
                 "COMMAND_FAILED" or "COMPILATION_ERROR" or "RUNTIME_EXCEPTION" =>
                     ErrorCodes.ExecutionFailed,
+                _ when string.Equals(message, "Parameter Validation Failed", StringComparison.Ordinal) =>
+                    ErrorCodes.InvalidArgument,
                 _ => ErrorCodes.ExecutionFailed
             }
         };
 
+        var finalMessage = string.IsNullOrWhiteSpace(message)
+            ? "Unity Pipeline 请求失败（HTTP " + httpStatus + "）。"
+            : (!string.IsNullOrWhiteSpace(errorDetails)
+                && string.Equals(message, "Parameter Validation Failed", StringComparison.Ordinal)
+                    ? message + ": " + errorDetails
+                    : message);
+
+        var details = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["stage"] = stage,
+            ["httpStatus"] = httpStatus.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            ["upstreamCode"] = upstreamCode
+        };
+        if (!string.IsNullOrWhiteSpace(errorDetails))
+        {
+            details["errorDetails"] = errorDetails;
+        }
+
         return new OfficialPipelineException(
             publicCode,
-            string.IsNullOrWhiteSpace(message)
-                ? "Unity Pipeline 请求失败（HTTP " + httpStatus + "）。"
-                : message,
-            new Dictionary<string, string>(StringComparer.Ordinal)
-            {
-                ["stage"] = stage,
-                ["httpStatus"] = httpStatus.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                ["upstreamCode"] = upstreamCode
-            });
+            finalMessage,
+            details);
     }
 
     public static EditorException ToEditorException(

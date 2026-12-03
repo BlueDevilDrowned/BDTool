@@ -168,6 +168,10 @@ public static class BDToolComposition
         handlers.Register(new UnityPrefabInspectHandler());
         handlers.Register(new UnityPrefabValidateHandler());
         handlers.Register(new UnityPrefabPatchHandler());
+        handlers.Register(new UnityPrefabCreateHandler());
+        handlers.Register(new UnityPrefabInstantiateHandler());
+        handlers.Register(new UnityPrefabApplyInstanceHandler());
+        handlers.Register(new UnityPrefabRevertInstanceHandler());
         handlers.Register(new SafeEditPrefabWorkflowHandler());
         handlers.Register(new ModifyComponentWorkflowHandler());
         handlers.Register(new UnityComponentModifyHandler());

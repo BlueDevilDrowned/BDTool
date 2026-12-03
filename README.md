@@ -17,10 +17,10 @@ BDTool 是面向个人 AI 工作流的本地 Unity 工具链。主线同时维�
 | 项目 | 当前事实 | 权威入口 |
 | --- | --- | --- |
 | 产品身份 | 版本 `1.3.0`；代码元数据里程碑 `M8` | [`src/BDTool.Core/BDToolIdentity.cs`](src/BDTool.Core/BDToolIdentity.cs)、[`Directory.Build.props`](Directory.Build.props) |
-| 公共 Catalog | 34 个操作，均为 `implemented=true`、`availability=available` | [`catalog/operations.json`](catalog/operations.json) |
+| 公共 Catalog | 38 个操作，均为 `implemented=true`、`availability=available` | [`catalog/operations.json`](catalog/operations.json) |
 | 已进入主线的阶段检查点 | A `291d60c`、B1 `085d59b`、B2 `462ad73`、M11 检查点 `50de426`，均已核验为 `origin/main` 祖先 | 当前计划与历史回执 |
-| 当前计划 | `active / in-progress`；Stage 1（P1）与 Stage 2（P2 Scene/GameObject）已完成，正在推进 Stage 3（P3 Prefab） | [`当前执行计划`](docs/plans/2026-12-02-unity-ai-capability-fusion-active-plan.md) |
-| 本轮范围 | 推进 Stage 3 `unity.prefab.create`/`instantiate`/`apply-instance`/`revert-instance`（ADR 0033）并持续向 M12–M15 推进 | [`快速交接`](docs/handoffs/2026-12-03-unity-ai-capability-fusion-handoff.md) |
+| 当前计划 | `active / in-progress`；Stage 1–3（P1–P3）均已完成实机验收，正在推进 Stage 4（M12 Test Runner / Screenshot / Job） | [`当前执行计划`](docs/plans/2026-12-02-unity-ai-capability-fusion-active-plan.md) |
+| 本轮范围 | 推进 Stage 4 M12（ADR 0034）并持续向 Stage 5（M13–M15）推进 | [`快速交接`](docs/handoffs/2026-12-03-unity-ai-capability-fusion-handoff.md) |
 
 主线已包含 M10/M11 源码切片和 P1 前置契约，但“代码已在主线”“Catalog 条目可用”“局部验收通过”是三个不同事实；不得将它们合并表述为 P1、M12 或整份融合计划完成。
 

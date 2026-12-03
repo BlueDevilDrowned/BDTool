@@ -60,6 +60,10 @@ namespace BDTool.Contracts.Providers
         public const string UnityPrefabInspect = "unity.prefab.inspect";
         public const string UnityPrefabValidate = "unity.prefab.validate";
         public const string UnityPrefabPatch = "unity.prefab.patch";
+        public const string UnityPrefabCreate = "unity.prefab.create";
+        public const string UnityPrefabInstantiate = "unity.prefab.instantiate";
+        public const string UnityPrefabApplyInstance = "unity.prefab.apply-instance";
+        public const string UnityPrefabRevertInstance = "unity.prefab.revert-instance";
         public const string UnityComponentModify = "unity.component.modify";
         public const string UnityComponentAdd = "unity.component.add";
         public const string EditorJob = "editor.job";

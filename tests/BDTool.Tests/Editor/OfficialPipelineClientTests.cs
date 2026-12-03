@@ -315,6 +315,30 @@ public sealed class OfficialPipelineClientTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task ExecParameterValidationFailed_MapsToInvalidArgumentAndPreservesErrorDetails()
+    {
+        WriteMatchingDescriptor();
+        const string validationBody =
+            """{"success":false,"error":"Parameter Validation Failed","errorDetails":"Object '1002' is not part of a prefab instance."}""";
+        using var handler = new StubHttpHandler((request, _) => Task.FromResult(
+            request.RequestUri!.AbsolutePath == "/api/status"
+                ? Response(HttpStatusCode.OK, ReadyBody)
+                : Response(HttpStatusCode.BadRequest, validationBody)));
+        var client = new OfficialPipelineClient(new HttpClient(handler));
+
+        var ex = await Assert.ThrowsAsync<OfficialPipelineException>(() => client.ExecuteAsync(
+            _project.ProjectPath,
+            "prefab revert_overrides",
+            new Dictionary<string, object?>(),
+            5000,
+            CancellationToken.None));
+
+        Assert.Equal(ErrorCodes.InvalidArgument, ex.Code);
+        Assert.Contains("is not part of a prefab instance", ex.Message, StringComparison.Ordinal);
+        Assert.Equal("Object '1002' is not part of a prefab instance.", ex.Details["errorDetails"]);
+    }
+
     public void Dispose() => _project.Dispose();
 
     private OfficialEditorKernel CreateKernel(OfficialPipelineClient client, int timeoutMilliseconds = 10_000) =>

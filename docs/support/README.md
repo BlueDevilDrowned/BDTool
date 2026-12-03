@@ -20,6 +20,7 @@
 - P1 真实编译状态采样与六次诊断收据：[`2026-12-03-p1-direct-compilation-sample.json`](evidence/2026-12-03-p1-direct-compilation-sample.json)、[`2026-12-03-p1-diagnosis-six-call.json`](evidence/2026-12-03-p1-diagnosis-six-call.json)。
 - P2 场景打开/保存实机收据：[`2026-12-03-p2-scene-lifecycle.json`](evidence/2026-12-03-p2-scene-lifecycle.json)。
 - P2 场景 GameObject 编辑实机收据：[`2026-12-03-p2-gameobject-authoring.json`](evidence/2026-12-03-p2-gameobject-authoring.json)。
+- P3 Prefab 创建/实例化/应用/回退实机收据：[`2026-12-03-p3-prefab-authoring.json`](evidence/2026-12-03-p3-prefab-authoring.json)。
 - 其他诊断与 Activity 收据按文件名日期检索；证据等级仍以当前计划和交接文档为准。
 
 ## 维护规则

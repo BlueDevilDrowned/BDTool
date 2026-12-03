@@ -32,7 +32,11 @@ public sealed class OfficialEditorKernel : IEditorKernel, IDisposable
             [CapabilityIds.UnitySceneSave] = new("scene save", ExpectedMutating: true),
             [CapabilityIds.UnityGameObjectCreate] = new("gameobject create", ExpectedMutating: true),
             [CapabilityIds.UnityGameObjectModify] = new("gameobject modify", ExpectedMutating: true),
-            [CapabilityIds.UnityGameObjectDelete] = new("gameobject delete", ExpectedMutating: true)
+            [CapabilityIds.UnityGameObjectDelete] = new("gameobject delete", ExpectedMutating: true),
+            [CapabilityIds.UnityPrefabCreate] = new("prefab create", ExpectedMutating: true),
+            [CapabilityIds.UnityPrefabInstantiate] = new("prefab instantiate", ExpectedMutating: true),
+            [CapabilityIds.UnityPrefabApplyInstance] = new("prefab apply_overrides", ExpectedMutating: true),
+            [CapabilityIds.UnityPrefabRevertInstance] = new("prefab revert_overrides", ExpectedMutating: true)
         };
 
     private readonly OfficialEditorOptions _options;
@@ -107,6 +111,10 @@ public sealed class OfficialEditorKernel : IEditorKernel, IDisposable
                 [CapabilityIds.UnityGameObjectCreate] = true,
                 [CapabilityIds.UnityGameObjectModify] = true,
                 [CapabilityIds.UnityGameObjectDelete] = true,
+                [CapabilityIds.UnityPrefabCreate] = true,
+                [CapabilityIds.UnityPrefabInstantiate] = true,
+                [CapabilityIds.UnityPrefabApplyInstance] = true,
+                [CapabilityIds.UnityPrefabRevertInstance] = true,
                 [CapabilityIds.EditorJob] = true,
                 [CapabilityIds.EditorCancel] = true
             },

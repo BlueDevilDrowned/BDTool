@@ -29,6 +29,8 @@ internal static class Program
             "--verify-p2-akio-scenes" => SceneLifecycleVerifier.RunAkioOnly(),
             "--verify-p2-gameobjects" => GameObjectAuthoringVerifier.Run(),
             "--verify-p2-akio-gameobjects" => GameObjectAuthoringVerifier.RunAkioOnly(),
+            "--verify-p3-prefabs" => PrefabAuthoringVerifier.Run(),
+            "--verify-p3-akio-prefabs" => PrefabAuthoringVerifier.RunAkioOnly(),
             _ => throw new ArgumentException("Unknown mode: " + args[0])
         };
     }

@@ -65,6 +65,22 @@ internal sealed class OfficialOperationExecutor
         {
             OfficialGameObjectAuthoringProtocol.ValidateDeleteInput(root);
         }
+        else if (request.OperationId == CapabilityIds.UnityPrefabCreate)
+        {
+            OfficialPrefabAuthoringProtocol.ValidateCreateInput(root);
+        }
+        else if (request.OperationId == CapabilityIds.UnityPrefabInstantiate)
+        {
+            OfficialPrefabAuthoringProtocol.ValidateInstantiateInput(root);
+        }
+        else if (request.OperationId == CapabilityIds.UnityPrefabApplyInstance)
+        {
+            OfficialPrefabAuthoringProtocol.ValidateApplyInstanceInput(root);
+        }
+        else if (request.OperationId == CapabilityIds.UnityPrefabRevertInstance)
+        {
+            OfficialPrefabAuthoringProtocol.ValidateRevertInstanceInput(root);
+        }
         else if (request.OperationId == "project.prefab-set-active")
         {
             var assetPath = RequireString(root, "assetPath");
@@ -174,6 +190,49 @@ internal sealed class OfficialOperationExecutor
 
             case CapabilityIds.UnityGameObjectDelete:
                 return await OfficialGameObjectAuthoringProtocol.DeleteAsync(
+                        _client,
+                        request,
+                        status,
+                        input,
+                        projectPath,
+                        timeoutMilliseconds,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+            case CapabilityIds.UnityPrefabCreate:
+                return await OfficialPrefabAuthoringProtocol.CreateAsync(
+                        _client,
+                        request,
+                        status,
+                        input,
+                        projectPath,
+                        timeoutMilliseconds,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+            case CapabilityIds.UnityPrefabInstantiate:
+                return await OfficialPrefabAuthoringProtocol.InstantiateAsync(
+                        _client,
+                        request,
+                        input,
+                        projectPath,
+                        timeoutMilliseconds,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+            case CapabilityIds.UnityPrefabApplyInstance:
+                return await OfficialPrefabAuthoringProtocol.ApplyInstanceAsync(
+                        _client,
+                        request,
+                        status,
+                        input,
+                        projectPath,
+                        timeoutMilliseconds,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+            case CapabilityIds.UnityPrefabRevertInstance:
+                return await OfficialPrefabAuthoringProtocol.RevertInstanceAsync(
                         _client,
                         request,
                         status,

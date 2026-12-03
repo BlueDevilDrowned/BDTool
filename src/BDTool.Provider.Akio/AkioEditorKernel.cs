@@ -41,6 +41,10 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             [CapabilityIds.UnityGameObjectCreate] = new(AkioGameObjectAuthoringProtocol.CreateToolName, true),
             [CapabilityIds.UnityGameObjectModify] = new(AkioGameObjectAuthoringProtocol.ModifyToolName, true),
             [CapabilityIds.UnityGameObjectDelete] = new(AkioGameObjectAuthoringProtocol.DeleteToolName, true),
+            [CapabilityIds.UnityPrefabCreate] = new(AkioPrefabAuthoringProtocol.CreateToolName, true),
+            [CapabilityIds.UnityPrefabInstantiate] = new(AkioPrefabAuthoringProtocol.InstantiateToolName, true),
+            [CapabilityIds.UnityPrefabApplyInstance] = new(AkioPrefabAuthoringProtocol.ManageOverridesToolName, true),
+            [CapabilityIds.UnityPrefabRevertInstance] = new(AkioPrefabAuthoringProtocol.ManageOverridesToolName, true),
             [PrefabSetActiveOperationId] = new("bdtool_core_prefab_set_active", true)
         };
 
@@ -111,6 +115,10 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 [CapabilityIds.UnityAssetDependencies] = true,
                 [CapabilityIds.UnityPrefabInspect] = true,
                 [CapabilityIds.UnityPrefabPatch] = true,
+                [CapabilityIds.UnityPrefabCreate] = true,
+                [CapabilityIds.UnityPrefabInstantiate] = true,
+                [CapabilityIds.UnityPrefabApplyInstance] = true,
+                [CapabilityIds.UnityPrefabRevertInstance] = true,
                 [CapabilityIds.UnityComponentModify] = true,
                 [CapabilityIds.UnityComponentAdd] = true,
                 [CapabilityIds.UnitySceneOpen] = true,
@@ -190,6 +198,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         AkioSceneLifecycleProtocol.SceneOpenRequest? sceneOpenRequest = null;
         AkioSceneLifecycleProtocol.SceneSaveRequest? sceneSaveRequest = null;
         AkioGameObjectAuthoringProtocol.AuthoringRequest? gameObjectAuthoringRequest = null;
+        AkioPrefabAuthoringProtocol.PrefabAuthoringRequest? prefabAuthoringRequest = null;
         bool inputDryRun;
         if (string.Equals(operationId, CapabilityIds.UnitySceneOpen, StringComparison.Ordinal))
         {
@@ -227,6 +236,30 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             gameObjectAuthoringRequest = AkioGameObjectAuthoringProtocol.ParseDeleteRequest(request, inputJson);
             ValidateOperationRequest(request, operation, inputJson);
             inputDryRun = gameObjectAuthoringRequest.InputDryRun;
+        }
+        else if (string.Equals(operationId, CapabilityIds.UnityPrefabCreate, StringComparison.Ordinal))
+        {
+            prefabAuthoringRequest = AkioPrefabAuthoringProtocol.ParseCreateRequest(request, inputJson);
+            ValidateOperationRequest(request, operation, inputJson);
+            inputDryRun = prefabAuthoringRequest.InputDryRun;
+        }
+        else if (string.Equals(operationId, CapabilityIds.UnityPrefabInstantiate, StringComparison.Ordinal))
+        {
+            prefabAuthoringRequest = AkioPrefabAuthoringProtocol.ParseInstantiateRequest(request, inputJson);
+            ValidateOperationRequest(request, operation, inputJson);
+            inputDryRun = prefabAuthoringRequest.InputDryRun;
+        }
+        else if (string.Equals(operationId, CapabilityIds.UnityPrefabApplyInstance, StringComparison.Ordinal))
+        {
+            prefabAuthoringRequest = AkioPrefabAuthoringProtocol.ParseApplyInstanceRequest(request, inputJson);
+            ValidateOperationRequest(request, operation, inputJson);
+            inputDryRun = prefabAuthoringRequest.InputDryRun;
+        }
+        else if (string.Equals(operationId, CapabilityIds.UnityPrefabRevertInstance, StringComparison.Ordinal))
+        {
+            prefabAuthoringRequest = AkioPrefabAuthoringProtocol.ParseRevertInstanceRequest(request, inputJson);
+            ValidateOperationRequest(request, operation, inputJson);
+            inputDryRun = prefabAuthoringRequest.InputDryRun;
         }
         else
         {
@@ -279,6 +312,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
 
         var isSceneLifecycle = sceneOpenRequest is not null || sceneSaveRequest is not null;
         var isGameObjectAuthoring = gameObjectAuthoringRequest is not null;
+        var isPrefabAuthoring = prefabAuthoringRequest is not null;
         var timeoutMilliseconds = ResolveTimeoutMilliseconds(request.TimeoutSeconds);
 
         // 进程启动前完成项目身份、Editor 就绪状态与工具预期写入性检查。
@@ -297,7 +331,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                     timeoutMilliseconds,
                     cancellationToken,
                     validateDependencyEnvelope: dependencyRequest is not null,
-                    rejectPlayMode: isSceneLifecycle || isGameObjectAuthoring)
+                    rejectPlayMode: isSceneLifecycle || isGameObjectAuthoring || isPrefabAuthoring)
                 .ConfigureAwait(false);
             EnsureReadyForToolCall(preflightStatus);
 
@@ -338,7 +372,9 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             ? (sceneOpenRequest?.EffectiveDryRun ?? sceneSaveRequest!.EffectiveDryRun)
             : gameObjectAuthoringRequest is not null
                 ? gameObjectAuthoringRequest.EffectiveDryRun
-                : (request.DryRun && inputDryRun);
+                : prefabAuthoringRequest is not null
+                    ? prefabAuthoringRequest.EffectiveDryRun
+                    : (request.DryRun && inputDryRun);
         var hasWriteRisk = operation.ExpectedMutating && !isDryRun;
         var job = new EditorJob(
             "akio-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture),
@@ -365,6 +401,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             sceneOpenRequest,
             sceneSaveRequest,
             gameObjectAuthoringRequest,
+            prefabAuthoringRequest,
             preflightStatus.ProcessId);
         return job.CreateHandle(OperationStatus.Running);
     }
@@ -503,6 +540,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         AkioSceneLifecycleProtocol.SceneOpenRequest? sceneOpenRequest,
         AkioSceneLifecycleProtocol.SceneSaveRequest? sceneSaveRequest,
         AkioGameObjectAuthoringProtocol.AuthoringRequest? gameObjectAuthoringRequest,
+        AkioPrefabAuthoringProtocol.PrefabAuthoringRequest? prefabAuthoringRequest,
         int? preflightEditorProcessId)
     {
         if (sceneOpenRequest is not null)
@@ -561,6 +599,48 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 _ => throw new EditorException(ErrorCodes.InternalError, "未知的 GameObject 创作请求。")
             };
             job.Complete(authoringResult);
+            await RetainCompletedJobAsync(job).ConfigureAwait(false);
+            return;
+        }
+
+        if (prefabAuthoringRequest is not null)
+        {
+            var prefabResult = prefabAuthoringRequest switch
+            {
+                AkioPrefabAuthoringProtocol.CreateRequest createRequest =>
+                    await ExecutePrefabCreateAsync(
+                            job,
+                            projectPath,
+                            createRequest,
+                            preflightEditorProcessId,
+                            timeoutMilliseconds)
+                        .ConfigureAwait(false),
+                AkioPrefabAuthoringProtocol.InstantiateRequest instantiateRequest =>
+                    await ExecutePrefabInstantiateAsync(
+                            job,
+                            projectPath,
+                            instantiateRequest,
+                            timeoutMilliseconds)
+                        .ConfigureAwait(false),
+                AkioPrefabAuthoringProtocol.ApplyInstanceRequest applyRequest =>
+                    await ExecutePrefabApplyInstanceAsync(
+                            job,
+                            projectPath,
+                            applyRequest,
+                            preflightEditorProcessId,
+                            timeoutMilliseconds)
+                        .ConfigureAwait(false),
+                AkioPrefabAuthoringProtocol.RevertInstanceRequest revertRequest =>
+                    await ExecutePrefabRevertInstanceAsync(
+                            job,
+                            projectPath,
+                            revertRequest,
+                            preflightEditorProcessId,
+                            timeoutMilliseconds)
+                        .ConfigureAwait(false),
+                _ => throw new EditorException(ErrorCodes.InternalError, "未知的 Prefab 创作请求。")
+            };
+            job.Complete(prefabResult);
             await RetainCompletedJobAsync(job).ConfigureAwait(false);
             return;
         }
@@ -1866,6 +1946,699 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             return new ResolvedGameObjectTarget(sceneInfo, hierarchy, targetNode, found.Id);
         }
     }
+
+    private async Task<EditorOperationResult> ExecutePrefabCreateAsync(
+        EditorJob job,
+        string projectPath,
+        AkioPrefabAuthoringProtocol.CreateRequest createRequest,
+        int? preflightEditorProcessId,
+        int timeoutMilliseconds)
+    {
+        var writeStarted = false;
+        try
+        {
+            var resolved = await ResolveGameObjectTargetAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    createRequest.SourceTarget,
+                    preflightEditorProcessId,
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+
+            if (!resolved.TargetNode.ActiveInHierarchy)
+            {
+                throw new EditorException(
+                    ErrorCodes.PreconditionFailed,
+                    "Akio 在场景模式下无法直接寻址未激活的源 GameObject。",
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["stage"] = ToolCallStage,
+                        ["reason"] = "akio_inactive_gameobject_unsupported",
+                        ["hierarchyPath"] = resolved.TargetNode.Path
+                    });
+            }
+
+            if (createRequest.EffectiveDryRun)
+            {
+                return new EditorOperationResult
+                {
+                    Handle = job.CreateHandle(OperationStatus.Completed),
+                    Status = OperationStatus.Completed,
+                    OutputJson = AkioPrefabAuthoringProtocol.SerializeCreateData(
+                        new UnityPrefabCreateData
+                        {
+                            SceneName = resolved.SceneInfo.SceneName,
+                            ScenePath = resolved.SceneInfo.ScenePath,
+                            SourceHierarchyPath = resolved.TargetNode.Path,
+                            PrefabPath = createRequest.PrefabPath,
+                            InstanceId = resolved.InstanceId,
+                            Overwrite = createRequest.Overwrite,
+                            PreviousSha256 = null,
+                            NewSha256 = null,
+                            DryRun = true,
+                            Created = false,
+                            Verified = false
+                        })
+                };
+            }
+
+            writeStarted = true;
+            var createResult = await InvokeToolAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    AkioPrefabAuthoringProtocol.CreateToolName,
+                    AkioPrefabAuthoringProtocol.CreateCreatePrefabToolInput(createRequest, resolved.TargetNode.Path),
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+            var created = AkioPrefabAuthoringProtocol.ParseCreatePrefabToolResult(
+                createResult,
+                ToolCallStage);
+
+            if (!string.Equals(created.PrefabPath, createRequest.PrefabPath, StringComparison.OrdinalIgnoreCase))
+            {
+                throw CreateAuthoringUncertainException(
+                    "create_prefab 返回的资产路径与请求不一致，无法确认创建状态，禁止自动重试。",
+                    "create_prefab_path_mismatch");
+            }
+
+            var hierarchyAfter = await ReadHierarchyAfterWriteAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    "创建 Prefab 后回读场景层级失败，无法确认源对象连接状态，禁止自动重试。",
+                    "create_readback_failed",
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+            var postMatches = AkioGameObjectAuthoringProtocol.FindNodesByPath(
+                hierarchyAfter,
+                resolved.TargetNode.Path);
+            if (postMatches.Count == 0)
+            {
+                throw CreateAuthoringUncertainException(
+                    "创建 Prefab 后回读层级未找到源对象，禁止自动重试。",
+                    "create_verification_not_found");
+            }
+
+            var overridesAfter = await ReadPrefabOverridesAfterWriteAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    resolved.TargetNode.Path,
+                    "创建 Prefab 后回读实例连接状态失败，无法确认 Prefab 连接，禁止自动重试。",
+                    "create_readback_failed",
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+            if (!string.Equals(overridesAfter.PrefabPath, createRequest.PrefabPath, StringComparison.OrdinalIgnoreCase))
+            {
+                throw CreateAuthoringUncertainException(
+                    "创建 Prefab 后源对象连接的 Prefab 路径与请求不一致，禁止自动重试。",
+                    "create_prefab_connection_mismatch");
+            }
+
+            return new EditorOperationResult
+            {
+                Handle = job.CreateHandle(OperationStatus.Completed),
+                Status = OperationStatus.Completed,
+                OutputJson = AkioPrefabAuthoringProtocol.SerializeCreateData(
+                    new UnityPrefabCreateData
+                    {
+                        SceneName = resolved.SceneInfo.SceneName,
+                        ScenePath = resolved.SceneInfo.ScenePath,
+                        SourceHierarchyPath = resolved.TargetNode.Path,
+                        PrefabPath = created.PrefabPath,
+                        InstanceId = resolved.InstanceId,
+                        Overwrite = createRequest.Overwrite,
+                        PreviousSha256 = null,
+                        NewSha256 = null,
+                        DryRun = false,
+                        Created = true,
+                        Verified = true
+                    })
+            };
+        }
+        catch (Exception exception)
+        {
+            return MapAuthoringFailure(job, writeStarted, exception);
+        }
+    }
+
+    private async Task<EditorOperationResult> ExecutePrefabInstantiateAsync(
+        EditorJob job,
+        string projectPath,
+        AkioPrefabAuthoringProtocol.InstantiateRequest instantiateRequest,
+        int timeoutMilliseconds)
+    {
+        var writeStarted = false;
+        try
+        {
+            var sceneInfoResult = await InvokeToolAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    AkioGameObjectAuthoringProtocol.GetSceneInfoToolName,
+                    AkioGameObjectAuthoringProtocol.CreateGetSceneInfoInput(),
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+            var sceneInfo = AkioGameObjectAuthoringProtocol.ParseSceneInfo(
+                sceneInfoResult,
+                ToolCallStage);
+            if (!sceneInfo.IsLoaded)
+            {
+                throw new EditorException(
+                    ErrorCodes.PreconditionFailed,
+                    "当前没有已加载的活动场景，无法实例化 Prefab。",
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["stage"] = ToolCallStage,
+                        ["reason"] = "no_active_scene"
+                    });
+            }
+
+            var hierarchyBeforeResult = await InvokeToolAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    AkioGameObjectAuthoringProtocol.GetHierarchyToolName,
+                    AkioGameObjectAuthoringProtocol.CreateGetHierarchyInput(),
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+            var hierarchyBefore = AkioGameObjectAuthoringProtocol.ParseHierarchy(
+                hierarchyBeforeResult,
+                ToolCallStage);
+
+            if (instantiateRequest.ParentPath is not null)
+            {
+                var parentMatches = AkioGameObjectAuthoringProtocol.FindNodesByPath(
+                    hierarchyBefore,
+                    instantiateRequest.ParentPath);
+                if (parentMatches.Count == 0)
+                {
+                    throw new EditorException(
+                        ErrorCodes.NotFound,
+                        "指定的父级 GameObject 不存在。",
+                        new Dictionary<string, string>(StringComparer.Ordinal)
+                        {
+                            ["stage"] = ToolCallStage,
+                            ["reason"] = "parent_not_found",
+                            ["parentPath"] = instantiateRequest.ParentPath
+                        });
+                }
+
+                if (parentMatches.Count > 1)
+                {
+                    throw new EditorException(
+                        ErrorCodes.PreconditionFailed,
+                        "场景中存在多个相同路径的父级 GameObject，无法唯一确定父节点。",
+                        new Dictionary<string, string>(StringComparer.Ordinal)
+                        {
+                            ["stage"] = ToolCallStage,
+                            ["reason"] = "ambiguous_parent_path",
+                            ["parentPath"] = instantiateRequest.ParentPath
+                        });
+                }
+
+                if (!hierarchyBefore.IsPrefabMode && !parentMatches[0].ActiveInHierarchy)
+                {
+                    throw new EditorException(
+                        ErrorCodes.PreconditionFailed,
+                        "Akio 在场景模式下无法直接寻址未激活的父级 GameObject。",
+                        new Dictionary<string, string>(StringComparer.Ordinal)
+                        {
+                            ["stage"] = ToolCallStage,
+                            ["reason"] = "akio_inactive_parent_unsupported",
+                            ["parentPath"] = instantiateRequest.ParentPath
+                        });
+                }
+            }
+
+            var resolvedPreviewName = instantiateRequest.Name
+                ?? Path.GetFileNameWithoutExtension(instantiateRequest.PrefabPath);
+            if (instantiateRequest.EffectiveDryRun)
+            {
+                return new EditorOperationResult
+                {
+                    Handle = job.CreateHandle(OperationStatus.Completed),
+                    Status = OperationStatus.Completed,
+                    OutputJson = AkioPrefabAuthoringProtocol.SerializeInstantiateData(
+                        new UnityPrefabInstantiateData
+                        {
+                            SceneName = sceneInfo.SceneName,
+                            ScenePath = sceneInfo.ScenePath,
+                            PrefabPath = instantiateRequest.PrefabPath,
+                            InstanceId = string.Empty,
+                            HierarchyPath = AkioGameObjectAuthoringProtocol.CombineHierarchyPath(
+                                instantiateRequest.ParentPath,
+                                resolvedPreviewName),
+                            Name = resolvedPreviewName,
+                            ParentPath = instantiateRequest.ParentPath,
+                            DryRun = true,
+                            Instantiated = false,
+                            Verified = false
+                        })
+                };
+            }
+
+            writeStarted = true;
+            var instantiateResult = await InvokeToolAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    AkioPrefabAuthoringProtocol.InstantiateToolName,
+                    AkioPrefabAuthoringProtocol.CreateInstantiatePrefabToolInput(instantiateRequest),
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+            var instantiated = AkioPrefabAuthoringProtocol.ParseInstantiatePrefabToolResult(
+                instantiateResult,
+                ToolCallStage);
+
+            if (!string.Equals(instantiated.PrefabPath, instantiateRequest.PrefabPath, StringComparison.OrdinalIgnoreCase))
+            {
+                throw CreateAuthoringUncertainException(
+                    "instantiate_prefab 返回的资产路径与请求不一致，无法确认实例化状态，禁止自动重试。",
+                    "instantiate_prefab_mismatch");
+            }
+
+            if (instantiateRequest.Name is not null
+                && !string.Equals(instantiated.Name, instantiateRequest.Name, StringComparison.Ordinal))
+            {
+                throw CreateAuthoringUncertainException(
+                    "instantiate_prefab 返回的对象名称与请求不一致，无法确认实例化状态，禁止自动重试。",
+                    "instantiate_name_mismatch");
+            }
+
+            var expectedParent = instantiateRequest.ParentPath ?? string.Empty;
+            var actualParent = AkioGameObjectAuthoringProtocol.ResolveParentPath(instantiated.GameObjectPath);
+            if (!string.Equals(actualParent, expectedParent, StringComparison.Ordinal))
+            {
+                throw CreateAuthoringUncertainException(
+                    "instantiate_prefab 返回的父级路径与请求不一致，无法确认实例化状态，禁止自动重试。",
+                    "instantiate_parent_mismatch");
+            }
+
+            var hierarchyAfter = await ReadHierarchyAfterWriteAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    "实例化 Prefab 后回读场景层级失败，无法确认实例状态，禁止自动重试。",
+                    "instantiate_readback_failed",
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+
+            var postMatches = AkioGameObjectAuthoringProtocol.FindNodesByPath(
+                hierarchyAfter,
+                instantiated.GameObjectPath);
+            if (postMatches.Count == 0)
+            {
+                throw CreateAuthoringUncertainException(
+                    "实例化 Prefab 后回读层级未找到新实例，禁止自动重试。",
+                    "instantiate_verification_not_found");
+            }
+
+            AkioGameObjectAuthoringProtocol.HierarchyNode? verifiedNode = null;
+            for (var i = postMatches.Count - 1; i >= 0; i--)
+            {
+                var candidate = postMatches[i];
+                if (string.Equals(candidate.Name, instantiated.Name, StringComparison.Ordinal))
+                {
+                    verifiedNode = candidate;
+                    break;
+                }
+            }
+
+            if (verifiedNode is null)
+            {
+                throw CreateAuthoringUncertainException(
+                    "实例化 Prefab 后回读对象名称与预期不一致，禁止自动重试。",
+                    "instantiate_verification_mismatch");
+            }
+
+            var instanceId = instantiated.InstanceId;
+            if (string.IsNullOrEmpty(instanceId) && postMatches.Count == 1 && verifiedNode.ActiveInHierarchy)
+            {
+                try
+                {
+                    var findResult = await InvokeToolAsync(
+                            projectPath,
+                            timeoutMilliseconds,
+                            AkioGameObjectAuthoringProtocol.FindGameObjectsToolName,
+                            AkioGameObjectAuthoringProtocol.CreateFindGameObjectsByNameInput(verifiedNode.Name),
+                            job.CancellationToken)
+                        .ConfigureAwait(false);
+                    var foundObjects = AkioGameObjectAuthoringProtocol.ParseFoundGameObjects(
+                        findResult,
+                        ToolCallStage);
+                    var idMatches = foundObjects
+                        .Where(item => string.Equals(item.Path, verifiedNode.Path, StringComparison.Ordinal))
+                        .ToList();
+                    if (idMatches.Count == 1)
+                    {
+                        instanceId = idMatches[0].Id;
+                    }
+                }
+                catch (Exception exception) when (exception is not OperationCanceledException
+                                                  and not TimeoutException
+                                                  and not EditorException { Code: ErrorCodes.ExecutionUncertain })
+                {
+                    throw CreateAuthoringUncertainException(
+                        "实例化 Prefab 后查询新实例 instanceId 失败，无法确认实例状态，禁止自动重试。",
+                        "instantiate_readback_failed",
+                        exception);
+                }
+            }
+
+            return new EditorOperationResult
+            {
+                Handle = job.CreateHandle(OperationStatus.Completed),
+                Status = OperationStatus.Completed,
+                OutputJson = AkioPrefabAuthoringProtocol.SerializeInstantiateData(
+                    new UnityPrefabInstantiateData
+                    {
+                        SceneName = sceneInfo.SceneName,
+                        ScenePath = sceneInfo.ScenePath,
+                        PrefabPath = instantiated.PrefabPath,
+                        InstanceId = instanceId,
+                        HierarchyPath = verifiedNode.Path,
+                        Name = verifiedNode.Name,
+                        ParentPath = instantiateRequest.ParentPath,
+                        DryRun = false,
+                        Instantiated = true,
+                        Verified = true
+                    })
+            };
+        }
+        catch (Exception exception)
+        {
+            return MapAuthoringFailure(job, writeStarted, exception);
+        }
+    }
+
+    private async Task<EditorOperationResult> ExecutePrefabApplyInstanceAsync(
+        EditorJob job,
+        string projectPath,
+        AkioPrefabAuthoringProtocol.ApplyInstanceRequest applyRequest,
+        int? preflightEditorProcessId,
+        int timeoutMilliseconds)
+    {
+        var writeStarted = false;
+        try
+        {
+            var resolved = await ResolveGameObjectTargetAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    applyRequest.Target,
+                    preflightEditorProcessId,
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+
+            var overridesBeforeResult = await InvokeToolAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    AkioPrefabAuthoringProtocol.GetOverridesToolName,
+                    AkioPrefabAuthoringProtocol.CreateGetOverridesToolInput(resolved.TargetNode.Path),
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+            var overridesBefore = AkioPrefabAuthoringProtocol.ParseGetPrefabOverridesResult(
+                overridesBeforeResult,
+                ToolCallStage);
+
+            var sourcePrefabPath = overridesBefore.PrefabPath;
+            if (overridesBefore.ApplyTargets.Count > 0
+                && !overridesBefore.ApplyTargets.Any(path =>
+                    string.Equals(path, sourcePrefabPath, StringComparison.OrdinalIgnoreCase)))
+            {
+                throw new EditorException(
+                    ErrorCodes.PreconditionFailed,
+                    "源 Prefab 路径不在当前实例允许的 applyTargets 范围内。",
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["stage"] = ToolCallStage,
+                        ["reason"] = "invalid_apply_target",
+                        ["sourcePrefabPath"] = sourcePrefabPath
+                    });
+            }
+
+            if (applyRequest.EffectiveDryRun)
+            {
+                return new EditorOperationResult
+                {
+                    Handle = job.CreateHandle(OperationStatus.Completed),
+                    Status = OperationStatus.Completed,
+                    OutputJson = AkioPrefabAuthoringProtocol.SerializeApplyInstanceData(
+                        new UnityPrefabApplyInstanceData
+                        {
+                            SceneName = resolved.SceneInfo.SceneName,
+                            ScenePath = resolved.SceneInfo.ScenePath,
+                            HierarchyPath = resolved.TargetNode.Path,
+                            SourcePrefabPath = sourcePrefabPath,
+                            PreviousSha256 = null,
+                            NewSha256 = null,
+                            DryRun = true,
+                            Applied = false,
+                            Verified = false
+                        })
+                };
+            }
+
+            writeStarted = true;
+            var applyResult = await InvokeToolAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    AkioPrefabAuthoringProtocol.ManageOverridesToolName,
+                    AkioPrefabAuthoringProtocol.CreateApplyAllOverridesToolInput(
+                        resolved.TargetNode.Path,
+                        sourcePrefabPath),
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+            var applied = AkioPrefabAuthoringProtocol.ParseManageOverridesToolResult(
+                applyResult,
+                ToolCallStage);
+
+            if (!string.Equals(applied.Action, "apply", StringComparison.Ordinal)
+                || !string.Equals(applied.Scope, "all", StringComparison.Ordinal)
+                || !string.Equals(applied.GameObjectPath, resolved.TargetNode.Path, StringComparison.Ordinal)
+                || !string.Equals(applied.AssetPath, sourcePrefabPath, StringComparison.OrdinalIgnoreCase))
+            {
+                throw CreateAuthoringUncertainException(
+                    "manage_prefab_overrides(apply) 返回参数与请求不一致，无法确认写回结果，禁止自动重试。",
+                    "apply_result_mismatch");
+            }
+
+            var overridesAfter = await ReadPrefabOverridesAfterWriteAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    resolved.TargetNode.Path,
+                    "应用 Prefab 实例覆盖后回读状态失败，无法确认写回结果，禁止自动重试。",
+                    "apply_readback_failed",
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+
+            if (!string.Equals(overridesAfter.PrefabPath, sourcePrefabPath, StringComparison.OrdinalIgnoreCase)
+                || overridesAfter.HasNonDefaultOverrides)
+            {
+                throw CreateAuthoringUncertainException(
+                    "应用 Prefab 实例覆盖后回读仍检测到未应用覆盖或源路径变化，禁止自动重试。",
+                    "apply_verification_mismatch");
+            }
+
+            return new EditorOperationResult
+            {
+                Handle = job.CreateHandle(OperationStatus.Completed),
+                Status = OperationStatus.Completed,
+                OutputJson = AkioPrefabAuthoringProtocol.SerializeApplyInstanceData(
+                    new UnityPrefabApplyInstanceData
+                    {
+                        SceneName = resolved.SceneInfo.SceneName,
+                        ScenePath = resolved.SceneInfo.ScenePath,
+                        HierarchyPath = resolved.TargetNode.Path,
+                        SourcePrefabPath = sourcePrefabPath,
+                        PreviousSha256 = null,
+                        NewSha256 = null,
+                        DryRun = false,
+                        Applied = true,
+                        Verified = true
+                    })
+            };
+        }
+        catch (Exception exception)
+        {
+            return MapAuthoringFailure(job, writeStarted, exception);
+        }
+    }
+
+    private async Task<EditorOperationResult> ExecutePrefabRevertInstanceAsync(
+        EditorJob job,
+        string projectPath,
+        AkioPrefabAuthoringProtocol.RevertInstanceRequest revertRequest,
+        int? preflightEditorProcessId,
+        int timeoutMilliseconds)
+    {
+        var writeStarted = false;
+        try
+        {
+            var resolved = await ResolveGameObjectTargetAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    revertRequest.Target,
+                    preflightEditorProcessId,
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+
+            var overridesBeforeResult = await InvokeToolAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    AkioPrefabAuthoringProtocol.GetOverridesToolName,
+                    AkioPrefabAuthoringProtocol.CreateGetOverridesToolInput(resolved.TargetNode.Path),
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+            var overridesBefore = AkioPrefabAuthoringProtocol.ParseGetPrefabOverridesResult(
+                overridesBeforeResult,
+                ToolCallStage);
+
+            var sourcePrefabPath = overridesBefore.PrefabPath;
+            if (revertRequest.EffectiveDryRun)
+            {
+                return new EditorOperationResult
+                {
+                    Handle = job.CreateHandle(OperationStatus.Completed),
+                    Status = OperationStatus.Completed,
+                    OutputJson = AkioPrefabAuthoringProtocol.SerializeRevertInstanceData(
+                        new UnityPrefabRevertInstanceData
+                        {
+                            SceneName = resolved.SceneInfo.SceneName,
+                            ScenePath = resolved.SceneInfo.ScenePath,
+                            HierarchyPath = resolved.TargetNode.Path,
+                            SourcePrefabPath = sourcePrefabPath,
+                            DryRun = true,
+                            Reverted = false,
+                            Verified = false
+                        })
+                };
+            }
+
+            writeStarted = true;
+            var revertResult = await InvokeToolAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    AkioPrefabAuthoringProtocol.ManageOverridesToolName,
+                    AkioPrefabAuthoringProtocol.CreateRevertAllOverridesToolInput(resolved.TargetNode.Path),
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+            var reverted = AkioPrefabAuthoringProtocol.ParseManageOverridesToolResult(
+                revertResult,
+                ToolCallStage);
+
+            if (!string.Equals(reverted.Action, "revert", StringComparison.Ordinal)
+                || !string.Equals(reverted.Scope, "all", StringComparison.Ordinal)
+                || reverted.AssetPath is not null
+                || !reverted.GameObjectPath.StartsWith('/'))
+            {
+                throw CreateAuthoringUncertainException(
+                    "manage_prefab_overrides(revert) 返回参数与请求不一致，无法确认回退结果，禁止自动重试。",
+                    "revert_result_mismatch");
+            }
+
+            var overridesAfter = await ReadPrefabOverridesAfterWriteAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    reverted.GameObjectPath,
+                    "回退 Prefab 实例覆盖后回读状态失败，无法确认回退结果，禁止自动重试。",
+                    "revert_readback_failed",
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+
+            if (!string.Equals(overridesAfter.PrefabPath, sourcePrefabPath, StringComparison.OrdinalIgnoreCase)
+                || overridesAfter.HasNonDefaultOverrides)
+            {
+                throw CreateAuthoringUncertainException(
+                    "回退 Prefab 实例覆盖后回读仍检测到未回退覆盖或源路径变化，禁止自动重试。",
+                    "revert_verification_mismatch");
+            }
+
+            return new EditorOperationResult
+            {
+                Handle = job.CreateHandle(OperationStatus.Completed),
+                Status = OperationStatus.Completed,
+                OutputJson = AkioPrefabAuthoringProtocol.SerializeRevertInstanceData(
+                    new UnityPrefabRevertInstanceData
+                    {
+                        SceneName = resolved.SceneInfo.SceneName,
+                        ScenePath = resolved.SceneInfo.ScenePath,
+                        HierarchyPath = reverted.GameObjectPath,
+                        SourcePrefabPath = sourcePrefabPath,
+                        DryRun = false,
+                        Reverted = true,
+                        Verified = true
+                    })
+            };
+        }
+        catch (Exception exception)
+        {
+            return MapAuthoringFailure(job, writeStarted, exception);
+        }
+    }
+
+    private async Task<AkioGameObjectAuthoringProtocol.HierarchySnapshot> ReadHierarchyAfterWriteAsync(
+        string projectPath,
+        int timeoutMilliseconds,
+        string failureMessage,
+        string failureReason,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var hierarchyAfterResult = await InvokeToolAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    AkioGameObjectAuthoringProtocol.GetHierarchyToolName,
+                    AkioGameObjectAuthoringProtocol.CreateGetHierarchyInput(),
+                    cancellationToken)
+                .ConfigureAwait(false);
+            return AkioGameObjectAuthoringProtocol.ParseHierarchy(
+                hierarchyAfterResult,
+                ToolCallStage);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException
+                                          and not TimeoutException
+                                          and not EditorException { Code: ErrorCodes.ExecutionUncertain })
+        {
+            throw CreateAuthoringUncertainException(failureMessage, failureReason, exception);
+        }
+    }
+
+    private async Task<AkioPrefabAuthoringProtocol.PrefabOverridesSnapshot> ReadPrefabOverridesAfterWriteAsync(
+        string projectPath,
+        int timeoutMilliseconds,
+        string gameObjectPath,
+        string failureMessage,
+        string failureReason,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var overridesResult = await InvokeToolAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    AkioPrefabAuthoringProtocol.GetOverridesToolName,
+                    AkioPrefabAuthoringProtocol.CreateGetOverridesToolInput(gameObjectPath),
+                    cancellationToken)
+                .ConfigureAwait(false);
+            return AkioPrefabAuthoringProtocol.ParseGetPrefabOverridesResult(
+                overridesResult,
+                ToolCallStage);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException
+                                          and not TimeoutException
+                                          and not EditorException { Code: ErrorCodes.ExecutionUncertain })
+        {
+            throw CreateAuthoringUncertainException(failureMessage, failureReason, exception);
+        }
+    }
+
+    private EditorOperationResult MapAuthoringFailure(
+        EditorJob job,
+        bool writeStarted,
+        Exception exception) =>
+        MapGameObjectAuthoringFailure(job, writeStarted, exception);
+
+    private static EditorException CreateAuthoringUncertainException(
+        string message,
+        string reason,
+        Exception? innerException = null) =>
+        CreateGameObjectUncertainException(message, reason, innerException);
 
     private EditorOperationResult MapGameObjectAuthoringFailure(
         EditorJob job,
