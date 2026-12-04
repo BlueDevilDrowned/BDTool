@@ -8,4 +8,11 @@
     <RootNamespace>BDTool.Tools.P1VerificationRunner</RootNamespace>
   </PropertyGroup>
 
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\src\BDTool.Contracts\BDTool.Contracts.csproj" />
+    <ProjectReference Include="..\..\..\src\BDTool.Core\BDTool.Core.csproj" />
+    <ProjectReference Include="..\..\..\src\BDTool.Orchestration\BDTool.Orchestration.csproj" />
+    <ProjectReference Include="..\..\..\src\BDTool.Composition\BDTool.Composition.csproj" />
+  </ItemGroup>
+
 </Project>

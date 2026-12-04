@@ -1,0 +1,74 @@
+{
+  "slice": "Stage9-AIWorkbench-ModelSwitch-UIUpgrade",
+  "date": "2026-12-04",
+  "adr": "docs/support/decisions/0041-stage9-ai-workbench-model-switch-ui.md",
+  "unityVersion": "6000.6.0f1",
+  "projectTemplate": "blank-unity-createProject",
+  "externalMcpResources": "unavailable / unverified",
+  "targetedDotnetTests": {
+    "filter": "Stage9WorkbenchAndModelSwitchTests|Stage678SetupAndLifecycleTests|Stage5M13M14M15DesktopTests|M12TestsScreenshotJobsTests|PresentationTests|ActivityLookupTests|ArchitectureTests|McpToolCatalogTests|OfficialEditorKernelTests|AkioEditorKernelTests|OfficialPipelineClientTests|PrefabAuthoring|GameObjectAuthoring|SceneLifecycle|ApplicationGatewayTests",
+    "passed": 743,
+    "failed": 0,
+    "skipped": 0,
+    "exitCode": 0
+  },
+  "offlineSelfTest": {
+    "command": "P1VerificationRunner.dll --offline-self-test",
+    "passedCases": 60,
+    "exitCode": 0
+  },
+  "desktopVerification": {
+    "uiPalette": "AIMoreMoreWork warm-charcoal & terracotta tokens (#1F1E1D / #262624 / #D97757 dark; #F5F4ED / #FAF9F5 / #C96442 light)",
+    "offscreenCaptures": [
+      "workbench-dark-1440.png (1440x900@96dpi, exit=0)",
+      "workbench-light-1440.png (1440x900@96dpi, exit=0)",
+      "models-dark-1440.png (1440x900@96dpi, exit=0)",
+      "models-light-1440.png (1440x900@96dpi, exit=0)",
+      "overview-dark-1440.png (1440x900@96dpi, exit=0)",
+      "unity-dark-1440.png (1440x900@96dpi, exit=0)",
+      "codex-dark-1440.png (1440x900@96dpi, exit=0)",
+      "operations-dark-1100.png (1100x720@96dpi, exit=0)",
+      "artifacts-dark-144dpi.png (1440x900@144dpi, exit=0)",
+      "formation-dark-1440.png (1440x900@96dpi, exit=0)",
+      "settings-light-1440.png (1440x900@96dpi, exit=0)",
+      "activity-dark-1440.png (1440x900@96dpi, exit=0)"
+    ],
+    "liveUiaVerification": {
+      "powershellVersion": "7.7.0",
+      "helperScript": "tools/catalog-review/DesktopActivityLookupUia.ps1",
+      "exitCode": 0,
+      "state": "read",
+      "completedMatched": true,
+      "failedMatched": true,
+      "missingCleared": true
+    }
+  },
+  "realUnityWorkbenchLoop": {
+    "runId": "cb11d9914ba7400ab73a5c453943ed66",
+    "provider": "official",
+    "pipelinePackage": "com.unity.pipeline@0.10.0-exp.1",
+    "binding": {
+      "editorPid": 40816,
+      "port": 7800,
+      "ownedImportWorkers": 1,
+      "ignoredHubHelpers": 0
+    },
+    "rounds": 5,
+    "approvedMutatingTools": [
+      "unity__scene__open",
+      "unity__script__create",
+      "unity__script__recompile"
+    ],
+    "toolCalls": [
+      { "toolName": "unity__scene__open", "status": "completed", "isMutating": true },
+      { "toolName": "unity__script__create", "status": "completed", "isMutating": true },
+      { "toolName": "unity__script__recompile", "status": "completed", "isMutating": true },
+      { "toolName": "unity__asset__find", "status": "completed", "isMutating": false }
+    ],
+    "plaintextKeyAbsentOnDisk": true,
+    "createdScriptOnDisk": true,
+    "editorExitedCleanly": true,
+    "postExitEditorProcesses": 0,
+    "localReceiptSha256": "cac035d0ee291767a80f2eaa9680826a1dc9da6f9d6b1aebe5a4804b753c8072"
+  }
+}

@@ -39,6 +39,7 @@ internal static class Program
             "--verify-stage67" => Stage67Verifier.Run(),
             "--verify-stage67-akio" => Stage67Verifier.RunAkioOnly(),
             "--verify-stage67-official" => Stage67Verifier.RunOfficialOnly(),
+            "--verify-stage9" => Stage9Verifier.Run(),
             _ => throw new ArgumentException("Unknown mode: " + args[0])
         };
     }

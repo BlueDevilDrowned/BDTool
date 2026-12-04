@@ -1,24 +1,24 @@
 <ResourceDictionary
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-    <Color x:Key="background.canvas">#F3F5F8</Color>
-    <Color x:Key="background.primary">#FFFFFF</Color>
-    <Color x:Key="background.secondary">#E9EDF2</Color>
-    <Color x:Key="background.hover">#DDE3EA</Color>
-    <Color x:Key="border.default">#CDD4DD</Color>
-    <Color x:Key="border.strong">#AEB8C5</Color>
-    <Color x:Key="text.primary">#18202A</Color>
-    <Color x:Key="text.secondary">#4C5968</Color>
-    <Color x:Key="text.tertiary">#738091</Color>
-    <Color x:Key="accent.default">#246FDB</Color>
-    <Color x:Key="accent.hover">#185DBD</Color>
-    <Color x:Key="accent.subtle">#DCEAFF</Color>
-    <Color x:Key="success">#1F883D</Color>
+    <Color x:Key="background.canvas">#FAF9F5</Color>
+    <Color x:Key="background.primary">#F5F4ED</Color>
+    <Color x:Key="background.secondary">#FFFFFF</Color>
+    <Color x:Key="background.hover">#EBE9E0</Color>
+    <Color x:Key="border.default">#E8E6DC</Color>
+    <Color x:Key="border.strong">#D9D6C8</Color>
+    <Color x:Key="text.primary">#141413</Color>
+    <Color x:Key="text.secondary">#73726C</Color>
+    <Color x:Key="text.tertiary">#A3A197</Color>
+    <Color x:Key="accent.default">#C96442</Color>
+    <Color x:Key="accent.hover">#B5573A</Color>
+    <Color x:Key="accent.subtle">#F4E5DF</Color>
+    <Color x:Key="success">#3F7A4A</Color>
     <Color x:Key="warning">#9A6700</Color>
     <Color x:Key="danger">#CF222E</Color>
     <Color x:Key="uncertain">#8250DF</Color>
     <Color x:Key="info">#0969DA</Color>
-    <Color x:Key="overlay.scrim">#66000000</Color>
+    <Color x:Key="overlay.scrim">#48141413</Color>
 
     <SolidColorBrush x:Key="brush.background.canvas" Color="{StaticResource background.canvas}" />
     <SolidColorBrush x:Key="brush.background.primary" Color="{StaticResource background.primary}" />
@@ -45,9 +45,9 @@
     <sys:Double xmlns:sys="clr-namespace:System;assembly=System.Runtime" x:Key="spacing.lg">16</sys:Double>
     <sys:Double xmlns:sys="clr-namespace:System;assembly=System.Runtime" x:Key="spacing.xl">24</sys:Double>
     <sys:Double xmlns:sys="clr-namespace:System;assembly=System.Runtime" x:Key="spacing.2xl">32</sys:Double>
-    <CornerRadius x:Key="radius.sm">4</CornerRadius>
-    <CornerRadius x:Key="radius.md">6</CornerRadius>
-    <CornerRadius x:Key="radius.lg">8</CornerRadius>
+    <CornerRadius x:Key="radius.sm">6</CornerRadius>
+    <CornerRadius x:Key="radius.md">10</CornerRadius>
+    <CornerRadius x:Key="radius.lg">16</CornerRadius>
     <FontFamily x:Key="font.ui">Segoe UI Variable, Segoe UI</FontFamily>
     <FontFamily x:Key="font.code">Cascadia Code, Consolas</FontFamily>
 </ResourceDictionary>

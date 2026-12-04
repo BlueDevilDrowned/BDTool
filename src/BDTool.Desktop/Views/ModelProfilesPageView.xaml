@@ -1,0 +1,119 @@
+<UserControl x:Class="BDTool.Desktop.Views.ModelProfilesPageView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="clr-namespace:BDTool.Desktop.Controls">
+    <Grid Margin="18,16">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="320" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+
+        <!-- 左侧配置档列表 -->
+        <Border Grid.Column="0" Margin="0,0,14,0" Padding="14" Style="{StaticResource SurfaceBorder}">
+            <DockPanel>
+                <DockPanel DockPanel.Dock="Top" Margin="0,0,0,12">
+                    <Button DockPanel.Dock="Right" Padding="8,4" AutomationProperties.AutomationId="ModelProfileNewButton" Command="{Binding NewProfileCommand}" Content="+ 新增" Style="{StaticResource PrimaryButton}" />
+                    <TextBlock VerticalAlignment="Center" Style="{StaticResource SectionTitleText}" Text="模型与密钥配置档" />
+                </DockPanel>
+                <StackPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
+                    <Button Margin="0,0,0,6" Style="{StaticResource PrimaryButton}" AutomationProperties.AutomationId="ModelProfileSetActiveButton" Command="{Binding SetActiveCommand}" Content="一键切换为当前激活" />
+                    <Button Command="{Binding DeleteProfileCommand}" Content="删除选中配置档" />
+                </StackPanel>
+                <ListBox
+                    AutomationProperties.AutomationId="ModelProfileList"
+                    ItemsSource="{Binding Profiles}"
+                    SelectedItem="{Binding SelectedProfile}">
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <Border Margin="0,2" Padding="8" Background="{DynamicResource brush.background.secondary}" CornerRadius="{StaticResource radius.sm}">
+                                <DockPanel>
+                                    <TextBlock DockPanel.Dock="Right" Foreground="{DynamicResource brush.success}" FontSize="10" FontWeight="Bold" Text="{Binding ActiveBadge}" />
+                                    <StackPanel>
+                                        <TextBlock FontWeight="SemiBold" Text="{Binding DisplayName}" />
+                                        <TextBlock Style="{StaticResource CaptionText}" Text="{Binding ProviderLabel}" />
+                                        <TextBlock Style="{StaticResource CaptionText}" Text="{Binding ModelId}" />
+                                        <TextBlock Style="{StaticResource CaptionText}" Text="{Binding KeyBadge}" />
+                                    </StackPanel>
+                                </DockPanel>
+                            </Border>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+            </DockPanel>
+        </Border>
+
+        <!-- 右侧配置详情与 CC-Switch 同步 -->
+        <ScrollViewer Grid.Column="1" VerticalScrollBarVisibility="Auto">
+            <Border Padding="18" Style="{StaticResource SurfaceBorder}">
+                <StackPanel>
+                    <DockPanel>
+                        <controls:StatusBadge DockPanel.Dock="Right" VerticalAlignment="Top" Semantic="{Binding StatusSemantic}" Text="{Binding StatusSemantic}" />
+                        <controls:PageHeader Title="{Binding Title}" Subtitle="{Binding Subtitle}" />
+                    </DockPanel>
+                    <TextBlock Margin="0,-8,0,12" Style="{StaticResource SecondaryText}" Text="{Binding StatusMessage}" TextWrapping="Wrap" />
+
+                    <TextBlock Style="{StaticResource CaptionText}" Text="快速预设模板" />
+                    <WrapPanel Margin="0,6,0,14">
+                        <Button Margin="0,0,8,6" Command="{Binding ApplyPresetOpenAiCommand}" Content="OpenAI" />
+                        <Button Margin="0,0,8,6" Command="{Binding ApplyPresetAnthropicCommand}" Content="Anthropic / Claude" />
+                        <Button Margin="0,0,8,6" Command="{Binding ApplyPresetGeminiCommand}" Content="Google Gemini" />
+                        <Button Margin="0,0,8,6" Command="{Binding ApplyPresetDeepSeekCommand}" Content="DeepSeek" />
+                        <Button Margin="0,0,8,6" Command="{Binding ApplyPresetOllamaCommand}" Content="Ollama 本地" />
+                    </WrapPanel>
+
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="12" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0">
+                            <TextBlock Style="{StaticResource CaptionText}" Text="显示名称" />
+                            <TextBox Margin="0,4,0,10" AutomationProperties.AutomationId="ModelProfileNameInput" Text="{Binding EditDisplayName, UpdateSourceTrigger=PropertyChanged}" />
+
+                            <TextBlock Style="{StaticResource CaptionText}" Text="协议类型" />
+                            <ComboBox Margin="0,4,0,10" ItemsSource="{Binding ProviderKinds}" SelectedItem="{Binding EditProviderKind}" />
+
+                            <TextBlock Style="{StaticResource CaptionText}" Text="API Base URL" />
+                            <TextBox Margin="0,4,0,10" AutomationProperties.AutomationId="ModelProfileBaseUrlInput" Text="{Binding EditBaseUrl, UpdateSourceTrigger=PropertyChanged}" />
+
+                            <TextBlock Style="{StaticResource CaptionText}" Text="模型 ID" />
+                            <TextBox Margin="0,4,0,10" AutomationProperties.AutomationId="ModelProfileModelIdInput" Text="{Binding EditModelId, UpdateSourceTrigger=PropertyChanged}" />
+                        </StackPanel>
+
+                        <StackPanel Grid.Column="2">
+                            <TextBlock Style="{StaticResource CaptionText}" Text="API Key（留空表示保留已加密存储的密钥）" />
+                            <TextBox Margin="0,4,0,6" AutomationProperties.AutomationId="ModelProfileApiKeyInput" Text="{Binding EditApiKey, UpdateSourceTrigger=PropertyChanged}" />
+                            <CheckBox Margin="0,0,0,10" IsChecked="{Binding ClearExistingKey}" Content="清除已有密钥" />
+
+                            <TextBlock Style="{StaticResource CaptionText}" Text="推理强度 (Reasoning Effort)" />
+                            <ComboBox Margin="0,4,0,10" ItemsSource="{Binding ReasoningEfforts}" SelectedItem="{Binding EditReasoningEffort}" />
+
+                            <TextBlock Style="{StaticResource CaptionText}" Text="自定义 CLI 命令（ACP/CLI 模式可选）" />
+                            <TextBox Margin="0,4,0,10" Text="{Binding EditCustomCliCommand, UpdateSourceTrigger=PropertyChanged}" />
+
+                            <TextBlock Style="{StaticResource CaptionText}" Text="自定义 CLI 参数" />
+                            <TextBox Margin="0,4,0,10" Text="{Binding EditCustomCliArgs, UpdateSourceTrigger=PropertyChanged}" />
+                        </StackPanel>
+                    </Grid>
+
+                    <TextBlock Style="{StaticResource CaptionText}" Text="附加请求头 JSON" />
+                    <TextBox Margin="0,4,0,10" FontFamily="{StaticResource font.code}" Text="{Binding EditExtraHeadersJson, UpdateSourceTrigger=PropertyChanged}" />
+
+                    <TextBlock Style="{StaticResource CaptionText}" Text="系统提示词覆盖 (可选)" />
+                    <TextBox Margin="0,4,0,14" MinHeight="60" AcceptsReturn="True" Text="{Binding EditSystemPrompt, UpdateSourceTrigger=PropertyChanged}" TextWrapping="Wrap" />
+
+                    <WrapPanel Margin="0,0,0,12">
+                        <Button Margin="0,0,8,6" Style="{StaticResource PrimaryButton}" AutomationProperties.AutomationId="ModelProfileSaveButton" Command="{Binding SaveProfileCommand}" Content="保存配置档与密钥" />
+                        <Button Margin="0,0,8,6" AutomationProperties.AutomationId="ModelProfileProbeButton" Command="{Binding ProbeCommand}" Content="测试连通性与拉取模型" />
+                        <Button Margin="0,0,8,6" Command="{Binding SyncProjectCodexCommand}" Content="同步到项目 .codex" />
+                        <Button Margin="0,0,8,6" Command="{Binding SyncUserCodexCommand}" Content="同步到全局 Codex" />
+                        <Button Margin="0,0,8,6" Command="{Binding SyncUserClaudeCommand}" Content="同步到全局 Claude" />
+                    </WrapPanel>
+
+                    <TextBlock Style="{StaticResource SecondaryText}" Text="{Binding ProbeSummary}" TextWrapping="Wrap" />
+                </StackPanel>
+            </Border>
+        </ScrollViewer>
+    </Grid>
+</UserControl>

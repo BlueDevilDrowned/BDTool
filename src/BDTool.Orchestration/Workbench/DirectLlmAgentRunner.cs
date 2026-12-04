@@ -1,0 +1,1380 @@
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using BDTool.Contracts.Workbench;
+
+namespace BDTool.Orchestration.Workbench;
+
+/// <summary>
+/// Direct LLM API 运行器：支持 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages
+/// 与 Google Gemini 的 SSE 流式解析和多轮 Tool-Calling 循环（经 GatewayToolBridge 接入 BDTool）。
+/// </summary>
+public sealed class DirectLlmAgentRunner
+{
+    private const int DefaultMaxToolRounds = 12;
+
+    private readonly IModelProfileStore _profileStore;
+    private readonly GatewayToolBridge _toolBridge;
+    private readonly HttpClient _httpClient;
+    private readonly int _maxToolRounds;
+
+    public DirectLlmAgentRunner(
+        IModelProfileStore profileStore,
+        GatewayToolBridge toolBridge,
+        HttpMessageHandler? httpMessageHandler = null,
+        int maxToolRounds = DefaultMaxToolRounds)
+    {
+        _profileStore = profileStore ?? throw new ArgumentNullException(nameof(profileStore));
+        _toolBridge = toolBridge ?? throw new ArgumentNullException(nameof(toolBridge));
+        _maxToolRounds = Math.Clamp(maxToolRounds, 1, 32);
+
+        _httpClient = httpMessageHandler is not null
+            ? new HttpClient(httpMessageHandler, disposeHandler: false) { Timeout = TimeSpan.FromMinutes(10) }
+            : new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+    }
+
+    public async Task RunTurnAsync(
+        AgentSessionRecord session,
+        AgentTurnRequest request,
+        ModelProfile profile,
+        AgentMessageRecord assistantMessage,
+        string turnId,
+        Action<AgentStreamEvent> onEvent,
+        Func<AgentToolCallRecord, CancellationToken, Task<bool>>? approveMutatingToolAsync,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(profile);
+        ArgumentNullException.ThrowIfNull(assistantMessage);
+        ArgumentNullException.ThrowIfNull(onEvent);
+
+        var apiKey = _profileStore.ResolveDecryptedApiKey(profile.Id);
+        var modelId = string.IsNullOrWhiteSpace(profile.ModelId)
+            ? GetDefaultModelId(profile.ProviderKind)
+            : profile.ModelId.Trim();
+        assistantMessage.ModelId = modelId;
+
+        var systemPrompt = BuildSystemPrompt(profile, request);
+        var permissionMode = request.PermissionMode;
+        var traceId = string.IsNullOrWhiteSpace(turnId) ? Guid.NewGuid().ToString("N") : turnId;
+        var agentId = string.IsNullOrWhiteSpace(profile.Id) ? "direct-model" : profile.Id;
+
+        try
+        {
+            switch (profile.ProviderKind)
+            {
+                case ModelProviderKind.OpenAiCompatible:
+                    await RunOpenAiCompatibleLoopAsync(
+                        session, request, profile, apiKey, modelId, systemPrompt,
+                        assistantMessage, turnId, traceId, agentId, permissionMode,
+                        onEvent, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
+                    break;
+
+                case ModelProviderKind.OpenAiResponses:
+                    await RunOpenAiResponsesLoopAsync(
+                        session, request, profile, apiKey, modelId, systemPrompt,
+                        assistantMessage, turnId, traceId, agentId, permissionMode,
+                        onEvent, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
+                    break;
+
+                case ModelProviderKind.Anthropic:
+                    await RunAnthropicLoopAsync(
+                        session, request, profile, apiKey, modelId, systemPrompt,
+                        assistantMessage, turnId, traceId, agentId, permissionMode,
+                        onEvent, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
+                    break;
+
+                case ModelProviderKind.Gemini:
+                    await RunGeminiLoopAsync(
+                        session, request, profile, apiKey, modelId, systemPrompt,
+                        assistantMessage, turnId, traceId, agentId, permissionMode,
+                        onEvent, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
+                    break;
+
+                default:
+                    throw new NotSupportedException(
+                        $"ProviderKind '{profile.ProviderKind}' is not a direct LLM API provider.");
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            var sanitized = RedactSecret(ex.Message, apiKey);
+            throw new InvalidOperationException(sanitized);
+        }
+    }
+
+    private async Task RunOpenAiCompatibleLoopAsync(
+        AgentSessionRecord session,
+        AgentTurnRequest request,
+        ModelProfile profile,
+        string? apiKey,
+        string modelId,
+        string systemPrompt,
+        AgentMessageRecord assistantMessage,
+        string turnId,
+        string traceId,
+        string agentId,
+        AgentPermissionMode permissionMode,
+        Action<AgentStreamEvent> onEvent,
+        Func<AgentToolCallRecord, CancellationToken, Task<bool>>? approveMutatingToolAsync,
+        CancellationToken cancellationToken)
+    {
+        var endpoint = BuildOpenAiCompatibleEndpoint(profile.BaseUrl);
+        var tools = _toolBridge.BuildOpenAiChatTools();
+        var messages = BuildOpenAiMessages(session, request.Prompt, systemPrompt);
+
+        for (var round = 0; round < _maxToolRounds; round++)
+        {
+            var payload = new JsonObject
+            {
+                ["model"] = modelId,
+                ["messages"] = messages.DeepClone(),
+                ["stream"] = true
+            };
+            if (tools.Count > 0)
+            {
+                payload["tools"] = tools.DeepClone();
+            }
+
+            var roundText = new StringBuilder();
+            var pendingCalls = new SortedDictionary<int, PendingToolCall>();
+
+            using var httpRequest = CreateJsonPostRequest(endpoint, payload, profile.ExtraHeadersJson);
+            if (!string.IsNullOrWhiteSpace(apiKey))
+            {
+                httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+            }
+
+            using var response = await SendAsync(httpRequest, apiKey, cancellationToken).ConfigureAwait(false);
+            await ReadSseStreamAsync(
+                response,
+                (_, data) =>
+                {
+                    if (string.Equals(data, "[DONE]", StringComparison.Ordinal))
+                    {
+                        return;
+                    }
+
+                    using var doc = JsonDocument.Parse(data);
+                    var root = doc.RootElement;
+                    if (root.TryGetProperty("error", out var errProp))
+                    {
+                        throw new InvalidOperationException(ExtractErrorMessage(errProp));
+                    }
+
+                    if (!root.TryGetProperty("choices", out var choices) || choices.GetArrayLength() == 0)
+                    {
+                        return;
+                    }
+
+                    var choice = choices[0];
+                    if (!choice.TryGetProperty("delta", out var delta))
+                    {
+                        return;
+                    }
+
+                    if (TryGetString(delta, "reasoning_content", out var reasoningDelta)
+                        || TryGetString(delta, "reasoning", out reasoningDelta))
+                    {
+                        assistantMessage.ReasoningContent += reasoningDelta;
+                        EmitDelta(onEvent, session.SessionId, turnId, AgentStreamEventKind.ReasoningDelta, reasoningDelta);
+                    }
+
+                    if (TryGetString(delta, "content", out var textDelta))
+                    {
+                        roundText.Append(textDelta);
+                        assistantMessage.Content += textDelta;
+                        EmitDelta(onEvent, session.SessionId, turnId, AgentStreamEventKind.TextDelta, textDelta);
+                    }
+
+                    if (delta.TryGetProperty("tool_calls", out var toolCalls) && toolCalls.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var tc in toolCalls.EnumerateArray())
+                        {
+                            var idx = tc.TryGetProperty("index", out var idxProp) && idxProp.TryGetInt32(out var parsedIdx)
+                                ? parsedIdx
+                                : 0;
+                            if (!pendingCalls.TryGetValue(idx, out var pending))
+                            {
+                                pending = new PendingToolCall();
+                                pendingCalls[idx] = pending;
+                            }
+
+                            if (TryGetString(tc, "id", out var id))
+                            {
+                                pending.CallId = id;
+                            }
+
+                            if (tc.TryGetProperty("function", out var fn))
+                            {
+                                if (TryGetString(fn, "name", out var name))
+                                {
+                                    pending.ToolName += name;
+                                }
+
+                                if (TryGetString(fn, "arguments", out var argsFrag))
+                                {
+                                    pending.Arguments.Append(argsFrag);
+                                }
+                            }
+                        }
+                    }
+                },
+                cancellationToken).ConfigureAwait(false);
+
+            if (pendingCalls.Count == 0)
+            {
+                break;
+            }
+
+            var assistantToolCallsJson = new JsonArray();
+            var toolResults = new List<(string CallId, string Content)>();
+
+            foreach (var pending in pendingCalls.Values)
+            {
+                var callId = string.IsNullOrWhiteSpace(pending.CallId)
+                    ? "call_" + Guid.NewGuid().ToString("N")[..12]
+                    : pending.CallId;
+                var argsJson = pending.Arguments.Length > 0 ? pending.Arguments.ToString() : "{}";
+
+                assistantToolCallsJson.Add(new JsonObject
+                {
+                    ["id"] = callId,
+                    ["type"] = "function",
+                    ["function"] = new JsonObject
+                    {
+                        ["name"] = pending.ToolName,
+                        ["arguments"] = argsJson
+                    }
+                });
+
+                var execResult = await ExecuteToolWithEventsAsync(
+                    session, turnId, traceId, agentId, request.ProjectPath, permissionMode,
+                    pending.ToolName, argsJson, callId, assistantMessage,
+                    onEvent, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
+
+                toolResults.Add((execResult.ToolCall.CallId, execResult.ResultJson));
+            }
+
+            var assistantMsgNode = new JsonObject
+            {
+                ["role"] = "assistant",
+                ["content"] = roundText.Length > 0 ? roundText.ToString() : null,
+                ["tool_calls"] = assistantToolCallsJson
+            };
+            messages.Add(assistantMsgNode);
+
+            foreach (var (callId, resultContent) in toolResults)
+            {
+                messages.Add(new JsonObject
+                {
+                    ["role"] = "tool",
+                    ["tool_call_id"] = callId,
+                    ["content"] = resultContent
+                });
+            }
+        }
+    }
+
+    private async Task RunOpenAiResponsesLoopAsync(
+        AgentSessionRecord session,
+        AgentTurnRequest request,
+        ModelProfile profile,
+        string? apiKey,
+        string modelId,
+        string systemPrompt,
+        AgentMessageRecord assistantMessage,
+        string turnId,
+        string traceId,
+        string agentId,
+        AgentPermissionMode permissionMode,
+        Action<AgentStreamEvent> onEvent,
+        Func<AgentToolCallRecord, CancellationToken, Task<bool>>? approveMutatingToolAsync,
+        CancellationToken cancellationToken)
+    {
+        var endpoint = BuildOpenAiResponsesEndpoint(profile.BaseUrl);
+        var tools = _toolBridge.BuildOpenAiResponsesTools();
+        var inputItems = BuildOpenAiResponsesInput(session, request.Prompt);
+
+        for (var round = 0; round < _maxToolRounds; round++)
+        {
+            var payload = new JsonObject
+            {
+                ["model"] = modelId,
+                ["instructions"] = systemPrompt,
+                ["input"] = inputItems.DeepClone(),
+                ["stream"] = true
+            };
+            if (tools.Count > 0)
+            {
+                payload["tools"] = tools.DeepClone();
+            }
+
+            var pendingByKey = new Dictionary<string, PendingToolCall>(StringComparer.Ordinal);
+            var orderedPending = new List<PendingToolCall>();
+
+            using var httpRequest = CreateJsonPostRequest(endpoint, payload, profile.ExtraHeadersJson);
+            if (!string.IsNullOrWhiteSpace(apiKey))
+            {
+                httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+            }
+
+            using var response = await SendAsync(httpRequest, apiKey, cancellationToken).ConfigureAwait(false);
+            await ReadSseStreamAsync(
+                response,
+                (eventName, data) =>
+                {
+                    if (string.Equals(data, "[DONE]", StringComparison.Ordinal))
+                    {
+                        return;
+                    }
+
+                    using var doc = JsonDocument.Parse(data);
+                    var root = doc.RootElement;
+                    var type = TryGetString(root, "type", out var t) ? t : eventName;
+
+                    switch (type)
+                    {
+                        case "response.output_text.delta":
+                            if (TryGetString(root, "delta", out var textDelta))
+                            {
+                                assistantMessage.Content += textDelta;
+                                EmitDelta(onEvent, session.SessionId, turnId, AgentStreamEventKind.TextDelta, textDelta);
+                            }
+
+                            break;
+
+                        case "response.reasoning_summary_text.delta":
+                        case "response.reasoning.delta":
+                            if (TryGetString(root, "delta", out var reasoningDelta))
+                            {
+                                assistantMessage.ReasoningContent += reasoningDelta;
+                                EmitDelta(onEvent, session.SessionId, turnId, AgentStreamEventKind.ReasoningDelta, reasoningDelta);
+                            }
+
+                            break;
+
+                        case "response.output_item.added":
+                            if (root.TryGetProperty("item", out var addedItem)
+                                && TryGetString(addedItem, "type", out var itemType)
+                                && string.Equals(itemType, "function_call", StringComparison.Ordinal))
+                            {
+                                var itemId = TryGetString(addedItem, "id", out var idVal) ? idVal : Guid.NewGuid().ToString("N");
+                                var callId = TryGetString(addedItem, "call_id", out var cidVal) ? cidVal : itemId;
+                                var name = TryGetString(addedItem, "name", out var nVal) ? nVal : string.Empty;
+                                var pending = GetOrCreatePending(pendingByKey, orderedPending, itemId);
+                                pending.CallId = callId;
+                                pending.ToolName = name;
+                            }
+
+                            break;
+
+                        case "response.function_call_arguments.delta":
+                            {
+                                var key = TryGetString(root, "item_id", out var iid)
+                                    ? iid
+                                    : (root.TryGetProperty("output_index", out var oidx) ? oidx.ToString() : "0");
+                                var pending = GetOrCreatePending(pendingByKey, orderedPending, key);
+                                if (TryGetString(root, "delta", out var argDelta))
+                                {
+                                    pending.Arguments.Append(argDelta);
+                                }
+
+                                break;
+                            }
+
+                        case "response.function_call_arguments.done":
+                            {
+                                var key = TryGetString(root, "item_id", out var iid)
+                                    ? iid
+                                    : (root.TryGetProperty("output_index", out var oidx) ? oidx.ToString() : "0");
+                                var pending = GetOrCreatePending(pendingByKey, orderedPending, key);
+                                if (TryGetString(root, "name", out var fnName) && string.IsNullOrWhiteSpace(pending.ToolName))
+                                {
+                                    pending.ToolName = fnName;
+                                }
+
+                                if (TryGetString(root, "call_id", out var cid) && string.IsNullOrWhiteSpace(pending.CallId))
+                                {
+                                    pending.CallId = cid;
+                                }
+
+                                if (TryGetString(root, "arguments", out var fullArgs) && !string.IsNullOrWhiteSpace(fullArgs))
+                                {
+                                    pending.Arguments.Clear();
+                                    pending.Arguments.Append(fullArgs);
+                                }
+
+                                break;
+                            }
+
+                        case "response.output_item.done":
+                            if (root.TryGetProperty("item", out var doneItem)
+                                && TryGetString(doneItem, "type", out var doneType)
+                                && string.Equals(doneType, "function_call", StringComparison.Ordinal))
+                            {
+                                var itemId = TryGetString(doneItem, "id", out var idVal) ? idVal : Guid.NewGuid().ToString("N");
+                                var pending = GetOrCreatePending(pendingByKey, orderedPending, itemId);
+                                if (TryGetString(doneItem, "call_id", out var cid))
+                                {
+                                    pending.CallId = cid;
+                                }
+
+                                if (TryGetString(doneItem, "name", out var name))
+                                {
+                                    pending.ToolName = name;
+                                }
+
+                                if (TryGetString(doneItem, "arguments", out var args) && !string.IsNullOrWhiteSpace(args))
+                                {
+                                    pending.Arguments.Clear();
+                                    pending.Arguments.Append(args);
+                                }
+                            }
+
+                            break;
+
+                        case "response.failed":
+                        case "error":
+                            if (root.TryGetProperty("error", out var err))
+                            {
+                                throw new InvalidOperationException(ExtractErrorMessage(err));
+                            }
+
+                            if (root.TryGetProperty("response", out var resp)
+                                && resp.TryGetProperty("error", out var respErr)
+                                && respErr.ValueKind != JsonValueKind.Null)
+                            {
+                                throw new InvalidOperationException(ExtractErrorMessage(respErr));
+                            }
+
+                            break;
+                    }
+                },
+                cancellationToken).ConfigureAwait(false);
+
+            if (orderedPending.Count == 0)
+            {
+                break;
+            }
+
+            foreach (var pending in orderedPending)
+            {
+                var callId = string.IsNullOrWhiteSpace(pending.CallId)
+                    ? "call_" + Guid.NewGuid().ToString("N")[..12]
+                    : pending.CallId;
+                var argsJson = pending.Arguments.Length > 0 ? pending.Arguments.ToString() : "{}";
+
+                inputItems.Add(new JsonObject
+                {
+                    ["type"] = "function_call",
+                    ["call_id"] = callId,
+                    ["name"] = pending.ToolName,
+                    ["arguments"] = argsJson
+                });
+
+                var execResult = await ExecuteToolWithEventsAsync(
+                    session, turnId, traceId, agentId, request.ProjectPath, permissionMode,
+                    pending.ToolName, argsJson, callId, assistantMessage,
+                    onEvent, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
+
+                inputItems.Add(new JsonObject
+                {
+                    ["type"] = "function_call_output",
+                    ["call_id"] = execResult.ToolCall.CallId,
+                    ["output"] = execResult.ResultJson
+                });
+            }
+        }
+    }
+
+    private async Task RunAnthropicLoopAsync(
+        AgentSessionRecord session,
+        AgentTurnRequest request,
+        ModelProfile profile,
+        string? apiKey,
+        string modelId,
+        string systemPrompt,
+        AgentMessageRecord assistantMessage,
+        string turnId,
+        string traceId,
+        string agentId,
+        AgentPermissionMode permissionMode,
+        Action<AgentStreamEvent> onEvent,
+        Func<AgentToolCallRecord, CancellationToken, Task<bool>>? approveMutatingToolAsync,
+        CancellationToken cancellationToken)
+    {
+        var endpoint = BuildAnthropicEndpoint(profile.BaseUrl);
+        var tools = _toolBridge.BuildAnthropicTools();
+        var messages = BuildAnthropicMessages(session, request.Prompt);
+
+        for (var round = 0; round < _maxToolRounds; round++)
+        {
+            var payload = new JsonObject
+            {
+                ["model"] = modelId,
+                ["max_tokens"] = 4096,
+                ["system"] = systemPrompt,
+                ["messages"] = messages.DeepClone(),
+                ["stream"] = true
+            };
+            if (tools.Count > 0)
+            {
+                payload["tools"] = tools.DeepClone();
+            }
+
+            var roundText = new StringBuilder();
+            var pendingCalls = new SortedDictionary<int, PendingToolCall>();
+
+            using var httpRequest = CreateJsonPostRequest(endpoint, payload, profile.ExtraHeadersJson);
+            if (!string.IsNullOrWhiteSpace(apiKey))
+            {
+                httpRequest.Headers.TryAddWithoutValidation("x-api-key", apiKey);
+            }
+
+            httpRequest.Headers.TryAddWithoutValidation("anthropic-version", "2023-06-01");
+
+            using var response = await SendAsync(httpRequest, apiKey, cancellationToken).ConfigureAwait(false);
+            await ReadSseStreamAsync(
+                response,
+                (eventName, data) =>
+                {
+                    using var doc = JsonDocument.Parse(data);
+                    var root = doc.RootElement;
+                    var type = TryGetString(root, "type", out var t) ? t : eventName;
+
+                    switch (type)
+                    {
+                        case "content_block_start":
+                            if (root.TryGetProperty("content_block", out var block)
+                                && TryGetString(block, "type", out var blockType)
+                                && string.Equals(blockType, "tool_use", StringComparison.Ordinal))
+                            {
+                                var idx = root.TryGetProperty("index", out var idxProp) && idxProp.TryGetInt32(out var parsedIdx)
+                                    ? parsedIdx
+                                    : pendingCalls.Count;
+                                var pending = new PendingToolCall
+                                {
+                                    CallId = TryGetString(block, "id", out var id) ? id : string.Empty,
+                                    ToolName = TryGetString(block, "name", out var name) ? name : string.Empty
+                                };
+                                if (block.TryGetProperty("input", out var inputProp)
+                                    && inputProp.ValueKind == JsonValueKind.Object
+                                    && inputProp.EnumerateObject().Any())
+                                {
+                                    pending.Arguments.Append(inputProp.GetRawText());
+                                }
+
+                                pendingCalls[idx] = pending;
+                            }
+
+                            break;
+
+                        case "content_block_delta":
+                            if (!root.TryGetProperty("delta", out var delta))
+                            {
+                                break;
+                            }
+
+                            var deltaType = TryGetString(delta, "type", out var dt) ? dt : string.Empty;
+                            switch (deltaType)
+                            {
+                                case "text_delta":
+                                    if (TryGetString(delta, "text", out var text))
+                                    {
+                                        roundText.Append(text);
+                                        assistantMessage.Content += text;
+                                        EmitDelta(onEvent, session.SessionId, turnId, AgentStreamEventKind.TextDelta, text);
+                                    }
+
+                                    break;
+
+                                case "thinking_delta":
+                                    if (TryGetString(delta, "thinking", out var thinking))
+                                    {
+                                        assistantMessage.ReasoningContent += thinking;
+                                        EmitDelta(onEvent, session.SessionId, turnId, AgentStreamEventKind.ReasoningDelta, thinking);
+                                    }
+
+                                    break;
+
+                                case "input_json_delta":
+                                    if (TryGetString(delta, "partial_json", out var partialJson))
+                                    {
+                                        var idx = root.TryGetProperty("index", out var idxProp) && idxProp.TryGetInt32(out var parsedIdx)
+                                            ? parsedIdx
+                                            : 0;
+                                        if (pendingCalls.TryGetValue(idx, out var pending))
+                                        {
+                                            pending.Arguments.Append(partialJson);
+                                        }
+                                    }
+
+                                    break;
+                            }
+
+                            break;
+
+                        case "error":
+                            if (root.TryGetProperty("error", out var err))
+                            {
+                                throw new InvalidOperationException(ExtractErrorMessage(err));
+                            }
+
+                            throw new InvalidOperationException("Anthropic streaming error.");
+                    }
+                },
+                cancellationToken).ConfigureAwait(false);
+
+            if (pendingCalls.Count == 0)
+            {
+                break;
+            }
+
+            var assistantContentBlocks = new JsonArray();
+            if (roundText.Length > 0)
+            {
+                assistantContentBlocks.Add(new JsonObject
+                {
+                    ["type"] = "text",
+                    ["text"] = roundText.ToString()
+                });
+            }
+
+            var toolResultBlocks = new JsonArray();
+            foreach (var pending in pendingCalls.Values)
+            {
+                var callId = string.IsNullOrWhiteSpace(pending.CallId)
+                    ? "toolu_" + Guid.NewGuid().ToString("N")[..12]
+                    : pending.CallId;
+                var argsJson = pending.Arguments.Length > 0 ? pending.Arguments.ToString() : "{}";
+                var parsedInput = ParseJsonObjectOrEmpty(argsJson);
+
+                assistantContentBlocks.Add(new JsonObject
+                {
+                    ["type"] = "tool_use",
+                    ["id"] = callId,
+                    ["name"] = pending.ToolName,
+                    ["input"] = parsedInput
+                });
+
+                var execResult = await ExecuteToolWithEventsAsync(
+                    session, turnId, traceId, agentId, request.ProjectPath, permissionMode,
+                    pending.ToolName, argsJson, callId, assistantMessage,
+                    onEvent, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
+
+                toolResultBlocks.Add(new JsonObject
+                {
+                    ["type"] = "tool_result",
+                    ["tool_use_id"] = execResult.ToolCall.CallId,
+                    ["content"] = execResult.ResultJson,
+                    ["is_error"] = execResult.IsError
+                });
+            }
+
+            messages.Add(new JsonObject
+            {
+                ["role"] = "assistant",
+                ["content"] = assistantContentBlocks
+            });
+            messages.Add(new JsonObject
+            {
+                ["role"] = "user",
+                ["content"] = toolResultBlocks
+            });
+        }
+    }
+
+    private async Task RunGeminiLoopAsync(
+        AgentSessionRecord session,
+        AgentTurnRequest request,
+        ModelProfile profile,
+        string? apiKey,
+        string modelId,
+        string systemPrompt,
+        AgentMessageRecord assistantMessage,
+        string turnId,
+        string traceId,
+        string agentId,
+        AgentPermissionMode permissionMode,
+        Action<AgentStreamEvent> onEvent,
+        Func<AgentToolCallRecord, CancellationToken, Task<bool>>? approveMutatingToolAsync,
+        CancellationToken cancellationToken)
+    {
+        var endpoint = BuildGeminiEndpoint(profile.BaseUrl, modelId);
+        var declarations = _toolBridge.BuildGeminiFunctionDeclarations();
+        var contents = BuildGeminiContents(session, request.Prompt);
+
+        for (var round = 0; round < _maxToolRounds; round++)
+        {
+            var payload = new JsonObject
+            {
+                ["systemInstruction"] = new JsonObject
+                {
+                    ["parts"] = new JsonArray
+                    {
+                        new JsonObject { ["text"] = systemPrompt }
+                    }
+                },
+                ["contents"] = contents.DeepClone()
+            };
+
+            if (declarations.Count > 0)
+            {
+                payload["tools"] = new JsonArray
+                {
+                    new JsonObject
+                    {
+                        ["functionDeclarations"] = declarations.DeepClone()
+                    }
+                };
+            }
+
+            var modelTurnParts = new JsonArray();
+            var functionCalls = new List<(string CallId, string Name, string ArgsJson)>();
+
+            using var httpRequest = CreateJsonPostRequest(endpoint, payload, profile.ExtraHeadersJson);
+            if (!string.IsNullOrWhiteSpace(apiKey))
+            {
+                httpRequest.Headers.TryAddWithoutValidation("x-goog-api-key", apiKey);
+            }
+
+            using var response = await SendAsync(httpRequest, apiKey, cancellationToken).ConfigureAwait(false);
+            await ReadSseStreamAsync(
+                response,
+                (_, data) =>
+                {
+                    if (string.Equals(data, "[DONE]", StringComparison.Ordinal))
+                    {
+                        return;
+                    }
+
+                    using var doc = JsonDocument.Parse(data);
+                    var root = doc.RootElement;
+                    if (root.TryGetProperty("error", out var err))
+                    {
+                        throw new InvalidOperationException(ExtractErrorMessage(err));
+                    }
+
+                    if (!root.TryGetProperty("candidates", out var candidates) || candidates.GetArrayLength() == 0)
+                    {
+                        return;
+                    }
+
+                    var candidate = candidates[0];
+                    if (!candidate.TryGetProperty("content", out var content)
+                        || !content.TryGetProperty("parts", out var parts)
+                        || parts.ValueKind != JsonValueKind.Array)
+                    {
+                        return;
+                    }
+
+                    foreach (var part in parts.EnumerateArray())
+                    {
+                        var isThought = part.TryGetProperty("thought", out var thoughtProp)
+                            && thoughtProp.ValueKind == JsonValueKind.True;
+
+                        if (TryGetString(part, "text", out var text))
+                        {
+                            if (isThought)
+                            {
+                                assistantMessage.ReasoningContent += text;
+                                EmitDelta(onEvent, session.SessionId, turnId, AgentStreamEventKind.ReasoningDelta, text);
+                            }
+                            else
+                            {
+                                assistantMessage.Content += text;
+                                EmitDelta(onEvent, session.SessionId, turnId, AgentStreamEventKind.TextDelta, text);
+                            }
+                        }
+
+                        if (part.TryGetProperty("functionCall", out var fnCall) && fnCall.ValueKind == JsonValueKind.Object)
+                        {
+                            var partNode = JsonNode.Parse(part.GetRawText());
+                            if (partNode is not null)
+                            {
+                                modelTurnParts.Add(partNode);
+                            }
+
+                            var name = TryGetString(fnCall, "name", out var fnName) ? fnName : string.Empty;
+                            var argsJson = fnCall.TryGetProperty("args", out var argsProp)
+                                ? argsProp.GetRawText()
+                                : "{}";
+                            var callId = "gem_" + Guid.NewGuid().ToString("N")[..12];
+                            functionCalls.Add((callId, name, argsJson));
+                        }
+                    }
+                },
+                cancellationToken).ConfigureAwait(false);
+
+            if (functionCalls.Count == 0)
+            {
+                break;
+            }
+
+            var userResponseParts = new JsonArray();
+            foreach (var (callId, name, argsJson) in functionCalls)
+            {
+                var execResult = await ExecuteToolWithEventsAsync(
+                    session, turnId, traceId, agentId, request.ProjectPath, permissionMode,
+                    name, argsJson, callId, assistantMessage,
+                    onEvent, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
+
+                JsonNode responseContent;
+                try
+                {
+                    responseContent = JsonNode.Parse(execResult.ResultJson) ?? JsonValue.Create(execResult.ResultJson)!;
+                }
+                catch (JsonException)
+                {
+                    responseContent = JsonValue.Create(execResult.ResultJson)!;
+                }
+
+                userResponseParts.Add(new JsonObject
+                {
+                    ["functionResponse"] = new JsonObject
+                    {
+                        ["name"] = name,
+                        ["response"] = new JsonObject
+                        {
+                            ["result"] = responseContent
+                        }
+                    }
+                });
+            }
+
+            contents.Add(new JsonObject
+            {
+                ["role"] = "model",
+                ["parts"] = modelTurnParts
+            });
+            contents.Add(new JsonObject
+            {
+                ["role"] = "user",
+                ["parts"] = userResponseParts
+            });
+        }
+    }
+
+    private async Task<GatewayToolExecutionResult> ExecuteToolWithEventsAsync(
+        AgentSessionRecord session,
+        string turnId,
+        string traceId,
+        string agentId,
+        string projectPath,
+        AgentPermissionMode permissionMode,
+        string toolName,
+        string argumentsJson,
+        string callId,
+        AgentMessageRecord assistantMessage,
+        Action<AgentStreamEvent> onEvent,
+        Func<AgentToolCallRecord, CancellationToken, Task<bool>>? approveMutatingToolAsync,
+        CancellationToken cancellationToken)
+    {
+        var isMutating = GatewayToolBridge.IsEffectMutating(
+            _toolBridge.GetToolDefinitions()
+                .FirstOrDefault(t => string.Equals(t.ToolName, toolName, StringComparison.Ordinal))
+                ?.IsMutating == false
+                ? "read"
+                : "mutating");
+
+        var startedRecord = new AgentToolCallRecord
+        {
+            CallId = callId,
+            ToolName = toolName,
+            ArgumentsJson = string.IsNullOrWhiteSpace(argumentsJson) ? "{}" : argumentsJson,
+            Status = "running",
+            IsMutating = isMutating
+        };
+
+        onEvent(new AgentStreamEvent
+        {
+            SessionId = session.SessionId,
+            TurnId = turnId,
+            Kind = AgentStreamEventKind.ToolCallStarted,
+            ToolCall = startedRecord
+        });
+
+        var result = await _toolBridge.ExecuteToolAsync(
+            toolName,
+            argumentsJson,
+            callId,
+            projectPath,
+            permissionMode,
+            agentId,
+            session.SessionId,
+            traceId,
+            approveMutatingToolAsync,
+            cancellationToken).ConfigureAwait(false);
+
+        assistantMessage.ToolCalls.Add(result.ToolCall);
+        onEvent(new AgentStreamEvent
+        {
+            SessionId = session.SessionId,
+            TurnId = turnId,
+            Kind = AgentStreamEventKind.ToolCallFinished,
+            ToolCall = result.ToolCall
+        });
+
+        return result;
+    }
+
+    private async Task<HttpResponseMessage> SendAsync(
+        HttpRequestMessage httpRequest,
+        string? apiKey,
+        CancellationToken cancellationToken)
+    {
+        var response = await _httpClient.SendAsync(
+            httpRequest,
+            HttpCompletionOption.ResponseHeadersRead,
+            cancellationToken).ConfigureAwait(false);
+
+        if (!response.IsSuccessStatusCode)
+        {
+            string body = string.Empty;
+            try
+            {
+                body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+            }
+
+            var statusCode = (int)response.StatusCode;
+            response.Dispose();
+
+            var snippet = RedactSecret(body.Length > 600 ? body[..600] : body, apiKey);
+            throw new HttpRequestException($"LLM API returned HTTP {statusCode}: {snippet}");
+        }
+
+        return response;
+    }
+
+    private static async Task ReadSseStreamAsync(
+        HttpResponseMessage response,
+        Action<string, string> onEventData,
+        CancellationToken cancellationToken)
+    {
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+
+        var currentEvent = string.Empty;
+        var dataLines = new List<string>();
+
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+            if (line is null)
+            {
+                FlushEvent(currentEvent, dataLines, onEventData);
+                break;
+            }
+
+            if (line.Length == 0)
+            {
+                FlushEvent(currentEvent, dataLines, onEventData);
+                currentEvent = string.Empty;
+                dataLines.Clear();
+                continue;
+            }
+
+            if (line.StartsWith(":", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (line.StartsWith("event:", StringComparison.OrdinalIgnoreCase))
+            {
+                currentEvent = line[6..].Trim();
+            }
+            else if (line.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+            {
+                var payload = line[5..];
+                if (payload.StartsWith(" ", StringComparison.Ordinal))
+                {
+                    payload = payload[1..];
+                }
+
+                dataLines.Add(payload);
+            }
+        }
+    }
+
+    private static void FlushEvent(
+        string eventName,
+        List<string> dataLines,
+        Action<string, string> onEventData)
+    {
+        if (dataLines.Count == 0)
+        {
+            return;
+        }
+
+        var combined = string.Join("\n", dataLines).Trim();
+        if (combined.Length > 0)
+        {
+            onEventData(eventName, combined);
+        }
+    }
+
+    private static HttpRequestMessage CreateJsonPostRequest(
+        string endpoint,
+        JsonObject body,
+        string? extraHeadersJson)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
+        {
+            Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json")
+        };
+
+        if (!string.IsNullOrWhiteSpace(extraHeadersJson))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(extraHeadersJson);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var prop in doc.RootElement.EnumerateObject())
+                    {
+                        if (string.IsNullOrWhiteSpace(prop.Name)
+                            || string.Equals(prop.Name, "Content-Type", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        var value = prop.Value.ValueKind == JsonValueKind.String
+                            ? prop.Value.GetString()
+                            : prop.Value.ToString();
+                        if (!string.IsNullOrEmpty(value))
+                        {
+                            request.Headers.TryAddWithoutValidation(prop.Name, value);
+                        }
+                    }
+                }
+            }
+            catch (JsonException)
+            {
+            }
+        }
+
+        return request;
+    }
+
+    private static string BuildSystemPrompt(ModelProfile profile, AgentTurnRequest request)
+    {
+        var sb = new StringBuilder();
+        sb.Append("You are the BDTool Unity AI assistant operating within the project at: ");
+        sb.Append(request.ProjectPath);
+        sb.AppendLine(". Use the available BDTool tools to inspect and modify the project accurately, and report verified results.");
+
+        if (!string.IsNullOrWhiteSpace(profile.SystemPrompt))
+        {
+            sb.AppendLine();
+            sb.AppendLine(profile.SystemPrompt.Trim());
+        }
+
+        if (request.ReferencedAssets.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("Referenced project assets:");
+            foreach (var asset in request.ReferencedAssets.Where(a => !string.IsNullOrWhiteSpace(a)))
+            {
+                sb.Append("- ").AppendLine(asset.Trim());
+            }
+        }
+
+        return sb.ToString().Trim();
+    }
+
+    private static JsonArray BuildOpenAiMessages(AgentSessionRecord session, string prompt, string systemPrompt)
+    {
+        var messages = new JsonArray
+        {
+            new JsonObject
+            {
+                ["role"] = "system",
+                ["content"] = systemPrompt
+            }
+        };
+
+        var history = CollectHistoryMessages(session, prompt);
+        foreach (var (role, content) in history)
+        {
+            messages.Add(new JsonObject
+            {
+                ["role"] = role,
+                ["content"] = content
+            });
+        }
+
+        return messages;
+    }
+
+    private static JsonArray BuildOpenAiResponsesInput(AgentSessionRecord session, string prompt)
+    {
+        var items = new JsonArray();
+        foreach (var (role, content) in CollectHistoryMessages(session, prompt))
+        {
+            items.Add(new JsonObject
+            {
+                ["role"] = role,
+                ["content"] = content
+            });
+        }
+
+        return items;
+    }
+
+    private static JsonArray BuildAnthropicMessages(AgentSessionRecord session, string prompt)
+    {
+        var messages = new JsonArray();
+        foreach (var (role, content) in CollectHistoryMessages(session, prompt))
+        {
+            messages.Add(new JsonObject
+            {
+                ["role"] = role,
+                ["content"] = content
+            });
+        }
+
+        return messages;
+    }
+
+    private static JsonArray BuildGeminiContents(AgentSessionRecord session, string prompt)
+    {
+        var contents = new JsonArray();
+        foreach (var (role, content) in CollectHistoryMessages(session, prompt))
+        {
+            contents.Add(new JsonObject
+            {
+                ["role"] = string.Equals(role, "assistant", StringComparison.OrdinalIgnoreCase) ? "model" : "user",
+                ["parts"] = new JsonArray
+                {
+                    new JsonObject { ["text"] = content }
+                }
+            });
+        }
+
+        return contents;
+    }
+
+    private static List<(string Role, string Content)> CollectHistoryMessages(
+        AgentSessionRecord session,
+        string currentPrompt)
+    {
+        var list = new List<(string Role, string Content)>();
+        foreach (var msg in session.Messages)
+        {
+            if (string.IsNullOrWhiteSpace(msg.Content))
+            {
+                continue;
+            }
+
+            var role = string.Equals(msg.Role, "assistant", StringComparison.OrdinalIgnoreCase)
+                ? "assistant"
+                : "user";
+            list.Add((role, msg.Content));
+        }
+
+        if (list.Count == 0
+            || !string.Equals(list[^1].Role, "user", StringComparison.Ordinal)
+            || !string.Equals(list[^1].Content, currentPrompt, StringComparison.Ordinal))
+        {
+            list.Add(("user", currentPrompt));
+        }
+
+        return list;
+    }
+
+    private static string BuildOpenAiCompatibleEndpoint(string? baseUrl)
+    {
+        var trimmed = string.IsNullOrWhiteSpace(baseUrl)
+            ? "https://api.openai.com"
+            : baseUrl.Trim().TrimEnd('/');
+
+        if (trimmed.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase))
+        {
+            return trimmed;
+        }
+
+        if (trimmed.EndsWith("/v1", StringComparison.OrdinalIgnoreCase))
+        {
+            return trimmed + "/chat/completions";
+        }
+
+        return trimmed + "/v1/chat/completions";
+    }
+
+    private static string BuildOpenAiResponsesEndpoint(string? baseUrl)
+    {
+        var trimmed = string.IsNullOrWhiteSpace(baseUrl)
+            ? "https://api.openai.com"
+            : baseUrl.Trim().TrimEnd('/');
+
+        if (trimmed.EndsWith("/responses", StringComparison.OrdinalIgnoreCase))
+        {
+            return trimmed;
+        }
+
+        if (trimmed.EndsWith("/v1", StringComparison.OrdinalIgnoreCase))
+        {
+            return trimmed + "/responses";
+        }
+
+        return trimmed + "/v1/responses";
+    }
+
+    private static string BuildAnthropicEndpoint(string? baseUrl)
+    {
+        var trimmed = string.IsNullOrWhiteSpace(baseUrl)
+            ? "https://api.anthropic.com"
+            : baseUrl.Trim().TrimEnd('/');
+
+        if (trimmed.EndsWith("/messages", StringComparison.OrdinalIgnoreCase))
+        {
+            return trimmed;
+        }
+
+        if (trimmed.EndsWith("/v1", StringComparison.OrdinalIgnoreCase))
+        {
+            return trimmed + "/messages";
+        }
+
+        return trimmed + "/v1/messages";
+    }
+
+    private static string BuildGeminiEndpoint(string? baseUrl, string modelId)
+    {
+        var trimmed = string.IsNullOrWhiteSpace(baseUrl)
+            ? "https://generativelanguage.googleapis.com"
+            : baseUrl.Trim().TrimEnd('/');
+
+        if (trimmed.Contains(":streamGenerateContent", StringComparison.OrdinalIgnoreCase))
+        {
+            return trimmed;
+        }
+
+        var normalizedModel = modelId.StartsWith("models/", StringComparison.OrdinalIgnoreCase)
+            ? modelId["models/".Length..]
+            : modelId;
+        var escapedModel = Uri.EscapeDataString(normalizedModel);
+
+        if (trimmed.EndsWith("/v1beta", StringComparison.OrdinalIgnoreCase)
+            || trimmed.EndsWith("/v1", StringComparison.OrdinalIgnoreCase))
+        {
+            return $"{trimmed}/models/{escapedModel}:streamGenerateContent?alt=sse";
+        }
+
+        return $"{trimmed}/v1beta/models/{escapedModel}:streamGenerateContent?alt=sse";
+    }
+
+    private static string GetDefaultModelId(ModelProviderKind kind) => kind switch
+    {
+        ModelProviderKind.OpenAiCompatible => "gpt-4.1",
+        ModelProviderKind.OpenAiResponses => "gpt-4.1",
+        ModelProviderKind.Anthropic => "claude-sonnet-4-20250514",
+        ModelProviderKind.Gemini => "gemini-2.5-flash",
+        _ => string.Empty
+    };
+
+    private static void EmitDelta(
+        Action<AgentStreamEvent> onEvent,
+        string sessionId,
+        string turnId,
+        AgentStreamEventKind kind,
+        string text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return;
+        }
+
+        onEvent(new AgentStreamEvent
+        {
+            SessionId = sessionId,
+            TurnId = turnId,
+            Kind = kind,
+            Text = text
+        });
+    }
+
+    private static PendingToolCall GetOrCreatePending(
+        Dictionary<string, PendingToolCall> byKey,
+        List<PendingToolCall> ordered,
+        string key)
+    {
+        if (!byKey.TryGetValue(key, out var pending))
+        {
+            pending = new PendingToolCall();
+            byKey[key] = pending;
+            ordered.Add(pending);
+        }
+
+        return pending;
+    }
+
+    private static JsonObject ParseJsonObjectOrEmpty(string json)
+    {
+        try
+        {
+            return JsonNode.Parse(json) as JsonObject ?? new JsonObject();
+        }
+        catch (JsonException)
+        {
+            return new JsonObject();
+        }
+    }
+
+    private static bool TryGetString(JsonElement element, string propertyName, out string value)
+    {
+        if (element.ValueKind == JsonValueKind.Object
+            && element.TryGetProperty(propertyName, out var prop)
+            && prop.ValueKind == JsonValueKind.String)
+        {
+            value = prop.GetString() ?? string.Empty;
+            return value.Length > 0;
+        }
+
+        value = string.Empty;
+        return false;
+    }
+
+    private static string ExtractErrorMessage(JsonElement errorElement)
+    {
+        if (errorElement.ValueKind == JsonValueKind.String)
+        {
+            return errorElement.GetString() ?? "Unknown LLM error.";
+        }
+
+        if (errorElement.ValueKind == JsonValueKind.Object && TryGetString(errorElement, "message", out var msg))
+        {
+            return msg;
+        }
+
+        return errorElement.GetRawText();
+    }
+
+    internal static string RedactSecret(string? text, string? secret)
+    {
+        if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(secret))
+        {
+            return text ?? string.Empty;
+        }
+
+        return text.Replace(secret, "[REDACTED]", StringComparison.Ordinal);
+    }
+
+    private sealed class PendingToolCall
+    {
+        public string CallId { get; set; } = string.Empty;
+        public string ToolName { get; set; } = string.Empty;
+        public StringBuilder Arguments { get; } = new();
+    }
+}

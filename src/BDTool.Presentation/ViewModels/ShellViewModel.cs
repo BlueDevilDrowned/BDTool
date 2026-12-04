@@ -34,6 +34,8 @@ public sealed class ShellViewModel : ObservableObject
     private IPageViewModel? _currentPage;
     private bool _isCommandPaletteOpen;
     private bool _isProjectSwitcherOpen;
+    private bool _isInspectorOpen = true;
+    private bool _isActivityDrawerOpen = true;
     private string _commandSearch = string.Empty;
     private string _projectPath;
     private string _unityStatus;
@@ -78,6 +80,8 @@ public sealed class ShellViewModel : ObservableObject
             }
         });
         CloseProjectSwitcherCommand = new RelayCommand(() => IsProjectSwitcherOpen = false);
+        ToggleInspectorCommand = new RelayCommand(() => IsInspectorOpen = !IsInspectorOpen);
+        ToggleActivityDrawerCommand = new RelayCommand(() => IsActivityDrawerOpen = !IsActivityDrawerOpen);
         DiscoverProjectsCommand = new RelayCommand(() => _ = DiscoverProjectsAsync());
         AssociateRunningUnityCommand = new RelayCommand(() => _ = AssociateFirstRunningUnityAsync());
         BrowseProjectCommand = new RelayCommand(() => _ = BrowseAndSwitchProjectAsync());
@@ -207,6 +211,37 @@ public sealed class ShellViewModel : ObservableObject
         set => SetProperty(ref _isProjectSwitcherOpen, value);
     }
 
+    public bool IsInspectorOpen
+    {
+        get => _isInspectorOpen;
+        set => SetProperty(ref _isInspectorOpen, value);
+    }
+
+    public bool IsActivityDrawerOpen
+    {
+        get => _isActivityDrawerOpen;
+        set => SetProperty(ref _isActivityDrawerOpen, value);
+    }
+
+    public void NavigateToModule(string moduleId, string? activityId = null)
+    {
+        var match = NavigationItems.FirstOrDefault(n => string.Equals(n.Id, moduleId, StringComparison.OrdinalIgnoreCase));
+        if (match is null)
+        {
+            return;
+        }
+
+        SelectedNavigation = match;
+        if (!string.IsNullOrWhiteSpace(activityId) && match.Page is ActivityLookupPageViewModel lookup)
+        {
+            lookup.InvocationId = activityId;
+            if (lookup.LookupCommand.CanExecute(null))
+            {
+                lookup.LookupCommand.Execute(null);
+            }
+        }
+    }
+
     public string CommandSearch
     {
         get => _commandSearch;
@@ -306,6 +341,8 @@ public sealed class ShellViewModel : ObservableObject
     public RelayCommand CloseCommandPaletteCommand { get; }
     public RelayCommand ToggleProjectSwitcherCommand { get; }
     public RelayCommand CloseProjectSwitcherCommand { get; }
+    public RelayCommand ToggleInspectorCommand { get; }
+    public RelayCommand ToggleActivityDrawerCommand { get; }
     public RelayCommand DiscoverProjectsCommand { get; }
     public RelayCommand AssociateRunningUnityCommand { get; }
     public RelayCommand BrowseProjectCommand { get; }

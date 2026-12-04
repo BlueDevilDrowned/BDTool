@@ -22,6 +22,12 @@
         <KeyBinding Key="F5" Command="{Binding RefreshCommand}" />
     </Window.InputBindings>
     <Window.Resources>
+        <DataTemplate DataType="{x:Type vm:WorkbenchPageViewModel}">
+            <views:WorkbenchPageView />
+        </DataTemplate>
+        <DataTemplate DataType="{x:Type vm:ModelProfilesPageViewModel}">
+            <views:ModelProfilesPageView />
+        </DataTemplate>
         <DataTemplate DataType="{x:Type vm:PlaceholderPageViewModel}">
             <views:PlaceholderPageView />
         </DataTemplate>
@@ -55,7 +61,7 @@
             <RowDefinition Height="56" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
-            <RowDefinition Height="180" />
+            <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
         <Border
@@ -104,6 +110,18 @@
                         Command="{Binding LaunchUnityCommand}"
                         Content="打开 Unity" />
                     <Button
+                        Margin="0,0,8,0"
+                        Padding="8,5"
+                        Command="{Binding ToggleInspectorCommand}"
+                        Content="检视"
+                        ToolTip="折叠/展开右侧检视栏" />
+                    <Button
+                        Margin="0,0,8,0"
+                        Padding="8,5"
+                        Command="{Binding ToggleActivityDrawerCommand}"
+                        Content="活动"
+                        ToolTip="折叠/展开底部会话活动抽屉" />
+                    <Button
                         MinWidth="100"
                         Command="{Binding ToggleCommandPaletteCommand}"
                         Content="命令  Ctrl+K" />
@@ -123,12 +141,12 @@
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="220" />
                 <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="320" />
+                <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
 
             <Border
                 Grid.Column="0"
-                Background="{DynamicResource brush.background.primary}"
+                Background="{DynamicResource brush.background.canvas}"
                 BorderBrush="{DynamicResource brush.border.default}"
                 BorderThickness="0,0,1,0">
                 <DockPanel>
@@ -151,7 +169,7 @@
                 </DockPanel>
             </Border>
 
-            <Border Grid.Column="1" Background="{DynamicResource brush.background.canvas}">
+            <Border Grid.Column="1" Margin="10" Style="{StaticResource InsetCanvasBorder}">
                 <ContentControl
                     Content="{Binding CurrentPage}"
                     Focusable="False" />
@@ -159,10 +177,12 @@
 
             <Border
                 Grid.Column="2"
+                Width="300"
                 Padding="18"
                 Background="{DynamicResource brush.background.primary}"
                 BorderBrush="{DynamicResource brush.border.default}"
-                BorderThickness="1,0,0,0">
+                BorderThickness="1,0,0,0"
+                Visibility="{Binding IsInspectorOpen, Converter={StaticResource BooleanToVisibilityConverter}}">
                 <StackPanel>
                     <TextBlock Style="{StaticResource CaptionText}" Text="INSPECTOR" />
                     <TextBlock
@@ -201,9 +221,11 @@
 
         <Border
             Grid.Row="3"
+            Height="168"
             Background="{DynamicResource brush.background.primary}"
             BorderBrush="{DynamicResource brush.border.default}"
-            BorderThickness="0,1,0,0">
+            BorderThickness="0,1,0,0"
+            Visibility="{Binding IsActivityDrawerOpen, Converter={StaticResource BooleanToVisibilityConverter}}">
             <Grid Margin="18,12">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />

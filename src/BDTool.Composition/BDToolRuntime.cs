@@ -9,6 +9,7 @@ using BDTool.Contracts.Operations;
 using BDTool.Contracts.Settings;
 using BDTool.Contracts.Traces;
 using BDTool.Contracts.Unity;
+using BDTool.Contracts.Workbench;
 using BDTool.Operations.Handlers;
 
 namespace BDTool.Composition;
@@ -40,7 +41,9 @@ public sealed class BDToolRuntime
         IUnityEnvironmentService? unityEnvironment = null,
         IUnityPackageManagerService? unityPackages = null,
         IUnityProjectSettingsLocalService? unityProjectSettings = null,
-        IProjectBootstrapService? bootstrapService = null)
+        IProjectBootstrapService? bootstrapService = null,
+        IModelProfileStore? modelProfiles = null,
+        IAgentWorkbenchService? agentWorkbench = null)
     {
         Catalog = catalog;
         Handlers = handlers;
@@ -63,6 +66,8 @@ public sealed class BDToolRuntime
         UnityPackages = unityPackages;
         UnityProjectSettings = unityProjectSettings;
         BootstrapService = bootstrapService;
+        ModelProfiles = modelProfiles;
+        AgentWorkbench = agentWorkbench;
     }
 
     /// <summary>冻结的操作目录快照。</summary>
@@ -133,4 +138,10 @@ public sealed class BDToolRuntime
 
     /// <summary>项目一键初始化端口。</summary>
     public IProjectBootstrapService? BootstrapService { get; }
+
+    /// <summary>CC-Switch 模型端点与加密密钥管理端口。</summary>
+    public IModelProfileStore? ModelProfiles { get; }
+
+    /// <summary>内建多后端 AI 对话工作台服务。</summary>
+    public IAgentWorkbenchService? AgentWorkbench { get; }
 }

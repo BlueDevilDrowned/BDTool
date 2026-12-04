@@ -8,6 +8,7 @@ using BDTool.Contracts.Operations;
 using BDTool.Contracts.Settings;
 using BDTool.Contracts.Traces;
 using BDTool.Contracts.Unity;
+using BDTool.Contracts.Workbench;
 using BDTool.Presentation.Navigation;
 
 namespace BDTool.Presentation.Modules;
@@ -43,9 +44,15 @@ public sealed class DesktopModulePorts
 
     public IUnityPackageManagerService? UnityPackages { get; init; }
 
+    public IModelProfileStore? ModelProfiles { get; init; }
+
+    public IAgentWorkbenchService? AgentWorkbench { get; init; }
+
     public Action<string>? OnThemeChanged { get; init; }
 
     public Action<string, string, string, string>? OnActivityRecorded { get; init; }
+
+    public Action<string, string?>? OnNavigateToModule { get; init; }
 
     public Func<string, string, Task>? OnSwitchProjectAsync { get; init; }
 

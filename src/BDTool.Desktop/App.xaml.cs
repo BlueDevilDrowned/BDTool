@@ -129,7 +129,7 @@ public partial class App : System.Windows.Application
             var query = bound ? runtime.ActivityQuery : null;
             var ids = runtime.Catalog.GetAll().Select(operation => operation.Id).ToHashSet(StringComparer.Ordinal);
             var shell = new ShellViewModel(
-                new ModuleRegistry(StandardModules.Create(query, ids, ports)),
+                new ModuleRegistry(StandardModules.Create(query, ids, ports, includeWorkbench: true)),
                 capabilities,
                 runtime.ProjectPath,
                 unityStatus,
@@ -199,9 +199,13 @@ public partial class App : System.Windows.Application
             TraceStore = runtime.TraceStore,
             UnityEnvironment = runtime.UnityEnvironment,
             UnityPackages = runtime.UnityPackages,
+            ModelProfiles = runtime.ModelProfiles,
+            AgentWorkbench = runtime.AgentWorkbench,
             OnThemeChanged = ApplyTheme,
             OnActivityRecorded = (id, op, status, detail) =>
                 Dispatcher.BeginInvoke(() => getShell()?.RecordUiSessionActivity(id, op, status, detail)),
+            OnNavigateToModule = (moduleId, activityId) =>
+                Dispatcher.BeginInvoke(() => getShell()?.NavigateToModule(moduleId, activityId)),
             OnBrowseProjectFolderAsync = () =>
             {
                 var dialog = new OpenFolderDialog
@@ -242,7 +246,7 @@ public partial class App : System.Windows.Application
         }
 
         shell.RebindRuntime(
-            new ModuleRegistry(StandardModules.Create(query, ids, ports)),
+            new ModuleRegistry(StandardModules.Create(query, ids, ports, includeWorkbench: true)),
             capabilities,
             runtime.ProjectPath,
             unityStatus,

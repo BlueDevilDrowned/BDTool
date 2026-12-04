@@ -24,6 +24,7 @@
 - Stage 4 (M12) 测试执行/截图采样/Job 治理实机收据：[`2026-12-03-m12-tests-screenshot-jobs.json`](evidence/2026-12-03-m12-tests-screenshot-jobs.json)。
 - Stage 5 (M13–M15 & Desktop) Build/Trace/Animator/Profiler/PlayMode 与桌面实装收据：[`2026-12-03-stage5-m13-m14-m15-desktop.json`](evidence/2026-12-03-stage5-m13-m14-m15-desktop.json)。
 - Stage 6–8 (关联/配置/脚本闭环/Desktop 工作台) 实机与桌面收据：[`2026-12-04-stage678-unity-setup-lifecycle-desktop.json`](evidence/2026-12-04-stage678-unity-setup-lifecycle-desktop.json)。
+- Stage 9 (AI 工作台/CC-Switch/UI 升级) 实机与桌面收据：[`2026-12-04-stage9-ai-workbench-model-switch-ui.json`](evidence/2026-12-04-stage9-ai-workbench-model-switch-ui.json)。
 - 其他诊断与 Activity 收据按文件名日期检索；证据等级仍以当前计划和交接文档为准。
 
 ## 维护规则

@@ -20,6 +20,7 @@ using BDTool.Contracts.Skills;
 using BDTool.Contracts.Settings;
 using BDTool.Contracts.Traces;
 using BDTool.Contracts.Unity;
+using BDTool.Contracts.Workbench;
 using BDTool.Core.Agents;
 using BDTool.Core.Capabilities;
 using BDTool.Core.Codex;
@@ -27,6 +28,7 @@ using BDTool.Core.Projects;
 using BDTool.Core.Skills;
 using BDTool.Core.Settings;
 using BDTool.Core.Unity;
+using BDTool.Core.Workbench;
 using BDTool.Operations.Catalog;
 using BDTool.Operations.Capabilities;
 using BDTool.Operations.Diagnostics;
@@ -38,6 +40,7 @@ using BDTool.Operations.Traces;
 using BDTool.Operations.Unity;
 using BDTool.Operations.Workspace;
 using BDTool.Orchestration;
+using BDTool.Orchestration.Workbench;
 using BDTool.Provider.Local;
 using BDTool.Provider.Akio;
 using BDTool.Provider.Official;
@@ -273,6 +276,15 @@ public static class BDToolComposition
         var codexMcpRegistration = string.IsNullOrWhiteSpace(effectiveMcpPath)
             ? null
             : new FileCodexMcpRegistration(projectPath, effectiveMcpPath);
+        var modelProfiles = new FileModelProfileStore();
+        var agentWorkbench = new AgentWorkbenchService(
+            modelProfiles,
+            catalog,
+            gateway,
+            backendOptions: new WorkbenchBackendOptions
+            {
+                McpAssemblyPath = effectiveMcpPath
+            });
         return new BDToolRuntime(
             catalog,
             handlers,
@@ -294,7 +306,9 @@ public static class BDToolComposition
             unityEnvironment,
             unityPackages,
             localProjectSettings,
-            bootstrapService);
+            bootstrapService,
+            modelProfiles,
+            agentWorkbench);
     }
 
     /// <summary>
