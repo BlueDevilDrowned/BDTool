@@ -36,6 +36,9 @@ internal static class Program
             "--verify-stage5" => Stage5Verifier.Run(),
             "--verify-stage5-akio" => Stage5Verifier.RunAkioOnly(),
             "--verify-stage5-official" => Stage5Verifier.RunOfficialOnly(),
+            "--verify-stage67" => Stage67Verifier.Run(),
+            "--verify-stage67-akio" => Stage67Verifier.RunAkioOnly(),
+            "--verify-stage67-official" => Stage67Verifier.RunOfficialOnly(),
             _ => throw new ArgumentException("Unknown mode: " + args[0])
         };
     }

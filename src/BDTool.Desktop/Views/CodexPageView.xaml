@@ -9,7 +9,15 @@
                 <controls:PageHeader Title="{Binding Title}" Subtitle="{Binding Subtitle}" />
             </DockPanel>
             <TextBlock Style="{StaticResource SectionTitleText}" Text="{Binding StateTitle}" />
-            <TextBlock Margin="0,4,0,12" Style="{StaticResource SecondaryText}" Text="{Binding StateMessage}" TextWrapping="Wrap" />
+            <TextBlock Margin="0,4,0,8" Style="{StaticResource SecondaryText}" Text="{Binding StateMessage}" TextWrapping="Wrap" />
+            <WrapPanel Margin="0,0,0,8">
+                <Button Margin="0,0,8,6" Style="{StaticResource PrimaryButton}" Command="{Binding BootstrapProjectCommand}" Content="一键项目初始化 (Bootstrap)" />
+                <Button Margin="0,0,8,6" Command="{Binding InstallSkillsCommand}" Content="安装/更新 Skills" />
+                <Button Margin="0,0,8,6" Command="{Binding InstallAgentsCommand}" Content="安装/更新 Agents" />
+                <Button Margin="0,0,8,6" Command="{Binding SetupCodexMcpCommand}" Content="写入 .codex/config.toml" />
+                <Button Margin="0,0,0,6" Command="{Binding SetupMcpJsonCommand}" Content="写入 .mcp.json" />
+            </WrapPanel>
+            <TextBlock Margin="0,0,0,10" Style="{StaticResource SecondaryText}" Text="{Binding ActionFeedback}" TextWrapping="Wrap" />
             <Border Padding="14" Style="{StaticResource SurfaceBorder}">
                 <StackPanel>
                     <TextBlock Style="{StaticResource CaptionText}" Text="HOST LOAD STATE" />

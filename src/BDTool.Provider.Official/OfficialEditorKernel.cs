@@ -45,7 +45,13 @@ public sealed class OfficialEditorKernel : IEditorKernel, IDisposable
             [CapabilityIds.UnityBuildStatus] = new("build status", ExpectedMutating: false),
             [CapabilityIds.UnityAnimatorController] = new("animation.animator create_controller", ExpectedMutating: true),
             [CapabilityIds.UnityProfilerSnapshot] = new("diagnostics get_performance", ExpectedMutating: false),
-            [CapabilityIds.UnityRuntimePlayMode] = new("editor.playmode start", ExpectedMutating: false)
+            [CapabilityIds.UnityRuntimePlayMode] = new("editor.playmode start", ExpectedMutating: false),
+            ["unity.project.settings.get"] = new("settings.player get", ExpectedMutating: false),
+            [CapabilityIds.UnityProjectSettings] = new("settings.player set", ExpectedMutating: true),
+            [CapabilityIds.UnityScriptRecompile] = new("script recompile", ExpectedMutating: true),
+            [CapabilityIds.UnityScriptAttach] = new("script attach", ExpectedMutating: true),
+            [CapabilityIds.UnityAssetFind] = new("asset find", ExpectedMutating: false),
+            [CapabilityIds.UnityGameObjectComponentRemove] = new("component remove", ExpectedMutating: true)
         };
 
     private readonly OfficialEditorOptions _options;
@@ -132,6 +138,11 @@ public sealed class OfficialEditorKernel : IEditorKernel, IDisposable
                 [CapabilityIds.UnityAnimatorController] = true,
                 [CapabilityIds.UnityProfilerSnapshot] = true,
                 [CapabilityIds.UnityRuntimePlayMode] = true,
+                [CapabilityIds.UnityProjectSettings] = true,
+                [CapabilityIds.UnityScriptRecompile] = true,
+                [CapabilityIds.UnityScriptAttach] = true,
+                [CapabilityIds.UnityAssetFind] = true,
+                [CapabilityIds.UnityGameObjectComponentRemove] = true,
                 [CapabilityIds.UnityTimelineManage] = true,
                 [CapabilityIds.EditorJob] = true,
                 [CapabilityIds.EditorCancel] = true

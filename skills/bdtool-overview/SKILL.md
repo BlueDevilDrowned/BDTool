@@ -18,8 +18,15 @@ description: 仅在用户明确提到 BDTool，或当前请求很可能需要通
 在项目根目录依次执行，先读真实结果再决定下一步：
 
 ```powershell
+bdtool discover --json
 bdtool doctor --json
 bdtool context --json
+```
+
+若新项目尚未配置插件、Skills 或 MCP，可先 dry-run 预览并执行一键初始化：
+
+```powershell
+bdtool init --dry-run --json
 ```
 
 需要选择操作时，查询当前 CLI 的公开操作目录与能力注册表：

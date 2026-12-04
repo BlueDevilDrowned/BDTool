@@ -1,0 +1,1127 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using BDTool.Contracts;
+using BDTool.Contracts.Errors;
+using BDTool.Contracts.Operations;
+using BDTool.Contracts.Unity;
+using BDTool.Core.IO;
+using BDTool.Core.Workspace;
+
+namespace BDTool.Core.Unity;
+
+/// <summary>
+/// Unity UPM 包与 BDTool 插件受控安装服务。
+/// 直接以 CAS + 备份 + 写后回读校验的方式管理 &lt;project&gt;/Packages/manifest.json，
+/// 支持 Official (`com.unity.pipeline`)、Akio (`com.akiojin.unity-cli-bridge`)、
+/// `com.bdtool.ai-core`、`com.bdtool.ai-adapter-akio` 与标准 UPM 包，离线项目亦可直接配置。
+/// </summary>
+public sealed class UnityPackageManagerService : IUnityPackageManagerService
+{
+    public const string OfficialPipelinePackage = "com.unity.pipeline";
+    public const string AkioBridgePackage = "com.akiojin.unity-cli-bridge";
+    public const string BdtoolCorePackage = "com.bdtool.ai-core";
+    public const string BdtoolAkioAdapterPackage = "com.bdtool.ai-adapter-akio";
+    public const string TestFrameworkPackage = "com.unity.test-framework";
+
+    private const string DefaultOpenUpmRegistryName = "OpenUPM";
+    private const string DefaultOpenUpmRegistryUrl = "https://package.openupm.com";
+    private const string DefaultAkioBridgeVersion = "0.19.1";
+
+    private static readonly JsonSerializerOptions WriteJsonOptions = new() { WriteIndented = true };
+
+    private readonly string? _customPackagesRoot;
+
+    public UnityPackageManagerService(string? customPackagesRoot = null)
+    {
+        _customPackagesRoot = string.IsNullOrWhiteSpace(customPackagesRoot)
+            ? null
+            : Path.GetFullPath(customPackagesRoot);
+    }
+
+    public Task<OperationResult<UnityPackageListData>> ListAsync(
+        string projectPath,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (!TryResolveManifestPath(projectPath, out var projectRoot, out var manifestPath, out var error))
+        {
+            return Task.FromResult(FailList(error!));
+        }
+
+        if (!File.Exists(manifestPath))
+        {
+            return Task.FromResult(FailList(new KernelError
+            {
+                Code = ErrorCodes.ProjectNotFound,
+                Stage = "unity.package.list",
+                Message = "缺少 Packages/manifest.json，目标目录不是完整 Unity 项目：" + projectRoot,
+                Retryable = false
+            }));
+        }
+
+        try
+        {
+            var manifestBytes = File.ReadAllBytes(manifestPath);
+            var sha256 = ComputeSha256(manifestBytes);
+            var manifestObj = ParseManifestJsonObject(manifestBytes);
+            var deps = manifestObj["dependencies"]?.AsObject() ?? new JsonObject();
+            var lockVersions = ReadLockfileVersions(projectRoot);
+
+            var packages = new List<UnityPackageEntry>();
+            foreach (var kv in deps)
+            {
+                var reference = kv.Value?.ToString() ?? string.Empty;
+                lockVersions.TryGetValue(kv.Key, out var resolved);
+                packages.Add(new UnityPackageEntry
+                {
+                    Name = kv.Key,
+                    DeclaredReference = reference,
+                    ResolvedVersion = resolved ?? string.Empty,
+                    Source = ClassifyReferenceSource(reference),
+                    IsBdtoolManaged = IsBdtoolManagedPackage(kv.Key)
+                });
+            }
+
+            var plugins = BuildPluginHealth(deps);
+            return Task.FromResult(new OperationResult<UnityPackageListData>
+            {
+                Status = OperationStatus.Completed,
+                Data = new UnityPackageListData
+                {
+                    ProjectPath = projectRoot,
+                    UnityVersion = UnityEnvironmentService.ReadProjectUnityVersion(projectRoot),
+                    ManifestPath = "Packages/manifest.json",
+                    ManifestSha256 = sha256,
+                    Packages = packages.OrderBy(p => p.Name, StringComparer.Ordinal).ToList(),
+                    Plugins = plugins
+                }
+            });
+        }
+        catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException)
+        {
+            return Task.FromResult(FailList(new KernelError
+            {
+                Code = ErrorCodes.ExecutionFailed,
+                Stage = "unity.package.list",
+                Message = "读取 Packages/manifest.json 失败：" + ex.Message,
+                Retryable = false
+            }));
+        }
+    }
+
+    public async Task<OperationResult<UnityPackageChangeData>> InstallAsync(
+        UnityPackageInstallRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (string.IsNullOrWhiteSpace(request.PackageName))
+        {
+            return FailChange(ErrorCodes.InvalidArgument, "packageName 不能为空。");
+        }
+
+        var packageName = request.PackageName.Trim();
+        var sourceMode = NormalizeSourceMode(request.SourceMode);
+        if (sourceMode is null)
+        {
+            return FailChange(ErrorCodes.InvalidArgument, "sourceMode 仅支持 auto、copy、local-ref 或 registry。");
+        }
+
+        if (!TryResolveManifestPath(request.ProjectPath, out var projectRoot, out var manifestPath, out var error))
+        {
+            return FailChange(error!.Code, error.Message);
+        }
+
+        if (!File.Exists(manifestPath))
+        {
+            return FailChange(ErrorCodes.ProjectNotFound, "缺少 Packages/manifest.json：" + manifestPath);
+        }
+
+        var beforeBytes = await File.ReadAllBytesAsync(manifestPath, cancellationToken).ConfigureAwait(false);
+        var beforeSha = ComputeSha256(beforeBytes);
+        if (!string.IsNullOrWhiteSpace(request.ExpectedManifestSha256)
+            && !string.Equals(request.ExpectedManifestSha256.Trim(), beforeSha, StringComparison.OrdinalIgnoreCase))
+        {
+            return FailChange(ErrorCodes.PreconditionFailed, "Packages/manifest.json SHA-256 已变化，请重新读取。");
+        }
+
+        JsonObject manifestObj;
+        try
+        {
+            manifestObj = ParseManifestJsonObject(beforeBytes);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+        {
+            return FailChange(ErrorCodes.InvalidArgument, "Packages/manifest.json 无法解析：" + ex.Message);
+        }
+
+        var deps = manifestObj["dependencies"]?.AsObject();
+        if (deps is null)
+        {
+            deps = new JsonObject();
+            manifestObj["dependencies"] = deps;
+        }
+
+        var beforeRef = deps[packageName]?.ToString() ?? string.Empty;
+        if (!TryResolveInstallTarget(
+                projectRoot,
+                packageName,
+                request.VersionOrReference,
+                sourceMode,
+                out var resolvedMode,
+                out var resolvedReference,
+                out var localSourceDirectory,
+                out var scopedRegistryNeeded,
+                out var resolveFailure))
+        {
+            return FailChange(ErrorCodes.PreconditionFailed, resolveFailure!);
+        }
+
+        var changedAssets = new List<string>();
+        var manifestChanged = !string.Equals(beforeRef, resolvedReference, StringComparison.Ordinal);
+        if (request.DryRun)
+        {
+            return new OperationResult<UnityPackageChangeData>
+            {
+                Status = OperationStatus.Completed,
+                Data = new UnityPackageChangeData
+                {
+                    ProjectPath = projectRoot,
+                    PackageName = packageName,
+                    Action = "install",
+                    SourceMode = resolvedMode,
+                    Reference = resolvedReference,
+                    BeforeReference = beforeRef,
+                    AfterReference = resolvedReference,
+                    ManifestSha256Before = beforeSha,
+                    ManifestSha256After = beforeSha,
+                    DryRun = true,
+                    Changed = manifestChanged,
+                    Verified = false,
+                    Message = manifestChanged
+                        ? $"Dry-run 预览：将安装 {packageName} ({resolvedReference})。"
+                        : $"Dry-run 预览：{packageName} 已是目标引用 {resolvedReference}。"
+                }
+            };
+        }
+
+        string backupPath;
+        try
+        {
+            PathPolicy.EnsureNoReparsePoint(projectRoot, manifestPath);
+            string? copyDestDir = null;
+            if (string.Equals(resolvedMode, "copy", StringComparison.Ordinal) && !string.IsNullOrWhiteSpace(localSourceDirectory))
+            {
+                copyDestDir = PathPolicy.ResolveRelativePath(projectRoot, Path.Combine("Packages", packageName));
+                PathPolicy.EnsureNoReparsePoint(projectRoot, copyDestDir);
+            }
+
+            backupPath = await CreateManifestBackupAsync(projectRoot, beforeBytes, cancellationToken).ConfigureAwait(false);
+            if (copyDestDir is not null)
+            {
+                if (Directory.Exists(copyDestDir))
+                {
+                    CreatePackageDirectoryBackup(projectRoot, packageName, copyDestDir);
+                }
+
+                CopyDirectory(localSourceDirectory!, copyDestDir);
+                changedAssets.Add($"Packages/{packageName}");
+            }
+
+            if (scopedRegistryNeeded)
+            {
+                EnsureOpenUpmRegistryScope(manifestObj, AkioBridgePackage);
+            }
+
+            deps[packageName] = resolvedReference;
+            var updatedBytes = Encoding.UTF8.GetBytes(manifestObj.ToJsonString(WriteJsonOptions) + "\n");
+
+            PathPolicy.EnsureNoReparsePoint(projectRoot, manifestPath);
+            var preWriteBytes = await File.ReadAllBytesAsync(manifestPath, cancellationToken).ConfigureAwait(false);
+            if (!string.Equals(ComputeSha256(preWriteBytes), beforeSha, StringComparison.OrdinalIgnoreCase))
+            {
+                return FailChange(ErrorCodes.PreconditionFailed, "Packages/manifest.json SHA-256 已变化，请重新读取。");
+            }
+
+            await AtomicFile.WriteAsync(manifestPath, updatedBytes, overwrite: true, cancellationToken).ConfigureAwait(false);
+            if (manifestChanged || !string.Equals(beforeSha, ComputeSha256(updatedBytes), StringComparison.Ordinal))
+            {
+                changedAssets.Add("Packages/manifest.json");
+            }
+
+            PathPolicy.EnsureNoReparsePoint(projectRoot, manifestPath);
+        }
+        catch (PathPolicyException ex)
+        {
+            return FailChange(ErrorCodes.InvalidArgument, ex.Message);
+        }
+
+        var readBackBytes = await File.ReadAllBytesAsync(manifestPath, cancellationToken).ConfigureAwait(false);
+        var afterSha = ComputeSha256(readBackBytes);
+        var readBackObj = ParseManifestJsonObject(readBackBytes);
+        var afterRef = readBackObj?["dependencies"]?[packageName]?.ToString() ?? string.Empty;
+        var verified = string.Equals(afterRef, resolvedReference, StringComparison.Ordinal);
+
+        return new OperationResult<UnityPackageChangeData>
+        {
+            Status = verified ? OperationStatus.Completed : OperationStatus.Failed,
+            Data = new UnityPackageChangeData
+            {
+                ProjectPath = projectRoot,
+                PackageName = packageName,
+                Action = "install",
+                SourceMode = resolvedMode,
+                Reference = resolvedReference,
+                BeforeReference = beforeRef,
+                AfterReference = afterRef,
+                ManifestSha256Before = beforeSha,
+                ManifestSha256After = afterSha,
+                BackupPath = backupPath,
+                DryRun = false,
+                Changed = !string.Equals(beforeSha, afterSha, StringComparison.Ordinal) || changedAssets.Count > 0,
+                Verified = verified,
+                Message = verified
+                    ? $"已安装 {packageName} ({afterRef}) 并完成回读校验。"
+                    : $"安装后回读校验不一致：期望 {resolvedReference}，实际 {afterRef}。",
+                ChangedAssets = changedAssets
+            }
+        };
+    }
+
+    public async Task<OperationResult<UnityPackageChangeData>> RemoveAsync(
+        UnityPackageRemoveRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (string.IsNullOrWhiteSpace(request.PackageName))
+        {
+            return FailChange(ErrorCodes.InvalidArgument, "packageName 不能为空。");
+        }
+
+        var packageName = request.PackageName.Trim();
+        if (!TryResolveManifestPath(request.ProjectPath, out var projectRoot, out var manifestPath, out var error))
+        {
+            return FailChange(error!.Code, error.Message);
+        }
+
+        if (!File.Exists(manifestPath))
+        {
+            return FailChange(ErrorCodes.ProjectNotFound, "缺少 Packages/manifest.json：" + manifestPath);
+        }
+
+        var beforeBytes = await File.ReadAllBytesAsync(manifestPath, cancellationToken).ConfigureAwait(false);
+        var beforeSha = ComputeSha256(beforeBytes);
+        if (!string.IsNullOrWhiteSpace(request.ExpectedManifestSha256)
+            && !string.Equals(request.ExpectedManifestSha256.Trim(), beforeSha, StringComparison.OrdinalIgnoreCase))
+        {
+            return FailChange(ErrorCodes.PreconditionFailed, "Packages/manifest.json SHA-256 已变化，请重新读取。");
+        }
+
+        JsonObject manifestObj;
+        try
+        {
+            manifestObj = ParseManifestJsonObject(beforeBytes);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+        {
+            return FailChange(ErrorCodes.InvalidArgument, "Packages/manifest.json 无法解析：" + ex.Message);
+        }
+
+        var deps = manifestObj["dependencies"]?.AsObject();
+        var beforeRef = deps?[packageName]?.ToString() ?? string.Empty;
+        var hasDependency = deps is not null && deps.ContainsKey(packageName);
+        string embeddedDir;
+        try
+        {
+            embeddedDir = PathPolicy.ResolveRelativePath(projectRoot, Path.Combine("Packages", packageName));
+            PathPolicy.EnsureNoReparsePoint(projectRoot, embeddedDir);
+        }
+        catch (PathPolicyException ex)
+        {
+            return FailChange(ErrorCodes.InvalidArgument, ex.Message);
+        }
+
+        var hasEmbedded = Directory.Exists(embeddedDir) && beforeRef.StartsWith("file:./", StringComparison.OrdinalIgnoreCase);
+
+        if (!hasDependency && !hasEmbedded)
+        {
+            return new OperationResult<UnityPackageChangeData>
+            {
+                Status = OperationStatus.Completed,
+                Data = new UnityPackageChangeData
+                {
+                    ProjectPath = projectRoot,
+                    PackageName = packageName,
+                    Action = "remove",
+                    ManifestSha256Before = beforeSha,
+                    ManifestSha256After = beforeSha,
+                    DryRun = request.DryRun,
+                    Changed = false,
+                    Verified = true,
+                    Message = $"{packageName} 未在 manifest.json 中声明，无需移除。"
+                }
+            };
+        }
+
+        if (request.DryRun)
+        {
+            return new OperationResult<UnityPackageChangeData>
+            {
+                Status = OperationStatus.Completed,
+                Data = new UnityPackageChangeData
+                {
+                    ProjectPath = projectRoot,
+                    PackageName = packageName,
+                    Action = "remove",
+                    BeforeReference = beforeRef,
+                    AfterReference = string.Empty,
+                    ManifestSha256Before = beforeSha,
+                    ManifestSha256After = beforeSha,
+                    DryRun = true,
+                    Changed = true,
+                    Verified = false,
+                    Message = $"Dry-run 预览：将从 manifest.json 移除 {packageName}。"
+                }
+            };
+        }
+
+        string backupPath;
+        var changedAssets = new List<string>();
+        try
+        {
+            PathPolicy.EnsureNoReparsePoint(projectRoot, manifestPath);
+            backupPath = await CreateManifestBackupAsync(projectRoot, beforeBytes, cancellationToken).ConfigureAwait(false);
+
+            if (hasDependency)
+            {
+                deps!.Remove(packageName);
+                var updatedBytes = Encoding.UTF8.GetBytes(manifestObj.ToJsonString(WriteJsonOptions) + "\n");
+                PathPolicy.EnsureNoReparsePoint(projectRoot, manifestPath);
+                var preWriteBytes = await File.ReadAllBytesAsync(manifestPath, cancellationToken).ConfigureAwait(false);
+                if (!string.Equals(ComputeSha256(preWriteBytes), beforeSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    return FailChange(ErrorCodes.PreconditionFailed, "Packages/manifest.json SHA-256 已变化，请重新读取。");
+                }
+
+                await AtomicFile.WriteAsync(manifestPath, updatedBytes, overwrite: true, cancellationToken).ConfigureAwait(false);
+                changedAssets.Add("Packages/manifest.json");
+            }
+
+            if (hasEmbedded && Directory.Exists(embeddedDir))
+            {
+                PathPolicy.EnsureNoReparsePoint(projectRoot, embeddedDir);
+                CreatePackageDirectoryBackup(projectRoot, packageName, embeddedDir);
+                Directory.Delete(embeddedDir, recursive: true);
+                changedAssets.Add($"Packages/{packageName}");
+            }
+
+            PathPolicy.EnsureNoReparsePoint(projectRoot, manifestPath);
+        }
+        catch (PathPolicyException ex)
+        {
+            return FailChange(ErrorCodes.InvalidArgument, ex.Message);
+        }
+
+        var readBackBytes = await File.ReadAllBytesAsync(manifestPath, cancellationToken).ConfigureAwait(false);
+        var afterSha = ComputeSha256(readBackBytes);
+        var readBackObj = ParseManifestJsonObject(readBackBytes);
+        var stillPresent = readBackObj?["dependencies"]?.AsObject()?.ContainsKey(packageName) ?? false;
+
+        return new OperationResult<UnityPackageChangeData>
+        {
+            Status = !stillPresent ? OperationStatus.Completed : OperationStatus.Failed,
+            Data = new UnityPackageChangeData
+            {
+                ProjectPath = projectRoot,
+                PackageName = packageName,
+                Action = "remove",
+                BeforeReference = beforeRef,
+                AfterReference = string.Empty,
+                ManifestSha256Before = beforeSha,
+                ManifestSha256After = afterSha,
+                BackupPath = backupPath,
+                DryRun = false,
+                Changed = true,
+                Verified = !stillPresent,
+                Message = !stillPresent ? $"已移除 {packageName} 并完成回读校验。" : $"移除 {packageName} 后回读仍存在。",
+                ChangedAssets = changedAssets
+            }
+        };
+    }
+
+    public Task<OperationResult<UnityPluginSetupData>> SetupPluginsAsync(
+        UnityPluginSetupRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        return SetupPluginsAsync(request, expectedManifestSha256: null, cancellationToken);
+    }
+
+    public async Task<OperationResult<UnityPluginSetupData>> SetupPluginsAsync(
+        UnityPluginSetupRequest request,
+        string? expectedManifestSha256,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var provider = (request.Provider ?? "both").Trim().ToLowerInvariant();
+        if (provider is not ("official" or "akio" or "both"))
+        {
+            return FailSetup(ErrorCodes.InvalidArgument, "provider 仅支持 official、akio 或 both。");
+        }
+
+        var sourceMode = NormalizeSourceMode(request.SourceMode);
+        if (sourceMode is null)
+        {
+            return FailSetup(ErrorCodes.InvalidArgument, "sourceMode 仅支持 auto、copy、local-ref 或 registry。");
+        }
+
+        if (!TryResolveManifestPath(request.ProjectPath, out var projectRoot, out var manifestPath, out var error))
+        {
+            return FailSetup(error!.Code, error.Message);
+        }
+
+        if (!File.Exists(manifestPath))
+        {
+            return FailSetup(ErrorCodes.ProjectNotFound, "缺少 Packages/manifest.json：" + manifestPath);
+        }
+
+        var targets = new List<string> { BdtoolCorePackage };
+        if (provider is "official" or "both")
+        {
+            targets.Add(OfficialPipelinePackage);
+        }
+
+        if (provider is "akio" or "both")
+        {
+            targets.Add(AkioBridgePackage);
+            targets.Add(BdtoolAkioAdapterPackage);
+        }
+
+        if (request.IncludeTestFramework)
+        {
+            targets.Add(TestFrameworkPackage);
+        }
+
+        var beforeBytes = await File.ReadAllBytesAsync(manifestPath, cancellationToken).ConfigureAwait(false);
+        var beforeSha = ComputeSha256(beforeBytes);
+        if (!string.IsNullOrWhiteSpace(expectedManifestSha256)
+            && !string.Equals(expectedManifestSha256.Trim(), beforeSha, StringComparison.OrdinalIgnoreCase))
+        {
+            return FailSetup(ErrorCodes.PreconditionFailed, "Packages/manifest.json SHA-256 已变化，请重新读取。");
+        }
+
+        JsonObject manifestObj;
+        try
+        {
+            manifestObj = ParseManifestJsonObject(beforeBytes);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+        {
+            return FailSetup(ErrorCodes.InvalidArgument, "Packages/manifest.json 无法解析：" + ex.Message);
+        }
+
+        var deps = manifestObj["dependencies"]?.AsObject() ?? new JsonObject();
+        manifestObj["dependencies"] = deps;
+
+        var items = new List<UnityPluginSetupItem>();
+        var plannedCopies = new List<(string PackageName, string SourceDir)>();
+        var anyChanged = false;
+        var needOpenUpm = false;
+
+        foreach (var pkg in targets)
+        {
+            var existingRef = deps[pkg]?.ToString() ?? string.Empty;
+            if (pkg == TestFrameworkPackage && !string.IsNullOrWhiteSpace(existingRef))
+            {
+                items.Add(new UnityPluginSetupItem
+                {
+                    PackageName = pkg,
+                    Status = "already-installed",
+                    SourceMode = ClassifyReferenceSource(existingRef),
+                    Reference = existingRef,
+                    Changed = false
+                });
+                continue;
+            }
+
+            if (!TryResolveInstallTarget(
+                    projectRoot,
+                    pkg,
+                    string.Empty,
+                    sourceMode,
+                    out var resolvedMode,
+                    out var resolvedRef,
+                    out var localSourceDir,
+                    out var scopedRegistry,
+                    out var failure))
+            {
+                items.Add(new UnityPluginSetupItem
+                {
+                    PackageName = pkg,
+                    Status = "unavailable",
+                    SourceMode = sourceMode,
+                    Reference = failure ?? string.Empty,
+                    Changed = false
+                });
+                continue;
+            }
+
+            var changed = !string.Equals(existingRef, resolvedRef, StringComparison.Ordinal);
+            if (changed)
+            {
+                anyChanged = true;
+            }
+
+            if (scopedRegistry)
+            {
+                needOpenUpm = true;
+            }
+
+            if (string.Equals(resolvedMode, "copy", StringComparison.Ordinal) && !string.IsNullOrWhiteSpace(localSourceDir))
+            {
+                plannedCopies.Add((pkg, localSourceDir));
+            }
+
+            deps[pkg] = resolvedRef;
+            items.Add(new UnityPluginSetupItem
+            {
+                PackageName = pkg,
+                Status = changed ? (request.DryRun ? "planned" : "installed") : "up-to-date",
+                SourceMode = resolvedMode,
+                Reference = resolvedRef,
+                Changed = changed
+            });
+        }
+
+        if (request.DryRun)
+        {
+            return new OperationResult<UnityPluginSetupData>
+            {
+                Status = OperationStatus.Completed,
+                Data = new UnityPluginSetupData
+                {
+                    ProjectPath = projectRoot,
+                    Provider = provider,
+                    SourceMode = sourceMode,
+                    DryRun = true,
+                    Changed = anyChanged,
+                    Verified = false,
+                    ManifestSha256Before = beforeSha,
+                    ManifestSha256After = beforeSha,
+                    Items = items,
+                    Message = $"Dry-run 预览：规划配置 {items.Count} 个插件包（待变更={items.Count(i => i.Changed)}）。"
+                }
+            };
+        }
+
+        var changedAssets = new List<string>();
+        var backupPath = string.Empty;
+        try
+        {
+            if (anyChanged || plannedCopies.Count > 0)
+            {
+                PathPolicy.EnsureNoReparsePoint(projectRoot, manifestPath);
+                var plannedCopyTargets = new List<(string PackageName, string SourceDir, string DestDir)>();
+                foreach (var (pkg, srcDir) in plannedCopies)
+                {
+                    var destDir = PathPolicy.ResolveRelativePath(projectRoot, Path.Combine("Packages", pkg));
+                    PathPolicy.EnsureNoReparsePoint(projectRoot, destDir);
+                    plannedCopyTargets.Add((pkg, srcDir, destDir));
+                }
+
+                backupPath = await CreateManifestBackupAsync(projectRoot, beforeBytes, cancellationToken).ConfigureAwait(false);
+                foreach (var (pkg, srcDir, destDir) in plannedCopyTargets)
+                {
+                    if (Directory.Exists(destDir))
+                    {
+                        CreatePackageDirectoryBackup(projectRoot, pkg, destDir);
+                    }
+
+                    CopyDirectory(srcDir, destDir);
+                    changedAssets.Add($"Packages/{pkg}");
+                }
+
+                if (needOpenUpm)
+                {
+                    EnsureOpenUpmRegistryScope(manifestObj, AkioBridgePackage);
+                }
+
+                var updatedBytes = Encoding.UTF8.GetBytes(manifestObj.ToJsonString(WriteJsonOptions) + "\n");
+                PathPolicy.EnsureNoReparsePoint(projectRoot, manifestPath);
+                var preWriteBytes = await File.ReadAllBytesAsync(manifestPath, cancellationToken).ConfigureAwait(false);
+                if (!string.Equals(ComputeSha256(preWriteBytes), beforeSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    return FailSetup(ErrorCodes.PreconditionFailed, "Packages/manifest.json SHA-256 已变化，请重新读取。");
+                }
+
+                await AtomicFile.WriteAsync(manifestPath, updatedBytes, overwrite: true, cancellationToken).ConfigureAwait(false);
+                changedAssets.Add("Packages/manifest.json");
+            }
+
+            PathPolicy.EnsureNoReparsePoint(projectRoot, manifestPath);
+        }
+        catch (PathPolicyException ex)
+        {
+            return FailSetup(ErrorCodes.InvalidArgument, ex.Message);
+        }
+
+        var readBackBytes = await File.ReadAllBytesAsync(manifestPath, cancellationToken).ConfigureAwait(false);
+        var afterSha = ComputeSha256(readBackBytes);
+        var readBackDeps = ParseManifestJsonObject(readBackBytes)["dependencies"]?.AsObject();
+        var verified = items
+            .Where(i => i.Status is "installed" or "up-to-date" or "already-installed")
+            .All(i => readBackDeps is not null
+                      && readBackDeps.ContainsKey(i.PackageName)
+                      && string.Equals(readBackDeps[i.PackageName]?.ToString(), i.Reference, StringComparison.Ordinal));
+
+        return new OperationResult<UnityPluginSetupData>
+        {
+            Status = verified ? OperationStatus.Completed : OperationStatus.Failed,
+            Data = new UnityPluginSetupData
+            {
+                ProjectPath = projectRoot,
+                Provider = provider,
+                SourceMode = sourceMode,
+                DryRun = false,
+                Changed = anyChanged,
+                Verified = verified,
+                ManifestSha256Before = beforeSha,
+                ManifestSha256After = afterSha,
+                BackupPath = backupPath,
+                Items = items,
+                ChangedAssets = changedAssets,
+                Message = verified
+                    ? $"插件安装完成并回读校验通过（provider={provider}）。"
+                    : "部分插件安装未能通过回读校验，请检查明细。"
+            }
+        };
+    }
+
+    private bool TryResolveInstallTarget(
+        string projectRoot,
+        string packageName,
+        string requestedReference,
+        string sourceMode,
+        out string resolvedMode,
+        out string resolvedReference,
+        out string? localSourceDir,
+        out bool scopedRegistryNeeded,
+        out string? failureMessage)
+    {
+        resolvedMode = sourceMode;
+        resolvedReference = string.Empty;
+        localSourceDir = null;
+        scopedRegistryNeeded = false;
+        failureMessage = null;
+
+        if (!string.IsNullOrWhiteSpace(requestedReference))
+        {
+            resolvedReference = requestedReference.Trim();
+            resolvedMode = ClassifyReferenceSource(resolvedReference);
+            return true;
+        }
+
+        localSourceDir = FindLocalPackageDirectory(packageName);
+        if (sourceMode is "auto" or "copy" or "local-ref")
+        {
+            if (localSourceDir is not null)
+            {
+                if (sourceMode == "local-ref")
+                {
+                    resolvedMode = "local-ref";
+                    resolvedReference = "file:" + localSourceDir.Replace('\\', '/');
+                    return true;
+                }
+
+                // auto / copy 均优先拷贝至项目 Packages/<pkg> 保证项目独立可用。
+                resolvedMode = "copy";
+                resolvedReference = "file:./" + packageName;
+                return true;
+            }
+
+            if (sourceMode is "copy" or "local-ref")
+            {
+                failureMessage = $"未找到 {packageName} 的本地包源码目录。";
+                return false;
+            }
+        }
+
+        // registry / auto 回退
+        if (packageName == AkioBridgePackage)
+        {
+            resolvedMode = "registry";
+            resolvedReference = DefaultAkioBridgeVersion;
+            scopedRegistryNeeded = true;
+            return true;
+        }
+
+        if (packageName == TestFrameworkPackage)
+        {
+            resolvedMode = "registry";
+            resolvedReference = "1.4.5";
+            return true;
+        }
+
+        failureMessage = $"无法自动解析 {packageName} 的版本号或本地源，请提供 versionOrReference。";
+        return false;
+    }
+
+    private List<UnityPluginHealthItem> BuildPluginHealth(JsonObject deps)
+    {
+        var specs = new (string Name, string Role)[]
+        {
+            (OfficialPipelinePackage, "Official Unity Pipeline Provider"),
+            (AkioBridgePackage, "Akio Unity CLI Bridge Provider"),
+            (BdtoolCorePackage, "BDTool Unity Core Services"),
+            (BdtoolAkioAdapterPackage, "BDTool Akio Adapter"),
+            (TestFrameworkPackage, "Unity Test Framework")
+        };
+
+        var items = new List<UnityPluginHealthItem>(specs.Length);
+        foreach (var (name, role) in specs)
+        {
+            var refVal = deps[name]?.ToString() ?? string.Empty;
+            var localDir = FindLocalPackageDirectory(name);
+            items.Add(new UnityPluginHealthItem
+            {
+                PackageName = name,
+                Role = role,
+                Installed = !string.IsNullOrWhiteSpace(refVal),
+                DeclaredReference = refVal,
+                LocalSourceAvailable = localDir is not null,
+                LocalSourcePath = localDir ?? string.Empty
+            });
+        }
+
+        return items;
+    }
+
+    public string? FindLocalPackageDirectory(string packageName)
+    {
+        var candidates = new List<string>();
+        if (!string.IsNullOrWhiteSpace(_customPackagesRoot))
+        {
+            candidates.Add(Path.Combine(_customPackagesRoot, packageName));
+        }
+
+        var envRoot = Environment.GetEnvironmentVariable("BDTOOL_UNITY_PACKAGES_ROOT");
+        if (!string.IsNullOrWhiteSpace(envRoot))
+        {
+            candidates.Add(Path.Combine(envRoot, packageName));
+        }
+
+        candidates.Add(Path.Combine(AppContext.BaseDirectory, "unity", packageName));
+
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+        {
+            candidates.Add(Path.Combine(dir.FullName, "unity", packageName));
+            candidates.Add(Path.Combine(dir.FullName, "unity-verification", "_packages", packageName));
+            if (packageName == AkioBridgePackage)
+            {
+                candidates.Add(Path.Combine(dir.FullName, "unity-cli", "UnityCliBridge", "Packages", "unity-cli-bridge"));
+            }
+        }
+
+        for (var dir = new DirectoryInfo(Directory.GetCurrentDirectory()); dir is not null; dir = dir.Parent)
+        {
+            candidates.Add(Path.Combine(dir.FullName, "unity", packageName));
+            candidates.Add(Path.Combine(dir.FullName, "unity-verification", "_packages", packageName));
+            if (packageName == AkioBridgePackage)
+            {
+                candidates.Add(Path.Combine(dir.FullName, "unity-cli", "UnityCliBridge", "Packages", "unity-cli-bridge"));
+            }
+        }
+
+        foreach (var candidate in candidates)
+        {
+            try
+            {
+                var full = Path.GetFullPath(candidate);
+                if (Directory.Exists(full) && File.Exists(Path.Combine(full, "package.json")))
+                {
+                    return full;
+                }
+            }
+            catch
+            {
+                // skip invalid path
+            }
+        }
+
+        return null;
+    }
+
+    private static void EnsureOpenUpmRegistryScope(JsonObject manifestObj, string scope)
+    {
+        var registries = manifestObj["scopedRegistries"]?.AsArray();
+        if (registries is null)
+        {
+            registries = new JsonArray();
+            manifestObj["scopedRegistries"] = registries;
+        }
+
+        JsonObject? openUpm = null;
+        foreach (var node in registries)
+        {
+            if (node is JsonObject obj
+                && string.Equals(obj["url"]?.ToString(), DefaultOpenUpmRegistryUrl, StringComparison.OrdinalIgnoreCase))
+            {
+                openUpm = obj;
+                break;
+            }
+        }
+
+        if (openUpm is null)
+        {
+            openUpm = new JsonObject
+            {
+                ["name"] = DefaultOpenUpmRegistryName,
+                ["url"] = DefaultOpenUpmRegistryUrl,
+                ["scopes"] = new JsonArray()
+            };
+            registries.Add(openUpm);
+        }
+
+        var scopes = openUpm["scopes"]?.AsArray() ?? new JsonArray();
+        openUpm["scopes"] = scopes;
+        if (!scopes.Any(s => string.Equals(s?.ToString(), scope, StringComparison.Ordinal)))
+        {
+            scopes.Add(scope);
+        }
+    }
+
+    private static async Task<string> CreateManifestBackupAsync(
+        string projectRoot,
+        byte[] originalBytes,
+        CancellationToken cancellationToken)
+    {
+        var backupRel = string.Create(
+            CultureInfo.InvariantCulture,
+            $".bdtool/backups/manifest-{DateTimeOffset.UtcNow:yyyyMMddHHmmssfff}.json");
+        var backupAbs = PathPolicy.ResolveRelativePath(projectRoot, backupRel);
+        PathPolicy.EnsureNoReparsePoint(projectRoot, backupAbs);
+        await AtomicFile.WriteAsync(backupAbs, originalBytes, overwrite: true, cancellationToken).ConfigureAwait(false);
+        return backupRel;
+    }
+
+    private static void CreatePackageDirectoryBackup(
+        string projectRoot,
+        string packageName,
+        string packageDir)
+    {
+        if (!Directory.Exists(packageDir))
+        {
+            return;
+        }
+
+        PathPolicy.EnsureNoReparsePoint(projectRoot, packageDir);
+        var timestamp = DateTimeOffset.UtcNow.ToString("yyyyMMddHHmmssfff", CultureInfo.InvariantCulture);
+        var backupRel = $".bdtool/backups/packages-{packageName}-{timestamp}";
+        var backupAbs = PathPolicy.ResolveRelativePath(projectRoot, backupRel);
+        if (Directory.Exists(backupAbs))
+        {
+            backupRel = $"{backupRel}-{Guid.NewGuid().ToString("N")[..6]}";
+            backupAbs = PathPolicy.ResolveRelativePath(projectRoot, backupRel);
+        }
+
+        PathPolicy.EnsureNoReparsePoint(projectRoot, backupAbs);
+        CopyDirectory(packageDir, backupAbs);
+    }
+
+    private static void CopyDirectory(string sourceDir, string destinationDir)
+    {
+        Directory.CreateDirectory(destinationDir);
+        foreach (var file in Directory.EnumerateFiles(sourceDir))
+        {
+            if (PathPolicy.IsReparsePoint(file))
+            {
+                continue;
+            }
+
+            var name = Path.GetFileName(file);
+            File.Copy(file, Path.Combine(destinationDir, name), overwrite: true);
+        }
+
+        foreach (var subDir in Directory.EnumerateDirectories(sourceDir))
+        {
+            if (PathPolicy.IsReparsePoint(subDir))
+            {
+                continue;
+            }
+
+            var name = Path.GetFileName(subDir);
+            if (string.Equals(name, ".git", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            CopyDirectory(subDir, Path.Combine(destinationDir, name));
+        }
+    }
+
+    private static JsonObject ParseManifestJsonObject(byte[] bytes)
+    {
+        var span = bytes.AsSpan();
+        if (span.Length >= 3 && span[0] == 0xEF && span[1] == 0xBB && span[2] == 0xBF)
+        {
+            span = span[3..];
+        }
+
+        return JsonNode.Parse(span)?.AsObject()
+            ?? throw new InvalidOperationException("Packages/manifest.json 根节点必须是 JSON 对象。");
+    }
+
+    private static Dictionary<string, string> ReadLockfileVersions(string projectRoot)
+    {
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        try
+        {
+            var lockPath = PathPolicy.ResolveRelativePath(projectRoot, "Packages/packages-lock.json");
+            PathPolicy.EnsureNoReparsePoint(projectRoot, lockPath);
+            if (!File.Exists(lockPath))
+            {
+                return map;
+            }
+
+            using var doc = JsonDocument.Parse(File.ReadAllText(lockPath));
+            if (doc.RootElement.TryGetProperty("dependencies", out var deps)
+                && deps.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var prop in deps.EnumerateObject())
+                {
+                    if (prop.Value.ValueKind == JsonValueKind.Object
+                        && prop.Value.TryGetProperty("version", out var verEl)
+                        && verEl.ValueKind == JsonValueKind.String)
+                    {
+                        map[prop.Name] = verEl.GetString() ?? string.Empty;
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // ignore lockfile parse errors
+        }
+
+        return map;
+    }
+
+    private static bool TryResolveManifestPath(
+        string projectPath,
+        out string projectRoot,
+        out string manifestPath,
+        out KernelError? error)
+    {
+        projectRoot = string.Empty;
+        manifestPath = string.Empty;
+        error = null;
+        try
+        {
+            projectRoot = PathPolicy.NormalizeProjectRoot(projectPath);
+            if (!Directory.Exists(projectRoot))
+            {
+                error = new KernelError
+                {
+                    Code = ErrorCodes.ProjectNotFound,
+                    Stage = "unity.package",
+                    Message = "项目目录不存在：" + projectRoot,
+                    Retryable = false
+                };
+                return false;
+            }
+
+            manifestPath = PathPolicy.ResolveRelativePath(projectRoot, "Packages/manifest.json");
+            PathPolicy.EnsureNoReparsePoint(projectRoot, manifestPath);
+            return true;
+        }
+        catch (PathPolicyException ex)
+        {
+            error = new KernelError
+            {
+                Code = ErrorCodes.InvalidArgument,
+                Stage = "unity.package",
+                Message = ex.Message,
+                Retryable = false
+            };
+            return false;
+        }
+    }
+
+    private static string? NormalizeSourceMode(string? mode)
+    {
+        var normalized = string.IsNullOrWhiteSpace(mode) ? "auto" : mode.Trim().ToLowerInvariant();
+        return normalized is "auto" or "copy" or "local-ref" or "registry" ? normalized : null;
+    }
+
+    private static string ClassifyReferenceSource(string reference)
+    {
+        if (reference.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
+        {
+            return "local-file";
+        }
+
+        if (reference.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+            || reference.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+            || reference.StartsWith("git+", StringComparison.OrdinalIgnoreCase))
+        {
+            return "git";
+        }
+
+        return "registry";
+    }
+
+    private static bool IsBdtoolManagedPackage(string name) =>
+        name is OfficialPipelinePackage or AkioBridgePackage or BdtoolCorePackage or BdtoolAkioAdapterPackage;
+
+    private static string ComputeSha256(byte[] bytes) =>
+        Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+
+    private static OperationResult<UnityPackageListData> FailList(KernelError error)
+    {
+        var res = new OperationResult<UnityPackageListData> { Status = OperationStatus.Failed };
+        res.Errors.Add(error);
+        return res;
+    }
+
+    private static OperationResult<UnityPackageChangeData> FailChange(string code, string message)
+    {
+        var res = new OperationResult<UnityPackageChangeData>
+        {
+            Status = OperationStatus.Failed,
+            Data = new UnityPackageChangeData { Message = message }
+        };
+        res.Errors.Add(new KernelError
+        {
+            Code = code,
+            Stage = "unity.package",
+            Message = message,
+            Retryable = false
+        });
+        return res;
+    }
+
+    private static OperationResult<UnityPluginSetupData> FailSetup(string code, string message)
+    {
+        var res = new OperationResult<UnityPluginSetupData>
+        {
+            Status = OperationStatus.Failed,
+            Data = new UnityPluginSetupData { Message = message }
+        };
+        res.Errors.Add(new KernelError
+        {
+            Code = code,
+            Stage = "unity.plugin.setup",
+            Message = message,
+            Retryable = false
+        });
+        return res;
+    }
+}

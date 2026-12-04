@@ -19,11 +19,14 @@ using BDTool.Contracts.Providers;
 using BDTool.Contracts.Skills;
 using BDTool.Contracts.Settings;
 using BDTool.Contracts.Traces;
+using BDTool.Contracts.Unity;
 using BDTool.Core.Agents;
 using BDTool.Core.Capabilities;
 using BDTool.Core.Codex;
+using BDTool.Core.Projects;
 using BDTool.Core.Skills;
 using BDTool.Core.Settings;
+using BDTool.Core.Unity;
 using BDTool.Operations.Catalog;
 using BDTool.Operations.Capabilities;
 using BDTool.Operations.Diagnostics;
@@ -96,6 +99,18 @@ public static class BDToolComposition
         var jobStore = new FileJobStore(projectPath);
         var traceStore = new FileTraceStore(projectPath);
         var settingsStore = new FileProjectSettingsStore(projectPath);
+        var unityEnvironment = new UnityEnvironmentService();
+        var unityPackages = new UnityPackageManagerService();
+        var localProjectSettings = new LocalUnityProjectSettingsService();
+        var resolvedSkillsRoot = ResolveBundledDirectory(SkillsRelativePath);
+        var resolvedAgentsRoot = ResolveBundledDirectory(AgentsRelativePath);
+        var resolvedMcpAssembly = ResolveMcpServerAssemblyPath(options.McpServerAssemblyPath) ?? string.Empty;
+        var bootstrapService = new ProjectBootstrapService(
+            unityEnvironment,
+            unityPackages,
+            resolvedSkillsRoot,
+            resolvedAgentsRoot,
+            resolvedMcpAssembly);
 
         // 唯一允许直接依赖 Provider.Local 的位置。Provider 绑定项目根，
         // 描述快照注入 Application/Doctor/能力检查，业务层不按品牌分支。
@@ -211,6 +226,20 @@ public static class BDToolComposition
         handlers.Register(new ProfilePerformanceWorkflowHandler(traceStore));
         handlers.Register(new UnityRuntimePlayModeHandler());
         handlers.Register(new RuntimeDebugWorkflowHandler(traceStore));
+        handlers.Register(new UnityEditorDiscoverHandler(unityEnvironment));
+        handlers.Register(new UnityEditorLaunchHandler(unityEnvironment));
+        handlers.Register(new UnityPackageListHandler(unityPackages));
+        handlers.Register(new UnityPackageInstallHandler(unityPackages));
+        handlers.Register(new UnityPackageRemoveHandler(unityPackages));
+        handlers.Register(new UnityPluginSetupHandler(unityPackages));
+        handlers.Register(new UnityProjectSettingsHandler(localProjectSettings));
+        handlers.Register(new ProjectBootstrapHandler(bootstrapService));
+        handlers.Register(new UnityScriptCreateHandler());
+        handlers.Register(new UnityScriptRecompileHandler());
+        handlers.Register(new UnityScriptAttachHandler());
+        handlers.Register(new AuthorScriptWorkflowHandler());
+        handlers.Register(new UnityAssetFindHandler());
+        handlers.Register(new UnityGameObjectComponentRemoveHandler());
         // 隔离移除没有普通 Handler，由同一绑定的专用路由执行；基础目录仍须与注册表完全一致。
         handlers.EnsureConsistent(baseCatalog);
 
@@ -238,9 +267,12 @@ public static class BDToolComposition
         var formation = new FileFormationService(projectPath);
         // 文件态查询和受控写入是独立端口；未指定本机服务位置时不开放写入。
         var codexStatus = new FileCodexStatusQuery(projectPath);
-        var codexMcpRegistration = string.IsNullOrWhiteSpace(options.McpServerAssemblyPath)
+        var effectiveMcpPath = string.IsNullOrWhiteSpace(options.McpServerAssemblyPath)
+            ? ResolveMcpServerAssemblyPath(null)
+            : options.McpServerAssemblyPath;
+        var codexMcpRegistration = string.IsNullOrWhiteSpace(effectiveMcpPath)
             ? null
-            : new FileCodexMcpRegistration(projectPath, options.McpServerAssemblyPath);
+            : new FileCodexMcpRegistration(projectPath, effectiveMcpPath);
         return new BDToolRuntime(
             catalog,
             handlers,
@@ -258,7 +290,11 @@ public static class BDToolComposition
             catalogPath,
             codexMcpRegistration,
             jobStore,
-            traceStore);
+            traceStore,
+            unityEnvironment,
+            unityPackages,
+            localProjectSettings,
+            bootstrapService);
     }
 
     /// <summary>
@@ -513,5 +549,99 @@ public static class BDToolComposition
         return !string.IsNullOrWhiteSpace(candidate) && File.Exists(candidate)
             ? Path.GetFullPath(candidate)
             : null;
+    }
+
+    /// <summary>解析内置打包目录（如 skills / agents），先查输出目录，再向上查仓库根。</summary>
+    public static string ResolveBundledDirectory(string relativeFolder)
+    {
+        var direct = Path.Combine(AppContext.BaseDirectory, relativeFolder);
+        if (Directory.Exists(direct))
+        {
+            return Path.GetFullPath(direct);
+        }
+
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+        {
+            var candidate = Path.Combine(dir.FullName, relativeFolder);
+            if (Directory.Exists(candidate))
+            {
+                return Path.GetFullPath(candidate);
+            }
+        }
+
+        for (var dir = new DirectoryInfo(Directory.GetCurrentDirectory()); dir is not null; dir = dir.Parent)
+        {
+            var candidate = Path.Combine(dir.FullName, relativeFolder);
+            if (Directory.Exists(candidate))
+            {
+                return Path.GetFullPath(candidate);
+            }
+        }
+
+        return Path.GetFullPath(direct);
+    }
+
+    /// <summary>解析 bdtool-mcp.dll 绝对路径。</summary>
+    public static string? ResolveMcpServerAssemblyPath(string? configuredPath = null)
+    {
+        if (!string.IsNullOrWhiteSpace(configuredPath))
+        {
+            return File.Exists(configuredPath) ? Path.GetFullPath(configuredPath) : null;
+        }
+
+        var direct = Path.Combine(AppContext.BaseDirectory, "bdtool-mcp.dll");
+        if (File.Exists(direct))
+        {
+            return Path.GetFullPath(direct);
+        }
+
+        foreach (var start in new[] { AppContext.BaseDirectory, Directory.GetCurrentDirectory() })
+        {
+            for (var dir = new DirectoryInfo(start); dir is not null; dir = dir.Parent)
+            {
+                foreach (var config in new[] { "Release", "Debug" })
+                {
+                    var candidate = Path.Combine(dir.FullName, "src", "BDTool.Mcp", "bin", config, "net10.0", "bdtool-mcp.dll");
+                    if (File.Exists(candidate))
+                    {
+                        return Path.GetFullPath(candidate);
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>直接应用项目级 .codex/config.toml MCP 注册（供 Desktop 与 CLI 复用）。</summary>
+    public static async Task<OperationResult<Contracts.Codex.CodexMcpRegistrationPreview>> ApplyProjectCodexMcpAsync(
+        string projectPath,
+        CancellationToken cancellationToken = default)
+    {
+        var assembly = ResolveMcpServerAssemblyPath(null) ?? string.Empty;
+        var reg = new FileCodexMcpRegistration(projectPath, assembly);
+        var preview = await reg.PreviewAsync(cancellationToken).ConfigureAwait(false);
+        if (preview.Status != OperationStatus.Completed || !preview.Data.HasChanges)
+        {
+            return preview;
+        }
+
+        return await reg.ApplyAsync(preview.Data.Revision, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>直接应用项目级 .mcp.json 注册（供 Desktop 与 CLI 复用）。</summary>
+    public static async Task<OperationResult<Contracts.Codex.CodexMcpRegistrationPreview>> ApplyProjectMcpJsonAsync(
+        string projectPath,
+        CancellationToken cancellationToken = default)
+    {
+        var assembly = ResolveMcpServerAssemblyPath(null) ?? string.Empty;
+        var reg = new FileMcpJsonRegistration(projectPath, assembly);
+        var preview = await reg.PreviewAsync(cancellationToken).ConfigureAwait(false);
+        if (preview.Status != OperationStatus.Completed || !preview.Data.HasChanges)
+        {
+            return preview;
+        }
+
+        return await reg.ApplyAsync(preview.Data.Revision, cancellationToken).ConfigureAwait(false);
     }
 }

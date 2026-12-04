@@ -8,6 +8,7 @@ using BDTool.Contracts.Jobs;
 using BDTool.Contracts.Operations;
 using BDTool.Contracts.Settings;
 using BDTool.Contracts.Traces;
+using BDTool.Contracts.Unity;
 using BDTool.Operations.Handlers;
 
 namespace BDTool.Composition;
@@ -35,7 +36,11 @@ public sealed class BDToolRuntime
         string catalogPath,
         ICodexMcpRegistration? codexMcpRegistration = null,
         IJobStore? jobStore = null,
-        ITraceStore? traceStore = null)
+        ITraceStore? traceStore = null,
+        IUnityEnvironmentService? unityEnvironment = null,
+        IUnityPackageManagerService? unityPackages = null,
+        IUnityProjectSettingsLocalService? unityProjectSettings = null,
+        IProjectBootstrapService? bootstrapService = null)
     {
         Catalog = catalog;
         Handlers = handlers;
@@ -54,6 +59,10 @@ public sealed class BDToolRuntime
         CodexMcpRegistration = codexMcpRegistration;
         JobStore = jobStore;
         TraceStore = traceStore;
+        UnityEnvironment = unityEnvironment;
+        UnityPackages = unityPackages;
+        UnityProjectSettings = unityProjectSettings;
+        BootstrapService = bootstrapService;
     }
 
     /// <summary>冻结的操作目录快照。</summary>
@@ -112,4 +121,16 @@ public sealed class BDToolRuntime
 
     /// <summary>项目持久化 Trace 会话存储端口。</summary>
     public ITraceStore? TraceStore { get; }
+
+    /// <summary>Unity 安装、运行实例与项目关联服务端口。</summary>
+    public IUnityEnvironmentService? UnityEnvironment { get; }
+
+    /// <summary>Unity UPM 包与插件管理端口。</summary>
+    public IUnityPackageManagerService? UnityPackages { get; }
+
+    /// <summary>Unity ProjectSettings 本地读写服务端口。</summary>
+    public IUnityProjectSettingsLocalService? UnityProjectSettings { get; }
+
+    /// <summary>项目一键初始化端口。</summary>
+    public IProjectBootstrapService? BootstrapService { get; }
 }

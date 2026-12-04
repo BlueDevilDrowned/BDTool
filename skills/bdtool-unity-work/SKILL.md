@@ -91,3 +91,9 @@ bdtool run workspace.fingerprint --input-json '{"relativePaths":["Assets/Prefabs
 
 - [operation-contract.md](references/operation-contract.md)
 - [verification.md](references/verification.md)
+
+## 高频工程与配置能力索引（经 `operations describe <id>` 查看实时 Schema）
+
+- **Unity 关联与插件/项目配置**：`unity.editor.discover`、`unity.editor.launch`、`unity.package.list`/`install`/`remove`、`unity.plugin.setup`、`unity.project.settings`、`project.bootstrap`
+- **脚本编译、资产与组件**：`unity.script.create`、`unity.script.recompile`、`unity.script.attach`、`workflow.author-script`、`unity.asset.find`、`unity.gameobject.component-remove`
+- **场景/Prefab/测试/构建/Trace**：`unity.scene.*`、`unity.gameobject.*`、`unity.prefab.*`、`unity.tests.*`、`unity.build.*`、`unity.trace.*`、`unity.animator.controller`、`unity.profiler.snapshot`、`unity.runtime.playmode`

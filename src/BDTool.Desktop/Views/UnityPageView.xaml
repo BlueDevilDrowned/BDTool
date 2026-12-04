@@ -6,6 +6,7 @@
         <StackPanel Margin="24,20">
             <DockPanel>
                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top">
+                    <Button Margin="0,0,8,0" Command="{Binding LaunchOrAssociateEditorCommand}" Content="关联/打开 Unity" />
                     <Button Margin="0,0,8,0" Command="{Binding RunBuildValidateDryRunCommand}" Content="Build Dry-Run" />
                     <Button AutomationProperties.AutomationId="UnityRefreshButton" Command="{Binding RefreshCommand}" Content="刷新状态" />
                 </StackPanel>
@@ -15,7 +16,74 @@
             <TextBlock Margin="0,4,0,8" Style="{StaticResource SecondaryText}" Text="{Binding StateMessage}" TextWrapping="Wrap" />
             <TextBlock Margin="0,0,0,10" Style="{StaticResource SecondaryText}" Text="{Binding ActionFeedback}" TextWrapping="Wrap" />
 
+            <!-- Stage 6: Unity 实例关联与插件/UPM 管理 -->
             <Border Padding="14" Style="{StaticResource SurfaceBorder}">
+                <StackPanel>
+                    <TextBlock Style="{StaticResource SectionTitleText}" Text="Unity 环境关联与插件配置 (Stage 6)" />
+                    <TextBlock Margin="0,6,0,0" Style="{StaticResource SecondaryText}" Text="{Binding UnityVersionSummary}" />
+                    <TextBlock Margin="0,2,0,10" Style="{StaticResource CaptionText}" Text="{Binding RunningEditorSummary}" TextWrapping="Wrap" />
+                    <WrapPanel Margin="0,0,0,10">
+                        <Button Margin="0,0,8,6" Style="{StaticResource PrimaryButton}" Command="{Binding SetupAllPluginsCommand}" Content="一键配置插件 (Both)" />
+                        <Button Margin="0,0,8,6" Command="{Binding SetupOfficialPluginsCommand}" Content="安装 Official 插件" />
+                        <Button Margin="0,0,8,6" Command="{Binding SetupAkioPluginsCommand}" Content="安装 Akio 插件" />
+                        <Button Margin="0,0,8,6" Command="{Binding SetupPluginsDryRunCommand}" Content="插件 Dry-Run 预览" />
+                    </WrapPanel>
+                    <ListBox MaxHeight="160" ItemsSource="{Binding Plugins}" VirtualizingPanel.IsVirtualizing="False">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <DockPanel Margin="2">
+                                    <controls:StatusBadge DockPanel.Dock="Right" Semantic="{Binding Semantic}" Text="{Binding StatusText}" />
+                                    <StackPanel>
+                                        <TextBlock FontWeight="SemiBold" Text="{Binding PackageName}" />
+                                        <TextBlock Style="{StaticResource CaptionText}" Text="{Binding ReferenceText}" TextTrimming="CharacterEllipsis" />
+                                    </StackPanel>
+                                </DockPanel>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                    <WrapPanel Margin="0,10,0,0">
+                        <StackPanel Margin="0,0,8,0" Width="220">
+                            <TextBlock Style="{StaticResource CaptionText}" Text="安装指定 UPM 包名" />
+                            <TextBox Text="{Binding CustomPackageName, UpdateSourceTrigger=PropertyChanged}" />
+                        </StackPanel>
+                        <StackPanel Margin="0,0,8,0" Width="220">
+                            <TextBlock Style="{StaticResource CaptionText}" Text="版本或路径(可选)" />
+                            <TextBox Text="{Binding CustomPackageReference, UpdateSourceTrigger=PropertyChanged}" />
+                        </StackPanel>
+                        <Button Margin="0,14,0,0" Command="{Binding InstallCustomPackageCommand}" Content="安装 UPM 包" />
+                    </WrapPanel>
+                </StackPanel>
+            </Border>
+
+            <!-- Stage 6: Unity ProjectSettings -->
+            <Border Margin="0,14,0,0" Padding="14" Style="{StaticResource SurfaceBorder}">
+                <StackPanel>
+                    <DockPanel>
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                            <Button Margin="0,0,8,0" Command="{Binding ReadProjectSettingsCommand}" Content="读取配置" />
+                            <Button Style="{StaticResource PrimaryButton}" Command="{Binding SavePlayerSettingsCommand}" Content="保存 PlayerSettings" />
+                        </StackPanel>
+                        <TextBlock Style="{StaticResource SectionTitleText}" Text="Unity 项目配置 (ProjectSettings)" />
+                    </DockPanel>
+                    <UniformGrid Columns="3" Margin="0,10,0,0">
+                        <StackPanel Margin="0,0,8,0">
+                            <TextBlock Style="{StaticResource CaptionText}" Text="Company Name" />
+                            <TextBox Text="{Binding CompanyName, UpdateSourceTrigger=PropertyChanged}" />
+                        </StackPanel>
+                        <StackPanel Margin="4,0,4,0">
+                            <TextBlock Style="{StaticResource CaptionText}" Text="Product Name" />
+                            <TextBox Text="{Binding ProductName, UpdateSourceTrigger=PropertyChanged}" />
+                        </StackPanel>
+                        <StackPanel Margin="8,0,0,0">
+                            <TextBlock Style="{StaticResource CaptionText}" Text="Bundle Version" />
+                            <TextBox Text="{Binding BundleVersion, UpdateSourceTrigger=PropertyChanged}" />
+                        </StackPanel>
+                    </UniformGrid>
+                    <TextBlock Margin="0,8,0,0" Style="{StaticResource CaptionText}" Text="{Binding BuildScenesSummary}" TextWrapping="Wrap" />
+                </StackPanel>
+            </Border>
+
+            <Border Margin="0,14,0,0" Padding="14" Style="{StaticResource SurfaceBorder}">
                 <StackPanel>
                     <TextBlock Style="{StaticResource SectionTitleText}" Text="Runtime Trace / Replay (M14)" />
                     <WrapPanel Margin="0,10,0,0">

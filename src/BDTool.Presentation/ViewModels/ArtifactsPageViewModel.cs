@@ -17,13 +17,15 @@ public sealed record ArtifactRowViewModel(
     string LastModifiedUtc,
     ArtifactReference Reference);
 
-/// <summary>Artifacts 实装页：分页浏览项目 .bdtool/artifacts/ 并执行受限字节上限预览。</summary>
+/// <summary>Artifacts 实装页：分页浏览项目 .bdtool/artifacts/、受限文本预览与 PNG 图像真图预览。</summary>
 public sealed class ArtifactsPageViewModel : PageViewModelBase, IRefreshablePage
 {
+    private const int MaxImagePreviewBytes = ArtifactPreviewLimits.MaxAllowedBytes;
     private readonly DesktopModulePorts? _ports;
     private ArtifactRowViewModel? _selectedArtifact;
     private string _previewNotice = string.Empty;
     private string _previewContent = string.Empty;
+    private byte[]? _previewImageBytes;
 
     public ArtifactsPageViewModel(DesktopModulePorts? ports = null)
         : base("artifacts", "Artifacts", "截图、日志、测试、构建与 Trace 产物")
@@ -38,7 +40,7 @@ public sealed class ArtifactsPageViewModel : PageViewModelBase, IRefreshablePage
         {
             State = PageViewState.Ready;
             StateTitle = "Artifacts 浏览器就绪";
-            StateMessage = "选择任意产物可按最大 64 KiB 预览限制读取内容。";
+            StateMessage = "选择任意产物可按最大 64 KiB 预览文本，或直接渲染图像截图。";
         }
     }
 
@@ -58,6 +60,21 @@ public sealed class ArtifactsPageViewModel : PageViewModelBase, IRefreshablePage
 
     public string PreviewNotice { get => _previewNotice; private set => SetProperty(ref _previewNotice, value); }
     public string PreviewContent { get => _previewContent; private set => SetProperty(ref _previewContent, value); }
+
+    public byte[]? PreviewImageBytes
+    {
+        get => _previewImageBytes;
+        private set
+        {
+            if (SetProperty(ref _previewImageBytes, value))
+            {
+                OnPropertyChanged(nameof(HasImagePreview));
+            }
+        }
+    }
+
+    public bool HasImagePreview => PreviewImageBytes is { Length: > 0 };
+
     public RelayCommand RefreshCommand { get; }
 
     public async Task RefreshAsync()
@@ -83,9 +100,10 @@ public sealed class ArtifactsPageViewModel : PageViewModelBase, IRefreshablePage
                     item.LastModifiedUtc.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture),
                     item.Reference));
             }
+
             State = page.TotalCount == 0 ? PageViewState.Empty : PageViewState.Ready;
             StateTitle = page.TotalCount == 0 ? "暂无 Artifact" : $"共 {page.TotalCount} 项 Artifact";
-            StateMessage = page.TotalCount == 0 ? "执行测试、截图、Build 验证或 Trace 后产物将显示在这里。" : "预览严格限制单次读取大小。";
+            StateMessage = page.TotalCount == 0 ? "执行测试、截图、Build 验证或 Trace 后产物将显示在这里。" : "文本预览严格限制单次读取大小，图像使用内存解码。";
         }
         catch (Exception ex)
         {
@@ -102,21 +120,32 @@ public sealed class ArtifactsPageViewModel : PageViewModelBase, IRefreshablePage
 
         try
         {
+            var isImage = row.ContentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase);
             var preview = await catalog.PreviewAsync(
                 new ArtifactPreviewRequest
                 {
                     Reference = row.Reference,
-                    MaxBytes = ArtifactPreviewLimits.DefaultMaxBytes
+                    MaxBytes = isImage ? MaxImagePreviewBytes : ArtifactPreviewLimits.DefaultMaxBytes
                 },
                 CancellationToken.None);
 
-            if (row.ContentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
+            if (isImage)
             {
+                if (preview.IsTruncated)
+                {
+                    PreviewImageBytes = null;
+                    PreviewNotice = $"图像超过预览上限（{preview.FileSizeBytes} > {MaxImagePreviewBytes} 字节），已截断，请打开原文件查看。";
+                    PreviewContent = $"[图像字节={preview.FileSizeBytes}B，超过单次 {MaxImagePreviewBytes}B 预览上限]";
+                    return;
+                }
+
+                PreviewImageBytes = preview.Bytes;
                 PreviewNotice = $"图像产物：{row.FileName} ({row.SizeBytes} 字节, type={row.ContentType})";
-                PreviewContent = $"[二进制图像字节前缀={preview.Bytes.Length}B，PNG 魔数校验请查看对应 Activity Proof]";
+                PreviewContent = $"[图像字节={preview.Bytes.Length}B，内存只读解码展示]";
                 return;
             }
 
+            PreviewImageBytes = null;
             var text = Encoding.UTF8.GetString(preview.Bytes);
             PreviewNotice = preview.IsTruncated
                 ? $"已预览前 {preview.Bytes.Length} 字节（完整大小 {preview.FileSizeBytes} 字节，已截断）。"
@@ -125,6 +154,7 @@ public sealed class ArtifactsPageViewModel : PageViewModelBase, IRefreshablePage
         }
         catch (Exception ex)
         {
+            PreviewImageBytes = null;
             PreviewNotice = "预览失败";
             PreviewContent = ex.Message;
         }

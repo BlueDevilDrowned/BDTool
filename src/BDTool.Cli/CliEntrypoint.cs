@@ -158,6 +158,20 @@ public static class CliEntrypoint
                 cancellationToken).ConfigureAwait(false);
         }
 
+        if (string.Equals(command, "init", StringComparison.Ordinal)
+            || string.Equals(command, "discover", StringComparison.Ordinal)
+            || string.Equals(command, "open", StringComparison.Ordinal))
+        {
+            return await RunParsedOperationAsync(
+                ResolveOperationId(command),
+                args,
+                optionStart: 1,
+                allowInput: true,
+                stdout,
+                stderr,
+                cancellationToken).ConfigureAwait(false);
+        }
+
         if (command.StartsWith('-'))
         {
             return WriteInvalidArgument($"未知选项 {command}。", new CliOptions(), stdout, stderr);
@@ -617,12 +631,14 @@ public static class CliEntrypoint
 
         var runtime = runtimeResult.Runtime!;
         var activityId = Guid.NewGuid().ToString("n");
+        var descriptor = runtime.Catalog.Find(operationId);
         var request = new OperationRequest
         {
             OperationId = operationId,
             ProjectPath = runtime.ProjectPath,
             InputJson = inputJson,
-            DryRun = options.DryRun
+            DryRun = options.DryRun,
+            TimeoutSeconds = descriptor is { TimeoutSeconds: > 0 } ? descriptor.TimeoutSeconds : 60
         };
         var activity = new ActivityContext
         {
@@ -858,6 +874,9 @@ public static class CliEntrypoint
     {
         "doctor" => "system.doctor",
         "context" => "project.context",
+        "init" => "project.bootstrap",
+        "discover" => "unity.editor.discover",
+        "open" => "unity.editor.launch",
         _ => command
     };
 
@@ -866,6 +885,9 @@ public static class CliEntrypoint
         writer.WriteLine($"{BDToolIdentity.ExecutableName} {BDToolIdentity.Version}（{BDToolIdentity.ProductName} {BDToolIdentity.Milestone}）");
         writer.WriteLine();
         writer.WriteLine("用法（默认 JSON；--human 切换人类输出）:");
+        writer.WriteLine("  bdtool init [--project <path>] [--dry-run] [--input-json <json>] [--human]");
+        writer.WriteLine("  bdtool discover [--project <path>] [--human]");
+        writer.WriteLine("  bdtool open [--project <path>] [--dry-run] [--human]");
         writer.WriteLine("  bdtool doctor [--project <path>] [--editor-provider akio|official] [--unity-cli <exe>] [--unity-editor <exe>] [--human]");
         writer.WriteLine("  bdtool context [--project <path>] [--editor-provider akio|official] [--unity-cli <exe>] [--unity-editor <exe>] [--human]");
         writer.WriteLine("  bdtool operations list [--project <path>] [--human]");

@@ -3165,6 +3165,720 @@
       "implemented": true,
       "milestone": "M15",
       "availability": "available"
+    },
+    {
+      "id": "unity.editor.discover",
+      "description": "探测本机已安装 Unity Editor、当前运行中的 Unity 实例、Hub 最近项目及插件绑定状态。",
+      "effect": "read",
+      "environment": ["workspace"],
+      "requiredCapabilities": [],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "includeHubProjects": { "type": "boolean" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["installedEditors", "runningEditors", "hubProjects"],
+            "properties": {
+              "currentProjectPath": { "type": "string" },
+              "currentProjectUnityVersion": { "type": "string" },
+              "recommendedProjectPath": { "type": "string" },
+              "recommendedReason": { "type": "string" },
+              "installedEditors": { "type": "array" },
+              "runningEditors": { "type": "array" },
+              "hubProjects": { "type": "array" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S6",
+      "availability": "available"
+    },
+    {
+      "id": "unity.editor.launch",
+      "description": "自动关联已在运行的 Unity Editor 项目，或按项目 UnityVersion 启动匹配的 Unity.exe。",
+      "effect": "runtime",
+      "environment": ["workspace"],
+      "requiredCapabilities": [],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "targetProjectPath": { "type": "string" },
+          "preferredEditorPath": { "type": "string" },
+          "dryRun": { "type": "boolean" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["projectPath", "alreadyRunning", "launched", "dryRun"],
+            "properties": {
+              "projectPath": { "type": "string" },
+              "unityVersion": { "type": "string" },
+              "executablePath": { "type": "string" },
+              "processId": { "type": "integer" },
+              "alreadyRunning": { "type": "boolean" },
+              "launched": { "type": "boolean" },
+              "dryRun": { "type": "boolean" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S6",
+      "availability": "available"
+    },
+    {
+      "id": "unity.package.list",
+      "description": "列出 Unity 项目 Packages/manifest.json 依赖、锁版本与 BDTool/Provider 插件状态。",
+      "effect": "read",
+      "environment": ["workspace"],
+      "requiredCapabilities": ["workspace.read"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["projectPath", "manifestSha256", "packages", "plugins"],
+            "properties": {
+              "projectPath": { "type": "string" },
+              "unityVersion": { "type": "string" },
+              "manifestPath": { "type": "string" },
+              "manifestSha256": { "type": "string" },
+              "packages": { "type": "array" },
+              "plugins": { "type": "array" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S6",
+      "availability": "available"
+    },
+    {
+      "id": "unity.package.install",
+      "description": "在 dry-run、写前备份与 CAS 校验下向 Unity 项目安装 UPM 包或本地插件包。",
+      "effect": "workspace-write",
+      "environment": ["workspace"],
+      "requiredCapabilities": ["workspace.write"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["packageName"],
+        "properties": {
+          "packageName": { "type": "string", "minLength": 1 },
+          "versionOrReference": { "type": "string" },
+          "sourceMode": { "type": "string", "enum": ["auto", "copy", "local-ref", "registry"] },
+          "dryRun": { "type": "boolean" },
+          "expectedManifestSha256": { "type": "string" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["packageName", "action", "dryRun", "changed", "verified"],
+            "properties": {
+              "projectPath": { "type": "string" },
+              "packageName": { "type": "string" },
+              "action": { "type": "string" },
+              "sourceMode": { "type": "string" },
+              "reference": { "type": "string" },
+              "manifestSha256Before": { "type": "string" },
+              "manifestSha256After": { "type": "string" },
+              "backupPath": { "type": "string" },
+              "dryRun": { "type": "boolean" },
+              "changed": { "type": "boolean" },
+              "verified": { "type": "boolean" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S6",
+      "availability": "available"
+    },
+    {
+      "id": "unity.package.remove",
+      "description": "在 dry-run、写前备份与 CAS 校验下从 Unity 项目移除指定 UPM 依赖。",
+      "effect": "workspace-write",
+      "environment": ["workspace"],
+      "requiredCapabilities": ["workspace.write"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["packageName"],
+        "properties": {
+          "packageName": { "type": "string", "minLength": 1 },
+          "dryRun": { "type": "boolean" },
+          "expectedManifestSha256": { "type": "string" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["packageName", "action", "dryRun", "changed", "verified"],
+            "properties": {
+              "packageName": { "type": "string" },
+              "action": { "type": "string" },
+              "manifestSha256Before": { "type": "string" },
+              "manifestSha256After": { "type": "string" },
+              "backupPath": { "type": "string" },
+              "dryRun": { "type": "boolean" },
+              "changed": { "type": "boolean" },
+              "verified": { "type": "boolean" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S6",
+      "availability": "available"
+    },
+    {
+      "id": "unity.plugin.setup",
+      "description": "按 Provider（official/akio/both）一键预览或安装 BDTool Unity 核心包与桥接插件。",
+      "effect": "workspace-write",
+      "environment": ["workspace"],
+      "requiredCapabilities": ["workspace.write"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "provider": { "type": "string", "enum": ["official", "akio", "both"] },
+          "sourceMode": { "type": "string", "enum": ["auto", "copy", "local-ref", "registry"] },
+          "includeTestFramework": { "type": "boolean" },
+          "dryRun": { "type": "boolean" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["provider", "dryRun", "changed", "verified", "items"],
+            "properties": {
+              "projectPath": { "type": "string" },
+              "provider": { "type": "string" },
+              "sourceMode": { "type": "string" },
+              "dryRun": { "type": "boolean" },
+              "changed": { "type": "boolean" },
+              "verified": { "type": "boolean" },
+              "backupPath": { "type": "string" },
+              "items": { "type": "array" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S6",
+      "availability": "available"
+    },
+    {
+      "id": "unity.project.settings",
+      "description": "读取或安全更新 PlayerSettings、Build 场景列表与 Tags/Layers（支持 Editor 在线与离线受控回读）。",
+      "effect": "workspace-write",
+      "environment": ["workspace", "editor"],
+      "requiredCapabilities": ["workspace.read"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "action": { "type": "string", "enum": ["get", "set_player", "set_build_scenes", "add_tag", "add_layer"] },
+          "dryRun": { "type": "boolean" },
+          "preferEditor": { "type": "boolean" },
+          "companyName": { "type": "string" },
+          "productName": { "type": "string" },
+          "bundleVersion": { "type": "string" },
+          "applicationIdentifier": { "type": "string" },
+          "scriptingDefineSymbols": { "type": "string" },
+          "runInBackground": { "type": "boolean" },
+          "buildScenes": { "type": "array" },
+          "tagName": { "type": "string" },
+          "layerName": { "type": "string" },
+          "layerIndex": { "type": "integer", "minimum": 8, "maximum": 31 }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["action", "source", "dryRun", "changed", "verified"],
+            "properties": {
+              "action": { "type": "string" },
+              "source": { "type": "string" },
+              "dryRun": { "type": "boolean" },
+              "changed": { "type": "boolean" },
+              "verified": { "type": "boolean" },
+              "companyName": { "type": "string" },
+              "productName": { "type": "string" },
+              "bundleVersion": { "type": "string" },
+              "applicationIdentifier": { "type": "string" },
+              "scriptingDefineSymbols": { "type": "string" },
+              "runInBackground": { "type": "boolean" },
+              "buildScenes": { "type": "array" },
+              "tags": { "type": "array" },
+              "layers": { "type": "array" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S6",
+      "availability": "available"
+    },
+    {
+      "id": "project.bootstrap",
+      "description": "一键初始化项目接入 BDTool：安装 Unity 插件、项目 Skills、Agent Profiles 与 .codex/config.toml/.mcp.json。",
+      "effect": "workspace-write",
+      "environment": ["workspace"],
+      "requiredCapabilities": ["workspace.write"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "provider": { "type": "string", "enum": ["official", "akio", "both"] },
+          "sourceMode": { "type": "string", "enum": ["auto", "copy", "local-ref", "registry"] },
+          "installPlugins": { "type": "boolean" },
+          "installSkills": { "type": "boolean" },
+          "installAgents": { "type": "boolean" },
+          "setupCodexMcp": { "type": "boolean" },
+          "setupMcpJson": { "type": "boolean" },
+          "dryRun": { "type": "boolean" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["projectPath", "provider", "dryRun", "isUnityProject", "summary"],
+            "properties": {
+              "projectPath": { "type": "string" },
+              "provider": { "type": "string" },
+              "dryRun": { "type": "boolean" },
+              "isUnityProject": { "type": "boolean" },
+              "unityVersion": { "type": "string" },
+              "editorRunning": { "type": "boolean" },
+              "pluginsChanged": { "type": "boolean" },
+              "skillsInstalledCount": { "type": "integer" },
+              "agentsInstalledCount": { "type": "integer" },
+              "codexMcpChanged": { "type": "boolean" },
+              "mcpJsonChanged": { "type": "boolean" },
+              "changedFiles": { "type": "array" },
+              "summary": { "type": "string" },
+              "reportArtifact": { "type": ["object", "null"] }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": ["application/json"],
+      "implemented": true,
+      "milestone": "S6",
+      "availability": "available"
+    },
+    {
+      "id": "unity.script.create",
+      "description": "在项目 Assets/ 下预览或创建规范化 C# 脚本并记录 SHA-256。",
+      "effect": "workspace-write",
+      "environment": ["workspace"],
+      "requiredCapabilities": ["workspace.write"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "assetPath": { "type": "string" },
+          "name": { "type": "string" },
+          "folder": { "type": "string" },
+          "namespaceName": { "type": "string" },
+          "baseClass": { "type": "string" },
+          "sourceCode": { "type": "string" },
+          "overwrite": { "type": "boolean" },
+          "dryRun": { "type": "boolean" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["assetPath", "className", "sha256", "dryRun", "created", "requiresRecompile"],
+            "properties": {
+              "assetPath": { "type": "string" },
+              "className": { "type": "string" },
+              "sha256": { "type": "string" },
+              "dryRun": { "type": "boolean" },
+              "created": { "type": "boolean" },
+              "overwrote": { "type": "boolean" },
+              "requiresRecompile": { "type": "boolean" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S7",
+      "availability": "available"
+    },
+    {
+      "id": "unity.script.recompile",
+      "description": "触发在线 Unity Editor 刷新资产并重新编译脚本，容忍 Domain Reload 并返回编译错误/状态。",
+      "effect": "editor-write",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.script.recompile"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "focus": { "type": "boolean" },
+          "timeoutSeconds": { "type": "integer", "minimum": 5, "maximum": 600 }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["status", "compiled", "failed", "compilationFailed"],
+            "properties": {
+              "status": { "type": "string" },
+              "compiled": { "type": "boolean" },
+              "failed": { "type": "boolean" },
+              "compilationFailed": { "type": "boolean" },
+              "durationMs": { "type": "integer" },
+              "errors": { "type": "array" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 180,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S7",
+      "availability": "available"
+    },
+    {
+      "id": "unity.script.attach",
+      "description": "按 scriptPath 或已编译 typeName 将 MonoBehaviour 脚本安全挂载到目标 GameObject。",
+      "effect": "editor-write",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.script.attach"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["target"],
+        "properties": {
+          "target": { "type": "string", "minLength": 1 },
+          "scriptPath": { "type": "string" },
+          "typeName": { "type": "string" },
+          "dryRun": { "type": "boolean" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["target", "componentName", "dryRun", "attached", "verified"],
+            "properties": {
+              "target": { "type": "string" },
+              "scriptPath": { "type": "string" },
+              "typeName": { "type": "string" },
+              "componentName": { "type": "string" },
+              "dryRun": { "type": "boolean" },
+              "attached": { "type": "boolean" },
+              "verified": { "type": "boolean" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S7",
+      "availability": "available"
+    },
+    {
+      "id": "workflow.author-script",
+      "description": "闭环工作流：创建 C# 脚本 → 触发 Unity 编译 → 可选挂载到场景对象 → 写验证报告。",
+      "effect": "editor-write",
+      "environment": ["workspace", "editor"],
+      "requiredCapabilities": ["workspace.write", "editor.status", "unity.script.recompile", "unity.script.attach"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "assetPath": { "type": "string" },
+          "name": { "type": "string" },
+          "folder": { "type": "string" },
+          "namespaceName": { "type": "string" },
+          "baseClass": { "type": "string" },
+          "sourceCode": { "type": "string" },
+          "overwrite": { "type": "boolean" },
+          "target": { "type": "string" },
+          "dryRun": { "type": "boolean" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["assetPath", "className", "dryRun", "compiled", "attached", "verified"],
+            "properties": {
+              "assetPath": { "type": "string" },
+              "className": { "type": "string" },
+              "target": { "type": "string" },
+              "dryRun": { "type": "boolean" },
+              "compiled": { "type": "boolean" },
+              "attached": { "type": "boolean" },
+              "verified": { "type": "boolean" },
+              "failedStage": { "type": "string" },
+              "message": { "type": "string" },
+              "reportArtifact": { "type": ["object", "null"] }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 240,
+      "artifacts": ["application/json"],
+      "implemented": true,
+      "milestone": "S7",
+      "availability": "available"
+    },
+    {
+      "id": "unity.asset.find",
+      "description": "按关键字、类型与目录检索项目资产（Editor 在线走 AssetDatabase，离线回退磁盘 Assets 索引）。",
+      "effect": "read",
+      "environment": ["workspace", "editor"],
+      "requiredCapabilities": ["workspace.read"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "query": { "type": "string" },
+          "assetType": { "type": "string" },
+          "folder": { "type": "string" },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["source", "totalCount", "items"],
+            "properties": {
+              "source": { "type": "string" },
+              "query": { "type": "string" },
+              "assetType": { "type": "string" },
+              "folder": { "type": "string" },
+              "totalCount": { "type": "integer" },
+              "items": { "type": "array" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S7",
+      "availability": "available"
+    },
+    {
+      "id": "unity.gameobject.component-remove",
+      "description": "从场景 GameObject 安全移除非 Transform 组件，支持 dry-run 预检与回读确认。",
+      "effect": "editor-write",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.gameobject.component-remove"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["target", "componentType"],
+        "properties": {
+          "target": { "type": "string", "minLength": 1 },
+          "componentType": { "type": "string", "minLength": 1 },
+          "dryRun": { "type": "boolean" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["target", "componentType", "dryRun", "removed", "verified"],
+            "properties": {
+              "target": { "type": "string" },
+              "componentType": { "type": "string" },
+              "dryRun": { "type": "boolean" },
+              "removed": { "type": "boolean" },
+              "verified": { "type": "boolean" },
+              "remainingComponents": { "type": "array" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S7",
+      "availability": "available"
     }
   ]
 }

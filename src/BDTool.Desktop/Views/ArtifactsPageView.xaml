@@ -25,8 +25,14 @@
             </ListBox>
             <Border Margin="0,14,0,0" Padding="14" Style="{StaticResource SurfaceBorder}">
                 <StackPanel>
-                    <TextBlock Style="{StaticResource CaptionText}" Text="PREVIEW (64 KiB CAP)" />
+                    <TextBlock Style="{StaticResource CaptionText}" Text="PREVIEW (TEXT 64 KiB / IMAGE MEMORY DECODE)" />
                     <TextBlock Margin="0,4,0,6" Style="{StaticResource SecondaryText}" Text="{Binding PreviewNotice}" TextWrapping="Wrap" />
+                    <Image
+                        MaxHeight="300"
+                        Margin="0,4,0,8"
+                        Source="{Binding PreviewImageBytes, Converter={StaticResource ImageBytesConverter}}"
+                        Stretch="Uniform"
+                        Visibility="{Binding HasImagePreview, Converter={StaticResource BooleanToVisibilityConverter}}" />
                     <TextBox IsReadOnly="True" FontFamily="{StaticResource font.code}" Text="{Binding PreviewContent, Mode=OneWay}" TextWrapping="Wrap" Height="220" VerticalScrollBarVisibility="Auto" />
                 </StackPanel>
             </Border>

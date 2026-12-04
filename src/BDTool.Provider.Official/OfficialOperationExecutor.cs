@@ -113,6 +113,26 @@ internal sealed class OfficialOperationExecutor
         {
             OfficialStage5Protocol.ValidateRuntimePlayModeInput(root);
         }
+        else if (request.OperationId is "unity.project.settings.get" or CapabilityIds.UnityProjectSettings)
+        {
+            OfficialStage67Protocol.ValidateProjectSettingsInput(root);
+        }
+        else if (request.OperationId == CapabilityIds.UnityScriptRecompile)
+        {
+            OfficialStage67Protocol.ValidateScriptRecompileInput(root);
+        }
+        else if (request.OperationId == CapabilityIds.UnityScriptAttach)
+        {
+            OfficialStage67Protocol.ValidateScriptAttachInput(root);
+        }
+        else if (request.OperationId == CapabilityIds.UnityAssetFind)
+        {
+            OfficialStage67Protocol.ValidateAssetFindInput(root);
+        }
+        else if (request.OperationId == CapabilityIds.UnityGameObjectComponentRemove)
+        {
+            OfficialStage67Protocol.ValidateComponentRemoveInput(root);
+        }
         else if (request.OperationId == "project.prefab-set-active")
         {
             var assetPath = RequireString(root, "assetPath");
@@ -347,6 +367,52 @@ internal sealed class OfficialOperationExecutor
 
             case CapabilityIds.UnityRuntimePlayMode:
                 return await OfficialStage5Protocol.ControlPlayModeAsync(
+                        _client,
+                        input,
+                        projectPath,
+                        timeoutMilliseconds,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+            case "unity.project.settings.get":
+            case CapabilityIds.UnityProjectSettings:
+                return await OfficialStage67Protocol.ExecuteProjectSettingsAsync(
+                        _client,
+                        input,
+                        projectPath,
+                        timeoutMilliseconds,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+            case CapabilityIds.UnityScriptRecompile:
+                return await OfficialStage67Protocol.ExecuteScriptRecompileAsync(
+                        _client,
+                        input,
+                        projectPath,
+                        timeoutMilliseconds,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+            case CapabilityIds.UnityScriptAttach:
+                return await OfficialStage67Protocol.ExecuteScriptAttachAsync(
+                        _client,
+                        input,
+                        projectPath,
+                        timeoutMilliseconds,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+            case CapabilityIds.UnityAssetFind:
+                return await OfficialStage67Protocol.ExecuteAssetFindAsync(
+                        _client,
+                        input,
+                        projectPath,
+                        timeoutMilliseconds,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+            case CapabilityIds.UnityGameObjectComponentRemove:
+                return await OfficialStage67Protocol.ExecuteComponentRemoveAsync(
                         _client,
                         input,
                         projectPath,

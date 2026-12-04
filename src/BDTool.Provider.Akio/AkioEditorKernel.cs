@@ -53,11 +53,18 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             [CapabilityIds.UnityAnimatorController] = new(AkioStage5Protocol.CreateAnimatorControllerToolName, true),
             [CapabilityIds.UnityProfilerSnapshot] = new(AkioStage5Protocol.ProfilerGetMetricsToolName, false),
             [CapabilityIds.UnityRuntimePlayMode] = new(AkioStage5Protocol.GetEditorStateToolName, false),
+            ["unity.project.settings.get"] = new(AkioStage67Protocol.GetProjectSettingsToolName, false),
+            [CapabilityIds.UnityProjectSettings] = new(AkioStage67Protocol.UpdateProjectSettingsToolName, true),
+            [CapabilityIds.UnityScriptRecompile] = new(AkioStage67Protocol.ManageAssetDatabaseToolName, true),
+            [CapabilityIds.UnityScriptAttach] = new(AkioStage67Protocol.AddComponentToolName, true),
+            [CapabilityIds.UnityAssetFind] = new(AkioStage67Protocol.ManageAssetDatabaseToolName, false),
+            [CapabilityIds.UnityGameObjectComponentRemove] = new(AkioStage67Protocol.RemoveComponentToolName, true),
             [PrefabSetActiveOperationId] = new("bdtool_core_prefab_set_active", true)
         };
 
     /// <summary>一个操作声明对应的上游工具及其是否允许写入。</summary>
     private sealed record OperationTool(string ToolName, bool ExpectedMutating);
+    private sealed record Stage67Dispatch(string OperationId, string InputJson);
 
     private readonly AkioEditorOptions _options;
     private readonly IUnityCliProcessRunner _runner;
@@ -142,6 +149,11 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 [CapabilityIds.UnityAnimatorController] = true,
                 [CapabilityIds.UnityProfilerSnapshot] = true,
                 [CapabilityIds.UnityRuntimePlayMode] = true,
+                [CapabilityIds.UnityProjectSettings] = true,
+                [CapabilityIds.UnityScriptRecompile] = true,
+                [CapabilityIds.UnityScriptAttach] = true,
+                [CapabilityIds.UnityAssetFind] = true,
+                [CapabilityIds.UnityGameObjectComponentRemove] = true,
                 [CapabilityIds.UnityTimelineManage] = true,
                 [CapabilityIds.UnityAddressablesBuild] = true,
                 [CapabilityIds.UnityVfxManage] = true,
@@ -335,6 +347,31 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             ValidateNonMutatingPublicRequest(request);
             inputDryRun = false;
         }
+        else if (operationId is "unity.project.settings.get"
+                 or CapabilityIds.UnityProjectSettings
+                 or CapabilityIds.UnityScriptRecompile
+                 or CapabilityIds.UnityScriptAttach
+                 or CapabilityIds.UnityAssetFind
+                 or CapabilityIds.UnityGameObjectComponentRemove)
+        {
+            if (operationId is "unity.project.settings.get" or CapabilityIds.UnityAssetFind)
+            {
+                ValidateNonMutatingPublicRequest(request);
+                inputDryRun = false;
+                stage5Request = new Stage67Dispatch(operationId, inputJson);
+            }
+            else
+            {
+                ValidateOperationRequest(request, operation, inputJson);
+                inputDryRun = ResolveStage67WriteDryRun(
+                    request,
+                    operationId,
+                    inputJson,
+                    out var normalizedStage67Input);
+                inputJson = normalizedStage67Input;
+                stage5Request = new Stage67Dispatch(operationId, inputJson);
+            }
+        }
         else
         {
             inputDryRun = ValidateOperationRequest(request, operation, inputJson);
@@ -415,9 +452,16 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 cancellationToken.ThrowIfCancellationRequested();
             }
 
+            // manage_asset_database 在 unity-cli 工具级标为 mutating=true（包含增删刷新），
+            // 但 unity.asset.find 仅固定调用只读子动作 action="find_assets"，因此 schema 校验按工具真实标记放行，
+            // 而 BDTool 侧的 HasWriteRisk 与请求校验仍保持 ExpectedMutating=false。
+            var schemaExpectedMutating = string.Equals(operationId, CapabilityIds.UnityAssetFind, StringComparison.Ordinal)
+                ? true
+                : operation.ExpectedMutating;
+
             await EnsureToolSchemaAsync(
                     operation.ToolName,
-                    operation.ExpectedMutating,
+                    schemaExpectedMutating,
                     projectPath,
                     timeoutMilliseconds,
                     cancellationToken,
@@ -2978,6 +3022,20 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                     await AkioStage5Protocol.ExecuteProfilerAsync(InvokeJsonAsync, job.CreateHandle(OperationStatus.Running), timeoutMilliseconds, job.CancellationToken).ConfigureAwait(false),
                 AkioStage5Protocol.PlayModeRequest pm =>
                     await AkioStage5Protocol.ExecutePlayModeAsync(InvokeJsonAsync, job.CreateHandle(OperationStatus.Running), pm, timeoutMilliseconds, job.CancellationToken).ConfigureAwait(false),
+                Stage67Dispatch s67 =>
+                    await AkioStage67Protocol.ExecuteAsync(
+                        async (toolName, toolInput, ms, ct) =>
+                        {
+                            var raw = await InvokeJsonAsync(toolName, toolInput, ms, ct).ConfigureAwait(false);
+                            using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(raw) ? "{}" : raw);
+                            return doc.RootElement.Clone();
+                        },
+                        job.CreateHandle(OperationStatus.Running),
+                        s67.OperationId,
+                        s67.InputJson,
+                        projectPath,
+                        timeoutMilliseconds,
+                        job.CancellationToken).ConfigureAwait(false),
                 _ => throw new EditorException(ErrorCodes.InternalError, "未知的 Stage 5 请求。")
             };
         }
@@ -3753,6 +3811,98 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         }
 
         return dryRun.GetBoolean();
+    }
+
+    /// <summary>
+    /// 解析 Stage 6/7 写操作输入的 dryRun，保证 Job.HasWriteRisk 与协议实际是否写入一致：
+    /// 显式 dryRun=false 与 request.DryRun=true 冲突时直接拒绝；
+    /// 缺失 dryRun 时按协议/Handler 默认语义处理，且在 request.DryRun=true 时补齐 dryRun=true。
+    /// </summary>
+    private static bool ResolveStage67WriteDryRun(
+        EditorOperationRequest request,
+        string operationId,
+        string inputJson,
+        out string normalizedInputJson)
+    {
+        using var document = JsonDocument.Parse(inputJson);
+        var root = document.RootElement;
+        if (root.ValueKind != JsonValueKind.Object)
+        {
+            throw new EditorException(
+                ErrorCodes.InvalidArgument,
+                "Stage 6/7 操作输入必须是 JSON 对象。",
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["stage"] = "input",
+                    ["reason"] = "stage67_input_not_object",
+                    ["operationId"] = operationId
+                });
+        }
+
+        if (root.TryGetProperty("dryRun", out var dryRunElement))
+        {
+            if (dryRunElement.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            {
+                throw new EditorException(
+                    ErrorCodes.InvalidArgument,
+                    "Stage 6/7 操作输入中的 dryRun 必须是布尔值。",
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["stage"] = "input",
+                        ["reason"] = "stage67_dry_run_invalid",
+                        ["operationId"] = operationId
+                    });
+            }
+
+            var explicitDryRun = dryRunElement.ValueKind == JsonValueKind.True;
+            if (request.DryRun && !explicitDryRun)
+            {
+                throw new EditorException(
+                    ErrorCodes.InvalidArgument,
+                    "请求的 DryRun=true 与输入中的 dryRun=false 不一致。",
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["stage"] = "input",
+                        ["reason"] = "stage67_dry_run_mismatch",
+                        ["operationId"] = operationId
+                    });
+            }
+
+            normalizedInputJson = inputJson;
+            return explicitDryRun;
+        }
+
+        if (request.DryRun)
+        {
+            normalizedInputJson = operationId == CapabilityIds.UnityProjectSettings
+                ? inputJson
+                : EnsureDryRunTrueJson(root);
+            return true;
+        }
+
+        normalizedInputJson = inputJson;
+        return operationId == CapabilityIds.UnityProjectSettings;
+    }
+
+    private static string EnsureDryRunTrueJson(JsonElement root)
+    {
+        using var stream = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(stream))
+        {
+            writer.WriteStartObject();
+            foreach (var prop in root.EnumerateObject())
+            {
+                if (!string.Equals(prop.Name, "dryRun", StringComparison.Ordinal))
+                {
+                    prop.WriteTo(writer);
+                }
+            }
+
+            writer.WriteBoolean("dryRun", true);
+            writer.WriteEndObject();
+        }
+
+        return System.Text.Encoding.UTF8.GetString(stream.ToArray());
     }
 
     /// <summary>用上游的绝对路径证明工程归属，不允许根据调用进程的当前目录补全身份。</summary>

@@ -52,7 +52,7 @@
     </Window.Resources>
     <Grid Background="{DynamicResource brush.background.canvas}">
         <Grid.RowDefinitions>
-            <RowDefinition Height="52" />
+            <RowDefinition Height="56" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
             <RowDefinition Height="180" />
@@ -74,25 +74,40 @@
                 <StackPanel VerticalAlignment="Center">
                     <TextBlock FontSize="14" FontWeight="SemiBold" Text="BDTool Studio" />
                     <TextBlock
-                        MaxWidth="680"
+                        MaxWidth="560"
                         Style="{StaticResource CaptionText}"
                         Text="{Binding ProjectPath}"
                         TextTrimming="CharacterEllipsis"
                         ToolTip="{Binding ProjectPath}" />
                 </StackPanel>
-                <StackPanel Grid.Column="1" Margin="16,0" VerticalAlignment="Center">
+                <StackPanel Grid.Column="1" Margin="14,0" VerticalAlignment="Center">
                     <TextBlock Style="{StaticResource CaptionText}" Text="UNITY" />
                     <TextBlock Style="{StaticResource SecondaryText}" Text="{Binding UnityStatus}" />
                 </StackPanel>
-                <StackPanel Grid.Column="2" Margin="16,0" VerticalAlignment="Center">
+                <StackPanel Grid.Column="2" Margin="14,0" VerticalAlignment="Center">
                     <TextBlock Style="{StaticResource CaptionText}" Text="PROVIDER" />
-                    <TextBlock Style="{StaticResource SecondaryText}" Text="{Binding ProviderStatus}" />
+                    <Button
+                        Padding="8,3"
+                        Command="{Binding ToggleProviderCommand}"
+                        Content="{Binding ActiveProviderId}"
+                        ToolTip="点击切换 akio / official Provider" />
                 </StackPanel>
-                <Button
-                    Grid.Column="3"
-                    MinWidth="112"
-                    Command="{Binding ToggleCommandPaletteCommand}"
-                    Content="命令  Ctrl+K" />
+                <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button
+                        Margin="0,0,8,0"
+                        AutomationProperties.AutomationId="ShellProjectSwitchButton"
+                        Command="{Binding ToggleProjectSwitcherCommand}"
+                        Content="关联/切换项目" />
+                    <Button
+                        Margin="0,0,8,0"
+                        AutomationProperties.AutomationId="ShellLaunchUnityButton"
+                        Command="{Binding LaunchUnityCommand}"
+                        Content="打开 Unity" />
+                    <Button
+                        MinWidth="100"
+                        Command="{Binding ToggleCommandPaletteCommand}"
+                        Content="命令  Ctrl+K" />
+                </StackPanel>
             </Grid>
         </Border>
 
@@ -101,7 +116,7 @@
             Padding="16,9"
             Background="{DynamicResource brush.danger}"
             Visibility="{Binding HasGlobalError, Converter={StaticResource BooleanToVisibilityConverter}}">
-            <TextBlock Foreground="White" Text="{Binding GlobalError}" TextWrapping="Wrap" />
+            <TextBlock Foreground="{DynamicResource brush.text.primary}" Text="{Binding GlobalError}" TextWrapping="Wrap" />
         </Border>
 
         <Grid Grid.Row="2">
@@ -168,9 +183,17 @@
                         TextTrimming="CharacterEllipsis"
                         ToolTip="{Binding ProjectPath}" />
                     <TextBlock
-                        Margin="0,20,0,0"
+                        Margin="0,12,0,0"
+                        Style="{StaticResource CaptionText}"
+                        Text="ACTIVE PROVIDER" />
+                    <TextBlock
+                        Margin="0,4,0,0"
                         Style="{StaticResource SecondaryText}"
-                        Text="全部 8 个工作区模块已接入实时项目端口，所有执行动作经 Gateway 写入审计与 Artifact。"
+                        Text="{Binding ProviderStatus}" />
+                    <TextBlock
+                        Margin="0,16,0,0"
+                        Style="{StaticResource SecondaryText}"
+                        Text="支持自动关联已打开 Unity、浏览/打开本地项目、安装 BDTool/UPM 插件与一键配置 AI 工作环境。"
                         TextWrapping="Wrap" />
                 </StackPanel>
             </Border>
@@ -231,6 +254,60 @@
                 </ListBox>
             </Grid>
         </Border>
+
+        <!-- Unity 项目关联与切换面板 -->
+        <Grid
+            Grid.RowSpan="4"
+            Panel.ZIndex="25"
+            Background="{DynamicResource brush.overlay.scrim}"
+            Visibility="{Binding IsProjectSwitcherOpen, Converter={StaticResource BooleanToVisibilityConverter}}">
+            <Border
+                Width="740"
+                Padding="20"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Top"
+                Margin="0,70,0,0"
+                Style="{StaticResource SurfaceBorder}">
+                <StackPanel>
+                    <DockPanel>
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                            <Button Margin="0,0,8,0" Command="{Binding DiscoverProjectsCommand}" Content="刷新探测" />
+                            <Button Margin="0,0,8,0" Style="{StaticResource PrimaryButton}" Command="{Binding AssociateRunningUnityCommand}" Content="自动关联运行中 Unity" />
+                            <Button Command="{Binding CloseProjectSwitcherCommand}" Content="关闭" />
+                        </StackPanel>
+                        <TextBlock Style="{StaticResource SectionTitleText}" Text="Unity 项目关联与切换" />
+                    </DockPanel>
+                    <TextBlock Margin="0,8,0,10" Style="{StaticResource SecondaryText}" Text="{Binding DiscoverySummary}" TextWrapping="Wrap" />
+                    <DockPanel Margin="0,0,0,10">
+                        <Button DockPanel.Dock="Right" Margin="8,0,0,0" Command="{Binding SwitchToManualProjectCommand}" Content="切换绑定" />
+                        <Button DockPanel.Dock="Right" Margin="8,0,0,0" Command="{Binding BrowseProjectCommand}" Content="浏览目录..." />
+                        <TextBox Text="{Binding ManualProjectPath, UpdateSourceTrigger=PropertyChanged}" ToolTip="输入或选择 Unity 项目路径" />
+                    </DockPanel>
+                    <ListBox
+                        MaxHeight="300"
+                        ItemsSource="{Binding DiscoveredProjects}"
+                        SelectedItem="{Binding SelectedDiscoveredProject}"
+                        VirtualizingPanel.IsVirtualizing="False">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <DockPanel Margin="2">
+                                    <TextBlock DockPanel.Dock="Right" Style="{StaticResource CaptionText}" Text="{Binding StatusBadge}" />
+                                    <StackPanel>
+                                        <TextBlock FontWeight="SemiBold" Text="{Binding Title}" />
+                                        <TextBlock Style="{StaticResource SecondaryText}" Text="{Binding ProjectPath}" />
+                                        <TextBlock Style="{StaticResource CaptionText}" Text="{Binding UnityVersion}" />
+                                    </StackPanel>
+                                </DockPanel>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                    <DockPanel Margin="0,12,0,0">
+                        <Button DockPanel.Dock="Right" Style="{StaticResource PrimaryButton}" Command="{Binding SwitchSelectedProjectCommand}" Content="切换到选中项目" />
+                        <TextBlock VerticalAlignment="Center" Style="{StaticResource CaptionText}" Text="选中运行中的 Unity 实例可直接热切换全量工作区端口。" />
+                    </DockPanel>
+                </StackPanel>
+            </Border>
+        </Grid>
 
         <Grid
             Grid.RowSpan="4"

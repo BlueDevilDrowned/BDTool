@@ -82,6 +82,19 @@ namespace BDTool.Contracts.Providers
         public const string UnityAddressablesBuild = "unity.addressables.build";
         public const string UnityVfxManage = "unity.vfx.manage";
         public const string UnityInputManage = "unity.input.manage";
+        public const string UnityEditorDiscover = "unity.editor.discover";
+        public const string UnityEditorLaunch = "unity.editor.launch";
+        public const string UnityPackageList = "unity.package.list";
+        public const string UnityPackageInstall = "unity.package.install";
+        public const string UnityPackageRemove = "unity.package.remove";
+        public const string UnityPluginSetup = "unity.plugin.setup";
+        public const string UnityProjectSettings = "unity.project.settings";
+        public const string ProjectBootstrap = "project.bootstrap";
+        public const string UnityScriptCreate = "unity.script.create";
+        public const string UnityScriptRecompile = "unity.script.recompile";
+        public const string UnityScriptAttach = "unity.script.attach";
+        public const string UnityAssetFind = "unity.asset.find";
+        public const string UnityGameObjectComponentRemove = "unity.gameobject.component-remove";
         public const string EditorJob = "editor.job";
         public const string EditorCancel = "editor.cancel";
     }

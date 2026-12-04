@@ -1,5 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using BDTool.Application.Serialization;
 using BDTool.Contracts;
 using BDTool.Contracts.Activity;
@@ -21,7 +23,7 @@ public sealed record OperationRowViewModel(
     string ResultSchemaJson,
     string RequiredCapabilitiesText);
 
-/// <summary>Operations 实装页：浏览公共 Catalog、Schema 与能力门禁，并通过 Gateway 受控执行。</summary>
+/// <summary>Operations 实装页：浏览公共 Catalog、Schema、从 Schema 生成示例输入，并通过 Gateway 受控执行。</summary>
 public sealed class OperationsPageViewModel : PageViewModelBase, IRefreshablePage
 {
     private readonly DesktopModulePorts? _ports;
@@ -38,6 +40,9 @@ public sealed class OperationsPageViewModel : PageViewModelBase, IRefreshablePag
     {
         _ports = ports;
         RefreshCommand = new RelayCommand(() => _ = RefreshAsync());
+        GenerateSampleInputCommand = new RelayCommand(
+            () => GenerateSampleInput(),
+            () => SelectedOperation is not null);
         ExecuteCommand = new RelayCommand(() => _ = ExecuteSelectedAsync(), () => CanExecuteSelected());
 
         if (_ports?.Catalog is null)
@@ -75,6 +80,7 @@ public sealed class OperationsPageViewModel : PageViewModelBase, IRefreshablePag
             if (SetProperty(ref _selectedOperation, value))
             {
                 ExecuteCommand.RaiseCanExecuteChanged();
+                GenerateSampleInputCommand.RaiseCanExecuteChanged();
             }
         }
     }
@@ -85,7 +91,97 @@ public sealed class OperationsPageViewModel : PageViewModelBase, IRefreshablePag
     public StatusSemantic ExecutionSemantic { get => _executionSemantic; private set => SetProperty(ref _executionSemantic, value); }
 
     public RelayCommand RefreshCommand { get; }
+    public RelayCommand GenerateSampleInputCommand { get; }
     public RelayCommand ExecuteCommand { get; }
+
+    public void GenerateSampleInput()
+    {
+        if (SelectedOperation is null)
+        {
+            return;
+        }
+
+        InputJsonText = BuildSampleInputFromSchema(SelectedOperation.InputSchemaJson);
+    }
+
+    internal static string BuildSampleInputFromSchema(string schemaJson)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(schemaJson) ? "{}" : schemaJson);
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("properties", out var props) || props.ValueKind != JsonValueKind.Object)
+            {
+                return "{}";
+            }
+
+            var required = new HashSet<string>(StringComparer.Ordinal);
+            if (root.TryGetProperty("required", out var reqEl) && reqEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var r in reqEl.EnumerateArray())
+                {
+                    if (r.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(r.GetString()))
+                    {
+                        required.Add(r.GetString()!);
+                    }
+                }
+            }
+
+            var obj = new JsonObject();
+            foreach (var prop in props.EnumerateObject())
+            {
+                if (!required.Contains(prop.Name) && prop.Name != "dryRun")
+                {
+                    continue;
+                }
+
+                obj[prop.Name] = BuildSampleValue(prop.Name, prop.Value);
+            }
+
+            if (props.TryGetProperty("dryRun", out _) && !obj.ContainsKey("dryRun"))
+            {
+                obj["dryRun"] = true;
+            }
+
+            return obj.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+        }
+        catch
+        {
+            return "{}";
+        }
+    }
+
+    private static JsonNode BuildSampleValue(string name, JsonElement schema)
+    {
+        if (name == "dryRun")
+        {
+            return JsonValue.Create(true);
+        }
+
+        if (schema.TryGetProperty("enum", out var enumEl) && enumEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in enumEl.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String)
+                {
+                    return JsonValue.Create(item.GetString() ?? string.Empty);
+                }
+            }
+        }
+
+        var type = schema.TryGetProperty("type", out var tEl) && tEl.ValueKind == JsonValueKind.String
+            ? tEl.GetString()
+            : "string";
+        return type switch
+        {
+            "boolean" => JsonValue.Create(false),
+            "integer" => JsonValue.Create(schema.TryGetProperty("minimum", out var minEl) && minEl.TryGetInt32(out var min) ? min : 1),
+            "number" => JsonValue.Create(1.0),
+            "array" => new JsonArray(),
+            "object" => new JsonObject(),
+            _ => JsonValue.Create(name.Contains("Path", StringComparison.OrdinalIgnoreCase) ? "Assets/" : string.Empty)
+        };
+    }
 
     private void LoadCatalog()
     {
@@ -103,6 +199,7 @@ public sealed class OperationsPageViewModel : PageViewModelBase, IRefreshablePag
                 op.ResultSchemaJson,
                 string.Join(", ", op.RequiredCapabilities)));
         }
+
         ApplyFilter();
         if (FilteredOperations.Count > 0 && SelectedOperation is null)
         {
@@ -147,12 +244,14 @@ public sealed class OperationsPageViewModel : PageViewModelBase, IRefreshablePag
         {
             ExecutionSummary = $"正在通过 Gateway 执行 {op.Id}...";
             ExecutionSemantic = StatusSemantic.Running;
+            var catalogTimeout = _ports.Catalog?.Find(op.Id)?.TimeoutSeconds ?? 60;
             var result = await gateway.ExecuteAsync(
                 new OperationRequest
                 {
                     OperationId = op.Id,
                     ProjectPath = _ports.ProjectPath,
-                    InputJson = string.IsNullOrWhiteSpace(InputJsonText) ? "{}" : InputJsonText
+                    InputJson = string.IsNullOrWhiteSpace(InputJsonText) ? "{}" : InputJsonText,
+                    TimeoutSeconds = catalogTimeout > 0 ? catalogTimeout : 60
                 },
                 new ActivityContext
                 {

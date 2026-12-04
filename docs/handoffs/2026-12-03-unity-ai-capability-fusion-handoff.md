@@ -1,13 +1,11 @@
 # BDTool Unity AI 能力融合：快速交接
 
-- 快照日期：2026-12-03（Asia/Shanghai）
+- 快照日期：2026-12-04（Asia/Shanghai）
 - 交接文档角色：当前项目现状快照与恢复入口，不是执行计划，不承载历史长文
 - 计划入口：[`当前执行计划`](../plans/2026-12-02-unity-ai-capability-fusion-active-plan.md)
 - 支持资料：[`support/README.md`](../support/README.md)
-- 当前分支：`codex/fusion-plan`
-- 整理前计划分支远端 SHA：`29301ba6c04cf105dd083ca8904c25b6b219fa99`
-- 本轮最终计划提交 `codex/fusion-plan=de447cc` 已推送；独立干净 worktree 已将该提交同步到 `origin/main`，最终远端 SHA 以交付前核验为准。
-- 本轮目标：整理 `E:/AI/BDTools` 文档层级，审查主线代码/文档/计划状态，并让主线同步已完成阶段；不推进 P1/B2/M12
+- 当前分支：`main`（与 `origin/main` 同步）
+- 本轮目标：完成 **Stage 6–8** 实机验收与主线闭环，并准备 Stage 9 技术方案评审
 
 ## 1. 当前工作区结构
 
@@ -45,10 +43,11 @@ E:/AI/BDTools/
 - 已完成 Stage 3 (P3) `unity.prefab.create`/`instantiate`/`apply-instance`/`revert-instance`（[ADR 0033](../support/decisions/0033-p3-prefab-authoring.md)）：Official（`5755667dbd2248a996beceb74e47d26c`）与 Akio（`354d082eebf6401bb05da46b5a2cdd95`）各自 13/13 CLI/MCP 实机调用全部通过，脱敏收据见 [`2026-12-03-p3-prefab-authoring.json`](../support/evidence/2026-12-03-p3-prefab-authoring.json)。
 - 已完成 Stage 4 (M12) `job.list`/`status`/`cancel`、`unity.tests.run`/`status`、`unity.screenshot.capture`（[ADR 0034](../support/decisions/0034-m12-tests-screenshot-jobs.md)）：Official（`d3b860e439194f4abd12abc7f400f3ae`）与 Akio（`c91e65ba18294421ba8ec5fd686097f4`）各自 11/11 CLI/MCP 实机调用全部通过，脱敏收据见 [`2026-12-03-m12-tests-screenshot-jobs.json`](../support/evidence/2026-12-03-m12-tests-screenshot-jobs.json)。
 - 已完成 Stage 5 (M13–M15 & Desktop)（[ADR 0035](../support/decisions/0035-m13-build-validation.md)、[ADR 0036](../support/decisions/0036-m14-trace-replay.md)、[ADR 0037](../support/decisions/0037-m15-advanced-domains-desktop.md)）：Official（`5c67311712464afdb028bbc7d72d2cc6`）与 Akio（`315512e85a57472f8ec7619a67126999`）各自 20/20 CLI/MCP 实机调用全部通过（含真实 Player 构建、Trace 限额与场景漂移检测、Animator SHA-256、Profiler、PlayMode 与三大闭环工作流），Desktop 全部 8 个模块页面通过离屏渲染（Dark/Light、1440x900/1100x720、96/144 DPI）与真窗口启动退出检查，定向 `.NET` 测试 729/729 通过，脱敏收据见 [`2026-12-03-stage5-m13-m14-m15-desktop.json`](../support/evidence/2026-12-03-stage5-m13-m14-m15-desktop.json)。
+- 已完成 Stage 6–8（Unity 关联配置、脚本资产组件闭环与 Desktop 热切换工作台）（[ADR 0038](../support/decisions/0038-stage6-unity-association-packages-settings.md)、[ADR 0039](../support/decisions/0039-stage7-script-asset-component-loops.md)、[ADR 0040](../support/decisions/0040-stage8-desktop-workbench-and-init.md)）：公共 Catalog 扩至 71 个操作；Official（`0e298a168b0d4949abf4221f7b2d1f12`）与 Akio（`afd12562c1bc4c0783cd0309ec8a3b41`）各自 28/28 CLI/MCP 实机调用全部通过（含 Editor 自动发现、UPM 包安装/卸载、`.mcp.json`/`.codex` 一键初始化、`ProjectSettings` 读写与回读、C# 脚本创建/编译重载/挂载、`workflow.author-script`、在线资产检索、安全组件移除与 `Transform` 拒绝），退出后 Editor 进程归零；定向 `.NET` 测试 737/737 通过，`P1VerificationRunner --offline-self-test` 60/60 通过，Desktop 10 组离屏渲染、可见窗口与 `DesktopActivityLookupUia.ps1` UIA 验收全部通过，脱敏收据见 [`2026-12-04-stage678-unity-setup-lifecycle-desktop.json`](../support/evidence/2026-12-04-stage678-unity-setup-lifecycle-desktop.json)。
 
 ## 3. 当前未完成与阻塞
 
-- Stage 1–5 均已闭环；主机已安装 PowerShell `7.7.0`，真实可见窗口已通过 [DesktopActivityLookupUia.ps1](../../tools/catalog-review/DesktopActivityLookupUia.ps1)（`completed`/`failed`/`missingCleared` 退出 `0`）；仅扩展域（Timeline / Addressables / VFX / Input）保持显式能力门禁，`Test-DesktopActivityLookup.ps1` 外壳因硬编码历史 `M7TestArea` 保持未触碰。
+- Stage 1–8 均已闭环；仅扩展域（Timeline / Addressables / VFX / Input）保持显式能力门禁，外部 `unity-mcp` 资源仍标记 `unavailable / unverified`，`Test-DesktopActivityLookup.ps1` 外壳因硬编码历史 `M7TestArea` 保持未触碰，既有基线测试集（`OperationCatalogTests` / `M1OperationHandlerTests` / `BDToolIdentityTests` / `CliProcessTests` 及跨盘符 `UnityAssetDependenciesHandlerTests` 等）保持未修改。
 
 ## 4. 禁止触碰的边界
 

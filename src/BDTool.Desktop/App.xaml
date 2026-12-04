@@ -10,6 +10,7 @@
                 <ResourceDictionary Source="Themes/Controls.xaml" />
             </ResourceDictionary.MergedDictionaries>
             <converters:StatusSemanticBrushConverter x:Key="StatusSemanticBrushConverter" />
+            <converters:ImageBytesConverter x:Key="ImageBytesConverter" />
             <BooleanToVisibilityConverter x:Key="BooleanToVisibilityConverter" />
         </ResourceDictionary>
     </Application.Resources>

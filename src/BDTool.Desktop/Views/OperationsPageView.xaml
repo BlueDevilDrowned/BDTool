@@ -26,9 +26,22 @@
                     <TextBlock Margin="0,4,0,8" Style="{StaticResource SecondaryText}" Text="{Binding SelectedOperation.RequiredCapabilitiesText}" TextWrapping="Wrap" />
                     <TextBlock Style="{StaticResource CaptionText}" Text="INPUT JSON" />
                     <TextBox Margin="0,4,0,8" FontFamily="{StaticResource font.code}" Text="{Binding InputJsonText, UpdateSourceTrigger=PropertyChanged}" AcceptsReturn="True" Height="70" />
-                    <DockPanel>
-                        <Button DockPanel.Dock="Left" Style="{StaticResource PrimaryButton}" Command="{Binding ExecuteCommand}" Content="通过 Gateway 执行" />
-                        <controls:StatusBadge DockPanel.Dock="Right" Semantic="{Binding ExecutionSemantic}" Text="{Binding ExecutionSummary}" />
+                    <DockPanel LastChildFill="False">
+                        <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
+                            <Button Style="{StaticResource PrimaryButton}" Command="{Binding ExecuteCommand}" Content="通过 Gateway 执行" />
+                            <Button Margin="8,0,0,0" Command="{Binding GenerateSampleInputCommand}" Content="从 Schema 生成示例输入" />
+                        </StackPanel>
+                        <controls:StatusBadge DockPanel.Dock="Right" VerticalAlignment="Center" Semantic="{Binding ExecutionSemantic}" Text="{Binding ExecutionSummary}">
+                            <controls:StatusBadge.Style>
+                                <Style TargetType="controls:StatusBadge">
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding ExecutionSummary}" Value="">
+                                            <Setter Property="Visibility" Value="Collapsed" />
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </controls:StatusBadge.Style>
+                        </controls:StatusBadge>
                     </DockPanel>
                     <TextBox Margin="0,10,0,0" IsReadOnly="True" FontFamily="{StaticResource font.code}" Text="{Binding ExecutionOutputJson, Mode=OneWay}" TextWrapping="Wrap" MaxHeight="180" VerticalScrollBarVisibility="Auto" />
                 </StackPanel>

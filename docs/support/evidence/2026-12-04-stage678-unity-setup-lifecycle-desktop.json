@@ -1,0 +1,140 @@
+{
+  "slice": "Stage6-7-8-UnitySetup-ScriptLoops-DesktopWorkbench",
+  "date": "2026-12-04",
+  "adrs": [
+    "docs/support/decisions/0038-stage6-unity-association-packages-settings.md",
+    "docs/support/decisions/0039-stage7-script-asset-component-loops.md",
+    "docs/support/decisions/0040-stage8-desktop-workbench-and-init.md"
+  ],
+  "catalogOperationCount": 71,
+  "unityVersion": "6000.6.0f1",
+  "projectTemplate": "blank-unity-createProject",
+  "externalMcpResources": "unavailable / unverified",
+  "targetedDotnetTests": {
+    "filter": "Stage678SetupAndLifecycleTests|Stage5M13M14M15DesktopTests|M12TestsScreenshotJobsTests|PresentationTests|ActivityLookupTests|ArchitectureTests|McpToolCatalogTests|OfficialEditorKernelTests|AkioEditorKernelTests|OfficialPipelineClientTests|PrefabAuthoring|GameObjectAuthoring|SceneLifecycle|ApplicationGatewayTests",
+    "passed": 737,
+    "failed": 0,
+    "skipped": 0,
+    "exitCode": 0
+  },
+  "offlineSelfTest": {
+    "command": "P1VerificationRunner.dll --offline-self-test",
+    "passedCases": 60,
+    "exitCode": 0
+  },
+  "desktopVerification": {
+    "offscreenCaptures": [
+      "overview-dark-1440.png (1440x900@96dpi, exit=0)",
+      "overview-light-1440.png (1440x900@96dpi, exit=0)",
+      "unity-dark-1440.png (1440x900@96dpi, exit=0)",
+      "unity-light-1440.png (1440x900@96dpi, exit=0)",
+      "codex-dark-1440.png (1440x900@96dpi, exit=0)",
+      "operations-dark-1100.png (1100x720@96dpi, exit=0)",
+      "artifacts-dark-144dpi.png (1440x900@144dpi, exit=0)",
+      "formation-dark-1440.png (1440x900@96dpi, exit=0)",
+      "settings-light-1440.png (1440x900@96dpi, exit=0)",
+      "activity-dark-1440.png (1440x900@96dpi, exit=0)"
+    ],
+    "visibleWindowSmokeTest": {
+      "windowTitle": "BDTool Studio",
+      "exitedCleanly": true
+    },
+    "liveUiaVerification": {
+      "powershellVersion": "7.7.0",
+      "helperScript": "tools/catalog-review/DesktopActivityLookupUia.ps1",
+      "exitCode": 0,
+      "state": "read",
+      "completedMatched": true,
+      "failedMatched": true,
+      "missingCleared": true,
+      "wrapperNote": "Test-DesktopActivityLookup.ps1 hardcodes legacy E:\\AI\\BDTools\\M7TestArea in IsolatedProbePaths.ps1, so UIA helper was invoked directly against a fresh temp project."
+    }
+  },
+  "official": {
+    "runId": "0e298a168b0d4949abf4221f7b2d1f12",
+    "pipelinePackage": "com.unity.pipeline@0.10.0-exp.1",
+    "binding": {
+      "editorPid": 30956,
+      "port": 7800,
+      "ownedImportWorkers": 1,
+      "ignoredHubHelpers": 0
+    },
+    "calls": [
+      { "source": "cli", "operationId": "unity.scene.open", "case": "open_scene_a", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "unity.editor.discover", "case": "discover_running_editor", "exitCode": 0, "status": "completed" },
+      { "source": "mcp", "operationId": "unity.package.list", "case": "baseline_list", "exitCode": 0, "status": "completed" },
+      { "source": "cli", "operationId": "unity.package.install", "case": "install_ai_core_dry_run", "exitCode": 0, "status": "completed", "verified": false },
+      { "source": "cli", "operationId": "unity.package.install", "case": "install_ai_core_live", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "mcp", "operationId": "unity.package.list", "case": "verify_ai_core_installed", "exitCode": 0, "status": "completed" },
+      { "source": "mcp", "operationId": "unity.package.remove", "case": "remove_ai_core_live", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "unity.package.list", "case": "verify_ai_core_removed", "exitCode": 0, "status": "completed" },
+      { "source": "cli", "operationId": "unity.plugin.setup", "case": "plugin_setup_dry_run", "exitCode": 0, "status": "completed", "verified": false },
+      { "source": "mcp", "operationId": "project.bootstrap", "case": "bootstrap_workspace_hosts", "exitCode": 0, "status": "completed", "artifactsCount": 1 },
+      { "source": "cli", "operationId": "unity.project.settings", "case": "settings_get_baseline", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "unity.project.settings", "case": "set_player_dry_run", "exitCode": 0, "status": "completed", "verified": false },
+      { "source": "mcp", "operationId": "unity.project.settings", "case": "set_player_live", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "unity.project.settings", "case": "settings_readback_player", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "mcp", "operationId": "unity.project.settings", "case": "add_tag_live", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "unity.project.settings", "case": "set_build_scenes_live", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "mcp", "operationId": "unity.project.settings", "case": "settings_readback_tag_and_scenes", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "unity.script.create", "case": "create_mover_dry_run", "exitCode": 0, "status": "completed" },
+      { "source": "cli", "operationId": "unity.script.create", "case": "create_mover_live", "exitCode": 0, "status": "completed" },
+      { "source": "mcp", "operationId": "unity.script.recompile", "case": "recompile_after_create", "exitCode": 0, "status": "completed" },
+      { "source": "cli", "operationId": "unity.gameobject.create", "case": "create_script_host", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "mcp", "operationId": "unity.script.attach", "case": "attach_test_mover", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "workflow.author-script", "case": "author_workflow_mover", "exitCode": 0, "status": "completed", "verified": true, "artifactsCount": 1 },
+      { "source": "mcp", "operationId": "unity.asset.find", "case": "find_stage67_scripts", "exitCode": 0, "status": "completed" },
+      { "source": "cli", "operationId": "unity.gameobject.component-remove", "case": "remove_box_collider_dry_run", "exitCode": 0, "status": "completed", "verified": false },
+      { "source": "mcp", "operationId": "unity.gameobject.component-remove", "case": "remove_box_collider_live", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "unity.gameobject.inspect", "case": "inspect_after_remove", "exitCode": 0, "status": "completed" },
+      { "source": "cli", "operationId": "unity.gameobject.component-remove", "case": "remove_transform_rejected", "exitCode": 2, "status": "failed", "errorCodes": ["INVALID_ARGUMENT"], "verified": false }
+    ],
+    "editorExitedCleanly": true,
+    "postExitEditorProcesses": 0,
+    "localReceiptSha256": "800ba8d699f9ee2d7eaae31c5a0f6f2db422357345fb7039d3e171f60ee17279"
+  },
+  "akio": {
+    "runId": "afd12562c1bc4c0783cd0309ec8a3b41",
+    "bridgePackage": "com.akiojin.unity-cli-bridge@0.19.1",
+    "unityCliVersion": "0.19.1",
+    "binding": {
+      "editorPid": 40644,
+      "port": 50063,
+      "ownedImportWorkers": 1,
+      "ignoredHubHelpers": 0
+    },
+    "calls": [
+      { "source": "cli", "operationId": "unity.scene.open", "case": "open_scene_a", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "unity.editor.discover", "case": "discover_running_editor", "exitCode": 0, "status": "completed" },
+      { "source": "mcp", "operationId": "unity.package.list", "case": "baseline_list", "exitCode": 0, "status": "completed" },
+      { "source": "cli", "operationId": "unity.package.install", "case": "install_ai_core_dry_run", "exitCode": 0, "status": "completed", "verified": false },
+      { "source": "cli", "operationId": "unity.package.install", "case": "install_ai_core_live", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "mcp", "operationId": "unity.package.list", "case": "verify_ai_core_installed", "exitCode": 0, "status": "completed" },
+      { "source": "mcp", "operationId": "unity.package.remove", "case": "remove_ai_core_live", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "unity.package.list", "case": "verify_ai_core_removed", "exitCode": 0, "status": "completed" },
+      { "source": "cli", "operationId": "unity.plugin.setup", "case": "plugin_setup_dry_run", "exitCode": 0, "status": "completed", "verified": false },
+      { "source": "mcp", "operationId": "project.bootstrap", "case": "bootstrap_workspace_hosts", "exitCode": 0, "status": "completed", "artifactsCount": 1 },
+      { "source": "cli", "operationId": "unity.project.settings", "case": "settings_get_baseline", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "unity.project.settings", "case": "set_player_dry_run", "exitCode": 0, "status": "completed", "verified": false },
+      { "source": "mcp", "operationId": "unity.project.settings", "case": "set_player_live", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "unity.project.settings", "case": "settings_readback_player", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "mcp", "operationId": "unity.project.settings", "case": "add_tag_live", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "unity.project.settings", "case": "set_build_scenes_live", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "unity.project.settings", "case": "settings_readback_scenes_local", "exitCode": 0, "status": "completed", "verified": false },
+      { "source": "mcp", "operationId": "unity.project.settings", "case": "settings_readback_tag_and_scenes", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "unity.script.create", "case": "create_mover_dry_run", "exitCode": 0, "status": "completed" },
+      { "source": "cli", "operationId": "unity.script.create", "case": "create_mover_live", "exitCode": 0, "status": "completed" },
+      { "source": "mcp", "operationId": "unity.script.recompile", "case": "recompile_after_create", "exitCode": 0, "status": "completed" },
+      { "source": "cli", "operationId": "unity.gameobject.create", "case": "create_script_host", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "mcp", "operationId": "unity.script.attach", "case": "attach_test_mover", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "workflow.author-script", "case": "author_workflow_mover", "exitCode": 0, "status": "completed", "verified": true, "artifactsCount": 1 },
+      { "source": "mcp", "operationId": "unity.asset.find", "case": "find_stage67_scripts", "exitCode": 0, "status": "completed" },
+      { "source": "cli", "operationId": "unity.gameobject.component-remove", "case": "remove_box_collider_dry_run", "exitCode": 0, "status": "completed", "verified": false },
+      { "source": "mcp", "operationId": "unity.gameobject.component-remove", "case": "remove_box_collider_live", "exitCode": 0, "status": "completed", "verified": true },
+      { "source": "cli", "operationId": "unity.gameobject.component-remove", "case": "remove_transform_rejected", "exitCode": 2, "status": "failed", "errorCodes": ["INVALID_ARGUMENT"], "verified": false }
+    ],
+    "editorExitedCleanly": true,
+    "postExitEditorProcesses": 0,
+    "localReceiptSha256": "c63b50d53852c770ce570b7c31d0fc1f54d410b9fbd556c9086ec8dc371b4925"
+  }
+}

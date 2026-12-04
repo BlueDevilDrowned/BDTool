@@ -45,7 +45,7 @@
                       Foreground="{DynamicResource brush.text.primary}"
                       AutomationProperties.AutomationId="ActivityAttachments">
                 <GroupBox.Style>
-                    <Style TargetType="GroupBox">
+                    <Style TargetType="GroupBox" BasedOn="{StaticResource {x:Type GroupBox}}">
                         <Setter Property="Visibility" Value="Collapsed" />
                         <Style.Triggers>
                             <DataTrigger Binding="{Binding State}" Value="Ready">

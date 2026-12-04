@@ -73,11 +73,13 @@ internal sealed class McpOperationInvoker
     private async Task<OperationResult> ExecuteWithActivityAsync(
         string activityId, string operationId, string inputJson, CancellationToken cancellationToken)
     {
+        var descriptor = _catalog?.Find(operationId);
         var request = new OperationRequest
         {
             OperationId = operationId,
             ProjectPath = _projectPath,
-            InputJson = string.IsNullOrWhiteSpace(inputJson) ? "{}" : inputJson
+            InputJson = string.IsNullOrWhiteSpace(inputJson) ? "{}" : inputJson,
+            TimeoutSeconds = descriptor is { TimeoutSeconds: > 0 } ? descriptor.TimeoutSeconds : 60
         };
         var activity = new ActivityContext
         {

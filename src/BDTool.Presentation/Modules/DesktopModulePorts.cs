@@ -7,6 +7,7 @@ using BDTool.Contracts.Jobs;
 using BDTool.Contracts.Operations;
 using BDTool.Contracts.Settings;
 using BDTool.Contracts.Traces;
+using BDTool.Contracts.Unity;
 using BDTool.Presentation.Navigation;
 
 namespace BDTool.Presentation.Modules;
@@ -17,6 +18,8 @@ public sealed class DesktopModulePorts
     public string ProjectPath { get; init; } = string.Empty;
 
     public bool ExplicitlyBound { get; init; }
+
+    public string ActiveProviderId { get; init; } = "akio";
 
     public IApplicationGateway? Gateway { get; init; }
 
@@ -36,9 +39,19 @@ public sealed class DesktopModulePorts
 
     public ITraceStore? TraceStore { get; init; }
 
+    public IUnityEnvironmentService? UnityEnvironment { get; init; }
+
+    public IUnityPackageManagerService? UnityPackages { get; init; }
+
     public Action<string>? OnThemeChanged { get; init; }
 
     public Action<string, string, string, string>? OnActivityRecorded { get; init; }
+
+    public Func<string, string, Task>? OnSwitchProjectAsync { get; init; }
+
+    public Func<Task<string?>>? OnBrowseProjectFolderAsync { get; init; }
+
+    public Func<string, Task<string>>? OnCodexActionAsync { get; init; }
 }
 
 /// <summary>支持 F5 或页面按钮刷新的页面契约。</summary>
