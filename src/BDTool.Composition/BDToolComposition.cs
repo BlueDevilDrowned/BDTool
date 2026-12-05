@@ -330,6 +330,17 @@ public static class BDToolComposition
         handlers.Register(new UnitySceneModifyHandler());
         handlers.Register(new UnityRuntimeInteractHandler());
         handlers.Register(new UnityEditorMenuHandler());
+        handlers.Register(new WorkspacePatchHandler());
+        handlers.Register(new WorkspaceListHandler());
+        handlers.Register(new WorkspaceMoveHandler());
+        handlers.Register(new WorkspaceDeleteHandler());
+        var gitService = new BDTool.Core.Git.CoreGitService();
+        handlers.Register(new BDTool.Operations.Git.GitStatusHandler(gitService));
+        handlers.Register(new BDTool.Operations.Git.GitDiffHandler(gitService));
+        handlers.Register(new BDTool.Operations.Git.GitGraphHandler(gitService));
+        handlers.Register(new BDTool.Operations.Git.GitCommitInspectHandler(gitService));
+        handlers.Register(new BDTool.Operations.Git.GitCheckpointHandler(gitService));
+        handlers.Register(new BDTool.Operations.Git.GitRestoreHandler(gitService));
         // 隔离移除没有普通 Handler，由同一绑定的专用路由执行；基础目录仍须与注册表完全一致。
         handlers.EnsureConsistent(baseCatalog);
 

@@ -16,7 +16,7 @@ namespace BDTool.Provider.Local;
 /// 真实本地文件系统上的 Workspace Provider。实例绑定一个项目根，所有请求路径再次经过
 /// PathPolicy 校验；读取/搜索/指纹/写入共享同一套路径、编码和原子写规则。
 /// </summary>
-public sealed class LocalWorkspaceKernel : IWorkspaceKernel
+public sealed partial class LocalWorkspaceKernel : IWorkspaceKernel, IWorkspaceExtendedKernel
 {
     private const string ProviderId = "local";
     private const string ProviderDisplayName = "Local Workspace";
@@ -428,6 +428,8 @@ public sealed class LocalWorkspaceKernel : IWorkspaceKernel
         var projectRoot = ResolveProjectRoot(request.ProjectPath);
         EnsureProjectDirectory(projectRoot);
         var location = ResolvePath(projectRoot, request.RelativePath);
+
+        using var writeLock = await KeyedFileLock.AcquireAsync(location.AbsolutePath, cancellationToken).ConfigureAwait(false);
 
         if (Directory.Exists(location.AbsolutePath))
         {

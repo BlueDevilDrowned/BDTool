@@ -43,8 +43,18 @@ namespace BDTool.Contracts.Providers
     {
         public const string WorkspaceRead = "workspace.read";
         public const string WorkspaceWrite = "workspace.write";
+        public const string WorkspacePatch = "workspace.patch";
+        public const string WorkspaceList = "workspace.list";
+        public const string WorkspaceMove = "workspace.move";
+        public const string WorkspaceDelete = "workspace.delete";
         public const string WorkspaceSearch = "workspace.search";
         public const string WorkspaceFingerprint = "workspace.fingerprint";
+        public const string GitStatus = "git.status";
+        public const string GitDiff = "git.diff";
+        public const string GitGraph = "git.graph";
+        public const string GitCommitInspect = "git.commit-inspect";
+        public const string GitCheckpoint = "git.checkpoint";
+        public const string GitRestore = "git.restore";
         public const string EditorStatus = "editor.status";
         public const string EditorToolRead = "editor.tool.read";
         public const string EditorToolWrite = "editor.tool.write";
