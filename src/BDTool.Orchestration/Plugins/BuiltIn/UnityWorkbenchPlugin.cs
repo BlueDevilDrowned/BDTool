@@ -1,4 +1,5 @@
 using System.Text.Json;
+using BDTool.Contracts;
 using BDTool.Contracts.Activity;
 using BDTool.Contracts.Artifacts;
 using BDTool.Contracts.Capabilities;
@@ -51,6 +52,14 @@ public sealed class UnityWorkbenchPlugin : IWorkbenchPlugin
         {
             case ["unity", "status"] when method == "GET":
                 return new PluginRouteResult(200, await ReadUnityStatusAsync(host, query["workspaceId"], cancellationToken).ConfigureAwait(false));
+
+            case ["unity", "console"] when method == "GET":
+                return new PluginRouteResult(200, await ReadUnityConsoleAsync(
+                    host,
+                    query["workspaceId"],
+                    query["level"],
+                    int.TryParse(query["tail"], out var tailCount) ? tailCount : 20,
+                    cancellationToken).ConfigureAwait(false));
 
             case ["unity", "launch"] when method == "POST":
                 var launchBody = await ctx.ReadJsonAsync(cancellationToken).ConfigureAwait(false);
@@ -157,6 +166,11 @@ public sealed class UnityWorkbenchPlugin : IWorkbenchPlugin
             }, cancellationToken).ConfigureAwait(false)).Data
             : null;
         var codex = await services.CodexStatus.GetStatusAsync(cancellationToken).ConfigureAwait(false);
+        ProjectConsoleStatusData? consoleStatus = null;
+        if (string.Equals(snapshot.Editor?.State, "ready", StringComparison.OrdinalIgnoreCase))
+        {
+            consoleStatus = await TryReadConsoleStatusAsync(services, cancellationToken).ConfigureAwait(false);
+        }
 
         return new
         {
@@ -166,7 +180,98 @@ public sealed class UnityWorkbenchPlugin : IWorkbenchPlugin
             discover,
             packages,
             projectSettings = settings,
-            codexStatus = codex.Data
+            codexStatus = codex.Data,
+            consoleStatus
+        };
+    }
+
+    private static async Task<ProjectConsoleStatusData?> TryReadConsoleStatusAsync(
+        WorkbenchWorkspaceServices services,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var activity = new ActivityContext
+            {
+                ActivityId = Guid.NewGuid().ToString("N"),
+                TraceId = Guid.NewGuid().ToString("N"),
+                Source = ActivitySources.Desktop,
+                Actor = new ActivityActor { Type = ActorTypes.Human, SessionId = "workbench" }
+            };
+            var result = await services.Gateway.ExecuteAsync(new OperationRequest
+            {
+                OperationId = "project.console-status",
+                ProjectPath = services.ProjectPath,
+                InputJson = "{}",
+                TimeoutSeconds = 20
+            }, activity, cancellationToken).ConfigureAwait(false);
+
+            return result is OperationResult<ProjectConsoleStatusData> typed && result.Status == OperationStatus.Completed
+                ? typed.Data
+                : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static async Task<object> ReadUnityConsoleAsync(
+        IPluginHostContext host,
+        string? workspaceId,
+        string? level,
+        int tail,
+        CancellationToken cancellationToken)
+    {
+        var services = host.ResolveWorkspaceServices(workspaceId);
+        var normalizedLevel = level?.Trim().ToLowerInvariant() is "log" or "warn" or "error"
+            ? level.Trim().ToLowerInvariant()
+            : "warn";
+        var normalizedTail = Math.Clamp(tail, 1, 100);
+
+        var status = await TryReadConsoleStatusAsync(services, cancellationToken).ConfigureAwait(false);
+        ProjectConsoleLogData? logs = null;
+        string? errorMessage = null;
+        try
+        {
+            var activity = new ActivityContext
+            {
+                ActivityId = Guid.NewGuid().ToString("N"),
+                TraceId = Guid.NewGuid().ToString("N"),
+                Source = ActivitySources.Desktop,
+                Actor = new ActivityActor { Type = ActorTypes.Human, SessionId = "workbench" }
+            };
+            var logResult = await services.Gateway.ExecuteAsync(new OperationRequest
+            {
+                OperationId = "project.console-get",
+                ProjectPath = services.ProjectPath,
+                InputJson = JsonSerializer.Serialize(new { tail = normalizedTail, level = normalizedLevel }),
+                TimeoutSeconds = 25
+            }, activity, cancellationToken).ConfigureAwait(false);
+
+            if (logResult is OperationResult<ProjectConsoleLogData> typed && logResult.Status == OperationStatus.Completed)
+            {
+                logs = typed.Data;
+            }
+            else
+            {
+                errorMessage = logResult.Errors.FirstOrDefault()?.Message ?? "无法读取 Unity Console 日志。";
+            }
+        }
+        catch (Exception ex)
+        {
+            errorMessage = ex.Message;
+        }
+
+        return new
+        {
+            available = status is not null || logs is not null,
+            providerId = services.ActiveProviderId,
+            consoleStatus = status ?? logs?.Counts,
+            entries = logs?.Entries ?? new List<ProjectConsoleLogEntry>(),
+            compilationFailed = status?.CompilationFailed ?? logs?.CompilationFailed,
+            compiling = status?.Compiling,
+            errorMessage
         };
     }
 

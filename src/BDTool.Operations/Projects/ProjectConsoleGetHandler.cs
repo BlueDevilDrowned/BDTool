@@ -41,7 +41,7 @@ public sealed class ProjectConsoleGetHandler : IOperationHandler
                 ProjectPath = request.ProjectPath,
                 OperationId = OperationId,
                 InputJson = input.GetRawText(),
-                TimeoutSeconds = request.TimeoutSeconds > 0 ? request.TimeoutSeconds : 10
+                TimeoutSeconds = request.TimeoutSeconds > 0 ? request.TimeoutSeconds : 30
             }, cancellationToken).ConfigureAwait(false);
 
             while (true)

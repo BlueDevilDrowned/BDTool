@@ -66,6 +66,7 @@ namespace BDTool.Contracts.Providers
         public const string UnityPrefabRevertInstance = "unity.prefab.revert-instance";
         public const string UnityComponentModify = "unity.component.modify";
         public const string UnityComponentAdd = "unity.component.add";
+        public const string UnityComponentInspect = "unity.component.inspect";
         public const string UnityTestsRun = "unity.tests.run";
         public const string UnityTestsStatus = "unity.tests.status";
         public const string UnityScreenshotCapture = "unity.screenshot.capture";

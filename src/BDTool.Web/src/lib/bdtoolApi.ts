@@ -75,9 +75,43 @@ export interface BdtoolCliHostSyncResult {
   message: string
 }
 
+export interface BdtoolUnityConsoleStatus {
+  errors: number
+  warnings: number
+  logs: number
+  compilationFailed?: boolean | null
+  compiling?: boolean | null
+  sampleAgeMs?: number | null
+}
+
+export interface BdtoolUnityConsoleEntry {
+  sequence: number
+  timestampUtc: string
+  level: string
+  severity?: string | null
+  logType: string
+  message: string
+  file?: string | null
+  line?: number | null
+  column?: number | null
+  errorCode?: string | null
+  hasStackTrace: boolean
+}
+
+export interface BdtoolUnityConsoleResponse {
+  available: boolean
+  providerId: string
+  consoleStatus?: BdtoolUnityConsoleStatus | null
+  entries: BdtoolUnityConsoleEntry[]
+  compilationFailed?: boolean | null
+  compiling?: boolean | null
+  errorMessage?: string | null
+}
+
 export interface BdtoolUnityStatus {
   projectPath: string
   activeProviderId: string
+  consoleStatus?: BdtoolUnityConsoleStatus | null
   snapshot?: {
     appVersion?: string
     projectExists?: boolean
@@ -225,6 +259,11 @@ export const bdtoolApi = {
 
   unityStatus: (workspaceId?: string) =>
     bdRequest<BdtoolUnityStatus>(`/unity/status${workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : ''}`),
+  unityConsole: (workspaceId?: string, level: 'log' | 'warn' | 'error' = 'warn', tail = 20) => {
+    const params = new URLSearchParams({ level, tail: String(tail) })
+    if (workspaceId) params.set('workspaceId', workspaceId)
+    return bdRequest<BdtoolUnityConsoleResponse>(`/unity/console?${params.toString()}`)
+  },
   launchUnity: (workspaceId?: string, editorPath?: string, dryRun = false) =>
     bdRequest<{ status: string | number; data?: { message?: string; processId?: number } }>('/unity/launch', 'POST', { workspaceId, editorPath, dryRun }),
   setupUnityPlugins: (workspaceId?: string, provider = 'both', dryRun = false) =>

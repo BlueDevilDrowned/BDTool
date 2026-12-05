@@ -33,6 +33,12 @@ namespace BDTool.Contracts.Unity
         public string InstanceId { get; set; } = string.Empty;
         public int EditorProcessId { get; set; }
         public string ScenePath { get; set; } = string.Empty;
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
+        public string? GlobalObjectId { get; set; }
     }
 
     /// <summary>活动场景或目标对象子树的快照；空路径表示未保存的场景。</summary>
@@ -54,7 +60,30 @@ namespace BDTool.Contracts.Unity
         public bool ActiveSelf { get; set; }
         public List<string> Components { get; set; } = new List<string>();
         public UnityObjectReference? Reference { get; set; }
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
+        public UnityTransformSummary? Transform { get; set; }
+
         public List<UnityInspectedObject> Children { get; set; } = new List<UnityInspectedObject>();
+    }
+
+    /// <summary>只读局部变换摘要。</summary>
+    public sealed class UnityTransformSummary
+    {
+        public UnityVector3Data LocalPosition { get; set; } = new UnityVector3Data();
+        public UnityVector3Data LocalEulerAngles { get; set; } = new UnityVector3Data();
+        public UnityVector3Data LocalScale { get; set; } = new UnityVector3Data();
+    }
+
+    /// <summary>三维向量只读数据。</summary>
+    public sealed class UnityVector3Data
+    {
+        public float X { get; set; }
+        public float Y { get; set; }
+        public float Z { get; set; }
     }
 
     /// <summary>一次项目诊断汇总；场景和 Console 缺失时由步骤结果区分未请求与失败。</summary>

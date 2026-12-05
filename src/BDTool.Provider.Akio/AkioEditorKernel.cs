@@ -59,7 +59,12 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             [CapabilityIds.UnityScriptAttach] = new(AkioStage67Protocol.AddComponentToolName, true),
             [CapabilityIds.UnityAssetFind] = new(AkioStage67Protocol.ManageAssetDatabaseToolName, false),
             [CapabilityIds.UnityGameObjectComponentRemove] = new(AkioStage67Protocol.RemoveComponentToolName, true),
-            [PrefabSetActiveOperationId] = new("bdtool_core_prefab_set_active", true)
+            [PrefabSetActiveOperationId] = new("bdtool_core_prefab_set_active", true),
+            ["project.console-status"] = new(AkioConsoleProtocol.StatusToolName, false),
+            ["project.console-get"] = new(AkioConsoleProtocol.GetToolName, false),
+            [CapabilityIds.UnitySceneInspect] = new(AkioSceneInspectionProtocol.ToolName, false),
+            ["unity.gameobject.inspect"] = new(AkioSceneInspectionProtocol.ToolName, false),
+            [CapabilityIds.UnityComponentInspect] = new(AkioComponentInspectProtocol.ToolName, false)
         };
 
     /// <summary>一个操作声明对应的上游工具及其是否允许写入。</summary>
@@ -127,7 +132,11 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 [CapabilityIds.EditorStatus] = true,
                 [CapabilityIds.EditorToolRead] = true,
                 [CapabilityIds.EditorToolWrite] = true,
+                [CapabilityIds.EditorConsoleStatus] = true,
+                [CapabilityIds.EditorConsoleGet] = true,
                 [CapabilityIds.UnityAssetDependencies] = true,
+                [CapabilityIds.UnitySceneInspect] = true,
+                [CapabilityIds.UnityComponentInspect] = true,
                 [CapabilityIds.UnityPrefabInspect] = true,
                 [CapabilityIds.UnityPrefabPatch] = true,
                 [CapabilityIds.UnityPrefabCreate] = true,
@@ -371,6 +380,30 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 inputJson = normalizedStage67Input;
                 stage5Request = new Stage67Dispatch(operationId, inputJson);
             }
+        }
+        else if (operationId == "project.console-status")
+        {
+            ValidateNonMutatingPublicRequest(request);
+            AkioConsoleProtocol.ValidateStatusInput(inputJson);
+            inputDryRun = false;
+        }
+        else if (operationId == "project.console-get")
+        {
+            ValidateNonMutatingPublicRequest(request);
+            inputJson = AkioConsoleProtocol.NormalizeGetInput(inputJson);
+            inputDryRun = false;
+        }
+        else if (operationId is CapabilityIds.UnitySceneInspect or "unity.gameobject.inspect")
+        {
+            ValidateNonMutatingPublicRequest(request);
+            inputJson = AkioSceneInspectionProtocol.NormalizeInput(inputJson);
+            inputDryRun = false;
+        }
+        else if (operationId == CapabilityIds.UnityComponentInspect)
+        {
+            ValidateNonMutatingPublicRequest(request);
+            inputJson = AkioComponentInspectProtocol.NormalizeInput(inputJson);
+            inputDryRun = false;
         }
         else
         {
@@ -3223,6 +3256,14 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 AkioComponentModifyProtocol.Unwrap(document.RootElement, ToolCallStage),
             AkioComponentAddProtocol.ToolName =>
                 AkioComponentAddProtocol.Unwrap(document.RootElement, ToolCallStage),
+            AkioConsoleProtocol.StatusToolName =>
+                AkioConsoleProtocol.UnwrapStatus(document.RootElement, ToolCallStage),
+            AkioConsoleProtocol.GetToolName =>
+                AkioConsoleProtocol.UnwrapGet(document.RootElement, ToolCallStage),
+            AkioSceneInspectionProtocol.ToolName =>
+                AkioSceneInspectionProtocol.Unwrap(document.RootElement, ToolCallStage),
+            AkioComponentInspectProtocol.ToolName =>
+                AkioComponentInspectProtocol.Unwrap(document.RootElement, ToolCallStage),
             _ => AkioCliProtocol.GetDataJson(document.RootElement, ToolCallStage)
         };
     }
@@ -3462,6 +3503,17 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             throw new EditorException(
                 ErrorCodes.CapabilityUnsupported,
                 "目标 Unity Editor 未注册组件添加工具。");
+        }
+
+        if ((toolName == AkioConsoleProtocol.StatusToolName
+                || toolName == AkioConsoleProtocol.GetToolName
+                || toolName == AkioSceneInspectionProtocol.ToolName
+                || toolName == AkioComponentInspectProtocol.ToolName)
+            && AkioCoreEnvelopeProtocol.IsUnknownTool(processResult, toolName))
+        {
+            throw new EditorException(
+                ErrorCodes.CapabilityUnsupported,
+                $"目标 Unity Editor 未注册 BDTool Core 工具 {toolName}，请升级或安装最新 com.bdtool.ai-adapter-akio。");
         }
 
         using var document = AkioCliProtocol.ParseSuccess(processResult, ToolSchemaStage);

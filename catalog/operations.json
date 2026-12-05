@@ -311,7 +311,7 @@
           "artifacts": { "type": "array" }, "proof": { "type": "object" }, "next": { "type": ["object", "null"] }
         }
       },
-      "timeoutSeconds": 10,
+      "timeoutSeconds": 30,
       "artifacts": [],
       "implemented": true,
       "milestone": "M8.2",
@@ -357,7 +357,7 @@
           "artifacts": { "type": "array" }, "proof": { "type": "object" }, "next": { "type": ["object", "null"] }
         }
       },
-      "timeoutSeconds": 10,
+      "timeoutSeconds": 30,
       "artifacts": [],
       "implemented": true,
       "milestone": "M8.2",
@@ -3878,6 +3878,79 @@
       "artifacts": [],
       "implemented": true,
       "milestone": "S7",
+      "availability": "available"
+    },
+    {
+      "id": "unity.component.inspect",
+      "description": "只读检视场景对象或 Prefab 资产上指定组件的序列化字段值与 ObjectReference 引用目标。",
+      "effect": "read",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.component.inspect"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "scenePath": { "type": "string" },
+          "prefabPath": { "type": "string", "pattern": "^Assets/.+\\.prefab$" },
+          "objectPath": { "type": "string" },
+          "globalObjectId": { "type": "string", "minLength": 1 },
+          "instanceId": { "type": "string", "pattern": "^-?[1-9][0-9]{0,19}$" },
+          "editorProcessId": { "type": "integer", "minimum": 1 },
+          "componentType": { "type": "string", "minLength": 1 },
+          "componentIndex": { "type": "integer", "minimum": 0 },
+          "propertyFilter": { "type": "string" },
+          "maxDepth": { "type": "integer", "minimum": 1, "maximum": 12 },
+          "includeArrayElements": { "type": "boolean" },
+          "maxArrayElements": { "type": "integer", "minimum": 0, "maximum": 256 },
+          "maxProperties": { "type": "integer", "minimum": 1, "maximum": 1000 }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data", "changedAssets", "warnings", "errors", "artifacts", "proof", "next"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": [
+              "targetKind",
+              "assetOrScenePath",
+              "objectPath",
+              "objectName",
+              "componentType",
+              "componentShortName",
+              "componentIndex",
+              "propertyCount",
+              "truncated",
+              "properties"
+            ],
+            "properties": {
+              "targetKind": { "type": "string", "enum": ["scene", "prefab"] },
+              "assetOrScenePath": { "type": "string" },
+              "objectPath": { "type": "string" },
+              "objectName": { "type": "string" },
+              "componentType": { "type": "string" },
+              "componentShortName": { "type": "string" },
+              "componentIndex": { "type": "integer", "minimum": 0 },
+              "globalObjectId": { "type": ["string", "null"] },
+              "instanceId": { "type": ["string", "null"] },
+              "propertyCount": { "type": "integer", "minimum": 0 },
+              "truncated": { "type": "boolean" },
+              "properties": { "type": "array" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S12",
       "availability": "available"
     }
   ]

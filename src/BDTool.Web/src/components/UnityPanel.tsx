@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
-import { CheckCircle2, Copy, Cpu, Download, Play, RefreshCw, Rocket, Settings, Trash2 } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, Copy, Cpu, Download, Play, RefreshCw, Rocket, Settings, Terminal, Trash2 } from 'lucide-react'
 import { bdtoolApi } from '../lib/bdtoolApi'
-import type { BdtoolUnityStatus } from '../lib/bdtoolApi'
+import type { BdtoolUnityConsoleResponse, BdtoolUnityStatus } from '../lib/bdtoolApi'
 import { errorText } from '../lib/api'
 import { copyText } from '../lib/clipboard'
 import { useContextMenu } from './ContextMenu'
@@ -17,6 +17,8 @@ export function UnityPanel({
   onStatusLoaded?: (status: BdtoolUnityStatus) => void
 }) {
   const [status, setStatus] = useState<BdtoolUnityStatus | null>(null)
+  const [consoleData, setConsoleData] = useState<BdtoolUnityConsoleResponse | null>(null)
+  const [consoleLoading, setConsoleLoading] = useState(false)
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState('')
   const [notice, setNotice] = useState('')
@@ -55,6 +57,18 @@ export function UnityPanel({
     }
   }, [active, workspaceId, onStatusLoaded])
 
+  const refreshConsole = useCallback(async () => {
+    setConsoleLoading(true)
+    try {
+      const nextConsole = await bdtoolApi.unityConsole(workspaceId, 'warn', 20)
+      setConsoleData(nextConsole)
+    } catch (failure) {
+      setError(errorText(failure))
+    } finally {
+      setConsoleLoading(false)
+    }
+  }, [workspaceId])
+
   useEffect(() => {
     if (active) void refresh()
   }, [active, refresh])
@@ -77,6 +91,9 @@ export function UnityPanel({
   const editor = status?.snapshot?.editor
   const runningEditors = status?.discover?.runningEditors ?? []
   const plugins = status?.packages?.plugins ?? []
+  const effectiveConsole = consoleData?.consoleStatus ?? status?.consoleStatus
+  const compilationFailed = consoleData?.compilationFailed ?? effectiveConsole?.compilationFailed
+  const compiling = consoleData?.compiling ?? effectiveConsole?.compiling
 
   return <div className="bdtool-stack">
     <section className="inspector-card"
@@ -134,6 +151,63 @@ export function UnityPanel({
 
     <ErrorLine>{error}</ErrorLine>
     {notice && <div className="bdtool-banner success" role="status"><CheckCircle2 size={14} /><span>{notice}</span></div>}
+
+    <section className="inspector-card" aria-label="Console 与编译状态">
+      <header className="inspector-section-header">
+        <h3><Terminal size={14} /> Console 与编译状态</h3>
+        <button
+          type="button"
+          className="icon-button"
+          aria-label="刷新 Console"
+          title="刷新 Console 与编译状态"
+          onClick={() => void refreshConsole()}
+          disabled={consoleLoading}
+        >
+          <RefreshCw size={13} className={consoleLoading ? 'spin' : undefined} />
+        </button>
+      </header>
+      {effectiveConsole ? (
+        <>
+          <dl className="inspector-source">
+            <div>
+              <dt>编译状态</dt>
+              <dd>
+                {compiling
+                  ? '编译中…'
+                  : compilationFailed
+                    ? <span className="bdtool-badge error"><AlertTriangle size={12} /> 编译失败</span>
+                    : '编译正常'}
+              </dd>
+            </div>
+            <div>
+              <dt>日志计数</dt>
+              <dd className="mono">
+                {effectiveConsole.errors} 错误 · {effectiveConsole.warnings} 警告 · {effectiveConsole.logs} 日志
+              </dd>
+            </div>
+          </dl>
+          {consoleData?.entries && consoleData.entries.length > 0 && (
+            <div className="bdtool-sublist bdtool-mt">
+              {consoleData.entries.slice(0, 8).map((entry) => (
+                <div key={entry.sequence} className="bdtool-mini-row">
+                  <div className="truncate">
+                    <strong className="mono">
+                      [{entry.errorCode || entry.severity || entry.level}]
+                      {entry.file ? ` ${entry.file}${entry.line ? `:${entry.line}` : ''}${entry.column ? `:${entry.column}` : ''}` : ''}
+                    </strong>
+                    <small className="truncate">{entry.message || '(无正文摘要)'}</small>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </>
+      ) : (
+        <p className="panel-empty">
+          {consoleData?.errorMessage || (editor?.connected ? '点击右上角按钮拉取 Console 诊断摘要' : '连接 Unity Editor 后可查看编译状态与日志摘要')}
+        </p>
+      )}
+    </section>
 
     <section className="inspector-card">
       <header className="inspector-section-header">

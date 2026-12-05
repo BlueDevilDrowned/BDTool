@@ -40,7 +40,7 @@ public sealed class ProjectConsoleStatusHandler : IOperationHandler
             {
                 ProjectPath = request.ProjectPath,
                 OperationId = OperationId,
-                TimeoutSeconds = request.TimeoutSeconds > 0 ? request.TimeoutSeconds : 10
+                TimeoutSeconds = request.TimeoutSeconds > 0 ? request.TimeoutSeconds : 30
             }, cancellationToken).ConfigureAwait(false);
 
             while (true)

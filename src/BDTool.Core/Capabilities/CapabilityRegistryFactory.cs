@@ -193,7 +193,8 @@ public static class CapabilityRegistryFactory
             AdditionalRequirements = new[] { CapabilityIds.UnityScriptAttach }
         },
         Definition(CapabilityIds.UnityAssetFind, "Find Unity assets", "asset", "search", "按名称、类型与目录检索项目资产（Editor 在线优先，离线回退本地索引）。", CapabilityEffects.Read, CapabilityRiskLevels.R0, ProviderKinds.Workspace, CapabilityIds.WorkspaceRead),
-        Definition(CapabilityIds.UnityGameObjectComponentRemove, "Remove component from scene GameObject", "scene", "modify", "从场景 GameObject 安全移除指定非 Transform 组件并回读确认。", CapabilityEffects.Write, CapabilityRiskLevels.R2, ProviderKinds.Editor, CapabilityIds.UnityGameObjectComponentRemove, requiresEditor: true, supportsDryRun: true)
+        Definition(CapabilityIds.UnityGameObjectComponentRemove, "Remove component from scene GameObject", "scene", "modify", "从场景 GameObject 安全移除指定非 Transform 组件并回读确认。", CapabilityEffects.Write, CapabilityRiskLevels.R2, ProviderKinds.Editor, CapabilityIds.UnityGameObjectComponentRemove, requiresEditor: true, supportsDryRun: true),
+        Definition(CapabilityIds.UnityComponentInspect, "Inspect component serialized properties", "unity", "inspect", "只读检视场景对象或 Prefab 资产上指定组件的序列化字段与引用目标。", CapabilityEffects.Read, CapabilityRiskLevels.R0, ProviderKinds.Editor, CapabilityIds.UnityComponentInspect, requiresEditor: true)
     };
 
     private static CapabilityDefinition Definition(

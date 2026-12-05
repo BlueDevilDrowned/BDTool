@@ -41,9 +41,13 @@ internal sealed class OfficialOperationExecutor
         {
             ProjectConsoleProjection.ValidateGetInput(root);
         }
-        else if (request.OperationId == "unity.scene.inspect")
+        else if (request.OperationId is "unity.scene.inspect" or "unity.gameobject.inspect")
         {
             OfficialSceneInspection.Validate(root);
+        }
+        else if (request.OperationId == CapabilityIds.UnityComponentInspect)
+        {
+            OfficialComponentInspectProtocol.ValidateInput(root);
         }
         else if (request.OperationId == CapabilityIds.UnitySceneOpen)
         {
@@ -189,6 +193,7 @@ internal sealed class OfficialOperationExecutor
                 return OfficialHierarchyNormalizer.Normalize(hierarchy, status.UnityVersion, input);
 
             case "unity.scene.inspect":
+            case "unity.gameobject.inspect":
                 var scene = await _client.ExecuteAsync(
                         projectPath,
                         "scene get_hierarchy",
@@ -197,6 +202,15 @@ internal sealed class OfficialOperationExecutor
                         cancellationToken)
                     .ConfigureAwait(false);
                 return OfficialSceneInspection.Project(scene, status, input);
+
+            case CapabilityIds.UnityComponentInspect:
+                return await OfficialComponentInspectProtocol.ExecuteAsync(
+                        _client,
+                        input,
+                        projectPath,
+                        timeoutMilliseconds,
+                        cancellationToken)
+                    .ConfigureAwait(false);
 
             case CapabilityIds.UnitySceneOpen:
                 return await OfficialSceneLifecycleProtocol.OpenAsync(

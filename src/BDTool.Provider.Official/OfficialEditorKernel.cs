@@ -24,6 +24,8 @@ public sealed class OfficialEditorKernel : IEditorKernel, IDisposable
         {
             ["project.inspect"] = new("scene get_hierarchy", ExpectedMutating: false),
             ["unity.scene.inspect"] = new("scene get_hierarchy", ExpectedMutating: false),
+            ["unity.gameobject.inspect"] = new("scene get_hierarchy", ExpectedMutating: false),
+            [CapabilityIds.UnityComponentInspect] = new("script eval", ExpectedMutating: false),
             ["project.console-status"] = new("console status", ExpectedMutating: false),
             ["project.console-get"] = new("console get", ExpectedMutating: false),
             ["project.asset-snapshot"] = new("script eval", ExpectedMutating: false),
@@ -121,6 +123,7 @@ public sealed class OfficialEditorKernel : IEditorKernel, IDisposable
                 [CapabilityIds.EditorConsoleStatus] = true,
                 [CapabilityIds.EditorConsoleGet] = true,
                 [CapabilityIds.UnitySceneInspect] = true,
+                [CapabilityIds.UnityComponentInspect] = true,
                 [CapabilityIds.UnitySceneOpen] = true,
                 [CapabilityIds.UnitySceneSave] = true,
                 [CapabilityIds.UnityGameObjectCreate] = true,

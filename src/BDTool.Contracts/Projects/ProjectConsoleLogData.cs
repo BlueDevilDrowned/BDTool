@@ -26,7 +26,7 @@ namespace BDTool.Contracts.Projects
         public bool? CompilationFailed { get; set; }
     }
 
-    /// <summary>脱敏后的 Console 条目；不暴露上游堆栈、文件路径或原始响应字段。</summary>
+    /// <summary>脱敏后的 Console 条目；不暴露上游堆栈正文、机器绝对路径或原始响应字段。</summary>
     public sealed class ProjectConsoleLogEntry
     {
         public long Sequence { get; set; }
@@ -42,5 +42,35 @@ namespace BDTool.Contracts.Projects
         public bool HasStackTrace { get; set; }
 
         public bool Seeded { get; set; }
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
+        public string? Severity { get; set; }
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
+        public string? File { get; set; }
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
+        public int? Line { get; set; }
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
+        public int? Column { get; set; }
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
+        public string? ErrorCode { get; set; }
     }
 }

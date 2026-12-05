@@ -249,11 +249,36 @@ function stubFetchForBdtool() {
         ],
       }), { status: 200, headers: { 'Content-Type': 'application/json' } })
     }
+    if (url.includes('/api/v1/bdtool/unity/console')) {
+      return new Response(JSON.stringify({
+        available: true,
+        providerId: 'akio',
+        consoleStatus: { errors: 1, warnings: 0, logs: 2, compilationFailed: true, compiling: false },
+        compilationFailed: true,
+        compiling: false,
+        entries: [
+          {
+            sequence: 10,
+            timestampUtc: '2026-12-05T09:00:00Z',
+            level: 'error',
+            severity: 'error',
+            logType: 'Error',
+            message: 'Assets/Scripts/Test.cs(12,5): error CS0103: missing symbol',
+            file: 'Assets/Scripts/Test.cs',
+            line: 12,
+            column: 5,
+            errorCode: 'CS0103',
+            hasStackTrace: false,
+          },
+        ],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
     if (url.includes('/api/v1/bdtool/unity/status')) {
       return new Response(JSON.stringify({
         projectPath: 'E:/Unity/Sample',
         activeProviderId: 'akio',
         snapshot: { editor: { connected: true, status: 'connected', unityVersion: '6000.6.0f1', processId: 4321 } },
+        consoleStatus: { errors: 0, warnings: 0, logs: 1, compilationFailed: false, compiling: false },
         discover: { currentProjectUnityVersion: '6000.6.0f1', runningEditors: [] },
         packages: { plugins: [{ packageName: 'com.bdtool.ai-core', role: 'core', installed: true, declaredReference: 'file:...', localSourceAvailable: true }] },
         projectSettings: { companyName: 'BD', productName: 'Game', bundleVersion: '1.0', applicationIdentifier: 'com.bd.game', scriptingDefineSymbols: '', runInBackground: true },
@@ -332,6 +357,9 @@ describe('BDTool Studio Web Fusion', () => {
     fireEvent.click(screen.getByText('Unity 6000.6.0f1'))
     await waitFor(() => expect(screen.getByRole('tab', { name: 'Unity' }).getAttribute('aria-selected')).toBe('true'))
     await waitFor(() => expect(screen.getByText('com.bdtool.ai-core')).toBeTruthy())
+    expect(screen.getByText('编译正常')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '刷新 Console' }))
+    await waitFor(() => expect(screen.getByText(/\[CS0103\] Assets\/Scripts\/Test\.cs:12:5/)).toBeTruthy())
 
     fireEvent.click(screen.getByRole('tab', { name: '操作' }))
     await waitFor(() => expect(screen.getAllByText('unity.scene.inspect').length).toBeGreaterThanOrEqual(2))
