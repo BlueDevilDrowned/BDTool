@@ -1,0 +1,40 @@
+{
+  "stage": "Stage 10 (WebView2 + AIMoreMoreWork Workbench Fusion)",
+  "verifiedAtUtc": "2026-12-05T06:53:40Z",
+  "decisionRecord": "docs/support/decisions/0042-stage10-webview2-aimoremorework-fusion.md",
+  "checks": [
+    {
+      "name": "BDTool.Web Vitest + TypeScript + Vite Build",
+      "command": "npm test && npm run build",
+      "result": "passed",
+      "passedCount": 132,
+      "failedCount": 0,
+      "suitesPassed": 9
+    },
+    {
+      "name": "Stage 5-10 & Architecture .NET Tests",
+      "command": "dotnet test tests/BDTool.Tests/BDTool.Tests.csproj --filter \"FullyQualifiedName~Stage10WebViewGatewayTests|FullyQualifiedName~Stage9WorkbenchAndModelSwitchTests|FullyQualifiedName~Stage678SetupAndLifecycleTests|FullyQualifiedName~Stage5M13M14M15DesktopTests|FullyQualifiedName~ArchitectureTests\"",
+      "result": "passed",
+      "passedCount": 48,
+      "failedCount": 0,
+      "notes": "Includes loopback auth/Origin security, BDTool operations/activity/profile endpoints, live Windows ConPTY PowerShell over WebSocket, and Git status/diff verification."
+    },
+    {
+      "name": "P1VerificationRunner Offline Self-Test",
+      "command": "dotnet run --project tools/catalog-review/P1VerificationRunner/P1VerificationRunner.csproj -- --offline-self-test",
+      "result": "passed",
+      "casesPassed": 60
+    },
+    {
+      "name": "Live WebView2 Desktop Window Capture",
+      "command": "BDTool.Desktop.exe --project <tempSampleUnity> with BDTOOL_CAPTURE_PATH",
+      "result": "passed",
+      "captures": [
+        "home-dark.png (86,377 bytes)",
+        "unity-dark.png (144,725 bytes)",
+        "models-dark.png (182,829 bytes)",
+        "terminal-light.png (124,763 bytes)"
+      ]
+    }
+  ]
+}

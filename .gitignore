@@ -21,6 +21,11 @@ UserSettings/
 *.suo
 *.DotSettings.user
 
+# Node / Web 前端构建依赖与产物（产物由 npm run build 生成或单独发布）
+node_modules/
+src/BDTool.Web/node_modules/
+src/BDTool.Web/dist/
+
 # 操作系统垃圾文件
 Thumbs.db
 .DS_Store

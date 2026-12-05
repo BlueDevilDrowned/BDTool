@@ -1,7 +1,7 @@
 # BDTool Unity AI 能力融合计划：当前执行计划
 
 - 文档角色：**当前唯一的执行计划入口**
-- 当前状态：`completed / synced`（**Stage 1–9 已全部完成并通过实机、UIA 与视觉验收**；`HEAD == origin/main`）
+- 当前状态：`completed / synced`（**Stage 1–10 已全部完成并通过实机、网关、ConPTY、Web 单元测试与 WebView2 真窗口视觉验收**）
 - 本地主线仓库：`E:/AI/BDTools/BDTool`
 - 当前主线分支：`main`
 - 本计划的同步闭环：先更新本地 `BDTool/main`，再推送 `origin/main`，最后 fetch 并核验两者 SHA 完全一致。
@@ -34,8 +34,9 @@
 | Stage 5 (M13–M15 & Desktop) | Build 校验、Trace/Replay、Animator/Profiler/PlayMode、Desktop 8 模块与 UIA 实测 | `passed` | [ADR 0035](../support/decisions/0035-m13-build-validation.md)、[ADR 0036](../support/decisions/0036-m14-trace-replay.md)、[ADR 0037](../support/decisions/0037-m15-advanced-domains-desktop.md)、[`2026-12-03-stage5-m13-m14-m15-desktop.json`](../support/evidence/2026-12-03-stage5-m13-m14-m15-desktop.json) |
 | Stage 6–8 (关联/配置/脚本闭环/工作台) | Unity 自动发现与启动、UPM 包/插件/项目配置、`project.bootstrap`/`bdtool init`、脚本创建/编译/挂载、资产检索、组件移除与 Desktop 热切换工作台 | `passed` | [ADR 0038](../support/decisions/0038-stage6-unity-association-packages-settings.md)、[ADR 0039](../support/decisions/0039-stage7-script-asset-component-loops.md)、[ADR 0040](../support/decisions/0040-stage8-desktop-workbench-and-init.md)、[`2026-12-04-stage678-unity-setup-lifecycle-desktop.json`](../support/evidence/2026-12-04-stage678-unity-setup-lifecycle-desktop.json) |
 | Stage 9 (AI 工作台/CC-Switch/UI 升级) | CC-Switch 模型与 DPAPI 密钥切换、`Direct LLM + Codex/Claude/ACP` 双轨工作台、`AIMoreMoreWork` 风格 WPF UI 升级与 `6000.6.0f1` 实机闭环 | `passed` | [ADR 0041](../support/decisions/0041-stage9-ai-workbench-model-switch-ui.md)、[`2026-12-04-stage9-ai-workbench-model-switch-ui.json`](../support/evidence/2026-12-04-stage9-ai-workbench-model-switch-ui.json) |
+| Stage 10 (WebView2 + AIMoreMoreWork 融合) | WPF `WebView2` 全窗托管 `AIMoreMoreWork/Workbench/web`、Loopback HTTP/WS 网关、ConPTY 终端、Git Diff 与 Unity/CC-Switch 深度融入 | `passed` | [ADR 0042](../support/decisions/0042-stage10-webview2-aimoremorework-fusion.md)、[`2026-12-05-stage10-webview2-aimoremorework-fusion.json`](../support/evidence/2026-12-05-stage10-webview2-aimoremorework-fusion.json) |
 
-## 3. 新一轮演进路线图（Stage 6–9 已全部完成）
+## 3. 新一轮演进路线图（Stage 6–10 已全部完成）
 
 | 阶段 | 优先级 | 目标与交付范围 | 决策依据 | 当前状态 |
 | --- | --- | --- | --- | --- |
@@ -45,6 +46,9 @@
 | **Stage 9 (S9.1)** | **P0（模型密钥切换与多后端运行时）** | CC-Switch 风格模型/Key 配置管理（DPAPI 密钥保护、`OpenAI`/`Anthropic`/`Gemini`/兼容端点与 CLI 同步、连通性测试）；`IAgentWorkbenchService` 双轨运行时（Direct LLM Tool-Calling 经 `IApplicationGateway` + `Codex app-server` / `Claude stream-json` / 通用 ACP 适配器）与契约测试 | [ADR 0041](../support/decisions/0041-stage9-ai-workbench-model-switch-ui.md) | `passed` |
 | **Stage 9 (S9.2)** | **P1（Desktop UI 升级与 AI Workbench）** | 升级 `design/tokens.json`、`Dark.xaml`/`Light.xaml`/`Controls.xaml` 与 `MainWindow.xaml`（`AIMoreMoreWork` 暖炭/陶红配色、Rail + 圆角内嵌 Canvas + 可折叠抽屉）；新增 **AI Workbench** 默认首页与 **Models / Keys** 配置界面；保持 `ArchitectureTests` 与 UIA 契约 | [ADR 0041](../support/decisions/0041-stage9-ai-workbench-model-switch-ui.md) | `passed` |
 | **Stage 9 (S9.3)** | **P2（全链路实机与视觉 UIA 验收）** | Mock HTTP SSE & Mock CLI stdio 端到端工具闭环测试；`unity-verification` 空白 `6000.6.0f1` 工程实机对话操作闭环；Desktop 12 组离屏截图与 `DesktopActivityLookupUia.ps1` 真窗口 UIA 回归 | [ADR 0041](../support/decisions/0041-stage9-ai-workbench-model-switch-ui.md) | `passed` |
+| **Stage 10 (S10.1)** | **P0（Loopback 网关、ConPTY 终端与 Git 服务）** | 在 `BDTool.Orchestration/Workbench` 实现 `WorkbenchLoopbackGateway`（HTTP REST + `/ws/v1` WebSocket + 静态资产托管）、`WorkbenchGitService`、`WorkbenchTerminalService`（Windows ConPTY PowerShell）与 `WorkbenchWorkspaceStore` | [ADR 0042](../support/decisions/0042-stage10-webview2-aimoremorework-fusion.md) | `passed` |
+| **Stage 10 (S10.2)** | **P1（`BDTool.Web` 前端融合与 `WebView2` 桌面壳）** | 基于 `AIMoreMoreWork/Workbench/web` 构建 `src/BDTool.Web`（保留侧边栏/Chat/Markdown/Git/xterm 终端/设置中心，融入 CC-Switch Models & Keys 与 Unity 控制/Catalog/Artifacts/Activity 面板）；升级 `BDTool.Desktop` 为 `WebView2` 无边框桌面壳 | [ADR 0042](../support/decisions/0042-stage10-webview2-aimoremorework-fusion.md) | `passed` |
+| **Stage 10 (S10.3)** | **P2（全链路构建、网关测试与 WebView2 实机截图验收）** | `npm run build` + Vitest 132/132 + `BDTool.Tests` Stage 5–10 & ArchitectureTests 48/48 + `WebView2` 真实窗口渲染截图验收（Dark/Light、Unity/Models/Terminal 抽屉）+ 同步 `main` | [ADR 0042](../support/decisions/0042-stage10-webview2-aimoremorework-fusion.md) | `passed` |
 
 ## 4. 现场最低门禁与验收定义
 

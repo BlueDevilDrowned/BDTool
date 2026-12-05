@@ -2,373 +2,61 @@
     x:Class="BDTool.Desktop.MainWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    xmlns:controls="clr-namespace:BDTool.Desktop.Controls"
-    xmlns:views="clr-namespace:BDTool.Desktop.Views"
-    xmlns:vm="clr-namespace:BDTool.Presentation.ViewModels;assembly=BDTool.Presentation"
+    xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
     Title="BDTool Studio"
     Width="1440"
     Height="900"
-    MinWidth="1100"
-    MinHeight="720"
+    MinWidth="1024"
+    MinHeight="680"
+    WindowStartupLocation="CenterScreen"
     Background="{DynamicResource brush.background.canvas}"
     FontFamily="{StaticResource font.ui}"
     Foreground="{DynamicResource brush.text.primary}"
     TextOptions.TextFormattingMode="Display">
-    <Window.InputBindings>
-        <KeyBinding
-            Key="K"
-            Command="{Binding ToggleCommandPaletteCommand}"
-            Modifiers="Control" />
-        <KeyBinding Key="F5" Command="{Binding RefreshCommand}" />
-    </Window.InputBindings>
-    <Window.Resources>
-        <DataTemplate DataType="{x:Type vm:WorkbenchPageViewModel}">
-            <views:WorkbenchPageView />
-        </DataTemplate>
-        <DataTemplate DataType="{x:Type vm:ModelProfilesPageViewModel}">
-            <views:ModelProfilesPageView />
-        </DataTemplate>
-        <DataTemplate DataType="{x:Type vm:PlaceholderPageViewModel}">
-            <views:PlaceholderPageView />
-        </DataTemplate>
-        <DataTemplate DataType="{x:Type vm:OverviewPageViewModel}">
-            <views:OverviewPageView />
-        </DataTemplate>
-        <DataTemplate DataType="{x:Type vm:UnityPageViewModel}">
-            <views:UnityPageView />
-        </DataTemplate>
-        <DataTemplate DataType="{x:Type vm:CodexPageViewModel}">
-            <views:CodexPageView />
-        </DataTemplate>
-        <DataTemplate DataType="{x:Type vm:OperationsPageViewModel}">
-            <views:OperationsPageView />
-        </DataTemplate>
-        <DataTemplate DataType="{x:Type vm:ActivityLookupPageViewModel}">
-            <views:ActivityLookupPageView />
-        </DataTemplate>
-        <DataTemplate DataType="{x:Type vm:ArtifactsPageViewModel}">
-            <views:ArtifactsPageView />
-        </DataTemplate>
-        <DataTemplate DataType="{x:Type vm:FormationPageViewModel}">
-            <views:FormationPageView />
-        </DataTemplate>
-        <DataTemplate DataType="{x:Type vm:SettingsPageViewModel}">
-            <views:SettingsPageView />
-        </DataTemplate>
-    </Window.Resources>
+    <WindowChrome.WindowChrome>
+        <WindowChrome
+            CaptionHeight="0"
+            CornerRadius="0"
+            GlassFrameThickness="0"
+            ResizeBorderThickness="6"
+            UseAeroCaptionButtons="False" />
+    </WindowChrome.WindowChrome>
     <Grid Background="{DynamicResource brush.background.canvas}">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="56" />
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="*" />
-            <RowDefinition Height="Auto" />
-        </Grid.RowDefinitions>
+        <wv2:WebView2
+            x:Name="Browser"
+            HorizontalAlignment="Stretch"
+            VerticalAlignment="Stretch" />
 
         <Border
-            Grid.Row="0"
-            Padding="18,0"
-            Background="{DynamicResource brush.background.primary}"
-            BorderBrush="{DynamicResource brush.border.default}"
-            BorderThickness="0,0,0,1">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-                <StackPanel VerticalAlignment="Center">
-                    <TextBlock FontSize="14" FontWeight="SemiBold" Text="BDTool Studio" />
-                    <TextBlock
-                        MaxWidth="560"
-                        Style="{StaticResource CaptionText}"
-                        Text="{Binding ProjectPath}"
-                        TextTrimming="CharacterEllipsis"
-                        ToolTip="{Binding ProjectPath}" />
+            x:Name="FallbackPanel"
+            Padding="36"
+            Background="{DynamicResource brush.background.canvas}"
+            Visibility="Collapsed">
+            <StackPanel MaxWidth="680" VerticalAlignment="Center">
+                <TextBlock
+                    FontSize="20"
+                    FontWeight="SemiBold"
+                    Foreground="{DynamicResource brush.text.primary}"
+                    Text="BDTool Studio 工作台初始化失败" />
+                <TextBlock
+                    x:Name="FallbackDetail"
+                    Margin="0,12,0,20"
+                    Foreground="{DynamicResource brush.text.secondary}"
+                    TextWrapping="Wrap" />
+                <StackPanel Orientation="Horizontal">
+                    <Button
+                        x:Name="OpenBrowserButton"
+                        Margin="0,0,10,0"
+                        Padding="14,8"
+                        Click="OnOpenExternalBrowserClick"
+                        Content="在默认浏览器中打开工作台" />
+                    <Button
+                        x:Name="RetryButton"
+                        Padding="14,8"
+                        Click="OnRetryInitializeClick"
+                        Content="重试加载" />
                 </StackPanel>
-                <StackPanel Grid.Column="1" Margin="14,0" VerticalAlignment="Center">
-                    <TextBlock Style="{StaticResource CaptionText}" Text="UNITY" />
-                    <TextBlock Style="{StaticResource SecondaryText}" Text="{Binding UnityStatus}" />
-                </StackPanel>
-                <StackPanel Grid.Column="2" Margin="14,0" VerticalAlignment="Center">
-                    <TextBlock Style="{StaticResource CaptionText}" Text="PROVIDER" />
-                    <Button
-                        Padding="8,3"
-                        Command="{Binding ToggleProviderCommand}"
-                        Content="{Binding ActiveProviderId}"
-                        ToolTip="点击切换 akio / official Provider" />
-                </StackPanel>
-                <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Button
-                        Margin="0,0,8,0"
-                        AutomationProperties.AutomationId="ShellProjectSwitchButton"
-                        Command="{Binding ToggleProjectSwitcherCommand}"
-                        Content="关联/切换项目" />
-                    <Button
-                        Margin="0,0,8,0"
-                        AutomationProperties.AutomationId="ShellLaunchUnityButton"
-                        Command="{Binding LaunchUnityCommand}"
-                        Content="打开 Unity" />
-                    <Button
-                        Margin="0,0,8,0"
-                        Padding="8,5"
-                        Command="{Binding ToggleInspectorCommand}"
-                        Content="检视"
-                        ToolTip="折叠/展开右侧检视栏" />
-                    <Button
-                        Margin="0,0,8,0"
-                        Padding="8,5"
-                        Command="{Binding ToggleActivityDrawerCommand}"
-                        Content="活动"
-                        ToolTip="折叠/展开底部会话活动抽屉" />
-                    <Button
-                        MinWidth="100"
-                        Command="{Binding ToggleCommandPaletteCommand}"
-                        Content="命令  Ctrl+K" />
-                </StackPanel>
-            </Grid>
+            </StackPanel>
         </Border>
-
-        <Border
-            Grid.Row="1"
-            Padding="16,9"
-            Background="{DynamicResource brush.danger}"
-            Visibility="{Binding HasGlobalError, Converter={StaticResource BooleanToVisibilityConverter}}">
-            <TextBlock Foreground="{DynamicResource brush.text.primary}" Text="{Binding GlobalError}" TextWrapping="Wrap" />
-        </Border>
-
-        <Grid Grid.Row="2">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="220" />
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="Auto" />
-            </Grid.ColumnDefinitions>
-
-            <Border
-                Grid.Column="0"
-                Background="{DynamicResource brush.background.canvas}"
-                BorderBrush="{DynamicResource brush.border.default}"
-                BorderThickness="0,0,1,0">
-                <DockPanel>
-                    <TextBlock
-                        Margin="18,20,18,10"
-                        DockPanel.Dock="Top"
-                        Style="{StaticResource CaptionText}"
-                        Text="工作区" />
-                    <ListBox
-                        AutomationProperties.AutomationId="ModuleNavigation"
-                        DisplayMemberPath="Title"
-                        ItemsSource="{Binding NavigationItems}"
-                        SelectedItem="{Binding SelectedNavigation}">
-                        <ListBox.ItemContainerStyle>
-                            <Style TargetType="ListBoxItem" BasedOn="{StaticResource {x:Type ListBoxItem}}">
-                                <Setter Property="AutomationProperties.AutomationId" Value="{Binding Id}" />
-                            </Style>
-                        </ListBox.ItemContainerStyle>
-                    </ListBox>
-                </DockPanel>
-            </Border>
-
-            <Border Grid.Column="1" Margin="10" Style="{StaticResource InsetCanvasBorder}">
-                <ContentControl
-                    Content="{Binding CurrentPage}"
-                    Focusable="False" />
-            </Border>
-
-            <Border
-                Grid.Column="2"
-                Width="300"
-                Padding="18"
-                Background="{DynamicResource brush.background.primary}"
-                BorderBrush="{DynamicResource brush.border.default}"
-                BorderThickness="1,0,0,0"
-                Visibility="{Binding IsInspectorOpen, Converter={StaticResource BooleanToVisibilityConverter}}">
-                <StackPanel>
-                    <TextBlock Style="{StaticResource CaptionText}" Text="INSPECTOR" />
-                    <TextBlock
-                        Margin="0,12,0,0"
-                        Style="{StaticResource SectionTitleText}"
-                        Text="{Binding SelectedNavigation.Title}" />
-                    <TextBlock
-                        Margin="0,6,0,0"
-                        Style="{StaticResource SecondaryText}"
-                        Text="{Binding CurrentPage.Subtitle}"
-                        TextWrapping="Wrap" />
-                    <Separator Margin="0,18" Background="{DynamicResource brush.border.default}" />
-                    <TextBlock Style="{StaticResource CaptionText}" Text="PROJECT" />
-                    <TextBlock
-                        Margin="0,6,0,0"
-                        Style="{StaticResource SecondaryText}"
-                        Text="{Binding ProjectPath}"
-                        TextTrimming="CharacterEllipsis"
-                        ToolTip="{Binding ProjectPath}" />
-                    <TextBlock
-                        Margin="0,12,0,0"
-                        Style="{StaticResource CaptionText}"
-                        Text="ACTIVE PROVIDER" />
-                    <TextBlock
-                        Margin="0,4,0,0"
-                        Style="{StaticResource SecondaryText}"
-                        Text="{Binding ProviderStatus}" />
-                    <TextBlock
-                        Margin="0,16,0,0"
-                        Style="{StaticResource SecondaryText}"
-                        Text="支持自动关联已打开 Unity、浏览/打开本地项目、安装 BDTool/UPM 插件与一键配置 AI 工作环境。"
-                        TextWrapping="Wrap" />
-                </StackPanel>
-            </Border>
-        </Grid>
-
-        <Border
-            Grid.Row="3"
-            Height="168"
-            Background="{DynamicResource brush.background.primary}"
-            BorderBrush="{DynamicResource brush.border.default}"
-            BorderThickness="0,1,0,0"
-            Visibility="{Binding IsActivityDrawerOpen, Converter={StaticResource BooleanToVisibilityConverter}}">
-            <Grid Margin="18,12">
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="*" />
-                </Grid.RowDefinitions>
-                <DockPanel>
-                    <TextBlock
-                        DockPanel.Dock="Left"
-                        Style="{StaticResource SectionTitleText}"
-                        Text="Activity" />
-                    <TextBlock
-                        Margin="12,3,0,0"
-                        DockPanel.Dock="Left"
-                        Style="{StaticResource CaptionText}"
-                        Text="UI 会话实时活动与关联号审计" />
-                </DockPanel>
-                <controls:StatePanel
-                    Grid.Row="1"
-                    Title="尚无 UI 会话 Activity"
-                    Message="命令首次通过 Desktop 执行后，这里将按真实记录显示来源、状态与关联号。">
-                    <controls:StatePanel.Style>
-                        <Style TargetType="controls:StatePanel">
-                            <Setter Property="Visibility" Value="Visible" />
-                            <Style.Triggers>
-                                <DataTrigger Binding="{Binding HasSessionActivities}" Value="True">
-                                    <Setter Property="Visibility" Value="Collapsed" />
-                                </DataTrigger>
-                            </Style.Triggers>
-                        </Style>
-                    </controls:StatePanel.Style>
-                </controls:StatePanel>
-                <ListBox
-                    Grid.Row="1"
-                    Margin="0,6,0,0"
-                    ItemsSource="{Binding SessionActivities}"
-                    Visibility="{Binding HasSessionActivities, Converter={StaticResource BooleanToVisibilityConverter}}">
-                    <ListBox.ItemTemplate>
-                        <DataTemplate>
-                            <DockPanel Margin="2">
-                                <controls:StatusBadge DockPanel.Dock="Right" Semantic="{Binding Semantic}" Text="{Binding StatusText}" />
-                                <StackPanel>
-                                    <TextBlock FontWeight="SemiBold" Text="{Binding OperationId}" />
-                                    <TextBlock Style="{StaticResource SecondaryText}" Text="{Binding ActivityId}" />
-                                </StackPanel>
-                            </DockPanel>
-                        </DataTemplate>
-                    </ListBox.ItemTemplate>
-                </ListBox>
-            </Grid>
-        </Border>
-
-        <!-- Unity 项目关联与切换面板 -->
-        <Grid
-            Grid.RowSpan="4"
-            Panel.ZIndex="25"
-            Background="{DynamicResource brush.overlay.scrim}"
-            Visibility="{Binding IsProjectSwitcherOpen, Converter={StaticResource BooleanToVisibilityConverter}}">
-            <Border
-                Width="740"
-                Padding="20"
-                HorizontalAlignment="Center"
-                VerticalAlignment="Top"
-                Margin="0,70,0,0"
-                Style="{StaticResource SurfaceBorder}">
-                <StackPanel>
-                    <DockPanel>
-                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                            <Button Margin="0,0,8,0" Command="{Binding DiscoverProjectsCommand}" Content="刷新探测" />
-                            <Button Margin="0,0,8,0" Style="{StaticResource PrimaryButton}" Command="{Binding AssociateRunningUnityCommand}" Content="自动关联运行中 Unity" />
-                            <Button Command="{Binding CloseProjectSwitcherCommand}" Content="关闭" />
-                        </StackPanel>
-                        <TextBlock Style="{StaticResource SectionTitleText}" Text="Unity 项目关联与切换" />
-                    </DockPanel>
-                    <TextBlock Margin="0,8,0,10" Style="{StaticResource SecondaryText}" Text="{Binding DiscoverySummary}" TextWrapping="Wrap" />
-                    <DockPanel Margin="0,0,0,10">
-                        <Button DockPanel.Dock="Right" Margin="8,0,0,0" Command="{Binding SwitchToManualProjectCommand}" Content="切换绑定" />
-                        <Button DockPanel.Dock="Right" Margin="8,0,0,0" Command="{Binding BrowseProjectCommand}" Content="浏览目录..." />
-                        <TextBox Text="{Binding ManualProjectPath, UpdateSourceTrigger=PropertyChanged}" ToolTip="输入或选择 Unity 项目路径" />
-                    </DockPanel>
-                    <ListBox
-                        MaxHeight="300"
-                        ItemsSource="{Binding DiscoveredProjects}"
-                        SelectedItem="{Binding SelectedDiscoveredProject}"
-                        VirtualizingPanel.IsVirtualizing="False">
-                        <ListBox.ItemTemplate>
-                            <DataTemplate>
-                                <DockPanel Margin="2">
-                                    <TextBlock DockPanel.Dock="Right" Style="{StaticResource CaptionText}" Text="{Binding StatusBadge}" />
-                                    <StackPanel>
-                                        <TextBlock FontWeight="SemiBold" Text="{Binding Title}" />
-                                        <TextBlock Style="{StaticResource SecondaryText}" Text="{Binding ProjectPath}" />
-                                        <TextBlock Style="{StaticResource CaptionText}" Text="{Binding UnityVersion}" />
-                                    </StackPanel>
-                                </DockPanel>
-                            </DataTemplate>
-                        </ListBox.ItemTemplate>
-                    </ListBox>
-                    <DockPanel Margin="0,12,0,0">
-                        <Button DockPanel.Dock="Right" Style="{StaticResource PrimaryButton}" Command="{Binding SwitchSelectedProjectCommand}" Content="切换到选中项目" />
-                        <TextBlock VerticalAlignment="Center" Style="{StaticResource CaptionText}" Text="选中运行中的 Unity 实例可直接热切换全量工作区端口。" />
-                    </DockPanel>
-                </StackPanel>
-            </Border>
-        </Grid>
-
-        <Grid
-            Grid.RowSpan="4"
-            Panel.ZIndex="20"
-            Background="{DynamicResource brush.overlay.scrim}"
-            Visibility="{Binding IsCommandPaletteOpen, Converter={StaticResource BooleanToVisibilityConverter}}">
-            <Border
-                Width="620"
-                Padding="18"
-                HorizontalAlignment="Center"
-                VerticalAlignment="Top"
-                Margin="0,110,0,0"
-                Style="{StaticResource SurfaceBorder}">
-                <StackPanel>
-                    <DockPanel>
-                        <TextBlock
-                            DockPanel.Dock="Left"
-                            Style="{StaticResource SectionTitleText}"
-                            Text="命令面板" />
-                        <Button
-                            DockPanel.Dock="Right"
-                            Command="{Binding CloseCommandPaletteCommand}"
-                            Content="Esc" />
-                    </DockPanel>
-                    <TextBox
-                        Margin="0,12,0,8"
-                        Text="{Binding CommandSearch, UpdateSourceTrigger=PropertyChanged}"
-                        ToolTip="搜索模块和命令" />
-                    <ListBox
-                        MaxHeight="360"
-                        DisplayMemberPath="Title"
-                        ItemsSource="{Binding FilteredNavigationItems}"
-                        SelectedItem="{Binding SelectedNavigation}" />
-                    <TextBlock
-                        Margin="0,8,0,0"
-                        Style="{StaticResource CaptionText}"
-                        Text="输入模块名称快速过滤并回车切换；F5 刷新当前页面。" />
-                </StackPanel>
-            </Border>
-        </Grid>
     </Grid>
 </Window>

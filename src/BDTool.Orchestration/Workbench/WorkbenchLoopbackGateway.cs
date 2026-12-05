@@ -1,0 +1,1937 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
+using System.Net.WebSockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Channels;
+using BDTool.Contracts.Activity;
+using BDTool.Contracts.Gateway;
+using BDTool.Contracts.Workbench;
+
+namespace BDTool.Orchestration.Workbench;
+
+/// <summary>
+/// 本地回环 HTTP + WebSocket 工作台网关：
+/// 1) 托管 BDTool.Web 前端（静态资源 + 鉴权码兑换）；
+/// 2) 兼容 AIMoreMoreWork 工作台 REST + WebSocket 实时事件、Git Diff 与 ConPTY 终端协议；
+/// 3) 暴露 /api/v1/bdtool/* 原生接口（CC-Switch 模型与密钥、Unity 环境与插件、71 项操作目录、Activity 与 Artifacts）。
+/// </summary>
+public sealed partial class WorkbenchLoopbackGateway : IDisposable
+{
+    private const int MaxRequestBytes = 1024 * 1024;
+    private const int MaxAttachmentRequestBytes = 16 * 1024 * 1024;
+    private const int TerminalReplayCharacters = 64 * 1024;
+    private const int MaxReplayEvents = 200;
+    private static readonly TimeSpan ExchangeCodeLifetime = TimeSpan.FromSeconds(60);
+
+    private readonly object _lifecycleGate = new();
+    private readonly object _seatGate = new();
+    private readonly object _terminalGate = new();
+    private readonly int _requestedPort;
+    private readonly IModelProfileStore _modelProfiles;
+    private readonly IAgentWorkbenchService _agentWorkbench;
+    private readonly Func<string, string?, WorkbenchWorkspaceServices> _resolveServices;
+    private readonly WorkbenchWorkspaceStore _store;
+    private readonly WorkbenchGitService _git;
+    private readonly WorkbenchTerminalService _terminals;
+    private readonly WorkbenchGatewayOptions _options;
+    private readonly HashSet<string> _allowedOrigins;
+    private readonly byte[] _tokenBytes;
+    private readonly CancellationTokenSource _lifetime = new();
+    private readonly HashSet<Task> _activeRequests = [];
+    private readonly HashSet<Peer> _peers = [];
+    private readonly Dictionary<string, long> _exchangeCodes = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ActiveTurn> _activeTurns = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> _pendingApprovals = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string> _workspaceProviders = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, TerminalReplay> _terminalReplays = new(StringComparer.Ordinal);
+    private HttpListener? _listener;
+    private Task? _acceptTask;
+    private bool _disposed;
+
+    public Uri BaseUri { get; private set; }
+    public string SessionToken { get; }
+
+    public WorkbenchLoopbackGateway(
+        IModelProfileStore modelProfiles,
+        IAgentWorkbenchService agentWorkbench,
+        Func<string, string?, WorkbenchWorkspaceServices> resolveServices,
+        WorkbenchGatewayOptions? options = null)
+    {
+        _modelProfiles = modelProfiles ?? throw new ArgumentNullException(nameof(modelProfiles));
+        _agentWorkbench = agentWorkbench ?? throw new ArgumentNullException(nameof(agentWorkbench));
+        _resolveServices = resolveServices ?? throw new ArgumentNullException(nameof(resolveServices));
+        _options = options ?? new WorkbenchGatewayOptions();
+
+        if (_options.Port is < 0 or > 65535)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "端口号必须在 0..65535 之间");
+        }
+
+        _requestedPort = _options.Port;
+        _store = new WorkbenchWorkspaceStore(_options.StorageRoot);
+        _git = new WorkbenchGitService();
+        _terminals = new WorkbenchTerminalService();
+        _terminals.OutputReceived += OnTerminalOutput;
+        _terminals.Exited += OnTerminalExit;
+
+        _allowedOrigins = new HashSet<string>(
+            (_options.AllowedOrigins ?? []).Select(origin => NormalizeOrigin(origin)
+                ?? throw new ArgumentException("允许的 Origin 必须是明确的 HTTP/HTTPS Origin")),
+            StringComparer.OrdinalIgnoreCase);
+
+        SessionToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+        _tokenBytes = Encoding.ASCII.GetBytes(SessionToken);
+        BaseUri = new Uri("http://127.0.0.1:0/");
+    }
+
+    public async Task StartAsync(CancellationToken cancellationToken = default)
+    {
+        HttpListener listener;
+        lock (_lifecycleGate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_listener is not null)
+            {
+                return;
+            }
+
+            var port = _requestedPort == 0 ? PickPort() : _requestedPort;
+            var baseUri = new Uri($"http://127.0.0.1:{port.ToString(CultureInfo.InvariantCulture)}/");
+            listener = new HttpListener();
+            listener.Prefixes.Add(baseUri.AbsoluteUri);
+            listener.Start();
+            BaseUri = baseUri;
+            _listener = listener;
+            _acceptTask = Task.Run(() => AcceptLoopAsync(listener, _lifetime.Token), CancellationToken.None);
+        }
+
+        if (!string.IsNullOrWhiteSpace(_options.InitialProjectPath) && Directory.Exists(_options.InitialProjectPath))
+        {
+            await EnsureWorkspaceRegisteredAsync(_options.InitialProjectPath, null, _options.InitialProviderId, cancellationToken)
+                .ConfigureAwait(false);
+        }
+    }
+
+    public string CreateExchangeCode()
+    {
+        var code = Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
+        lock (_lifecycleGate)
+        {
+            _exchangeCodes[code] = Stopwatch.GetTimestamp();
+        }
+
+        return code;
+    }
+
+    public string ReadTheme() => _store.ReadPreferences().Theme;
+
+    public void BroadcastTargetsUpdated()
+    {
+        var targets = BuildTargets();
+        PublishToPeers(_peers.ToList(), Encode(new { type = "targets.updated", targets }));
+    }
+
+    public void Dispose()
+    {
+        HttpListener? listener;
+        Task? acceptTask;
+        Task[] pending;
+        List<ActiveTurn> turns;
+        lock (_lifecycleGate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            listener = _listener;
+            _listener = null;
+            acceptTask = _acceptTask;
+            _acceptTask = null;
+            pending = _activeRequests.ToArray();
+            _lifetime.Cancel();
+        }
+
+        lock (_seatGate)
+        {
+            turns = _activeTurns.Values.ToList();
+            _activeTurns.Clear();
+        }
+
+        foreach (var turn in turns)
+        {
+            try { turn.Cancel(); } catch { }
+        }
+
+        foreach (var approval in _pendingApprovals.Values)
+        {
+            approval.TrySetResult(false);
+        }
+
+        try { listener?.Stop(); } catch { }
+        try { listener?.Close(); } catch { }
+        try { _terminals.Dispose(); } catch { }
+
+        if (acceptTask is not null)
+        {
+            try { acceptTask.Wait(TimeSpan.FromSeconds(2)); } catch { }
+        }
+
+        if (pending.Length > 0)
+        {
+            try { Task.WhenAll(pending).Wait(TimeSpan.FromSeconds(2)); } catch { }
+        }
+
+        _lifetime.Dispose();
+    }
+
+    #region HTTP Listener & Security
+
+    private async Task AcceptLoopAsync(HttpListener listener, CancellationToken cancellationToken)
+    {
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            HttpListenerContext context;
+            try
+            {
+                context = await listener.GetContextAsync().ConfigureAwait(false);
+            }
+            catch (HttpListenerException) when (cancellationToken.IsCancellationRequested) { break; }
+            catch (ObjectDisposedException) when (cancellationToken.IsCancellationRequested) { break; }
+            catch (HttpListenerException error) when (error.NativeErrorCode is 64 or 1229) { continue; }
+
+            lock (_lifecycleGate)
+            {
+                if (_disposed || cancellationToken.IsCancellationRequested)
+                {
+                    context.Response.Abort();
+                    break;
+                }
+
+                var task = Task.Run(() => HandleRequestAsync(context, cancellationToken), CancellationToken.None);
+                _activeRequests.Add(task);
+                _ = task.ContinueWith(completed =>
+                {
+                    lock (_lifecycleGate)
+                    {
+                        _activeRequests.Remove(completed);
+                    }
+
+                    if (completed.IsFaulted)
+                    {
+                        Trace.TraceError("Workbench HTTP: {0}", completed.Exception);
+                    }
+                }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+        }
+    }
+
+    private async Task HandleRequestAsync(HttpListenerContext context, CancellationToken cancellationToken)
+    {
+        var request = context.Request;
+        var response = context.Response;
+        var upgraded = false;
+        try
+        {
+            var pathValue = request.Url?.AbsolutePath ?? string.Empty;
+            if (request.RemoteEndPoint is not { } remote || !IPAddress.IsLoopback(remote.Address) || !ValidHost(request.Headers["Host"]))
+            {
+                throw new ApiError(403, "invalid_host", "网关仅接受指定的回环 Host");
+            }
+
+            var origin = request.Headers["Origin"];
+            if (origin is not null)
+            {
+                var normalized = NormalizeOrigin(origin);
+                if (normalized is null || (!normalized.Equals(BaseUri.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase) && !_allowedOrigins.Contains(normalized)))
+                {
+                    throw new ApiError(403, "invalid_origin", "Origin 未获工作台授权");
+                }
+
+                response.Headers["Access-Control-Allow-Origin"] = normalized;
+                response.Headers["Vary"] = "Origin";
+            }
+
+            if (pathValue == "/ws/v1")
+            {
+                if (!TokenMatches(request.QueryString["token"])) throw Unauthorized();
+                if (!request.IsWebSocketRequest) throw BadRequest("此路径需要 WebSocket 握手");
+                var wsContext = await context.AcceptWebSocketAsync(null).ConfigureAwait(false);
+                upgraded = true;
+                await ServePeerAsync(wsContext.WebSocket, cancellationToken).ConfigureAwait(false);
+            }
+            else if (pathValue == "/api/v1" || pathValue.StartsWith("/api/v1/", StringComparison.Ordinal))
+            {
+                response.Headers["Cache-Control"] = "no-store";
+                if (request.HttpMethod == "OPTIONS" && origin is not null && request.Headers["Access-Control-Request-Method"] is not null)
+                {
+                    WritePreflight(context);
+                }
+                else if (request.HttpMethod == "POST" && pathValue == "/api/v1/auth/exchange")
+                {
+                    await ExchangeCodeAsync(context, cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    if (!TokenMatches(request.Headers[WorkbenchJson.TokenHeader])) throw Unauthorized();
+                    await ServeApiAsync(context, pathValue, cancellationToken).ConfigureAwait(false);
+                }
+            }
+            else if (pathValue.StartsWith("/attachments/", StringComparison.Ordinal))
+            {
+                await ServeAttachmentAsync(context, pathValue["/attachments/".Length..], cancellationToken).ConfigureAwait(false);
+            }
+            else if (pathValue.StartsWith("/avatars/", StringComparison.Ordinal))
+            {
+                await ServeAvatarAsync(context, pathValue["/avatars/".Length..], cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await ServeStaticAsync(context, pathValue, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            response.Abort();
+        }
+        catch (Exception error) when (!upgraded)
+        {
+            var failure = MapError(error);
+            try
+            {
+                await WriteJsonAsync(response, failure.Status, new { code = failure.Code, message = failure.Message }, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception writeError) when (writeError is IOException or HttpListenerException or ObjectDisposedException or OperationCanceledException)
+            {
+                response.Abort();
+            }
+        }
+        finally
+        {
+            if (!upgraded)
+            {
+                try { response.Close(); } catch { }
+            }
+        }
+    }
+
+    private bool ValidHost(string? host) =>
+        string.Equals(host, "127.0.0.1:" + BaseUri.Port.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal)
+        || (BaseUri.Port == 80 && host == "127.0.0.1");
+
+    private bool TokenMatches(string? candidate)
+    {
+        if (candidate is null || candidate.Length != _tokenBytes.Length) return false;
+        Span<byte> candidateBytes = stackalloc byte[_tokenBytes.Length];
+        Encoding.ASCII.GetBytes(candidate.AsSpan(), candidateBytes);
+        return CryptographicOperations.FixedTimeEquals(_tokenBytes, candidateBytes);
+    }
+
+    private async Task ExchangeCodeAsync(HttpListenerContext context, CancellationToken cancellationToken)
+    {
+        var body = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+        var code = RequiredText(body, "code");
+        lock (_lifecycleGate)
+        {
+            if (!_exchangeCodes.Remove(code, out var issuedAt) || Stopwatch.GetElapsedTime(issuedAt) >= ExchangeCodeLifetime)
+            {
+                throw new ApiError(401, "invalid_exchange_code", "工作台兑换码无效或已过期");
+            }
+        }
+
+        await WriteJsonAsync(context.Response, 200, new { token = SessionToken }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static void WritePreflight(HttpListenerContext context)
+    {
+        var method = context.Request.Headers["Access-Control-Request-Method"];
+        if (method is not ("GET" or "POST" or "PUT" or "PATCH" or "DELETE"))
+        {
+            throw new ApiError(405, "method_not_allowed", "跨源方法无效");
+        }
+
+        var headers = (context.Request.Headers["Access-Control-Request-Headers"] ?? string.Empty)
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (headers.Any(h => !h.Equals("Content-Type", StringComparison.OrdinalIgnoreCase) &&
+            !h.Equals(WorkbenchJson.TokenHeader, StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new ApiError(403, "invalid_header", "跨源请求头无效");
+        }
+
+        context.Response.Headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE";
+        context.Response.Headers["Access-Control-Allow-Headers"] = "Content-Type, " + WorkbenchJson.TokenHeader;
+        context.Response.StatusCode = 204;
+    }
+
+    #endregion
+
+    #region Core REST Routing
+
+    private async Task ServeApiAsync(HttpListenerContext context, string pathValue, CancellationToken cancellationToken)
+    {
+        var parts = pathValue.Split('/').Skip(3).Select(Uri.UnescapeDataString).ToArray();
+        if (parts.Length > 0 && parts[0] == "bdtool")
+        {
+            await ServeBdtoolAsync(context, parts, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        if (parts.Length > 0 && parts[0] == "settings")
+        {
+            await ServeEcosystemAsync(context, parts, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        var method = context.Request.HttpMethod;
+        var query = context.Request.QueryString;
+        object? result;
+        var status = 200;
+
+        switch (parts)
+        {
+            case ["bootstrap"] when method == "GET":
+                var workspaces = _store.ListWorkspaces();
+                foreach (var ws in workspaces)
+                {
+                    if (Directory.Exists(ws.RootPath))
+                    {
+                        _store.ImportWorkbenchSessions(ws, _agentWorkbench.ListSessions(ws.RootPath));
+                    }
+                }
+
+                var prefs = _store.ReadPreferences();
+                result = new WorkbenchBootstrapResponseDto(
+                    WorkbenchJson.ProtocolVersion,
+                    _store.ListWorkspaces(),
+                    _store.ListGroups(),
+                    _store.ListSeats().Select(WithActiveTurn).ToList(),
+                    BuildTargets(),
+                    prefs.Theme,
+                    prefs);
+                break;
+
+            case ["preferences"] when method == "GET":
+                result = _store.ReadPreferences();
+                break;
+
+            case ["preferences"] when method == "PUT":
+                var updatedPrefs = _store.UpdatePreferences(await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false));
+                _options.OnThemeChanged?.Invoke(updatedPrefs.Theme);
+                result = updatedPrefs;
+                break;
+
+            case ["preferences", "theme"] when method == "PUT":
+                var themeBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+                var theme = RequiredText(themeBody, "theme");
+                _store.SaveTheme(theme);
+                _options.OnThemeChanged?.Invoke(theme);
+                result = new { theme };
+                break;
+
+            case ["targets"] when method == "GET":
+                result = BuildTargets();
+                break;
+
+            case ["targets", "launch"] when method == "POST":
+                result = null;
+                break;
+
+            case ["external-sessions"] when method == "GET":
+                result = Array.Empty<object>();
+                break;
+
+            case ["activity"] when method == "GET":
+                result = BuildActivitySnapshot();
+                break;
+
+            case ["formations"] when method == "GET":
+                result = await ListFormationsSummaryAsync(cancellationToken).ConfigureAwait(false);
+                break;
+
+            case ["workspaces"] when method == "GET":
+                result = _store.ListWorkspaces();
+                break;
+
+            case ["workspaces"] when method == "POST":
+                var wsBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+                var rootPath = RequiredText(wsBody, "rootPath");
+                if (!Directory.Exists(rootPath))
+                {
+                    throw BadRequest("工作区目录不存在：" + rootPath);
+                }
+
+                result = await EnsureWorkspaceRegisteredAsync(rootPath, OptionalText(wsBody, "name"), _options.InitialProviderId, cancellationToken).ConfigureAwait(false);
+                status = 201;
+                break;
+
+            case ["workspaces", "pick-folder"] when method == "POST":
+                if (_options.PickFolderAsync is null)
+                {
+                    result = new { supported = false, cancelled = false, path = (string?)null };
+                }
+                else
+                {
+                    var picked = await _options.PickFolderAsync(cancellationToken).ConfigureAwait(false);
+                    var normalized = string.IsNullOrWhiteSpace(picked) ? null : Path.TrimEndingDirectorySeparator(Path.GetFullPath(picked));
+                    result = new { supported = true, cancelled = normalized is null, path = normalized };
+                }
+                break;
+
+            case ["workspaces", "import"] when method == "POST":
+                result = await ImportDiscoveredWorkspacesAsync(cancellationToken).ConfigureAwait(false);
+                break;
+
+            case ["workspaces", var wsId] when method == "PATCH":
+                var wsPatch = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+                result = _store.UpdateWorkspace(wsId, OptionalText(wsPatch, "name"), OptionalBool(wsPatch, "pinned"));
+                break;
+
+            case ["workspaces", var wsId] when method == "DELETE":
+                _store.DeleteWorkspace(wsId);
+                result = null;
+                break;
+
+            case ["workspaces", var wsId, "git", "status"] when method == "GET":
+                result = await _git.GetStatusAsync(RequireWorkspace(wsId), cancellationToken).ConfigureAwait(false);
+                break;
+
+            case ["workspaces", var wsId, "git", "diff"] when method == "GET":
+                var staged = bool.TryParse(query["staged"], out var parsedStaged) && parsedStaged;
+                result = await _git.GetDiffAsync(RequireWorkspace(wsId), Required(query["path"], "path"), staged, cancellationToken).ConfigureAwait(false);
+                break;
+
+            case ["groups"] when method == "POST":
+                var groupBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+                var targetWs = RequireWorkspace(RequiredText(groupBody, "workspaceId"));
+                var title = OptionalText(groupBody, "title");
+                var provider = OptionalText(groupBody, "provider") ?? "dsh";
+                var instanceId = OptionalText(groupBody, "instanceId") ?? AgentWorkbenchService.DirectModelBackendId;
+                var model = OptionalText(groupBody, "model");
+                result = CreateGroupAndSeat(targetWs, title, provider, instanceId, model);
+                status = 201;
+                break;
+
+            case ["groups", var groupId] when method == "PATCH":
+                var groupPatch = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+                result = UpdateGroup(groupId, groupPatch);
+                break;
+
+            case ["groups", var groupId] when method == "DELETE":
+                DeleteGroupAndSeats(groupId);
+                result = null;
+                break;
+
+            case ["seats", var seatId] when method == "PATCH":
+                var seatPatch = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+                result = UpdateSeat(seatId, seatPatch);
+                break;
+
+            case ["seats", var seatId] when method == "DELETE":
+                DeleteSeat(seatId);
+                result = null;
+                break;
+
+            case ["seats", var seatId, "history"] when method == "GET":
+                result = ReadHistory(seatId);
+                break;
+
+            case ["seats", var seatId, "context-usage"] when method == "GET":
+                result = new { usage = _store.ReadContextUsage(seatId) };
+                break;
+
+            case ["seats", var seatId, "subagents"] when method == "GET":
+                result = new WorkbenchSeatSubagentsResponseDto(seatId, 0, 0, [], DateTimeOffset.UtcNow);
+                break;
+
+            case ["seats", var seatId, "messages"] when method == "POST":
+                var msgBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+                result = QueueMessage(seatId, msgBody);
+                status = 202;
+                break;
+
+            case ["seats", var seatId, "steer"] when method == "POST":
+                var steerBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+                result = QueueMessage(seatId, steerBody);
+                break;
+
+            case ["seats", var seatId, "cancel"] when method == "POST":
+                CancelActiveTurn(seatId);
+                result = null;
+                break;
+
+            case ["seats", var seatId, "approvals", var approvalId] when method == "POST":
+                var approvalBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+                ResolveApproval(seatId, approvalId, OptionalText(approvalBody, "decision") ?? "decline");
+                result = null;
+                break;
+
+            case ["seats", var seatId, "user-inputs", _] when method == "POST":
+                result = null;
+                break;
+
+            case ["seats", var seatId, "receipts", var clientRequestId, "resolve"] when method == "POST":
+                var resolveBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+                result = ResolveReceipt(seatId, clientRequestId, RequiredText(resolveBody, "state"), OptionalText(resolveBody, "errorMessage"));
+                break;
+
+            case ["seats", var seatId, "attachments"] when method == "POST":
+                var attBody = await ReadBodyAsync(context.Request, cancellationToken, maxBytes: MaxAttachmentRequestBytes).ConfigureAwait(false);
+                var fileName = RequiredText(attBody, "fileName");
+                var mimeType = RequiredText(attBody, "mimeType");
+                var base64 = RequiredText(attBody, "dataBase64");
+                var bytes = Convert.FromBase64String(base64);
+                result = _store.SaveAttachment(seatId, fileName, mimeType, bytes);
+                status = 201;
+                break;
+
+            case ["seats", _, "outputs", "preview"] when method == "POST":
+                result = new { kind = "text", text = string.Empty };
+                break;
+
+            case ["seats", _, "outputs", "reveal"] when method == "POST":
+                result = null;
+                break;
+
+            case ["terminals"] when method == "GET":
+                result = _terminals.List(query["workspaceId"]);
+                break;
+
+            case ["terminals"] when method == "POST":
+                var termBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+                var termWs = RequireWorkspace(RequiredText(termBody, "workspaceId"));
+                result = _terminals.Create(termWs.Id, termWs.RootPath, OptionalInt(termBody, "columns") ?? 80, OptionalInt(termBody, "rows") ?? 24);
+                status = 201;
+                break;
+
+            case ["terminals", var termId, "resize"] when method == "POST":
+                var resizeBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+                _terminals.Resize(termId, RequiredInt(resizeBody, "columns"), RequiredInt(resizeBody, "rows"));
+                result = null;
+                break;
+
+            case ["terminals", var termId] when method == "DELETE":
+                CloseTerminal(termId);
+                result = null;
+                break;
+
+            default:
+                throw NotFound("工作台路由不存在");
+        }
+
+        if (result is null)
+        {
+            context.Response.StatusCode = 204;
+        }
+        else
+        {
+            await WriteJsonAsync(context.Response, status, result, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    #endregion
+
+    #region Targets, Sessions & Turn Execution
+
+    private List<WorkbenchAgentTargetDto> BuildTargets()
+    {
+        var backends = _agentWorkbench.ListBackends();
+        var profiles = _modelProfiles.ListProfiles();
+        var activeProfile = _modelProfiles.GetActiveProfile();
+
+        var directProfiles = profiles.Where(p => p.ProviderKind is ModelProviderKind.OpenAiCompatible
+            or ModelProviderKind.OpenAiResponses or ModelProviderKind.Anthropic or ModelProviderKind.Gemini).ToList();
+        var directModels = directProfiles.Select(p => $"{p.Id}::{p.DisplayName} ({p.ModelId})").ToList();
+        var defaultDirectModel = activeProfile is not null && directProfiles.Any(p => p.Id == activeProfile.Id)
+            ? $"{activeProfile.Id}::{activeProfile.DisplayName} ({activeProfile.ModelId})"
+            : directModels.FirstOrDefault() ?? "default";
+
+        var result = new List<WorkbenchAgentTargetDto>();
+        foreach (var backend in backends)
+        {
+            var (provider, instanceId) = WorkbenchWorkspaceStore.MapBackendToWire(backend.Id);
+            var isDirect = backend.Id == AgentWorkbenchService.DirectModelBackendId;
+            var modelList = isDirect
+                ? directModels
+                : profiles.Where(p => MatchesBackend(p.ProviderKind, backend.Id))
+                    .Select(p => $"{p.Id}::{p.DisplayName} ({p.ModelId})")
+                    .ToList();
+            var defaultModel = isDirect ? defaultDirectModel : (modelList.FirstOrDefault() ?? backend.Id);
+            var availability = backend.Available ? "ready" : "unavailable";
+
+            result.Add(new WorkbenchAgentTargetDto(
+                $"{provider}:{instanceId}",
+                provider,
+                instanceId,
+                backend.DisplayName,
+                availability,
+                defaultModel,
+                modelList,
+                ["low", "medium", "high"],
+                new WorkbenchProviderCapabilitiesDto(
+                    "delta",
+                    SupportsTools: true,
+                    SupportsApprovals: true,
+                    SupportsCancel: true,
+                    SupportsModelSelection: modelList.Count > 0,
+                    SupportsThinking: isDirect,
+                    SupportsExternalHistory: false,
+                    HistoryScope: "workspace",
+                    SupportsLaunchDesktop: false,
+                    SupportsRename: true,
+                    SupportsArchive: true,
+                    SupportsDelete: true,
+                    SupportsImages: false,
+                    SupportsSteer: false,
+                    SupportsPermissionMode: true,
+                    SupportsContextUsage: false),
+                backend.StatusNote,
+                DefaultThinking: isDirect ? (activeProfile?.ReasoningEffort ?? "medium") : null,
+                Badge: isDirect ? "AI" : backend.Id switch
+                {
+                    AgentWorkbenchService.CodexBackendId => "CX",
+                    AgentWorkbenchService.ClaudeBackendId => "CL",
+                    _ => "AC"
+                }));
+        }
+
+        return result;
+    }
+
+    private static bool MatchesBackend(ModelProviderKind kind, string backendId) => backendId switch
+    {
+        AgentWorkbenchService.CodexBackendId => kind == ModelProviderKind.CodexCli,
+        AgentWorkbenchService.ClaudeBackendId => kind == ModelProviderKind.ClaudeCli,
+        AgentWorkbenchService.AcpCustomBackendId => kind == ModelProviderKind.AcpCli,
+        _ => true
+    };
+
+    private async Task<WorkbenchWorkspaceDto> EnsureWorkspaceRegisteredAsync(
+        string rootPath,
+        string? name,
+        string? providerId,
+        CancellationToken cancellationToken)
+    {
+        var probe = await _git.ProbeRepositoryAsync(rootPath, cancellationToken).ConfigureAwait(false);
+        var workspace = _store.UpsertWorkspace(rootPath, name, probe.IsGitRepository, probe.DefaultBranch);
+        if (!string.IsNullOrWhiteSpace(providerId))
+        {
+            _workspaceProviders[workspace.Id] = providerId.Trim().ToLowerInvariant();
+        }
+
+        _store.ImportWorkbenchSessions(workspace, _agentWorkbench.ListSessions(workspace.RootPath));
+        return workspace;
+    }
+
+    private async Task<object> ImportDiscoveredWorkspacesAsync(CancellationToken cancellationToken)
+    {
+        var imported = new List<WorkbenchWorkspaceDto>();
+        var current = _store.ListWorkspaces().FirstOrDefault();
+        var services = ResolveWorkspaceServices(current?.Id);
+        if (services.UnityEnvironment is not null)
+        {
+            var discover = await services.UnityEnvironment
+                .DiscoverAsync(services.ProjectPath, includeHubProjects: true, cancellationToken)
+                .ConfigureAwait(false);
+            foreach (var running in discover.Data.RunningEditors)
+            {
+                if (Directory.Exists(running.ProjectPath))
+                {
+                    imported.Add(await EnsureWorkspaceRegisteredAsync(running.ProjectPath, running.ProjectName, null, cancellationToken).ConfigureAwait(false));
+                }
+            }
+
+            foreach (var hub in discover.Data.HubProjects)
+            {
+                if (Directory.Exists(hub.ProjectPath))
+                {
+                    imported.Add(await EnsureWorkspaceRegisteredAsync(hub.ProjectPath, hub.Title, null, cancellationToken).ConfigureAwait(false));
+                }
+            }
+        }
+
+        return new { imported, total = imported.Count };
+    }
+
+    private object CreateGroupAndSeat(
+        WorkbenchWorkspaceDto workspace,
+        string? title,
+        string provider,
+        string instanceId,
+        string? model)
+    {
+        var backendId = WorkbenchWorkspaceStore.MapWireToBackend(provider, instanceId);
+        var profileId = ResolveProfileIdFromSelection(model) ?? _modelProfiles.GetActiveProfile()?.Id ?? string.Empty;
+        var defaultPermission = WorkbenchWorkspaceStore.MapWireToPermission(_store.ReadPreferences().DefaultPermissionMode);
+        var session = _agentWorkbench.CreateSession(
+            workspace.RootPath,
+            string.IsNullOrWhiteSpace(title) ? "新会话" : title.Trim(),
+            backendId,
+            profileId,
+            defaultPermission);
+
+        var now = DateTimeOffset.UtcNow;
+        var groupId = "grp-" + session.SessionId;
+        var group = new WorkbenchThreadGroupDto(groupId, workspace.Id, "single", session.Title, null, false, now, now);
+        var seat = new WorkbenchSeatSessionDto(
+            session.SessionId,
+            groupId,
+            workspace.Id,
+            provider,
+            instanceId,
+            session.SessionId,
+            session.Title,
+            model ?? profileId,
+            string.Empty,
+            "workbench",
+            null,
+            WorkbenchWorkspaceStore.MapPermissionToWire(defaultPermission),
+            false,
+            null,
+            workspace.RootPath,
+            false,
+            false,
+            0,
+            now,
+            now);
+
+        lock (_seatGate)
+        {
+            _store.SaveGroup(group);
+            _store.SaveSeat(seat);
+        }
+
+        return new { group, seat };
+    }
+
+    private WorkbenchThreadGroupDto UpdateGroup(string groupId, JsonElement patch)
+    {
+        lock (_seatGate)
+        {
+            var group = _store.FindGroup(groupId) ?? throw NotFound("会话组不存在");
+            var updated = group with
+            {
+                Title = OptionalText(patch, "title")?.Trim() is { Length: > 0 } t ? t : group.Title,
+                Archived = OptionalBool(patch, "archived") ?? group.Archived,
+                UpdatedAt = DateTimeOffset.UtcNow
+            };
+            _store.SaveGroup(updated);
+            return updated;
+        }
+    }
+
+    private void DeleteGroupAndSeats(string groupId)
+    {
+        lock (_seatGate)
+        {
+            var group = _store.FindGroup(groupId) ?? throw NotFound("会话组不存在");
+            foreach (var seat in _store.ListSeats(group.Id))
+            {
+                if (_activeTurns.ContainsKey(seat.Id))
+                {
+                    throw Conflict("席位仍有运行中的轮次");
+                }
+
+                if (!string.IsNullOrEmpty(seat.WorkingDirectory))
+                {
+                    _agentWorkbench.DeleteSession(seat.WorkingDirectory, seat.Id);
+                }
+            }
+
+            _store.DeleteGroup(groupId);
+        }
+    }
+
+    private WorkbenchSeatSessionDto UpdateSeat(string seatId, JsonElement patch)
+    {
+        lock (_seatGate)
+        {
+            var seat = _store.FindSeat(seatId) ?? throw NotFound("席位不存在");
+            var updated = seat with
+            {
+                Title = OptionalText(patch, "title")?.Trim() is { Length: > 0 } t ? t : seat.Title,
+                Archived = OptionalBool(patch, "archived") ?? seat.Archived,
+                UpdatedAt = DateTimeOffset.UtcNow
+            };
+            return _store.SaveSeat(updated);
+        }
+    }
+
+    private void DeleteSeat(string seatId)
+    {
+        lock (_seatGate)
+        {
+            var seat = _store.FindSeat(seatId) ?? throw NotFound("席位不存在");
+            if (_activeTurns.ContainsKey(seatId))
+            {
+                throw Conflict("席位仍有运行中的轮次");
+            }
+
+            if (!string.IsNullOrEmpty(seat.WorkingDirectory))
+            {
+                _agentWorkbench.DeleteSession(seat.WorkingDirectory, seatId);
+            }
+
+            var group = _store.FindGroup(seat.GroupId);
+            if (group is { Kind: "single" } && _store.ListSeats(group.Id).Count <= 1)
+            {
+                _store.DeleteGroup(group.Id);
+            }
+            else
+            {
+                _store.DeleteSeat(seatId);
+            }
+        }
+    }
+
+    private WorkbenchHistoryResponseDto ReadHistory(string seatId)
+    {
+        lock (_seatGate)
+        {
+            var seat = WithActiveTurn(RequireSeat(seatId));
+            return new WorkbenchHistoryResponseDto(
+                seat,
+                _store.ListItems(seatId),
+                _store.ListReceipts(seatId),
+                _store.CurrentWatermark(seatId),
+                false,
+                _store.ReadPlan(seatId),
+                _store.ReadContextUsage(seatId));
+        }
+    }
+
+    private object QueueMessage(string seatId, JsonElement body)
+    {
+        var clientRequestId = RequiredText(body, "clientRequestId");
+        var prompt = OptionalText(body, "prompt") ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(prompt))
+        {
+            throw BadRequest("消息内容不能为空");
+        }
+
+        var requestedModel = OptionalText(body, "model");
+        var requestedProfileId = OptionalText(body, "profileId") ?? ResolveProfileIdFromSelection(requestedModel);
+        var thinking = OptionalText(body, "thinking");
+        var permissionWire = OptionalText(body, "permissionMode");
+
+        lock (_seatGate)
+        {
+            var seat = RequireSeat(seatId);
+            if (_store.FindReceipt(seatId, clientRequestId) is { } existingReceipt)
+            {
+                return new { receipt = existingReceipt, seat = WithActiveTurn(seat) };
+            }
+
+            if (_activeTurns.ContainsKey(seatId))
+            {
+                throw Conflict("当前席位正在执行上一轮对话");
+            }
+
+            var workspace = RequireWorkspace(seat.WorkspaceId);
+            var effectiveModel = requestedModel ?? seat.Model;
+            var effectiveThinking = thinking ?? seat.Thinking;
+            var effectivePermission = permissionWire ?? seat.PermissionMode;
+            var turnId = "turn-" + Guid.NewGuid().ToString("N")[..12];
+            var userItemId = "user:" + clientRequestId;
+
+            var events = new List<WorkbenchEventEnvelopeDto>();
+            var receipt = AppendReceiptLocked(seatId, clientRequestId, turnId, "accepted", string.Empty, events);
+            AppendItemLocked(new WorkbenchTranscriptItemDto(
+                userItemId,
+                seatId,
+                turnId,
+                "userMessage",
+                "completed",
+                prompt,
+                null,
+                null,
+                0,
+                DateTimeOffset.UtcNow), "item.upsert", events);
+
+            var runningSeat = AppendSeatLocked(seat with
+            {
+                Running = true,
+                ActiveTurnId = turnId,
+                Model = effectiveModel,
+                Thinking = effectiveThinking,
+                PermissionMode = effectivePermission
+            }, events);
+
+            var turn = new ActiveTurn(turnId, clientRequestId, _lifetime.Token);
+            _activeTurns[seatId] = turn;
+            PublishEvents(events);
+
+            var backendId = WorkbenchWorkspaceStore.MapWireToBackend(seat.Provider, seat.InstanceId);
+            var activeProviderId = _workspaceProviders.GetValueOrDefault(workspace.Id, _options.InitialProviderId);
+            var turnRequest = new AgentTurnRequest
+            {
+                SessionId = seat.Id,
+                ProjectPath = workspace.RootPath,
+                Prompt = prompt,
+                BackendId = backendId,
+                ProfileId = requestedProfileId ?? _modelProfiles.GetActiveProfile()?.Id ?? string.Empty,
+                PermissionMode = WorkbenchWorkspaceStore.MapWireToPermission(effectivePermission),
+                ActiveProviderId = activeProviderId
+            };
+
+            turn.Completion = Task.Run(() => ExecuteTurnAsync(seatId, turn, turnRequest));
+            return new { receipt, seat = WithActiveTurn(runningSeat) };
+        }
+    }
+
+    private async Task ExecuteTurnAsync(string seatId, ActiveTurn turn, AgentTurnRequest turnRequest)
+    {
+        var assistantItemId = turn.TurnId + ":assistant";
+        var reasoningItemId = turn.TurnId + ":reasoning";
+        var assistantStarted = false;
+        var reasoningStarted = false;
+        var assistantBuffer = new StringBuilder();
+        var reasoningBuffer = new StringBuilder();
+
+        try
+        {
+            var services = ResolveWorkspaceServices(
+                _store.FindSeat(seatId)?.WorkspaceId);
+            var workbench = services.AgentWorkbench ?? _agentWorkbench;
+            await workbench.RunTurnAsync(
+                turnRequest,
+                streamEvent =>
+                {
+                    lock (_seatGate)
+                    {
+                        var events = new List<WorkbenchEventEnvelopeDto>();
+                        switch (streamEvent.Kind)
+                        {
+                            case AgentStreamEventKind.ReasoningDelta when !string.IsNullOrEmpty(streamEvent.Text):
+                                reasoningBuffer.Append(streamEvent.Text);
+                                if (!reasoningStarted)
+                                {
+                                    reasoningStarted = true;
+                                    AppendItemLocked(new WorkbenchTranscriptItemDto(
+                                        reasoningItemId,
+                                        seatId,
+                                        turn.TurnId,
+                                        "reasoning",
+                                        "streaming",
+                                        reasoningBuffer.ToString(),
+                                        null,
+                                        null,
+                                        0,
+                                        DateTimeOffset.UtcNow), "item.upsert", events);
+                                }
+                                else
+                                {
+                                    var updated = (_store.FindItem(seatId, reasoningItemId) ?? new WorkbenchTranscriptItemDto(
+                                        reasoningItemId, seatId, turn.TurnId, "reasoning", "streaming", string.Empty, null, null, 0, DateTimeOffset.UtcNow))
+                                        with { Text = reasoningBuffer.ToString() };
+                                    events.Add(_store.AppendEvent(seatId, turn.TurnId, reasoningItemId, "item.delta", (seq, ts) =>
+                                    {
+                                        _store.UpsertItem(updated with { Seq = seq, UpdatedAt = ts });
+                                        return WorkbenchJson.ToElement(new { delta = streamEvent.Text });
+                                    }));
+                                }
+                                break;
+
+                            case AgentStreamEventKind.TextDelta when !string.IsNullOrEmpty(streamEvent.Text):
+                                assistantBuffer.Append(streamEvent.Text);
+                                if (!assistantStarted)
+                                {
+                                    assistantStarted = true;
+                                    AppendItemLocked(new WorkbenchTranscriptItemDto(
+                                        assistantItemId,
+                                        seatId,
+                                        turn.TurnId,
+                                        "assistantMessage",
+                                        "streaming",
+                                        assistantBuffer.ToString(),
+                                        null,
+                                        null,
+                                        0,
+                                        DateTimeOffset.UtcNow), "item.upsert", events);
+                                }
+                                else
+                                {
+                                    var updated = (_store.FindItem(seatId, assistantItemId) ?? new WorkbenchTranscriptItemDto(
+                                        assistantItemId, seatId, turn.TurnId, "assistantMessage", "streaming", string.Empty, null, null, 0, DateTimeOffset.UtcNow))
+                                        with { Text = assistantBuffer.ToString() };
+                                    events.Add(_store.AppendEvent(seatId, turn.TurnId, assistantItemId, "item.delta", (seq, ts) =>
+                                    {
+                                        _store.UpsertItem(updated with { Seq = seq, UpdatedAt = ts });
+                                        return WorkbenchJson.ToElement(new { delta = streamEvent.Text });
+                                    }));
+                                }
+                                break;
+
+                            case AgentStreamEventKind.ToolCallStarted or AgentStreamEventKind.ToolCallFinished when streamEvent.ToolCall is not null:
+                                var call = streamEvent.ToolCall;
+                                var itemId = turn.TurnId + ":tool:" + call.CallId;
+                                var isError = string.Equals(call.Status, "error", StringComparison.OrdinalIgnoreCase)
+                                    || string.Equals(call.Status, "rejected", StringComparison.OrdinalIgnoreCase)
+                                    || !string.IsNullOrEmpty(call.ErrorCode);
+                                var status = streamEvent.Kind == AgentStreamEventKind.ToolCallStarted
+                                    ? "running"
+                                    : (isError ? "failed" : "completed");
+                                var outputText = string.IsNullOrEmpty(call.ActivityId)
+                                    ? call.ResultSummary
+                                    : $"[ActivityId: {call.ActivityId}]\n{call.ResultSummary}";
+                                var toolDetail = new WorkbenchToolDetailDto(call.CallId, call.ToolName, call.ArgumentsJson, outputText, isError, call.ActivityId);
+                                var toolItem = new WorkbenchTranscriptItemDto(
+                                    itemId,
+                                    seatId,
+                                    turn.TurnId,
+                                    "toolCall",
+                                    status,
+                                    call.ToolName,
+                                    toolDetail,
+                                    null,
+                                    0,
+                                    DateTimeOffset.UtcNow);
+                                events.Add(_store.AppendEvent(seatId, turn.TurnId, itemId, "tool.update", (seq, ts) =>
+                                {
+                                    var saved = _store.UpsertItem(toolItem with { Seq = seq, UpdatedAt = ts });
+                                    return WorkbenchJson.ToElement(new
+                                    {
+                                        status = saved.Status,
+                                        text = saved.Text,
+                                        tool = saved.Tool
+                                    });
+                                }));
+                                break;
+                        }
+
+                        if (events.Count > 0)
+                        {
+                            PublishEvents(events);
+                        }
+                    }
+                },
+                (toolCall, ct) => RequestApprovalAsync(seatId, turn.TurnId, toolCall, ct),
+                turn.Token).ConfigureAwait(false);
+
+            CompleteTurn(seatId, turn, "completed", string.Empty);
+        }
+        catch (OperationCanceledException)
+        {
+            CompleteTurn(seatId, turn, "cancelled", "已取消当前轮次");
+        }
+        catch (Exception error)
+        {
+            CompleteTurn(seatId, turn, "failed", error.Message);
+        }
+    }
+
+    private async Task<bool> RequestApprovalAsync(
+        string seatId,
+        string turnId,
+        AgentToolCallRecord toolCall,
+        CancellationToken cancellationToken)
+    {
+        var approvalId = "apr-" + Guid.NewGuid().ToString("N")[..12];
+        var itemId = turnId + ":approval:" + approvalId;
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _pendingApprovals[approvalId] = tcs;
+
+        using var reg = cancellationToken.Register(() => tcs.TrySetCanceled(cancellationToken));
+        lock (_seatGate)
+        {
+            var events = new List<WorkbenchEventEnvelopeDto>();
+            var detail = new WorkbenchApprovalDetailDto(
+                approvalId,
+                toolCall.ToolName,
+                $"确认执行写操作：{toolCall.ToolName}",
+                toolCall.ArgumentsJson,
+                false);
+            var item = new WorkbenchTranscriptItemDto(
+                itemId,
+                seatId,
+                turnId,
+                "approval",
+                "pending",
+                detail.Description,
+                null,
+                detail,
+                0,
+                DateTimeOffset.UtcNow);
+            events.Add(_store.AppendEvent(seatId, turnId, itemId, "approval.requested", (seq, ts) =>
+            {
+                _store.UpsertItem(item with { Seq = seq, UpdatedAt = ts });
+                return WorkbenchJson.ToElement(detail);
+            }));
+            PublishEvents(events);
+        }
+
+        try
+        {
+            return await tcs.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            _pendingApprovals.TryRemove(approvalId, out _);
+        }
+    }
+
+    private void ResolveApproval(string seatId, string approvalId, string decision)
+    {
+        var approved = decision is "accept" or "acceptForSession";
+        if (_pendingApprovals.TryGetValue(approvalId, out var tcs))
+        {
+            tcs.TrySetResult(approved);
+        }
+
+        lock (_seatGate)
+        {
+            var item = _store.ListItems(seatId).FirstOrDefault(i => i.Approval?.ApprovalId == approvalId);
+            if (item is not null && item.Approval is not null)
+            {
+                var updatedDetail = item.Approval with { Resolved = true, Decision = decision };
+                var updatedItem = item with { Status = approved ? "completed" : "failed", Approval = updatedDetail };
+                var events = new List<WorkbenchEventEnvelopeDto>();
+                events.Add(_store.AppendEvent(seatId, item.TurnId, item.ItemId, "approval.resolved", (seq, ts) =>
+                {
+                    _store.UpsertItem(updatedItem with { Seq = seq, UpdatedAt = ts });
+                    return WorkbenchJson.ToElement(updatedDetail);
+                }));
+                PublishEvents(events);
+            }
+        }
+    }
+
+    private void CompleteTurn(string seatId, ActiveTurn turn, string terminalState, string errorMessage)
+    {
+        lock (_seatGate)
+        {
+            if (_activeTurns.GetValueOrDefault(seatId) == turn)
+            {
+                _activeTurns.Remove(seatId);
+            }
+
+            var events = new List<WorkbenchEventEnvelopeDto>();
+            var itemStatus = terminalState == "completed" ? "completed" : (terminalState == "cancelled" ? "cancelled" : "failed");
+            foreach (var item in _store.ListItems(seatId).Where(i => i.TurnId == turn.TurnId && i.Status is "streaming" or "running" or "pending"))
+            {
+                AppendItemLocked(item with { Status = itemStatus }, "item.upsert", events);
+            }
+
+            if (terminalState == "failed" && !string.IsNullOrWhiteSpace(errorMessage))
+            {
+                AppendItemLocked(new WorkbenchTranscriptItemDto(
+                    turn.TurnId + ":error",
+                    seatId,
+                    turn.TurnId,
+                    "systemNotice",
+                    "failed",
+                    errorMessage,
+                    null,
+                    null,
+                    0,
+                    DateTimeOffset.UtcNow), "item.upsert", events);
+            }
+
+            AppendReceiptLocked(seatId, turn.ClientRequestId, turn.TurnId, terminalState, errorMessage, events);
+            var seat = _store.FindSeat(seatId);
+            if (seat is not null)
+            {
+                AppendSeatLocked(seat with { Running = false, ActiveTurnId = null }, events);
+            }
+
+            var eventType = terminalState switch
+            {
+                "completed" => "turn.completed",
+                "cancelled" => "turn.cancelled",
+                _ => "turn.failed"
+            };
+            events.Add(_store.AppendEvent(seatId, turn.TurnId, string.Empty, eventType, (_, _) =>
+                WorkbenchJson.ToElement(new { state = terminalState, errorMessage })));
+            PublishEvents(events);
+        }
+
+        turn.Dispose();
+    }
+
+    private void CancelActiveTurn(string seatId)
+    {
+        lock (_seatGate)
+        {
+            if (_activeTurns.TryGetValue(seatId, out var turn))
+            {
+                turn.Cancel();
+            }
+        }
+    }
+
+    private WorkbenchCommandReceiptDto ResolveReceipt(string seatId, string clientRequestId, string state, string? errorMessage)
+    {
+        lock (_seatGate)
+        {
+            var events = new List<WorkbenchEventEnvelopeDto>();
+            var receipt = AppendReceiptLocked(seatId, clientRequestId, null, state, errorMessage ?? string.Empty, events);
+            PublishEvents(events);
+            return receipt;
+        }
+    }
+
+    private string? ResolveProfileIdFromSelection(string? selection)
+    {
+        if (string.IsNullOrWhiteSpace(selection))
+        {
+            return null;
+        }
+
+        var marker = selection.IndexOf("::", StringComparison.Ordinal);
+        var candidate = marker > 0 ? selection[..marker] : selection.Trim();
+        var profiles = _modelProfiles.ListProfiles();
+        return profiles.FirstOrDefault(p => string.Equals(p.Id, candidate, StringComparison.OrdinalIgnoreCase))?.Id
+            ?? profiles.FirstOrDefault(p => string.Equals(p.ModelId, candidate, StringComparison.OrdinalIgnoreCase))?.Id;
+    }
+
+    private WorkbenchActivitySnapshotDto BuildActivitySnapshot()
+    {
+        lock (_seatGate)
+        {
+            var items = new List<WorkbenchActivityItemDto>();
+            var runningCount = 0;
+            foreach (var seat in _store.ListSeats())
+            {
+                if (_activeTurns.TryGetValue(seat.Id, out var turn) || seat.Running)
+                {
+                    runningCount++;
+                    items.Add(new WorkbenchActivityItemDto(
+                        "seat:" + seat.Id,
+                        "workbench",
+                        "running",
+                        seat.Title,
+                        seat.InstanceId,
+                        seat.Provider,
+                        seat.InstanceId,
+                        seat.Id,
+                        seat.WorkspaceId,
+                        "生成中",
+                        turn is not null ? "正在处理对话与工具调用" : "运行中",
+                        seat.UpdatedAt,
+                        seat.UpdatedAt));
+                }
+            }
+
+            return new WorkbenchActivitySnapshotDto(runningCount, 0, 0, 0, items);
+        }
+    }
+
+    private async Task<object> ListFormationsSummaryAsync(CancellationToken cancellationToken)
+    {
+        var services = ResolveWorkspaceServices(_store.ListWorkspaces().FirstOrDefault()?.Id);
+        var result = await services.Formation.ListFormationsAsync(cancellationToken).ConfigureAwait(false);
+        return new
+        {
+            runs = result.Data.Formations.Select(r => new
+            {
+                runId = r.Id,
+                theme = r.Objective,
+                state = r.Status.ToLowerInvariant(),
+                status = r.Status.ToLowerInvariant(),
+                runningCount = 0,
+                updatedAt = r.UpdatedAt
+            })
+        };
+    }
+
+    private WorkbenchSeatSessionDto WithActiveTurn(WorkbenchSeatSessionDto seat) =>
+        _activeTurns.TryGetValue(seat.Id, out var turn)
+            ? seat with { Running = true, ActiveTurnId = turn.TurnId }
+            : seat with { Running = false, ActiveTurnId = null };
+
+    private WorkbenchCommandReceiptDto AppendReceiptLocked(
+        string seatId,
+        string clientRequestId,
+        string? turnId,
+        string state,
+        string errorMessage,
+        List<WorkbenchEventEnvelopeDto> events)
+    {
+        WorkbenchCommandReceiptDto? saved = null;
+        events.Add(_store.AppendEvent(seatId, turnId ?? string.Empty, string.Empty, "receipt.updated", (seq, ts) =>
+        {
+            saved = _store.SaveReceipt(new WorkbenchCommandReceiptDto(clientRequestId, seatId, turnId, state, errorMessage, seq, ts));
+            return WorkbenchJson.ToElement(saved);
+        }));
+        return saved!;
+    }
+
+    private WorkbenchSeatSessionDto AppendSeatLocked(WorkbenchSeatSessionDto seat, List<WorkbenchEventEnvelopeDto> events)
+    {
+        WorkbenchSeatSessionDto? saved = null;
+        events.Add(_store.AppendEvent(seat.Id, string.Empty, string.Empty, "seat.updated", (seq, ts) =>
+        {
+            saved = _store.SaveSeat(seat with { LastSeq = seq, UpdatedAt = ts });
+            return WorkbenchJson.ToElement(WithActiveTurn(saved));
+        }));
+        return saved!;
+    }
+
+    private void AppendItemLocked(WorkbenchTranscriptItemDto item, string eventType, List<WorkbenchEventEnvelopeDto> events)
+    {
+        events.Add(_store.AppendEvent(item.SeatId, item.TurnId, item.ItemId, eventType, (seq, ts) =>
+        {
+            var saved = _store.UpsertItem(item with { Seq = seq, UpdatedAt = ts });
+            return WorkbenchJson.ToElement(saved);
+        }));
+    }
+
+    #endregion
+
+    #region WebSocket & Terminals
+
+    private async Task ServePeerAsync(WebSocket socket, CancellationToken cancellationToken)
+    {
+        using var peer = new Peer(socket, cancellationToken);
+        lock (_seatGate) _peers.Add(peer);
+        var sendTask = SendPeerAsync(peer);
+        var clientClosed = false;
+        var buffer = new byte[8192];
+        try
+        {
+            while (!peer.Token.IsCancellationRequested)
+            {
+                using var message = new MemoryStream();
+                ValueWebSocketReceiveResult part;
+                do
+                {
+                    part = await socket.ReceiveAsync(buffer.AsMemory(), peer.Token).ConfigureAwait(false);
+                    if (part.MessageType == WebSocketMessageType.Close) { clientClosed = true; break; }
+                    if (message.Length + part.Count > MaxRequestBytes)
+                    {
+                        await StopSendTaskAsync(peer, sendTask).ConfigureAwait(false);
+                        if (socket.State == WebSocketState.Open)
+                        {
+                            await socket.CloseOutputAsync(WebSocketCloseStatus.MessageTooBig, "message too big", cancellationToken).ConfigureAwait(false);
+                        }
+                        return;
+                    }
+                    message.Write(buffer, 0, part.Count);
+                } while (!part.EndOfMessage);
+
+                if (clientClosed) break;
+
+                try
+                {
+                    if (part.MessageType != WebSocketMessageType.Text) throw BadRequest("WebSocket 消息必须是 JSON 文本");
+                    var body = JsonSerializer.Deserialize<JsonElement>(message.GetBuffer().AsSpan(0, (int)message.Length), WorkbenchJson.Options);
+                    HandlePeerMessage(peer, body);
+                }
+                catch (Exception error)
+                {
+                    var failure = MapError(error);
+                    peer.Enqueue(Encode(new { type = "error", code = failure.Code, message = failure.Message }));
+                }
+            }
+        }
+        catch (OperationCanceledException) when (peer.Token.IsCancellationRequested) { }
+        catch (WebSocketException) { }
+        catch (ObjectDisposedException) when (peer.Token.IsCancellationRequested) { }
+        finally
+        {
+            lock (_seatGate) _peers.Remove(peer);
+            await StopSendTaskAsync(peer, sendTask).ConfigureAwait(false);
+            if (clientClosed && socket.State == WebSocketState.CloseReceived)
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                try { await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, string.Empty, timeout.Token).ConfigureAwait(false); }
+                catch { }
+            }
+        }
+    }
+
+    private static async Task SendPeerAsync(Peer peer)
+    {
+        try
+        {
+            await foreach (var payload in peer.Outbound.Reader.ReadAllAsync(peer.Token).ConfigureAwait(false))
+            {
+                await peer.Socket.SendAsync(payload.AsMemory(), WebSocketMessageType.Text, true, peer.Token).ConfigureAwait(false);
+            }
+        }
+        catch { }
+        finally { peer.Stop(); }
+    }
+
+    private static async Task StopSendTaskAsync(Peer peer, Task sendTask)
+    {
+        peer.Stop();
+        await sendTask.ConfigureAwait(false);
+    }
+
+    private void HandlePeerMessage(Peer peer, JsonElement body)
+    {
+        switch (RequiredText(body, "type"))
+        {
+            case "subscribe":
+                SubscribePeer(peer, RequiredText(body, "seatId"), OptionalLong(body, "afterSeq") ?? 0);
+                break;
+            case "unsubscribe":
+                lock (_seatGate) peer.SeatIds.Remove(RequiredText(body, "seatId"));
+                break;
+            case "terminal.attach":
+                AttachTerminal(peer, RequiredText(body, "terminalId"));
+                break;
+            case "terminal.detach":
+                lock (_terminalGate) peer.TerminalIds.Remove(RequiredText(body, "terminalId"));
+                break;
+            case "terminal.input":
+                _terminals.WriteInput(RequireAttachedTerminal(peer, body), OptionalText(body, "data") ?? throw BadRequest("data 必须是字符串"));
+                break;
+            case "terminal.resize":
+                _terminals.Resize(RequireAttachedTerminal(peer, body), RequiredInt(body, "columns"), RequiredInt(body, "rows"));
+                break;
+            case "ping":
+                peer.Enqueue(Encode(new { type = "pong", ts = OptionalLong(body, "ts") ?? 0 }));
+                break;
+            default:
+                throw BadRequest("未知的 WebSocket 消息类型");
+        }
+    }
+
+    private void SubscribePeer(Peer peer, string seatId, long afterSeq)
+    {
+        lock (_seatGate)
+        {
+            RequireSeat(seatId);
+            var watermark = _store.CurrentWatermark(seatId);
+            var replay = afterSeq > 0 && afterSeq <= watermark ? _store.ListEventsAfter(seatId, afterSeq, MaxReplayEvents + 1) : null;
+            if (replay is not null && replay.Count <= MaxReplayEvents && replay.Count == watermark - afterSeq &&
+                replay.Select((ev, index) => ev.Seq == afterSeq + index + 1).All(ok => ok))
+            {
+                foreach (var ev in replay)
+                {
+                    peer.Enqueue(Encode(new { type = "seat.event", @event = ev }));
+                }
+            }
+            else
+            {
+                var history = ReadHistory(seatId);
+                peer.Enqueue(Encode(new
+                {
+                    type = "seat.snapshot",
+                    seat = history.Seat,
+                    items = history.Items,
+                    receipts = history.Receipts,
+                    watermarkSeq = history.WatermarkSeq,
+                    deliveryUnknownPending = history.DeliveryUnknownPending,
+                    plan = history.Plan,
+                    contextUsage = history.ContextUsage
+                }));
+            }
+
+            peer.SeatIds.Add(seatId);
+        }
+    }
+
+    private void PublishEvents(List<WorkbenchEventEnvelopeDto> events)
+    {
+        var peers = _peers.ToList();
+        if (peers.Count == 0) return;
+        foreach (var ev in events)
+        {
+            var payload = Encode(new { type = "seat.event", @event = ev });
+            foreach (var peer in peers.Where(p => p.SeatIds.Contains(ev.SeatId)))
+            {
+                peer.Enqueue(payload);
+            }
+        }
+    }
+
+    private static void PublishToPeers(IEnumerable<Peer> peers, byte[] payload)
+    {
+        foreach (var peer in peers) peer.Enqueue(payload);
+    }
+
+    private void AttachTerminal(Peer peer, string terminalId)
+    {
+        var info = _terminals.List().FirstOrDefault(t => t.TerminalId == terminalId) ?? throw NotFound("终端不存在");
+        lock (_terminalGate)
+        {
+            if (!peer.TerminalIds.Add(terminalId)) return;
+            if (_terminalReplays.TryGetValue(terminalId, out var replay) && replay.Chunks.Count > 0)
+            {
+                peer.Enqueue(Encode(new { type = "terminal.output", terminalId, data = string.Concat(replay.Chunks) }));
+            }
+
+            if ((_terminalReplays.GetValueOrDefault(terminalId)?.ExitCode ?? info.ExitCode) is { } code)
+            {
+                peer.Enqueue(Encode(new { type = "terminal.exit", terminalId, exitCode = code }));
+            }
+        }
+    }
+
+    private string RequireAttachedTerminal(Peer peer, JsonElement body)
+    {
+        var terminalId = RequiredText(body, "terminalId");
+        lock (_terminalGate)
+        {
+            return peer.TerminalIds.Contains(terminalId) ? terminalId : throw Conflict("请先挂载终端");
+        }
+    }
+
+    private void CloseTerminal(string terminalId)
+    {
+        _terminals.Close(terminalId);
+        lock (_terminalGate)
+        {
+            _terminalReplays.Remove(terminalId);
+            foreach (var peer in _peers) peer.TerminalIds.Remove(terminalId);
+        }
+    }
+
+    private void OnTerminalOutput(string terminalId, string data)
+    {
+        lock (_terminalGate)
+        {
+            var replay = _terminalReplays.GetValueOrDefault(terminalId);
+            if (replay is null)
+            {
+                replay = new TerminalReplay();
+                _terminalReplays[terminalId] = replay;
+            }
+
+            replay.Add(data);
+            var payload = Encode(new { type = "terminal.output", terminalId, data });
+            PublishToPeers(_peers.Where(p => p.TerminalIds.Contains(terminalId)), payload);
+        }
+    }
+
+    private void OnTerminalExit(string terminalId, int exitCode)
+    {
+        lock (_terminalGate)
+        {
+            if (!_terminalReplays.TryGetValue(terminalId, out var replay))
+            {
+                replay = new TerminalReplay();
+                _terminalReplays[terminalId] = replay;
+            }
+
+            replay.ExitCode = exitCode;
+            var payload = Encode(new { type = "terminal.exit", terminalId, exitCode });
+            PublishToPeers(_peers.Where(p => p.TerminalIds.Contains(terminalId)), payload);
+        }
+    }
+
+    #endregion
+
+    #region Static Assets & Attachments
+
+    private async Task ServeAttachmentAsync(HttpListenerContext context, string tail, CancellationToken cancellationToken)
+    {
+        var parts = tail.Split('/', 2, StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length != 2 || !_store.TryResolveAttachment(Uri.UnescapeDataString(parts[0]), Uri.UnescapeDataString(parts[1]), out var bytes, out var contentType))
+        {
+            throw NotFound("附件不存在");
+        }
+
+        context.Response.ContentType = contentType;
+        context.Response.ContentLength64 = bytes.Length;
+        await context.Response.OutputStream.WriteAsync(bytes.AsMemory(), cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task ServeAvatarAsync(HttpListenerContext context, string name, CancellationToken cancellationToken)
+    {
+        var key = Path.GetFileNameWithoutExtension(name).ToLowerInvariant();
+        var (bg, fg, label) = key switch
+        {
+            "app" => ("#D97757", "#FAF9F5", "BD"),
+            "codex" => ("#10A37F", "#FFFFFF", "CX"),
+            "claude" => ("#C96442", "#FAF9F5", "CL"),
+            "deepseek" => ("#4F7CAC", "#FFFFFF", "AI"),
+            "gemini" => ("#6B8CAE", "#FFFFFF", "GM"),
+            "grok" => ("#8A857C", "#FFFFFF", "AC"),
+            _ => ("#3A3936", "#E8E6DC", "AI")
+        };
+        var svg = $"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='{bg}'/><text x='16' y='21' text-anchor='middle' font-family='Segoe UI, sans-serif' font-size='13' font-weight='700' fill='{fg}'>{label}</text></svg>";
+        var bytes = Encoding.UTF8.GetBytes(svg);
+        context.Response.ContentType = "image/svg+xml; charset=utf-8";
+        context.Response.Headers["Cache-Control"] = "public, max-age=86400";
+        context.Response.ContentLength64 = bytes.Length;
+        await context.Response.OutputStream.WriteAsync(bytes.AsMemory(), cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task ServeStaticAsync(HttpListenerContext context, string pathValue, CancellationToken cancellationToken)
+    {
+        if (context.Request.HttpMethod is not ("GET" or "HEAD"))
+        {
+            throw new ApiError(405, "method_not_allowed", "静态资源仅接受 GET 和 HEAD");
+        }
+
+        var assetPath = Uri.UnescapeDataString(pathValue);
+        if (!assetPath.StartsWith('/') || assetPath.Contains('\\') || assetPath.Contains('\0') || assetPath.Contains(':') ||
+            assetPath.Split('/').Any(part => part is "." or ".."))
+        {
+            throw BadRequest("资源路径无效");
+        }
+
+        if (assetPath == "/") assetPath = "/index.html";
+        var asset = await ResolveAssetAsync(assetPath, cancellationToken).ConfigureAwait(false);
+        if (asset is null && !Path.HasExtension(assetPath))
+        {
+            asset = await ResolveAssetAsync("/index.html", cancellationToken).ConfigureAwait(false);
+        }
+
+        if (asset is not { } resolved)
+        {
+            throw NotFound("前端资源不存在");
+        }
+
+        context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+        context.Response.Headers["Referrer-Policy"] = "no-referrer";
+        if (resolved.ContentType.StartsWith("text/html", StringComparison.OrdinalIgnoreCase))
+        {
+            context.Response.Headers["Cache-Control"] = "no-store";
+        }
+
+        context.Response.ContentType = resolved.ContentType;
+        context.Response.ContentLength64 = resolved.Content.Length;
+        if (context.Request.HttpMethod != "HEAD")
+        {
+            await context.Response.OutputStream.WriteAsync(resolved.Content.AsMemory(), cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<(byte[] Content, string ContentType)?> ResolveAssetAsync(string assetPath, CancellationToken cancellationToken)
+    {
+        if (_options.StaticAssetResolver?.Invoke(assetPath) is { } embedded)
+        {
+            return embedded;
+        }
+
+        if (string.IsNullOrWhiteSpace(_options.StaticWebRoot))
+        {
+            return null;
+        }
+
+        var fullPath = Path.GetFullPath(_options.StaticWebRoot);
+        foreach (var part in assetPath[1..].Split('/'))
+        {
+            if (part.Length == 0 || part.EndsWith(' ') || part.EndsWith('.')) return null;
+            fullPath = Path.Combine(fullPath, part);
+        }
+
+        if (!File.Exists(fullPath)) return null;
+        return (await File.ReadAllBytesAsync(fullPath, cancellationToken).ConfigureAwait(false), GetMimeType(fullPath));
+    }
+
+    public static string GetMimeType(string path) => Path.GetExtension(path).ToLowerInvariant() switch
+    {
+        ".html" => "text/html; charset=utf-8",
+        ".css" => "text/css; charset=utf-8",
+        ".js" or ".mjs" => "text/javascript; charset=utf-8",
+        ".json" or ".map" => "application/json; charset=utf-8",
+        ".svg" => "image/svg+xml",
+        ".png" => "image/png",
+        ".jpg" or ".jpeg" => "image/jpeg",
+        ".gif" => "image/gif",
+        ".webp" => "image/webp",
+        ".ico" => "image/x-icon",
+        ".woff" => "font/woff",
+        ".woff2" => "font/woff2",
+        ".ttf" => "font/ttf",
+        ".wasm" => "application/wasm",
+        _ => "application/octet-stream"
+    };
+
+    #endregion
+
+    #region Helpers & Types
+
+    private WorkbenchWorkspaceServices ResolveWorkspaceServices(string? workspaceId)
+    {
+        var workspace = !string.IsNullOrWhiteSpace(workspaceId)
+            ? _store.FindWorkspace(workspaceId)
+            : _store.ListWorkspaces().FirstOrDefault();
+        var projectPath = workspace?.RootPath ?? _options.InitialProjectPath ?? Directory.GetCurrentDirectory();
+        var providerId = workspace is not null && _workspaceProviders.TryGetValue(workspace.Id, out var p)
+            ? p
+            : _options.InitialProviderId;
+        return _resolveServices(projectPath, providerId);
+    }
+
+    private WorkbenchWorkspaceDto RequireWorkspace(string workspaceId) =>
+        _store.FindWorkspace(workspaceId) ?? throw NotFound("工作区不存在");
+
+    private WorkbenchSeatSessionDto RequireSeat(string seatId) =>
+        _store.FindSeat(seatId) ?? throw NotFound("席位不存在");
+
+    private static async Task<JsonElement> ReadBodyAsync(
+        HttpListenerRequest request,
+        CancellationToken cancellationToken,
+        bool optional = false,
+        int maxBytes = MaxRequestBytes)
+    {
+        if (request.ContentLength64 > maxBytes)
+        {
+            throw new ApiError(413, "payload_too_large", "请求体过大");
+        }
+
+        using var body = new MemoryStream();
+        var buffer = new byte[8192];
+        int count;
+        while ((count = await request.InputStream.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false)) != 0)
+        {
+            if (body.Length + count > maxBytes)
+            {
+                throw new ApiError(413, "payload_too_large", "请求体过大");
+            }
+
+            body.Write(buffer, 0, count);
+        }
+
+        if (optional && body.Length == 0) return default;
+        var result = JsonSerializer.Deserialize<JsonElement>(body.GetBuffer().AsSpan(0, (int)body.Length), WorkbenchJson.Options);
+        if (result.ValueKind != JsonValueKind.Object) throw BadRequest("请求体必须是 JSON 对象");
+        return result;
+    }
+
+    private static async Task WriteJsonAsync(HttpListenerResponse response, int status, object result, CancellationToken cancellationToken)
+    {
+        var payload = Encode(result);
+        response.StatusCode = status;
+        response.ContentType = "application/json; charset=utf-8";
+        response.Headers["X-Content-Type-Options"] = "nosniff";
+        response.ContentLength64 = payload.Length;
+        await response.OutputStream.WriteAsync(payload.AsMemory(), cancellationToken).ConfigureAwait(false);
+    }
+
+    private static byte[] Encode(object value) => JsonSerializer.SerializeToUtf8Bytes(value, WorkbenchJson.Options);
+
+    private static int PickPort()
+    {
+        var socket = new TcpListener(IPAddress.Loopback, 0);
+        socket.Start();
+        try { return ((IPEndPoint)socket.LocalEndpoint).Port; }
+        finally { socket.Stop(); }
+    }
+
+    private static string? NormalizeOrigin(string origin)
+    {
+        if (origin.Any(char.IsWhiteSpace) || !Uri.TryCreate(origin, UriKind.Absolute, out var uri) ||
+            uri.Scheme is not ("http" or "https") || uri.UserInfo.Length != 0 || uri.Host.Length == 0)
+        {
+            return null;
+        }
+
+        var authority = uri.GetLeftPart(UriPartial.Authority);
+        return origin.Equals(authority, StringComparison.OrdinalIgnoreCase) || origin.Equals(authority + "/", StringComparison.OrdinalIgnoreCase)
+            ? authority
+            : null;
+    }
+
+    private static JsonElement Field(JsonElement body, string name) =>
+        body.ValueKind == JsonValueKind.Object && body.TryGetProperty(name, out var value) ? value : default;
+
+    private static string? OptionalText(JsonElement body, string name) => Field(body, name) switch
+    {
+        { ValueKind: JsonValueKind.Null or JsonValueKind.Undefined } => null,
+        { ValueKind: JsonValueKind.String } v => v.GetString(),
+        _ => throw BadRequest(name + " 必须是字符串")
+    };
+
+    private static string RequiredText(JsonElement body, string name) =>
+        OptionalText(body, name) is { Length: > 0 } s ? s : throw BadRequest("缺少字段：" + name);
+
+    private static string Required(string? value, string name) =>
+        !string.IsNullOrWhiteSpace(value) ? value : throw BadRequest("缺少参数：" + name);
+
+    private static bool? OptionalBool(JsonElement body, string name) => Field(body, name) switch
+    {
+        { ValueKind: JsonValueKind.Null or JsonValueKind.Undefined } => null,
+        { ValueKind: JsonValueKind.True } => true,
+        { ValueKind: JsonValueKind.False } => false,
+        _ => throw BadRequest(name + " 必须是布尔值")
+    };
+
+    private static int? OptionalInt(JsonElement body, string name) => Field(body, name) switch
+    {
+        { ValueKind: JsonValueKind.Null or JsonValueKind.Undefined } => null,
+        { ValueKind: JsonValueKind.Number } v when v.TryGetInt32(out var i) => i,
+        _ => throw BadRequest(name + " 必须是整数")
+    };
+
+    private static int RequiredInt(JsonElement body, string name) =>
+        OptionalInt(body, name) ?? throw BadRequest("缺少整数字段：" + name);
+
+    private static long? OptionalLong(JsonElement body, string name) => Field(body, name) switch
+    {
+        { ValueKind: JsonValueKind.Null or JsonValueKind.Undefined } => null,
+        { ValueKind: JsonValueKind.Number } v when v.TryGetInt64(out var i) => i,
+        _ => throw BadRequest(name + " 必须是整数")
+    };
+
+    private static ApiError Unauthorized() => new(401, "unauthorized", "缺少或无效的工作台令牌");
+    private static ApiError BadRequest(string message) => new(400, "bad_request", message);
+    private static ApiError NotFound(string message) => new(404, "not_found", message);
+    private static ApiError Conflict(string message) => new(409, "conflict", message);
+
+    private static (int Status, string Code, string Message) MapError(Exception error) => error switch
+    {
+        ApiError api => (api.Status, api.Code, api.Message),
+        KeyNotFoundException notFound => (404, "not_found", notFound.Message),
+        ArgumentException arg => (400, "bad_request", arg.Message),
+        InvalidOperationException invalid => (409, "conflict", invalid.Message),
+        _ => (500, "internal_error", error.Message)
+    };
+
+    private sealed class ApiError(int status, string code, string message) : Exception(message)
+    {
+        public int Status { get; } = status;
+        public string Code { get; } = code;
+    }
+
+    private sealed class ActiveTurn(string turnId, string clientRequestId, CancellationToken hostToken) : IDisposable
+    {
+        private readonly CancellationTokenSource _cts = CancellationTokenSource.CreateLinkedTokenSource(hostToken);
+        public string TurnId { get; } = turnId;
+        public string ClientRequestId { get; } = clientRequestId;
+        public CancellationToken Token => _cts.Token;
+        public Task Completion { get; set; } = Task.CompletedTask;
+        public void Cancel() => _cts.Cancel();
+        public void Dispose() => _cts.Dispose();
+    }
+
+    private sealed class Peer(WebSocket socket, CancellationToken hostToken) : IDisposable
+    {
+        private readonly CancellationTokenSource _cts = CancellationTokenSource.CreateLinkedTokenSource(hostToken);
+        public WebSocket Socket { get; } = socket;
+        public CancellationToken Token => _cts.Token;
+        public Channel<byte[]> Outbound { get; } = Channel.CreateBounded<byte[]>(256);
+        public HashSet<string> SeatIds { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> TerminalIds { get; } = new(StringComparer.Ordinal);
+        public void Enqueue(byte[] payload) => Outbound.Writer.TryWrite(payload);
+        public void Stop()
+        {
+            Outbound.Writer.TryComplete();
+            _cts.Cancel();
+        }
+        public void Dispose() => _cts.Dispose();
+    }
+
+    private sealed class TerminalReplay
+    {
+        private int _totalChars;
+        public List<string> Chunks { get; } = [];
+        public int? ExitCode { get; set; }
+
+        public void Add(string data)
+        {
+            Chunks.Add(data);
+            _totalChars += data.Length;
+            while (_totalChars > TerminalReplayCharacters && Chunks.Count > 1)
+            {
+                _totalChars -= Chunks[0].Length;
+                Chunks.RemoveAt(0);
+            }
+        }
+    }
+
+    #endregion
+}

@@ -1,0 +1,331 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using BDTool.Contracts.Activity;
+using BDTool.Contracts.Artifacts;
+using BDTool.Contracts.Capabilities;
+using BDTool.Contracts.Codex;
+using BDTool.Contracts.Formation;
+using BDTool.Contracts.Gateway;
+using BDTool.Contracts.Operations;
+using BDTool.Contracts.Settings;
+using BDTool.Contracts.Unity;
+using BDTool.Contracts.Workbench;
+
+namespace BDTool.Orchestration.Workbench;
+
+/// <summary>Workbench HTTP/WS 协议 JSON 序列化配置。</summary>
+public static class WorkbenchJson
+{
+    public const string ProtocolVersion = "1";
+    public const string TokenHeader = "X-Workbench-Token";
+
+    public static readonly JsonSerializerOptions Options = CreateOptions();
+
+    private static JsonSerializerOptions CreateOptions()
+    {
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web)
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+        };
+        options.Converters.Add(new JsonStringEnumConverter(JsonNamingPolicy.CamelCase));
+        return options;
+    }
+
+    public static JsonElement ToElement(object? value) =>
+        JsonSerializer.SerializeToElement(value, Options);
+}
+
+/// <summary>每个工作区对应的 BDTool 运行时端口集合（不反向依赖 Composition/Provider）。</summary>
+public sealed class WorkbenchWorkspaceServices
+{
+    public required string ProjectPath { get; init; }
+    public string ActiveProviderId { get; init; } = "akio";
+    public required IApplicationGateway Gateway { get; init; }
+    public required IOperationCatalog Catalog { get; init; }
+    public required ICapabilityRegistry CapabilityRegistry { get; init; }
+    public required ICapabilityInspector Capabilities { get; init; }
+    public required IActivityQuery ActivityQuery { get; init; }
+    public required IArtifactCatalog ArtifactCatalog { get; init; }
+    public required ICodexStatusQuery CodexStatus { get; init; }
+    public ICodexMcpRegistration? CodexMcpRegistration { get; init; }
+    public required IProjectSettingsStore Settings { get; init; }
+    public required IFormationService Formation { get; init; }
+    public IUnityEnvironmentService? UnityEnvironment { get; init; }
+    public IUnityPackageManagerService? UnityPackages { get; init; }
+    public IUnityProjectSettingsLocalService? UnityProjectSettings { get; init; }
+    public IProjectBootstrapService? BootstrapService { get; init; }
+    public IAgentWorkbenchService? AgentWorkbench { get; init; }
+}
+
+/// <summary>启动 Loopback 网关时的宿主集成选项。</summary>
+public sealed class WorkbenchGatewayOptions
+{
+    public int Port { get; init; }
+    public string? StorageRoot { get; init; }
+    public string? StaticWebRoot { get; init; }
+    public Func<string, (byte[] Content, string ContentType)?>? StaticAssetResolver { get; init; }
+    public IEnumerable<string>? AllowedOrigins { get; init; }
+    public Func<CancellationToken, Task<string?>>? PickFolderAsync { get; init; }
+    public Action<string>? OnThemeChanged { get; init; }
+    public Action<string>? OpenDirectory { get; init; }
+    public string? InitialProjectPath { get; init; }
+    public string InitialProviderId { get; init; } = "akio";
+}
+
+#region Wire DTOs (aligned with workbench.v1.ts & workbench.ecosystem.ts)
+
+public sealed record WorkbenchWorkspaceDto(
+    string Id,
+    string Name,
+    string RootPath,
+    bool IsGitRepository,
+    string? DefaultBranch,
+    bool Pinned,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset UpdatedAt);
+
+public sealed record WorkbenchThreadGroupDto(
+    string Id,
+    string WorkspaceId,
+    string Kind,
+    string Title,
+    string? FormationRunId,
+    bool Archived,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset UpdatedAt);
+
+public sealed record WorkbenchSeatSessionDto(
+    string Id,
+    string GroupId,
+    string WorkspaceId,
+    string Provider,
+    string InstanceId,
+    string? ExternalSessionId,
+    string Title,
+    string Model,
+    string Thinking,
+    string Owner,
+    string? FormationMemberId,
+    string PermissionMode,
+    bool Running,
+    string? ActiveTurnId,
+    string? WorkingDirectory,
+    bool Archived,
+    bool NativeFormationSeat,
+    long LastSeq,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset UpdatedAt);
+
+public sealed record WorkbenchProviderCapabilitiesDto(
+    string StreamMode,
+    bool SupportsTools,
+    bool SupportsApprovals,
+    bool SupportsCancel,
+    bool SupportsModelSelection,
+    bool SupportsThinking,
+    bool SupportsExternalHistory,
+    string HistoryScope,
+    bool SupportsLaunchDesktop,
+    bool SupportsRename = true,
+    bool SupportsArchive = true,
+    bool SupportsDelete = true,
+    bool SupportsImages = false,
+    bool SupportsSteer = false,
+    bool SupportsPermissionMode = true,
+    bool SupportsContextUsage = false);
+
+public sealed record WorkbenchAgentTargetDto(
+    string Key,
+    string Provider,
+    string InstanceId,
+    string DisplayName,
+    string Availability,
+    string DefaultModel,
+    List<string> ModelList,
+    List<string> ThinkingList,
+    WorkbenchProviderCapabilitiesDto Capabilities,
+    string StatusDetail,
+    string? DefaultThinking = null,
+    Dictionary<string, List<string>>? ModelThinkingDict = null,
+    string? Badge = null,
+    string? AvatarUrl = null);
+
+public sealed record WorkbenchPreferencesDto(
+    string Theme,
+    int SidebarWidth,
+    int InspectorWidth,
+    bool TypewriterStreaming,
+    string FollowUpMode,
+    string DefaultPermissionMode,
+    string FontFamily,
+    string MonoFontFamily,
+    int FontSize,
+    Dictionary<string, string> Shortcuts);
+
+public sealed record WorkbenchBootstrapResponseDto(
+    string ProtocolVersion,
+    List<WorkbenchWorkspaceDto> Workspaces,
+    List<WorkbenchThreadGroupDto> Groups,
+    List<WorkbenchSeatSessionDto> Seats,
+    List<WorkbenchAgentTargetDto> Targets,
+    string Theme,
+    WorkbenchPreferencesDto Preferences);
+
+public sealed record WorkbenchToolDetailDto(
+    string CallId,
+    string Name,
+    string InputJson,
+    string OutputText,
+    bool IsError,
+    string? ActivityId = null);
+
+public sealed record WorkbenchApprovalDetailDto(
+    string ApprovalId,
+    string ToolName,
+    string Description,
+    string CommandOrPath,
+    bool Resolved,
+    string? Decision = null);
+
+public sealed record WorkbenchImageAttachmentDto(
+    string Id,
+    string FileName,
+    string MimeType,
+    long SizeBytes,
+    string Url);
+
+public sealed record WorkbenchTranscriptItemDto(
+    string ItemId,
+    string SeatId,
+    string TurnId,
+    string Kind,
+    string Status,
+    string Text,
+    WorkbenchToolDetailDto? Tool,
+    WorkbenchApprovalDetailDto? Approval,
+    long Seq,
+    DateTimeOffset UpdatedAt,
+    List<WorkbenchImageAttachmentDto>? Attachments = null);
+
+public sealed record WorkbenchCommandReceiptDto(
+    string ClientRequestId,
+    string SeatId,
+    string? TurnId,
+    string State,
+    string ErrorMessage,
+    long Seq,
+    DateTimeOffset UpdatedAt);
+
+public sealed record WorkbenchHistoryResponseDto(
+    WorkbenchSeatSessionDto Seat,
+    List<WorkbenchTranscriptItemDto> Items,
+    List<WorkbenchCommandReceiptDto> Receipts,
+    long WatermarkSeq,
+    bool DeliveryUnknownPending,
+    WorkbenchPlanDto? Plan = null,
+    WorkbenchContextUsageDto? ContextUsage = null);
+
+public sealed record WorkbenchPlanStepDto(string Id, string Text, string Status);
+
+public sealed record WorkbenchPlanDto(string TurnId, List<WorkbenchPlanStepDto> Steps);
+
+public sealed record WorkbenchContextUsageDto(
+    long TotalTokens,
+    long InputTokens,
+    long OutputTokens,
+    long? ContextWindow = null,
+    double? UsedPercentage = null);
+
+public sealed record WorkbenchEventEnvelopeDto(
+    string Version,
+    string EventId,
+    string SeatId,
+    string TurnId,
+    string ItemId,
+    long Seq,
+    string EventType,
+    DateTimeOffset Timestamp,
+    JsonElement Payload);
+
+public sealed record WorkbenchGitFileStatusDto(
+    string Path,
+    string IndexStatus,
+    string WorktreeStatus,
+    bool Untracked,
+    bool Binary,
+    int Additions,
+    int Deletions);
+
+public sealed record WorkbenchGitSnapshotDto(
+    string WorkspaceId,
+    string RootPath,
+    bool IsGitRepository,
+    string Branch,
+    string HeadSha,
+    bool UnbornHead,
+    List<WorkbenchGitFileStatusDto> Files);
+
+public sealed record WorkbenchGitDiffResultDto(
+    string Path,
+    bool Staged,
+    bool Binary,
+    bool Untracked,
+    string DiffText);
+
+public sealed record WorkbenchTerminalInfoDto(
+    string TerminalId,
+    string WorkspaceId,
+    string Cwd,
+    int Columns,
+    int Rows,
+    bool Running,
+    int? ExitCode);
+
+public sealed record WorkbenchActivityItemDto(
+    string Id,
+    string Source,
+    string State,
+    string Title,
+    string AgentName,
+    string Provider,
+    string InstanceId,
+    string? SeatId,
+    string? WorkspaceId,
+    string Stage,
+    string Detail,
+    DateTimeOffset StartedAt,
+    DateTimeOffset UpdatedAt);
+
+public sealed record WorkbenchActivitySnapshotDto(
+    int RunningSeatCount,
+    int RunningSubagentCount,
+    int AttentionCount,
+    int ActiveFormationCount,
+    List<WorkbenchActivityItemDto> Items);
+
+public sealed record WorkbenchSeatSubagentCardDto(
+    string Id,
+    string Source,
+    string State,
+    string Title,
+    string AgentName,
+    string? Provider,
+    string? AvatarUrl,
+    string Stage,
+    string Detail,
+    string? OutputPreview,
+    string? ChildSessionId,
+    string? ProgressNow,
+    string? SeatId,
+    DateTimeOffset StartedAt,
+    DateTimeOffset UpdatedAt);
+
+public sealed record WorkbenchSeatSubagentsResponseDto(
+    string SeatId,
+    int RunningCount,
+    int TotalCount,
+    List<WorkbenchSeatSubagentCardDto> Cards,
+    DateTimeOffset UpdatedAt);
+
+#endregion

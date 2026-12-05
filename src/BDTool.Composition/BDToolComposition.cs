@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -76,6 +77,76 @@ public static class BDToolComposition
         var runtime = CreateCore(options, captureMcpActivity: true, out var mcpCapture);
         capture = mcpCapture!; // 仅此入口启用捕获器，且与网关共用同一个项目存储实例。
         return runtime;
+    }
+
+    /// <summary>
+    /// 装配 Stage 10 WebView2 工作台 Loopback 网关：
+    /// 共享单一 ModelProfileStore，并按工作区路径与 Provider 缓存并解析各工作区的 BDToolRuntime 端口。
+    /// </summary>
+    public static WorkbenchLoopbackGateway CreateWorkbenchGateway(
+        WorkbenchGatewayOptions? options = null,
+        BDToolCompositionOptions? baseOptions = null)
+    {
+        var baseOpts = baseOptions ?? new BDToolCompositionOptions();
+        var initialPath = string.IsNullOrWhiteSpace(options?.InitialProjectPath)
+            ? (string.IsNullOrWhiteSpace(baseOpts.ProjectPath) ? Directory.GetCurrentDirectory() : Path.GetFullPath(baseOpts.ProjectPath))
+            : Path.GetFullPath(options!.InitialProjectPath!);
+        var initialProvider = string.IsNullOrWhiteSpace(options?.InitialProviderId)
+            ? (string.IsNullOrWhiteSpace(baseOpts.EditorProvider) ? "akio" : baseOpts.EditorProvider.Trim().ToLowerInvariant())
+            : options!.InitialProviderId.Trim().ToLowerInvariant();
+
+        var cache = new ConcurrentDictionary<string, BDToolRuntime>(StringComparer.OrdinalIgnoreCase);
+
+        BDToolRuntime GetOrCreateRuntime(string projectPath, string? providerId)
+        {
+            var normalizedPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(projectPath));
+            var normalizedProvider = string.IsNullOrWhiteSpace(providerId) ? initialProvider : providerId.Trim().ToLowerInvariant();
+            var key = $"{normalizedProvider}|{normalizedPath}";
+            return cache.GetOrAdd(key, _ => Create(new BDToolCompositionOptions
+            {
+                ProjectPath = normalizedPath,
+                CatalogPath = baseOpts.CatalogPath,
+                AppVersion = baseOpts.AppVersion,
+                EditorProvider = normalizedProvider,
+                UnityCliPath = baseOpts.UnityCliPath,
+                UnityEditorPath = baseOpts.UnityEditorPath,
+                McpServerAssemblyPath = baseOpts.McpServerAssemblyPath,
+                EditorTimeoutMilliseconds = baseOpts.EditorTimeoutMilliseconds
+            }));
+        }
+
+        var rootRuntime = GetOrCreateRuntime(initialPath, initialProvider);
+        var modelProfiles = rootRuntime.ModelProfiles ?? new FileModelProfileStore();
+        var rootWorkbench = rootRuntime.AgentWorkbench!;
+
+        return new WorkbenchLoopbackGateway(
+            modelProfiles,
+            rootWorkbench,
+            (projectPath, providerId) =>
+            {
+                var rt = GetOrCreateRuntime(projectPath, providerId);
+                return new WorkbenchWorkspaceServices
+                {
+                    ProjectPath = rt.ProjectPath,
+                    ActiveProviderId = string.IsNullOrWhiteSpace(providerId) ? initialProvider : providerId.Trim().ToLowerInvariant(),
+                    Gateway = rt.Gateway,
+                    Catalog = rt.Catalog,
+                    CapabilityRegistry = rt.CapabilityRegistry,
+                    Capabilities = rt.Capabilities,
+                    ActivityQuery = rt.ActivityQuery,
+                    ArtifactCatalog = rt.ArtifactCatalog,
+                    CodexStatus = rt.CodexStatus,
+                    CodexMcpRegistration = rt.CodexMcpRegistration,
+                    Settings = rt.Settings,
+                    Formation = rt.Formation,
+                    UnityEnvironment = rt.UnityEnvironment,
+                    UnityPackages = rt.UnityPackages,
+                    UnityProjectSettings = rt.UnityProjectSettings,
+                    BootstrapService = rt.BootstrapService,
+                    AgentWorkbench = rt.AgentWorkbench
+                };
+            },
+            options);
     }
 
     /// <summary>共享组合流程，只按宿主类型替换网关的 Activity 写入端口。</summary>

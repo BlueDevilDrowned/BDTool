@@ -1,0 +1,112 @@
+import { useCallback, useEffect, useState } from 'react'
+import { Activity, Image, RefreshCw, Search } from 'lucide-react'
+import { artifactContentSrc, bdtoolApi } from '../lib/bdtoolApi'
+import type { BdtoolActivitySummary, BdtoolArtifactItem } from '../lib/bdtoolApi'
+import { errorText } from '../lib/api'
+import { relativeTime } from '../lib/time'
+import { ErrorLine } from './ui'
+
+export function ActivityArtifactsPanel({
+  workspaceId,
+  active,
+  focusedActivityId,
+}: {
+  workspaceId?: string
+  active: boolean
+  focusedActivityId?: string
+}) {
+  const [lookupId, setLookupId] = useState(focusedActivityId ?? '')
+  const [summaries, setSummaries] = useState<BdtoolActivitySummary[]>([])
+  const [detail, setDetail] = useState<unknown>(null)
+  const [artifacts, setArtifacts] = useState<BdtoolArtifactItem[]>([])
+  const [previewArtifact, setPreviewArtifact] = useState<BdtoolArtifactItem | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    if (focusedActivityId) setLookupId(focusedActivityId)
+  }, [focusedActivityId])
+
+  const load = useCallback(async (idOverride?: string) => {
+    if (!active) return
+    setLoading(true)
+    setError('')
+    try {
+      const targetId = (idOverride ?? lookupId).trim() || undefined
+      const [actRes, artRes] = await Promise.all([
+        bdtoolApi.activity(workspaceId, targetId, 30),
+        bdtoolApi.artifacts(workspaceId, 40),
+      ])
+      setSummaries(actRes.summaries)
+      setDetail(actRes.detail)
+      setArtifacts(artRes.items)
+    } catch (failure) {
+      setError(errorText(failure))
+    } finally {
+      setLoading(false)
+    }
+  }, [active, workspaceId, lookupId])
+
+  useEffect(() => {
+    if (active) void load()
+  }, [active, load])
+
+  return <div className="bdtool-stack">
+    <section className="inspector-card">
+      <header className="inspector-section-header">
+        <h3><Activity size={14} /> 活动审计 (Activity)</h3>
+        <button type="button" className="icon-button" aria-label="刷新活动与产物" onClick={() => void load()} disabled={loading}>
+          <RefreshCw size={13} className={loading ? 'spin' : undefined} />
+        </button>
+      </header>
+      <form className="bdtool-inline-add" onSubmit={(e) => { e.preventDefault(); void load() }}>
+        <input value={lookupId} onChange={(e) => setLookupId(e.target.value)} placeholder="输入 ActivityId 精准回读…" />
+        <button type="submit" className="secondary-button"><Search size={13} />查询</button>
+      </form>
+      <ErrorLine>{error}</ErrorLine>
+      {!!detail && <pre className="bdtool-json-output">{JSON.stringify(detail, null, 2)}</pre>}
+      {summaries.length === 0 ? <p className="panel-empty">暂无活动记录</p> : (
+        <div className="bdtool-op-list">
+          {summaries.map((item) => (
+            <button type="button" key={item.activityId} className={`bdtool-op-item ${lookupId === item.activityId ? 'selected' : ''}`}
+              onClick={() => { setLookupId(item.activityId); void load(item.activityId) }}>
+              <div>
+                <strong className="mono">{item.operationId}</strong>
+                <small>{item.source} · {item.providerId} · {relativeTime(item.startedAt)}</small>
+              </div>
+              <span className={`bdtool-badge ${String(item.status).toLowerCase() === 'completed' || item.status === 2 ? 'ready' : ''}`}>
+                {String(item.status)}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+    </section>
+
+    <section className="inspector-card">
+      <header className="inspector-section-header"><h3><Image size={14} /> 产物与截图 ({artifacts.length})</h3></header>
+      {artifacts.length === 0 ? <p className="panel-empty">暂无生成产物</p> : (
+        <div className="bdtool-sublist">
+          {artifacts.map((art) => (
+            <div key={art.artifactId} className="bdtool-mini-row">
+              <div className="truncate">
+                <strong className="truncate">{art.fileName}</strong>
+                <small className="mono">{art.contentType} · {Math.max(1, Math.round(art.sizeBytes / 1024))} KB</small>
+              </div>
+              {art.contentType.startsWith('image/') && (
+                <button type="button" className="secondary-button" onClick={() => setPreviewArtifact(previewArtifact?.artifactId === art.artifactId ? null : art)}>
+                  {previewArtifact?.artifactId === art.artifactId ? '收起' : '预览'}
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+      {previewArtifact && (
+        <div className="bdtool-artifact-preview">
+          <img src={artifactContentSrc(previewArtifact.contentUrl)} alt={previewArtifact.fileName} />
+        </div>
+      )}
+    </section>
+  </div>
+}

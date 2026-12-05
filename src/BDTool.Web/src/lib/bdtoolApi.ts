@@ -1,0 +1,220 @@
+import { WORKBENCH_TOKEN_HEADER } from '../types/workbench'
+import { ApiError, readToken } from './api'
+
+export type ModelProviderKind =
+  | 'openAiCompatible'
+  | 'openAiResponses'
+  | 'anthropic'
+  | 'gemini'
+  | 'codexCli'
+  | 'claudeCli'
+  | 'acpCli'
+
+export interface BdtoolModelProfile {
+  id: string
+  displayName: string
+  providerKind: ModelProviderKind | number
+  baseUrl: string
+  modelId: string
+  reasoningEffort: string
+  customCliCommand: string
+  customCliArgs: string
+  extraHeadersJson: string
+  systemPrompt: string
+  hasApiKey: boolean
+  maskedApiKey: string
+  isActive: boolean
+  createdAtUtc: string
+  updatedAtUtc: string
+}
+
+export interface BdtoolModelProfilesResponse {
+  profiles: BdtoolModelProfile[]
+  activeProfileId: string
+}
+
+export interface BdtoolModelProbeResult {
+  profileId: string
+  reachable: boolean
+  latencyMs: number
+  statusCode: number
+  discoveredModels: string[]
+  message: string
+}
+
+export interface BdtoolCliHostSyncResult {
+  targetHost: string
+  succeeded: boolean
+  targetConfigPath: string
+  backedUpPath: string
+  message: string
+}
+
+export interface BdtoolUnityStatus {
+  projectPath: string
+  activeProviderId: string
+  snapshot?: {
+    appVersion?: string
+    projectExists?: boolean
+    editor?: {
+      connected?: boolean
+      status?: string
+      unityVersion?: string
+      processId?: number
+    } | null
+  }
+  discover?: {
+    currentProjectUnityVersion?: string
+    installedEditors?: Array<{ version: string; executablePath: string; source: string }>
+    runningEditors?: Array<{
+      processId: number
+      projectPath: string
+      projectName: string
+      unityVersion: string
+      officialPipelineConnected: boolean
+      officialPort: number
+      akioBridgeConnected: boolean
+      akioPort: number
+    }>
+  }
+  packages?: {
+    packages?: Array<{ name: string; resolvedVersion: string; source: string; isBdtoolManaged: boolean }>
+    plugins?: Array<{ packageName: string; role: string; installed: boolean; declaredReference: string; localSourceAvailable: boolean }>
+  }
+  projectSettings?: {
+    companyName?: string
+    productName?: string
+    bundleVersion?: string
+    applicationIdentifier?: string
+    scriptingDefineSymbols?: string
+    runInBackground?: boolean
+    buildScenes?: Array<{ path: string; enabled: boolean }>
+  } | null
+}
+
+export interface BdtoolOperationEntry {
+  id: string
+  displayName: string
+  domain: string
+  description: string
+  effect: string
+  risk: string
+  requiresEditor: boolean
+  supportsDryRun: boolean
+  inputSchemaJson: string
+  resultSchemaJson: string
+  availability: string
+  availabilityNote: string
+}
+
+export interface BdtoolActivitySummary {
+  activityId: string
+  startedAt: string
+  finishedAt?: string
+  source: string
+  operationId: string
+  providerId: string
+  status: string | number
+  durationMilliseconds?: number
+  errorCode: string
+  hasArtifacts: boolean
+}
+
+export interface BdtoolArtifactItem {
+  artifactId: string
+  fileName: string
+  relativePath: string
+  contentType: string
+  sizeBytes: number
+  lastModifiedUtc: string
+  contentUrl: string
+}
+
+async function bdRequest<T>(path: string, method = 'GET', body?: object): Promise<T> {
+  const headers = new Headers({ Accept: 'application/json' })
+  const token = readToken()
+  if (token) headers.set(WORKBENCH_TOKEN_HEADER, token)
+  if (body) headers.set('Content-Type', 'application/json')
+  const response = await fetch(`/api/v1/bdtool${path}`, {
+    method,
+    headers,
+    body: body ? JSON.stringify(body) : undefined,
+    cache: 'no-store',
+  })
+  if (!response.ok) {
+    const detail = response.headers.get('content-type')?.includes('json')
+      ? await response.json().catch(() => undefined) as { message?: string; code?: string } | undefined
+      : undefined
+    throw new ApiError(response.status, detail?.message || `请求失败 (${response.status})`, detail?.code)
+  }
+  return response.status === 204 ? undefined as T : response.json() as Promise<T>
+}
+
+export function artifactContentSrc(url: string) {
+  const token = readToken()
+  if (!token) return url
+  const parsed = new URL(url, window.location.href)
+  parsed.searchParams.set('token', token)
+  return parsed.pathname + parsed.search
+}
+
+export const bdtoolApi = {
+  profiles: () => bdRequest<BdtoolModelProfilesResponse>('/profiles'),
+  saveProfile: (payload: {
+    id?: string
+    displayName: string
+    providerKind: ModelProviderKind
+    baseUrl: string
+    modelId: string
+    reasoningEffort: string
+    customCliCommand?: string
+    customCliArgs?: string
+    extraHeadersJson?: string
+    systemPrompt?: string
+    apiKey?: string | null
+    setActive?: boolean
+  }) => bdRequest<{ profile: BdtoolModelProfile } & BdtoolModelProfilesResponse>('/profiles', 'POST', payload),
+  activateProfile: (id: string) => bdRequest<BdtoolModelProfilesResponse>(`/profiles/${encodeURIComponent(id)}/activate`, 'POST', {}),
+  probeProfile: (id: string) => bdRequest<BdtoolModelProbeResult>(`/profiles/${encodeURIComponent(id)}/probe`, 'POST', {}),
+  syncCli: (id: string, targetHost: 'codex' | 'claude', workspaceId?: string) =>
+    bdRequest<BdtoolCliHostSyncResult>(`/profiles/${encodeURIComponent(id)}/sync-cli`, 'POST', { targetHost, workspaceId }),
+  deleteProfile: (id: string) => bdRequest<BdtoolModelProfilesResponse>(`/profiles/${encodeURIComponent(id)}`, 'DELETE'),
+
+  unityStatus: (workspaceId?: string) =>
+    bdRequest<BdtoolUnityStatus>(`/unity/status${workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : ''}`),
+  launchUnity: (workspaceId?: string, editorPath?: string, dryRun = false) =>
+    bdRequest<{ status: string | number; data?: { message?: string; processId?: number } }>('/unity/launch', 'POST', { workspaceId, editorPath, dryRun }),
+  setupUnityPlugins: (workspaceId?: string, provider = 'both', dryRun = false) =>
+    bdRequest<{ status: string | number; data?: { summary?: string } }>('/unity/packages/setup', 'POST', { workspaceId, provider, sourceMode: 'auto', includeTestFramework: true, dryRun }),
+  installUnityPackage: (workspaceId: string | undefined, packageName: string, versionOrReference = '') =>
+    bdRequest<{ status: string | number; data?: { message?: string } }>('/unity/packages/install', 'POST', { workspaceId, packageName, versionOrReference, sourceMode: 'auto', dryRun: false }),
+  removeUnityPackage: (workspaceId: string | undefined, packageName: string) =>
+    bdRequest<{ status: string | number; data?: { message?: string } }>('/unity/packages/remove', 'POST', { workspaceId, packageName, dryRun: false }),
+  updateUnitySettings: (payload: Record<string, unknown>) =>
+    bdRequest<{ status: string | number; data?: Record<string, unknown> }>('/unity/settings', 'POST', payload),
+  bootstrapProject: (workspaceId?: string, provider = 'both') =>
+    bdRequest<{ status: string | number; data?: { summary?: string } }>('/unity/bootstrap', 'POST', {
+      workspaceId, provider, sourceMode: 'auto', installPlugins: true, installSkills: true, installAgents: true, setupCodexMcp: true, setupMcpJson: true, dryRun: false,
+    }),
+  switchProvider: (workspaceId: string | undefined, providerId: 'akio' | 'official') =>
+    bdRequest<BdtoolUnityStatus>('/provider', 'POST', { workspaceId, providerId }),
+
+  operations: (workspaceId?: string) =>
+    bdRequest<{ activeProviderId: string; operations: BdtoolOperationEntry[] }>(`/operations${workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : ''}`),
+  executeOperation: (workspaceId: string | undefined, operationId: string, inputJson: string, dryRun: boolean, timeoutSeconds = 60) =>
+    bdRequest<{ activityId: string; result: unknown }>('/operations/execute', 'POST', { workspaceId, operationId, inputJson, dryRun, timeoutSeconds }),
+
+  activity: (workspaceId?: string, activityId?: string, limit = 40) => {
+    const params = new URLSearchParams()
+    if (workspaceId) params.set('workspaceId', workspaceId)
+    if (activityId) params.set('activityId', activityId)
+    params.set('limit', String(limit))
+    return bdRequest<{ summaries: BdtoolActivitySummary[]; detail: unknown }>(`/activity?${params.toString()}`)
+  },
+  artifacts: (workspaceId?: string, limit = 60) => {
+    const params = new URLSearchParams()
+    if (workspaceId) params.set('workspaceId', workspaceId)
+    params.set('limit', String(limit))
+    return bdRequest<{ totalCount: number; items: BdtoolArtifactItem[] }>(`/artifacts?${params.toString()}`)
+  },
+}
