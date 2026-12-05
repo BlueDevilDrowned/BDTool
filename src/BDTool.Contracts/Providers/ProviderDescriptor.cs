@@ -54,6 +54,7 @@ namespace BDTool.Contracts.Providers
         public const string UnitySceneInspect = "unity.scene.inspect";
         public const string UnitySceneOpen = "unity.scene.open";
         public const string UnitySceneSave = "unity.scene.save";
+        public const string UnitySceneModify = "unity.scene.modify";
         public const string UnityGameObjectCreate = "unity.gameobject.create";
         public const string UnityGameObjectModify = "unity.gameobject.modify";
         public const string UnityGameObjectDelete = "unity.gameobject.delete";

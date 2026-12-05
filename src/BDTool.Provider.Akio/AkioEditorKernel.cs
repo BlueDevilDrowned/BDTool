@@ -72,7 +72,12 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             [CapabilityIds.UnityUiManage] = new(AkioStage13Protocol.UiManageToolName, true),
             [CapabilityIds.UnityAssetImporter] = new(AkioStage13Protocol.AssetImporterToolName, true),
             [CapabilityIds.UnityAssetUsages] = new(AkioStage13Protocol.AssetUsagesToolName, false),
-            [CapabilityIds.UnityAssetRefactor] = new(AkioStage13Protocol.AssetRefactorToolName, true)
+            [CapabilityIds.UnityAssetRefactor] = new(AkioStage13Protocol.AssetRefactorToolName, true),
+            [CapabilityIds.UnityAddressablesBuild] = new(AkioStage14Protocol.AddressablesBuildToolName, true),
+            [CapabilityIds.UnityInputManage] = new(AkioStage14Protocol.InputManageToolName, true),
+            [CapabilityIds.UnityTimelineManage] = new(AkioStage14Protocol.TimelineManageToolName, true),
+            [CapabilityIds.UnityVfxManage] = new(AkioStage14Protocol.VfxManageToolName, true),
+            [CapabilityIds.UnitySceneModify] = new(AkioStage14Protocol.SceneModifyToolName, true)
         };
 
     /// <summary>一个操作声明对应的上游工具及其是否允许写入。</summary>
@@ -163,6 +168,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 [CapabilityIds.UnityComponentAdd] = true,
                 [CapabilityIds.UnitySceneOpen] = true,
                 [CapabilityIds.UnitySceneSave] = true,
+                [CapabilityIds.UnitySceneModify] = true,
                 [CapabilityIds.UnityGameObjectCreate] = true,
                 [CapabilityIds.UnityGameObjectModify] = true,
                 [CapabilityIds.UnityGameObjectDelete] = true,
@@ -367,6 +373,12 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 inputJson = AkioStage13Protocol.NormalizePayloadToolInput(inputJson, out var stage13DryRun);
                 inputDryRun = stage13DryRun;
             }
+        }
+        else if (AkioStage14Protocol.IsStage14Operation(operationId))
+        {
+            ValidateOperationRequest(request, operation, inputJson);
+            inputJson = AkioStage14Protocol.NormalizePayloadToolInput(inputJson, out var stage14DryRun);
+            inputDryRun = stage14DryRun;
         }
         else if (string.Equals(operationId, CapabilityIds.UnityProfilerSnapshot, StringComparison.Ordinal))
         {
@@ -3290,6 +3302,8 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 AkioComponentInspectProtocol.Unwrap(document.RootElement, ToolCallStage),
             var name when AkioStage13Protocol.IsCoreStage13Tool(name) =>
                 AkioStage13Protocol.Unwrap(name, document.RootElement, ToolCallStage),
+            var name when AkioStage14Protocol.IsCoreStage14Tool(name) =>
+                AkioStage14Protocol.Unwrap(name, document.RootElement, ToolCallStage),
             _ => AkioCliProtocol.GetDataJson(document.RootElement, ToolCallStage)
         };
     }
@@ -3535,7 +3549,8 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 || toolName == AkioConsoleProtocol.GetToolName
                 || toolName == AkioSceneInspectionProtocol.ToolName
                 || toolName == AkioComponentInspectProtocol.ToolName
-                || AkioStage13Protocol.IsCoreStage13Tool(toolName))
+                || AkioStage13Protocol.IsCoreStage13Tool(toolName)
+                || AkioStage14Protocol.IsCoreStage14Tool(toolName))
             && AkioCoreEnvelopeProtocol.IsUnknownTool(processResult, toolName))
         {
             throw new EditorException(

@@ -4460,6 +4460,300 @@
       "implemented": true,
       "milestone": "S13",
       "availability": "available"
+    },
+    {
+      "id": "unity.addressables.build",
+      "description": "检查 Addressables 包与 Group/Settings 状态、标记资产 Address/Group、执行 dryRun 校验或触发 Build Content。",
+      "effect": "editor-write",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.addressables.build"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action"],
+        "properties": {
+          "action": { "type": "string", "enum": ["status", "assign_asset", "build"] },
+          "assetPath": { "type": "string" },
+          "groupName": { "type": "string" },
+          "address": { "type": "string" },
+          "cleanBuild": { "type": "boolean", "default": false },
+          "dryRun": { "type": "boolean", "default": true }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data", "changedAssets", "warnings", "errors", "artifacts", "proof", "next"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["action", "installed", "dryRun", "executed", "verified", "groups"],
+            "properties": {
+              "action": { "type": "string" },
+              "installed": { "type": "boolean" },
+              "assetPath": { "type": ["string", "null"] },
+              "groupName": { "type": ["string", "null"] },
+              "address": { "type": ["string", "null"] },
+              "buildTarget": { "type": ["string", "null"] },
+              "dryRun": { "type": "boolean" },
+              "executed": { "type": "boolean" },
+              "verified": { "type": "boolean" },
+              "outputPath": { "type": ["string", "null"] },
+              "durationSeconds": { "type": "number" },
+              "groups": { "type": "array" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 300,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S14",
+      "availability": "available"
+    },
+    {
+      "id": "unity.input.manage",
+      "description": "读写 New Input System .inputactions 资产（ActionMap、Action、Binding、ControlScheme 增删查与 C# Wrapper 生成）。",
+      "effect": "editor-write",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.input.manage"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action", "assetPath"],
+        "properties": {
+          "action": { "type": "string", "enum": ["inspect", "create", "add_map", "remove_map", "add_action", "add_binding", "add_control_scheme", "generate_csharp"] },
+          "assetPath": { "type": "string", "pattern": "^Assets/.+\\.inputactions$" },
+          "overwrite": { "type": "boolean", "default": false },
+          "mapName": { "type": "string" },
+          "actionName": { "type": "string" },
+          "actionType": { "type": "string", "enum": ["Value", "Button", "PassThrough"] },
+          "expectedControlType": { "type": "string" },
+          "bindingPath": { "type": "string" },
+          "interactions": { "type": "string" },
+          "processors": { "type": "string" },
+          "groups": { "type": "string" },
+          "schemeName": { "type": "string" },
+          "devicePaths": { "type": "array" },
+          "generatedScriptPath": { "type": "string" },
+          "dryRun": { "type": "boolean", "default": true }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data", "changedAssets", "warnings", "errors", "artifacts", "proof", "next"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["action", "assetPath", "dryRun", "saved", "verified", "actionMaps", "controlSchemes"],
+            "properties": {
+              "action": { "type": "string" },
+              "assetPath": { "type": "string" },
+              "dryRun": { "type": "boolean" },
+              "saved": { "type": "boolean" },
+              "verified": { "type": "boolean" },
+              "previousSha256": { "type": ["string", "null"] },
+              "newSha256": { "type": ["string", "null"] },
+              "generatedScriptPath": { "type": ["string", "null"] },
+              "actionMaps": { "type": "array" },
+              "controlSchemes": { "type": "array" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S14",
+      "availability": "available"
+    },
+    {
+      "id": "unity.timeline.manage",
+      "description": "检查、创建或编辑 TimelineAsset（Track 添加、Clip 区间排布与轨道摘要）。",
+      "effect": "editor-write",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.timeline.manage"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action", "assetPath"],
+        "properties": {
+          "action": { "type": "string", "enum": ["inspect", "create", "add_track", "add_clip"] },
+          "assetPath": { "type": "string", "pattern": "^Assets/.+\\.playable$" },
+          "overwrite": { "type": "boolean", "default": false },
+          "trackType": { "type": "string" },
+          "trackName": { "type": "string" },
+          "clipName": { "type": "string" },
+          "start": { "type": "number", "minimum": 0 },
+          "duration": { "type": "number", "minimum": 0.01 },
+          "dryRun": { "type": "boolean", "default": true }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data", "changedAssets", "warnings", "errors", "artifacts", "proof", "next"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["action", "assetPath", "dryRun", "saved", "verified", "trackCount", "tracks"],
+            "properties": {
+              "action": { "type": "string" },
+              "assetPath": { "type": "string" },
+              "dryRun": { "type": "boolean" },
+              "saved": { "type": "boolean" },
+              "verified": { "type": "boolean" },
+              "previousSha256": { "type": ["string", "null"] },
+              "newSha256": { "type": ["string", "null"] },
+              "durationSeconds": { "type": "number" },
+              "trackCount": { "type": "integer", "minimum": 0 },
+              "tracks": { "type": "array" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S14",
+      "availability": "available"
+    },
+    {
+      "id": "unity.vfx.manage",
+      "description": "检查 VisualEffectAsset 参数暴露列表，以及在场景 VisualEffect 组件上读取或修改 Exposed Parameters。",
+      "effect": "editor-write",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.vfx.manage"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action"],
+        "properties": {
+          "action": { "type": "string", "enum": ["inspect_asset", "inspect_component", "set_parameters"] },
+          "assetPath": { "type": "string", "pattern": "^Assets/.+\\.vfx$" },
+          "scenePath": { "type": "string" },
+          "objectPath": { "type": "string" },
+          "parameters": { "type": "array" },
+          "dryRun": { "type": "boolean", "default": true }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data", "changedAssets", "warnings", "errors", "artifacts", "proof", "next"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["action", "dryRun", "saved", "verified", "parameters"],
+            "properties": {
+              "action": { "type": "string" },
+              "assetPath": { "type": ["string", "null"] },
+              "objectPath": { "type": ["string", "null"] },
+              "dryRun": { "type": "boolean" },
+              "saved": { "type": "boolean" },
+              "verified": { "type": "boolean" },
+              "previousSha256": { "type": ["string", "null"] },
+              "newSha256": { "type": ["string", "null"] },
+              "parameters": { "type": "array" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S14",
+      "availability": "available"
+    },
+    {
+      "id": "unity.scene.modify",
+      "description": "批量场景物体 Transform 变换/对齐/分布/父子重排、Lighting/NavMesh 烘焙触发与状态查询，以及保存前 Dirty 校验。",
+      "effect": "editor-write",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.scene.modify"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action"],
+        "properties": {
+          "action": { "type": "string", "enum": ["set_transforms", "align", "distribute", "reparent", "bake_lighting", "bake_navmesh", "bake_status", "validate_dirty"] },
+          "scenePath": { "type": "string" },
+          "targets": { "type": "array" },
+          "transforms": { "type": "array" },
+          "parentPath": { "type": "string" },
+          "axis": { "type": "string", "enum": ["x", "y", "z"] },
+          "alignMode": { "type": "string", "enum": ["min", "max", "center", "first"] },
+          "saveScene": { "type": "boolean", "default": false },
+          "requireCleanBeforeSave": { "type": "boolean", "default": false },
+          "dryRun": { "type": "boolean", "default": true }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data", "changedAssets", "warnings", "errors", "artifacts", "proof", "next"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["action", "scenePath", "isDirty", "saved", "dryRun", "verified", "modifiedObjectsCount", "modifiedObjects", "bakeRunning"],
+            "properties": {
+              "action": { "type": "string" },
+              "scenePath": { "type": "string" },
+              "isDirty": { "type": "boolean" },
+              "saved": { "type": "boolean" },
+              "dryRun": { "type": "boolean" },
+              "verified": { "type": "boolean" },
+              "previousSha256": { "type": ["string", "null"] },
+              "newSha256": { "type": ["string", "null"] },
+              "modifiedObjectsCount": { "type": "integer", "minimum": 0 },
+              "modifiedObjects": { "type": "array" },
+              "bakeStatus": { "type": ["string", "null"] },
+              "bakeRunning": { "type": "boolean" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 120,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S14",
+      "availability": "available"
     }
   ]
 }
