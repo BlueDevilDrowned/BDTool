@@ -29,7 +29,7 @@ public partial class MainWindow : Window
         _gateway = gateway ?? throw new ArgumentNullException(nameof(gateway));
         _onThemeChanged = onThemeChanged ?? throw new ArgumentNullException(nameof(onThemeChanged));
         InitializeComponent();
-        FitToWorkArea();
+        ApplyResolution(_gateway.ReadDefaultResolution());
 
         SourceInitialized += (_, _) => ApplyTitleBarTheme(_gateway.ReadTheme());
         Loaded += async (_, _) => await EnsureInitializedAsync();
@@ -41,23 +41,29 @@ public partial class MainWindow : Window
         };
     }
 
-    private void FitToWorkArea()
+    private void ApplyResolution(string? resolution)
     {
         if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("BDTOOL_CAPTURE_PATH")))
         {
             return;
         }
 
+        WorkbenchWorkspaceStore.TryParseWindowResolution(resolution, out var targetWidth, out var targetHeight, out var maximized);
         var area = SystemParameters.WorkArea;
-        if (area.Width <= 0 || area.Height <= 0)
+        if (area.Width > 0 && area.Height > 0)
         {
-            return;
+            Width = Math.Min(targetWidth, Math.Max(MinWidth, area.Width));
+            Height = Math.Min(targetHeight, Math.Max(MinHeight, area.Height));
+            Left = area.Left + (area.Width - Width) / 2;
+            Top = area.Top + (area.Height - Height) / 2;
+        }
+        else
+        {
+            Width = Math.Max(MinWidth, targetWidth);
+            Height = Math.Max(MinHeight, targetHeight);
         }
 
-        Width = Math.Min(1440, Math.Max(MinWidth, Math.Floor(area.Width * 0.92)));
-        Height = Math.Min(900, Math.Max(MinHeight, Math.Floor(area.Height * 0.92)));
-        Left = area.Left + (area.Width - Width) / 2;
-        Top = area.Top + (area.Height - Height) / 2;
+        WindowState = maximized ? WindowState.Maximized : WindowState.Normal;
     }
 
     public async Task InitializeAndCaptureAsync(string capturePath, string? themeOverride, string? script)
@@ -243,7 +249,10 @@ public partial class MainWindow : Window
                         var edge = root.TryGetProperty("edge", out var edgeProp) && edgeProp.ValueKind == JsonValueKind.String
                             ? edgeProp.GetString()
                             : null;
-                        HandleWindowAction(actionProp.GetString(), edge);
+                        var resolution = root.TryGetProperty("resolution", out var resProp) && resProp.ValueKind == JsonValueKind.String
+                            ? resProp.GetString()
+                            : null;
+                        HandleWindowAction(actionProp.GetString(), edge, resolution);
                     }
                     break;
             }
@@ -254,7 +263,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private void HandleWindowAction(string? action, string? edge = null)
+    private void HandleWindowAction(string? action, string? edge = null, string? resolution = null)
     {
         switch (action)
         {
@@ -263,6 +272,10 @@ public partial class MainWindow : Window
                 break;
             case "maximize":
                 WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+                PostWindowState();
+                break;
+            case "setResolution":
+                ApplyResolution(resolution);
                 PostWindowState();
                 break;
             case "close":

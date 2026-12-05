@@ -136,6 +136,8 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
 
     public string ReadTheme() => _store.ReadPreferences().Theme;
 
+    public string ReadDefaultResolution() => _store.ReadPreferences().WindowResolution;
+
     public void BroadcastTargetsUpdated()
     {
         var targets = BuildTargets();
@@ -592,7 +594,11 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 break;
 
             case ["seats", var seatId, "subagents"] when method == "GET":
-                result = new WorkbenchSeatSubagentsResponseDto(seatId, 0, 0, [], DateTimeOffset.UtcNow);
+                result = await ReadSeatSubagentsAsync(seatId, cancellationToken).ConfigureAwait(false);
+                break;
+
+            case ["seats", var seatId, "subagents", var subagentId] when method == "GET":
+                result = await ReadSubagentContextAsync(seatId, subagentId, cancellationToken).ConfigureAwait(false);
                 break;
 
             case ["seats", var seatId, "messages"] when method == "POST":
@@ -1435,7 +1441,8 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 }
             }
 
-            return new WorkbenchActivitySnapshotDto(runningCount, 0, 0, 0, items);
+            var (activeFormations, attentionCount, runningSubagents) = ComputeFormationActivityCountsLocked();
+            return new WorkbenchActivitySnapshotDto(runningCount, runningSubagents, attentionCount, activeFormations, items);
         }
     }
 

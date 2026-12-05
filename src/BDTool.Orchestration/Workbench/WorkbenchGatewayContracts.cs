@@ -11,6 +11,7 @@ using BDTool.Contracts.Plugins;
 using BDTool.Contracts.Settings;
 using BDTool.Contracts.Unity;
 using BDTool.Contracts.Workbench;
+using BDTool.Contracts.Workspace;
 
 namespace BDTool.Orchestration.Workbench;
 
@@ -163,7 +164,8 @@ public sealed record WorkbenchPreferencesDto(
     string FontFamily,
     string MonoFontFamily,
     int FontSize,
-    Dictionary<string, string> Shortcuts);
+    Dictionary<string, string> Shortcuts,
+    string WindowResolution = "1440x900");
 
 public sealed record WorkbenchBootstrapResponseDto(
     string ProtocolVersion,
@@ -372,13 +374,32 @@ public sealed record WorkbenchSeatSubagentCardDto(
     string? ProgressNow,
     string? SeatId,
     DateTimeOffset StartedAt,
-    DateTimeOffset UpdatedAt);
+    DateTimeOffset UpdatedAt,
+    string? Role = null,
+    string? TaskId = null,
+    string? TaskTitle = null,
+    string? TaskState = null,
+    List<string>? HeldLeases = null,
+    List<string>? ChangedPaths = null);
 
 public sealed record WorkbenchSeatSubagentsResponseDto(
     string SeatId,
     int RunningCount,
     int TotalCount,
     List<WorkbenchSeatSubagentCardDto> Cards,
+    DateTimeOffset UpdatedAt,
+    string? FormationRunId = null,
+    string? FormationObjective = null,
+    string? FormationStatus = null,
+    List<FormationCollaborationEvent>? CollaborationTrace = null,
+    List<WorkspaceLeaseEntry>? ActiveLeases = null,
+    FormationReviewBundleData? ReviewBundle = null);
+
+public sealed record WorkbenchSubagentContextResponseDto(
+    WorkbenchSeatSubagentCardDto Card,
+    List<WorkbenchTranscriptItemDto> Items,
+    string? Summary,
+    string SourceLabel,
     DateTimeOffset UpdatedAt);
 
 #endregion

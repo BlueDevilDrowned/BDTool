@@ -8,6 +8,7 @@ namespace BDTool.Orchestration.Workbench;
 /// <summary>工作台本地拓扑与会话状态存储（多工作区、分组/席位、事件流、偏好与附件）。</summary>
 public sealed class WorkbenchWorkspaceStore
 {
+    public const string DefaultWindowResolution = "1440x900";
     private const int MaxStoredEventsPerSeat = 1000;
     private static readonly Dictionary<string, string> DefaultShortcuts = new(StringComparer.Ordinal)
     {
@@ -108,6 +109,11 @@ public sealed class WorkbenchWorkspaceStore
             if (patch.TryGetProperty("fontSize", out var fs) && fs.TryGetInt32(out var fontSize))
             {
                 next = next with { FontSize = Math.Clamp(fontSize, 12, 20) };
+            }
+
+            if (patch.TryGetProperty("windowResolution", out var wr) && wr.ValueKind == JsonValueKind.String)
+            {
+                next = next with { WindowResolution = NormalizeWindowResolution(wr.GetString()) };
             }
 
             if (patch.TryGetProperty("shortcuts", out var sc) && sc.ValueKind == JsonValueKind.Object)
@@ -774,6 +780,7 @@ public sealed class WorkbenchWorkspaceStore
             {
                 _preferences = doc.Preferences with
                 {
+                    WindowResolution = NormalizeWindowResolution(doc.Preferences.WindowResolution),
                     Shortcuts = doc.Preferences.Shortcuts is { Count: > 0 }
                         ? new Dictionary<string, string>(doc.Preferences.Shortcuts, StringComparer.Ordinal)
                         : new Dictionary<string, string>(DefaultShortcuts, StringComparer.Ordinal)
@@ -810,7 +817,65 @@ public sealed class WorkbenchWorkspaceStore
         string.Empty,
         string.Empty,
         14,
-        new Dictionary<string, string>(DefaultShortcuts, StringComparer.Ordinal));
+        new Dictionary<string, string>(DefaultShortcuts, StringComparer.Ordinal),
+        DefaultWindowResolution);
+
+    public static string NormalizeWindowResolution(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return DefaultWindowResolution;
+        }
+
+        var trimmed = value.Trim();
+        if (string.Equals(trimmed, "maximized", StringComparison.OrdinalIgnoreCase))
+        {
+            return "maximized";
+        }
+
+        return TryParseWindowResolution(trimmed, out var width, out var height, out _)
+            ? $"{width}x{height}"
+            : DefaultWindowResolution;
+    }
+
+    public static bool TryParseWindowResolution(string? value, out int width, out int height, out bool maximized)
+    {
+        width = 1440;
+        height = 900;
+        maximized = false;
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return false;
+        }
+
+        var trimmed = value.Trim();
+        if (string.Equals(trimmed, "maximized", StringComparison.OrdinalIgnoreCase))
+        {
+            maximized = true;
+            return true;
+        }
+
+        var sep = trimmed.IndexOfAny(['x', 'X']);
+        if (sep <= 0 || sep >= trimmed.Length - 1)
+        {
+            return false;
+        }
+
+        if (!int.TryParse(trimmed[..sep], out var parsedW) ||
+            !int.TryParse(trimmed[(sep + 1)..], out var parsedH))
+        {
+            return false;
+        }
+
+        if (parsedW < 640 || parsedW > 7680 || parsedH < 480 || parsedH > 4320)
+        {
+            return false;
+        }
+
+        width = parsedW;
+        height = parsedH;
+        return true;
+    }
 
     private static string NormalizePath(string path) =>
         Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));

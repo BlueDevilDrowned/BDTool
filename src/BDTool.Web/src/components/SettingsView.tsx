@@ -6,7 +6,8 @@ import type { WorkbenchPreferences, WorkbenchEcosystemSection, WorkbenchEcosyste
 import { errorText } from '../lib/api'
 import { recommendedMonoFonts, recommendedSansFonts } from '../lib/font'
 import { transitionTheme } from '../lib/theme'
-import { fontSizeLimits, paneLimits } from '../lib/preferences'
+import { fontSizeLimits, paneLimits, defaultWindowResolution, windowResolutionPresets } from '../lib/preferences'
+import { sendWindowResolution } from '../lib/hostWindow'
 import { relativeTime } from '../lib/time'
 import type { Workbench } from '../store/workbenchStore'
 import { AgentMark, Dialog, ErrorLine } from './ui'
@@ -61,6 +62,7 @@ function General({ workbench, theme }: { workbench: Workbench; theme: WorkbenchP
   const fontFamily = preferences.fontFamily ?? ''
   const monoFontFamily = preferences.monoFontFamily ?? ''
   const fontSize = preferences.fontSize ?? fontSizeLimits.initial
+  const windowResolution = preferences.windowResolution || defaultWindowResolution
   const isDefaultFont = !fontFamily && !monoFontFamily && fontSize === fontSizeLimits.initial
 
   useEffect(() => {
@@ -80,6 +82,16 @@ function General({ workbench, theme }: { workbench: Workbench; theme: WorkbenchP
           transitionTheme(el ?? document.documentElement, () => workbench.setPreferences({ theme: next as WorkbenchPreferences['theme'] }))
         }}>
           <option value="dark">深色</option><option value="light">浅色</option>
+        </StyledSelect>
+      </label>
+      <label className="settings-row"><span><strong>默认分辨率</strong><small>每次打开应用时使用此默认窗口分辨率</small></span>
+        <StyledSelect aria-label="默认分辨率" value={windowResolution} onChange={(next) => {
+          sendWindowResolution(next)
+          workbench.setPreferences({ windowResolution: next })
+        }}>
+          {!windowResolutionPresets.some((item) => item.value === windowResolution) &&
+            <option value={windowResolution}>{windowResolution}（自定义）</option>}
+          {windowResolutionPresets.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
         </StyledSelect>
       </label>
       <label className="settings-row"><span><strong>默认访问权限</strong><small>新会话继承此设置</small></span>

@@ -5411,6 +5411,333 @@
       "implemented": true,
       "milestone": "S16",
       "availability": "available"
+    },
+    {
+      "id": "workspace.lease",
+      "description": "多 Agent 并行工作时按相对路径/目录申请、检查、续约或释放短期文件写租约（支持 worktreePath 归属标识）。",
+      "effect": "workspace-write",
+      "environment": ["workspace"],
+      "requiredCapabilities": ["workspace.write"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action"],
+        "properties": {
+          "action": { "type": "string", "enum": ["acquire", "release", "renew", "list", "check"] },
+          "relativePath": { "type": "string" },
+          "holderId": { "type": "string" },
+          "worktreePath": { "type": "string" },
+          "reason": { "type": "string" },
+          "ttlSeconds": { "type": "integer", "minimum": 60, "maximum": 86400, "default": 600 },
+          "dryRun": { "type": "boolean", "default": true }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data", "changedAssets", "warnings", "errors", "artifacts", "proof", "next"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["action", "dryRun", "acquired", "released", "conflictDetected", "leases"],
+            "properties": {
+              "action": { "type": "string" },
+              "relativePath": { "type": ["string", "null"] },
+              "holderId": { "type": ["string", "null"] },
+              "dryRun": { "type": "boolean" },
+              "acquired": { "type": "boolean" },
+              "released": { "type": "boolean" },
+              "conflictDetected": { "type": "boolean" },
+              "activeLease": { "type": ["object", "null"] },
+              "leases": { "type": "array" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S18",
+      "availability": "available"
+    },
+    {
+      "id": "formation.status",
+      "description": "查询当前工作区活跃编队、席位角色、任务流转状态、文件租约与 AI 间协作轨迹。",
+      "effect": "read",
+      "environment": ["workspace"],
+      "requiredCapabilities": ["workspace.read"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "formationId": { "type": "string" },
+          "includeTraces": { "type": "boolean", "default": true }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data", "changedAssets", "warnings", "errors", "artifacts", "proof", "next"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["activeFormationCount", "formations", "activeLeases", "collaborationTrace"],
+            "properties": {
+              "formationId": { "type": ["string", "null"] },
+              "activeFormationCount": { "type": "integer", "minimum": 0 },
+              "formations": { "type": "array" },
+              "activeLeases": { "type": "array" },
+              "collaborationTrace": { "type": "array" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S18",
+      "availability": "available"
+    },
+    {
+      "id": "formation.task-claim",
+      "description": "由 Executor 席位认领 Ready 或 NeedsRework 编队任务并进入执行中状态。",
+      "effect": "workspace-write",
+      "environment": ["workspace"],
+      "requiredCapabilities": ["workspace.write"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["formationId", "taskId", "seatId"],
+        "properties": {
+          "formationId": { "type": "string", "minLength": 1 },
+          "taskId": { "type": "string", "minLength": 1 },
+          "seatId": { "type": "string", "minLength": 1 },
+          "requestId": { "type": "string" },
+          "dryRun": { "type": "boolean", "default": true }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data", "changedAssets", "warnings", "errors", "artifacts", "proof", "next"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["action", "formationId", "taskId", "seatId", "taskState", "formationStatus", "dryRun", "executed"],
+            "properties": {
+              "action": { "type": "string" },
+              "formationId": { "type": "string" },
+              "taskId": { "type": "string" },
+              "seatId": { "type": "string" },
+              "taskState": { "type": "string" },
+              "formationStatus": { "type": "string" },
+              "dryRun": { "type": "boolean" },
+              "executed": { "type": "boolean" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S18",
+      "availability": "available"
+    },
+    {
+      "id": "formation.task-submit",
+      "description": "由 Executor 席位提交任务摘要、变更路径与未验证项，交接给 Reviewer 席位。",
+      "effect": "workspace-write",
+      "environment": ["workspace"],
+      "requiredCapabilities": ["workspace.write"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["formationId", "taskId", "seatId", "summary"],
+        "properties": {
+          "formationId": { "type": "string", "minLength": 1 },
+          "taskId": { "type": "string", "minLength": 1 },
+          "seatId": { "type": "string", "minLength": 1 },
+          "summary": { "type": "string", "minLength": 1 },
+          "changedPaths": { "type": "array", "items": { "type": "string" } },
+          "unverified": { "type": "array", "items": { "type": "string" } },
+          "requestId": { "type": "string" },
+          "dryRun": { "type": "boolean", "default": true }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data", "changedAssets", "warnings", "errors", "artifacts", "proof", "next"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["action", "formationId", "taskId", "seatId", "taskState", "formationStatus", "dryRun", "executed"],
+            "properties": {
+              "action": { "type": "string" },
+              "formationId": { "type": "string" },
+              "taskId": { "type": "string" },
+              "seatId": { "type": "string" },
+              "taskState": { "type": "string" },
+              "formationStatus": { "type": "string" },
+              "dryRun": { "type": "boolean" },
+              "executed": { "type": "boolean" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S18",
+      "availability": "available"
+    },
+    {
+      "id": "formation.task-review",
+      "description": "由 Reviewer 席位对已提交的编队任务执行结构化审核通过或退回返工。",
+      "effect": "workspace-write",
+      "environment": ["workspace"],
+      "requiredCapabilities": ["workspace.write"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["formationId", "taskId", "reviewerSeatId", "passed"],
+        "properties": {
+          "formationId": { "type": "string", "minLength": 1 },
+          "taskId": { "type": "string", "minLength": 1 },
+          "reviewerSeatId": { "type": "string", "minLength": 1 },
+          "passed": { "type": "boolean" },
+          "comment": { "type": "string" },
+          "issues": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["severity", "summary"],
+              "properties": {
+                "severity": { "type": "string", "enum": ["error", "warning", "info"] },
+                "summary": { "type": "string", "minLength": 1 },
+                "path": { "type": "string" }
+              }
+            }
+          },
+          "requestId": { "type": "string" },
+          "dryRun": { "type": "boolean", "default": true }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data", "changedAssets", "warnings", "errors", "artifacts", "proof", "next"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["action", "formationId", "taskId", "seatId", "taskState", "formationStatus", "dryRun", "executed"],
+            "properties": {
+              "action": { "type": "string" },
+              "formationId": { "type": "string" },
+              "taskId": { "type": "string" },
+              "seatId": { "type": "string" },
+              "taskState": { "type": "string" },
+              "formationStatus": { "type": "string" },
+              "dryRun": { "type": "boolean" },
+              "executed": { "type": "boolean" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S18",
+      "availability": "available"
+    },
+    {
+      "id": "formation.review-bundle",
+      "description": "汇总编队协作轨迹、变更文件 Diff、关联 ActivityId、Unity Console 零报错与截图产物生成统一交付审查包。",
+      "effect": "read",
+      "environment": ["workspace"],
+      "requiredCapabilities": ["workspace.read"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "formationId": { "type": "string" },
+          "includeDiff": { "type": "boolean", "default": true },
+          "maxActivityCount": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data", "changedAssets", "warnings", "errors", "artifacts", "proof", "next"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["objective", "formationStatus", "generatedAtUtc", "changedFiles", "diffSummary", "collaborationTrace", "activeLeases", "activityIds", "artifactPaths", "unityZeroErrorsVerified", "unverifiedItems"],
+            "properties": {
+              "formationId": { "type": ["string", "null"] },
+              "objective": { "type": "string" },
+              "formationStatus": { "type": "string" },
+              "generatedAtUtc": { "type": "string" },
+              "changedFiles": { "type": "array" },
+              "diffSummary": { "type": "string" },
+              "collaborationTrace": { "type": "array" },
+              "activeLeases": { "type": "array" },
+              "activityIds": { "type": "array" },
+              "artifactPaths": { "type": "array" },
+              "unityZeroErrorsVerified": { "type": "boolean" },
+              "unverifiedItems": { "type": "array" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S18",
+      "availability": "available"
     }
   ]
 }

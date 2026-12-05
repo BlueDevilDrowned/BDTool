@@ -564,6 +564,20 @@ details:not([open]) > summary > .group-chevron { transform: rotate(-90deg); }
 .subagent-drawer-header h2 { margin-bottom: 4px; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
 .subagent-drawer-content { flex: 1; min-height: 0; display: grid; align-content: start; gap: 13px; padding: 14px; overflow: auto; overscroll-behavior: contain; }
 .subagent-drawer footer { padding: 10px 14px; border-top: 1px solid var(--line); }
+.subagent-stage18-meta { display: grid; gap: 6px; padding: 9px 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--rail); font-size: 11px; }
+.subagent-stage18-meta p { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.formation-trace-list { display: grid; gap: 7px; list-style: none; }
+.formation-trace-item { display: grid; gap: 3px; padding: 7px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--rail); font-size: 11px; }
+.formation-trace-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.formation-trace-head time { color: var(--dim); font-size: 10px; }
+.formation-trace-route { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); }
+.formation-trace-summary { color: var(--text); line-height: 1.4; overflow-wrap: anywhere; }
+.formation-trace-paths { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+.trace-seat-link { padding: 1px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text); font-size: 10px; cursor: pointer; }
+.trace-seat-link:hover { border-color: var(--focus); }
+.lease-chip { padding: 1px 5px; border: 1px solid var(--line); border-radius: 5px; background: var(--code); font-size: 10px; }
+.review-bundle-block { display: grid; gap: 4px; font-size: 11px; }
+.review-bundle-unverified { padding-left: 16px; color: var(--warn-ink); font-size: 11px; }
 .inspector-source { display: grid; gap: 6px; font-size: 11px; }
 .inspector-source > div { display: grid; grid-template-columns: 44px minmax(0, 1fr); align-items: start; gap: 6px; }
 .inspector-source dt { color: var(--muted); }

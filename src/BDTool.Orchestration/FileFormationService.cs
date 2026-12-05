@@ -1122,3 +1122,9 @@ public sealed class FileFormationService : IFormationService
                 ["formationId"] = formationId
             });
 }
+
+/// <summary>Stage 18：供 Composition 注入 Operations 层的 FileFormationService 工厂。</summary>
+public sealed class FileFormationServiceFactory : IFormationServiceFactory
+{
+    public IFormationService Create(string projectPath) => new FileFormationService(projectPath);
+}

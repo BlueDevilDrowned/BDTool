@@ -58,13 +58,22 @@ export function SubagentContextDrawer({ workbench, seatId, card, close }: {
     <header className="subagent-drawer-header">
       <AgentMark avatarUrl={current.avatarUrl} provider={current.provider} name={current.agentName} />
       <div><h2 id={heading}>{current.title}</h2>
-        <div className="subagent-meta"><span>{current.agentName}</span><span>{context?.sourceLabel ?? sources[current.source]}</span>
-          <span className={`subagent-state ${current.state}`}>{states[current.state]}</span></div>
+      <div className="subagent-meta"><span>{current.agentName}</span><span>{context?.sourceLabel ?? sources[current.source]}</span>
+        <span className={`subagent-state ${current.state}`}>{states[current.state]}</span>
+        {current.stage && current.stage !== states[current.state] && <span className="bdtool-badge">{current.stage}</span>}
       </div>
-      <IconButton label="关闭子代理上下文" onClick={close}><X size={17} /></IconButton>
-    </header>
-    <div className="subagent-drawer-content">
-      {!context && !error && <p role="status" className="muted">正在加载子代理上下文…</p>}
+    </div>
+    <IconButton label="关闭子代理上下文" onClick={close}><X size={17} /></IconButton>
+  </header>
+  <div className="subagent-drawer-content">
+    {(current.taskTitle || (current.heldLeases?.length ?? 0) > 0 || (current.changedPaths?.length ?? 0) > 0) && (
+      <section className="subagent-stage18-meta">
+        {current.taskTitle && <p><strong>关联任务：</strong>{current.taskTitle} {current.taskState && <code>{current.taskState}</code>}</p>}
+        {!!current.heldLeases?.length && <p><strong>写租约：</strong>{current.heldLeases.map((p) => <code key={p} className="lease-chip">{p}</code>)}</p>}
+        {!!current.changedPaths?.length && <p><strong>改动文件：</strong>{current.changedPaths.map((p) => <code key={p} className="lease-chip">{p}</code>)}</p>}
+      </section>
+    )}
+    {!context && !error && <p role="status" className="muted">正在加载子代理上下文…</p>}
       {error && <><ErrorLine>{error}</ErrorLine><button type="button" className="secondary-button" onClick={() => {
         setError('')
         setRevision((value) => value + 1)

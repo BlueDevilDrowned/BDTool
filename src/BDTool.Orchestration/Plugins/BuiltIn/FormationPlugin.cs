@@ -1,7 +1,11 @@
 using System.Text.Json;
 using BDTool.Contracts;
+using BDTool.Contracts.Activity;
 using BDTool.Contracts.Formation;
+using BDTool.Contracts.Gateway;
+using BDTool.Contracts.Operations;
 using BDTool.Contracts.Plugins;
+using BDTool.Contracts.Providers;
 using BDTool.Contracts.Workbench;
 using BDTool.Orchestration.Workbench;
 
@@ -50,6 +54,9 @@ public sealed class FormationPlugin : IWorkbenchPlugin
             case ["formations", var runId, "action"] when method == "POST":
                 var actBody = await ctx.ReadJsonAsync(cancellationToken).ConfigureAwait(false);
                 return new PluginRouteResult(200, await ApplyFormationActionAsync(ctx.Host, runId, ctx.RequiredText(actBody, "action"), cancellationToken).ConfigureAwait(false));
+
+            case ["formations", var runId, "review-bundle"] when method == "GET":
+                return new PluginRouteResult(200, await ReadReviewBundleAsync(ctx.Host, runId, ctx.Query["workspaceId"], cancellationToken).ConfigureAwait(false));
 
             default:
                 return null;
@@ -287,6 +294,19 @@ public sealed class FormationPlugin : IWorkbenchPlugin
         }
 
         var seats = host.WorkspaceStore.ListSeats(group.Id);
+        var members = seats.Select(s => new
+        {
+            id = s.FormationMemberId ?? s.Id,
+            role = s.FormationMemberId?.Split(':')[0] ?? "executor",
+            displayName = s.Title,
+            instanceId = s.InstanceId,
+            provider = s.Provider,
+            model = s.Model,
+            effort = s.Thinking,
+            sessionId = s.Id,
+            dispatchMode = "session",
+            running = host.IsTurnRunning(s.Id) || s.Running
+        }).ToList();
         return new
         {
             formation = new
@@ -299,22 +319,10 @@ public sealed class FormationPlugin : IWorkbenchPlugin
                 archived = group.Archived,
                 maxParallel = 4,
                 memberCount = seats.Count,
-                runningCount = 0,
+                runningCount = members.Count(m => m.running),
                 groupId = group.Id,
                 createdAt = group.CreatedAt,
-                members = seats.Select(s => new
-                {
-                    id = s.FormationMemberId ?? s.Id,
-                    role = s.FormationMemberId?.Split(':')[0] ?? "executor",
-                    displayName = s.Title,
-                    instanceId = s.InstanceId,
-                    provider = s.Provider,
-                    model = s.Model,
-                    effort = s.Thinking,
-                    sessionId = s.Id,
-                    dispatchMode = "session",
-                    running = false
-                }).ToList()
+                members
             },
             group,
             seats
@@ -344,6 +352,19 @@ public sealed class FormationPlugin : IWorkbenchPlugin
         }
 
         var seats = group is not null ? host.WorkspaceStore.ListSeats(group.Id) : [];
+        var members = seats.Select(s => new
+        {
+            id = s.FormationMemberId ?? s.Id,
+            role = s.FormationMemberId?.Split(':')[0] ?? "executor",
+            displayName = s.Title,
+            instanceId = s.InstanceId,
+            provider = s.Provider,
+            model = s.Model,
+            effort = s.Thinking,
+            sessionId = s.Id,
+            dispatchMode = "session",
+            running = host.IsTurnRunning(s.Id) || s.Running
+        }).ToList();
         return new
         {
             runId,
@@ -354,22 +375,42 @@ public sealed class FormationPlugin : IWorkbenchPlugin
             archived,
             maxParallel = 4,
             memberCount = seats.Count,
-            runningCount = 0,
+            runningCount = members.Count(m => m.running),
             groupId = group?.Id,
             createdAt = group?.CreatedAt ?? DateTimeOffset.UtcNow,
-            members = seats.Select(s => new
-            {
-                id = s.FormationMemberId ?? s.Id,
-                role = s.FormationMemberId?.Split(':')[0] ?? "executor",
-                displayName = s.Title,
-                instanceId = s.InstanceId,
-                provider = s.Provider,
-                model = s.Model,
-                effort = s.Thinking,
-                sessionId = s.Id,
-                dispatchMode = "session",
-                running = false
-            }).ToList()
+            members
         };
+    }
+
+    private static async Task<object> ReadReviewBundleAsync(
+        IPluginHostContext host,
+        string runId,
+        string? workspaceId,
+        CancellationToken cancellationToken)
+    {
+        var group = host.WorkspaceStore.ListGroups().FirstOrDefault(g => string.Equals(g.FormationRunId, runId, StringComparison.Ordinal));
+        var services = host.ResolveWorkspaceServices(workspaceId ?? group?.WorkspaceId);
+        var activity = new ActivityContext
+        {
+            ActivityId = "act-" + Guid.NewGuid().ToString("N")[..12],
+            TraceId = Guid.NewGuid().ToString("N"),
+            Source = ActivitySources.Desktop,
+            Actor = new ActivityActor { Type = ActorTypes.Human, SessionId = "workbench" }
+        };
+        var result = await services.Gateway.ExecuteAsync(new OperationRequest
+        {
+            OperationId = CapabilityIds.FormationReviewBundle,
+            ProjectPath = services.ProjectPath,
+            InputJson = JsonSerializer.Serialize(new { formationId = runId, includeDiff = true, maxActivityCount = 20 }),
+            TimeoutSeconds = 30
+        }, activity, cancellationToken).ConfigureAwait(false);
+
+        return result is OperationResult<FormationReviewBundleData> typed
+            ? typed.Data
+            : new FormationReviewBundleData
+            {
+                FormationId = runId,
+                Message = result.Errors.FirstOrDefault()?.Message ?? "已生成审查摘要"
+            };
     }
 }

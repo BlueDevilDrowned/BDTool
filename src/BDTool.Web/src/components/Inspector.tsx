@@ -34,11 +34,17 @@ function Elapsed({ startedAt }: { startedAt: string }) {
 }
 
 const SubagentCard = memo(function SubagentCard({ card, open }: { card: WorkbenchSeatSubagentCard; open: (card: WorkbenchSeatSubagentCard) => void }) {
+  const leaseCount = card.heldLeases?.length ?? 0
+  const changedCount = card.changedPaths?.length ?? 0
   return <button type="button" className={`subagent-header subagent-${card.state}`} aria-label={card.title} aria-haspopup="dialog" onClick={() => open(card)}>
     <AgentMark avatarUrl={card.avatarUrl} provider={card.provider} name={card.agentName} />
     <strong className="truncate" title={card.title}>{card.title}
       {card.progressNow && (card.state === 'running' || card.state === 'attention') &&
         <small className="subagent-action truncate" title={card.progressNow}>{card.progressNow}</small>}
+      {(leaseCount > 0 || changedCount > 0) &&
+        <small className="subagent-action truncate">
+          {[card.stage, leaseCount > 0 ? `租约 ${leaseCount}` : '', changedCount > 0 ? `改动 ${changedCount}` : ''].filter(Boolean).join(' · ')}
+        </small>}
     </strong>
     {card.state === 'running' ? <Elapsed startedAt={card.startedAt} /> :
       <time dateTime={card.updatedAt} title={card.updatedAt}>{relativeTime(card.updatedAt)}</time>}
@@ -56,7 +62,9 @@ function SubagentGroup({ label, cards, open, empty }: {
   </section>
 }
 
-function SeatSubagents({ workbench, seatId, active, revision }: { workbench: Workbench; seatId: string; active: boolean; revision: number }) {
+function SeatSubagents({ workbench, seatId, active, revision, onJumpActivity }: {
+  workbench: Workbench; seatId: string; active: boolean; revision: number; onJumpActivity?: (activityId: string) => void
+}) {
   const [result, setResult] = useState<WorkbenchSeatSubagentsResponse>()
   const [failure, setFailure] = useState<{ seatId: string; detail: string }>()
   const [selected, setSelected] = useState<WorkbenchSeatSubagentCard>()
@@ -82,18 +90,120 @@ function SeatSubagents({ workbench, seatId, active, revision }: { workbench: Wor
   }, [workbench, seatId, active, revision])
   const visible = active && result?.seatId === seatId ? result : undefined
   const error = active && failure?.seatId === seatId ? failure.detail : undefined
+  const trace = visible?.collaborationTrace ?? []
+  const leases = visible?.activeLeases ?? []
+  const bundle = visible?.reviewBundle
 
-  return <section className="inspector-card" aria-label="子智能体">
-    <header className="inspector-section-header"><h3>子智能体</h3>{visible && <span className="count">{visible.totalCount}</span>}</header>
-    {visible ? <>
-      <SubagentGroup open={setSelected} label="已开启" empty="没有已开启的子代理" cards={visible.cards.filter((card) => card.state === 'running')} />
-      <SubagentGroup open={setSelected} label="完成" empty="" cards={visible.cards.filter((card) => card.state === 'completed')} />
-      <SubagentGroup open={setSelected} label="编队成员" cards={visible.cards.filter((card) => card.state === 'idle')} />
-      <SubagentGroup open={setSelected} label="异常与待核对" cards={visible.cards.filter((card) => card.state === 'failed' || card.state === 'attention')} />
-    </> : <p className="panel-empty" title={error}>{!seatId ? '选择会话后查看子智能体' : !active ? '等待网关连接' : error ? '暂时无法读取子智能体' : '正在读取会话活动…'}</p>}
-    {selected && active && <SubagentContextDrawer key={selected.id} workbench={workbench} seatId={seatId}
-      card={visible?.cards.find(card => card.id === selected.id) ?? selected} close={() => setSelected(undefined)} />}
-  </section>
+  function jumpToSeat(targetId?: string) {
+    if (!targetId) return
+    const matchedCard = visible?.cards.find((c) => c.seatId === targetId || c.id === `formation:${targetId}` || c.role === targetId)
+    const destId = matchedCard?.seatId ?? targetId
+    if (workbench.store.getState().seats.some((s) => s.id === destId)) {
+      workbench.selectSeat(destId)
+    } else if (matchedCard) {
+      setSelected(matchedCard)
+    }
+  }
+
+  return <div className="bdtool-stack">
+    <section className="inspector-card" aria-label="子智能体">
+      <header className="inspector-section-header">
+        <h3>子智能体{visible?.formationObjective ? ` · ${visible.formationObjective}` : ''}</h3>
+        {visible && <span className="count">{visible.totalCount}</span>}
+      </header>
+      {visible ? <>
+        <SubagentGroup open={setSelected} label="已开启" empty="没有已开启的子代理" cards={visible.cards.filter((card) => card.state === 'running')} />
+        <SubagentGroup open={setSelected} label="完成" empty="" cards={visible.cards.filter((card) => card.state === 'completed')} />
+        <SubagentGroup open={setSelected} label="编队成员" cards={visible.cards.filter((card) => card.state === 'idle')} />
+        <SubagentGroup open={setSelected} label="异常与待核对" cards={visible.cards.filter((card) => card.state === 'failed' || card.state === 'attention')} />
+      </> : <p className="panel-empty" title={error}>{!seatId ? '选择会话后查看子智能体' : !active ? '等待网关连接' : error ? '暂时无法读取子智能体' : '正在读取会话活动…'}</p>}
+      {selected && active && <SubagentContextDrawer key={selected.id} workbench={workbench} seatId={seatId}
+        card={visible?.cards.find(card => card.id === selected.id) ?? selected} close={() => setSelected(undefined)} />}
+    </section>
+
+    {!!trace.length && (
+      <section className="inspector-card" aria-label="AI 间协作轨迹">
+        <header className="inspector-section-header">
+          <h3>AI 间协作轨迹 (Trace)</h3>
+          <span className="count">{trace.length}</span>
+        </header>
+        <ol className="formation-trace-list">
+          {trace.map((evt, idx) => (
+            <li key={`${evt.kind}-${evt.taskId}-${idx}`} className={`formation-trace-item trace-${evt.kind.replace('.', '-')}`}>
+              <div className="formation-trace-head">
+                <span className="bdtool-badge">{evt.kind}</span>
+                <time dateTime={evt.timestamp}>{relativeTime(evt.timestamp)}</time>
+              </div>
+              <div className="formation-trace-route">
+                {evt.fromSeatId && <button type="button" className="trace-seat-link" onClick={() => jumpToSeat(evt.fromSeatId)}>{evt.fromSeatId}</button>}
+                {evt.toSeatId && evt.toSeatId !== evt.fromSeatId && <>
+                  <span aria-hidden="true">→</span>
+                  <button type="button" className="trace-seat-link" onClick={() => jumpToSeat(evt.toSeatId)}>{evt.toSeatId}</button>
+                </>}
+              </div>
+              <p className="formation-trace-summary">{evt.summary}</p>
+              {!!evt.changedPaths?.length && (
+                <div className="formation-trace-paths">{evt.changedPaths.map((p) => <code key={p} className="lease-chip">{p}</code>)}</div>
+              )}
+            </li>
+          ))}
+        </ol>
+      </section>
+    )}
+
+    {!!leases.length && (
+      <section className="inspector-card" aria-label="文件写租约">
+        <header className="inspector-section-header">
+          <h3>文件写租约</h3>
+          <span className="count">{leases.length}</span>
+        </header>
+        <div className="bdtool-sublist">
+          {leases.map((lease) => (
+            <div key={lease.leaseId} className="bdtool-mini-row">
+              <div className="truncate">
+                <strong className="mono truncate">{lease.relativePath}</strong>
+                <small>持有者：{lease.holderId}{lease.worktreePath ? ` · ${lease.worktreePath}` : ''}</small>
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+    )}
+
+    {bundle && (
+      <section className="inspector-card" aria-label="统一交付审查包">
+        <header className="inspector-section-header">
+          <h3>交付审查包 (Review Bundle)</h3>
+          <span className={`bdtool-badge ${bundle.unityZeroErrorsVerified ? 'ready' : ''}`}>
+            {bundle.unityZeroErrorsVerified ? 'Console 零报错' : '待核验 Console'}
+          </span>
+        </header>
+        <p className="subagent-empty">{bundle.message}</p>
+        {!!bundle.changedFiles.length && (
+          <div className="review-bundle-block">
+            <strong>变更文件 ({bundle.changedFiles.length})</strong>
+            <div className="formation-trace-paths">{bundle.changedFiles.slice(0, 8).map((p) => <code key={p} className="lease-chip">{p}</code>)}</div>
+          </div>
+        )}
+        {!!bundle.activityIds.length && (
+          <div className="review-bundle-block">
+            <strong>关联 Activity ({bundle.activityIds.length})</strong>
+            <div className="formation-trace-paths">
+              {bundle.activityIds.slice(0, 6).map((actId) => (
+                <button key={actId} type="button" className="trace-seat-link mono" onClick={() => onJumpActivity?.(actId)}>{actId}</button>
+              ))}
+            </div>
+          </div>
+        )}
+        {!!bundle.unverifiedItems.length && (
+          <div className="review-bundle-block">
+            <strong>未验证项</strong>
+            <ul className="review-bundle-unverified">{bundle.unverifiedItems.map((item) => <li key={item}>{item}</li>)}</ul>
+          </div>
+        )}
+      </section>
+    )}
+  </div>
 }
 
 export type InspectorTab = 'changes' | 'unity' | 'operations' | 'activity' | 'subagents' | 'session' | `ext:${string}`
@@ -198,7 +308,10 @@ export default function Inspector({ workbench, workspace, seat, target, visible,
       )
     })}
     <div className="inspector-scroll" role="tabpanel" id={`${id}-subagents`} aria-labelledby={`${id}-subagents-tab`} hidden={currentTab !== 'subagents'}>
-      <SeatSubagents key={seat?.id} workbench={workbench} seatId={seat?.id ?? ''} active={active} revision={revision} />
+      <SeatSubagents key={seat?.id} workbench={workbench} seatId={seat?.id ?? ''} active={active} revision={revision} onJumpActivity={(actId) => {
+        setFocusedActivityId(actId)
+        setTab('activity')
+      }} />
     </div>
     <div className="inspector-scroll" role="tabpanel" id={`${id}-session`} aria-labelledby={`${id}-session-tab`} hidden={currentTab !== 'session'}>
       {seat && <SessionInfo workbench={workbench} seat={seat} target={target} />}

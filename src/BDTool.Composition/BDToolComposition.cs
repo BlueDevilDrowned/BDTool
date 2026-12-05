@@ -341,6 +341,14 @@ public static class BDToolComposition
         handlers.Register(new BDTool.Operations.Git.GitCommitInspectHandler(gitService));
         handlers.Register(new BDTool.Operations.Git.GitCheckpointHandler(gitService));
         handlers.Register(new BDTool.Operations.Git.GitRestoreHandler(gitService));
+        var leaseService = new BDTool.Core.Workspace.FileWorkspaceLeaseService();
+        var formationFactory = new FileFormationServiceFactory();
+        handlers.Register(new WorkspaceLeaseHandler(leaseService));
+        handlers.Register(new BDTool.Operations.Formation.FormationStatusHandler(formationFactory, leaseService));
+        handlers.Register(new BDTool.Operations.Formation.FormationTaskClaimHandler(formationFactory));
+        handlers.Register(new BDTool.Operations.Formation.FormationTaskSubmitHandler(formationFactory));
+        handlers.Register(new BDTool.Operations.Formation.FormationTaskReviewHandler(formationFactory));
+        handlers.Register(new BDTool.Operations.Formation.FormationReviewBundleHandler(formationFactory, leaseService, gitService));
         // 隔离移除没有普通 Handler，由同一绑定的专用路由执行；基础目录仍须与注册表完全一致。
         handlers.EnsureConsistent(baseCatalog);
 

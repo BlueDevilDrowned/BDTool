@@ -665,4 +665,174 @@ describe('BDTool Studio Web Fusion', () => {
     delete window.__WORKBENCH_CONFIG__
     delete (window as { chrome?: unknown }).chrome
   })
+
+  it('persists default window resolution preset and notifies host window', async () => {
+    stubFetchForBdtool()
+    const postMessage = vi.fn()
+    Object.defineProperty(window, 'chrome', {
+      configurable: true,
+      value: {
+        webview: {
+          postMessage,
+          addEventListener: () => {},
+          removeEventListener: () => {},
+        },
+      },
+    })
+
+    let preferences = { ...bootstrap.preferences }
+    const savePreferences = vi.fn(async (patch) => (preferences = { ...preferences, ...patch }))
+    const api = { ...createApi('test'), bootstrap: async () => ({ ...bootstrap, preferences }), savePreferences }
+    const workbench = createWorkbench(api as unknown as ReturnType<typeof createApi>, () => 'ws://127.0.0.1')
+    vi.spyOn(workbench, 'start').mockImplementation(() => {})
+    workbench.store.setState({ ...bootstrap, preferences, workspaceId: bootstrap.workspaces[0].id, bootstrapReady: true, connection: 'online' })
+
+    render(<App workbench={workbench} />)
+    fireEvent.click(screen.getByRole('button', { name: '设置' }))
+    const dialog = within(await screen.findByRole('dialog', { name: '设置' }))
+    const resolutionSelect = dialog.getByRole('combobox', { name: '默认分辨率' }) as HTMLSelectElement
+    expect(resolutionSelect.value).toBe('1440x900')
+    expect(within(resolutionSelect).getAllByRole('option').map((o) => (o as HTMLOptionElement).value))
+      .toEqual(['1280x720', '1440x900', '1600x900', '1920x1080', '2560x1440', 'maximized'])
+
+    fireEvent.change(resolutionSelect, { target: { value: '1920x1080' } })
+    await waitFor(() => expect(savePreferences).toHaveBeenCalledWith({ windowResolution: '1920x1080' }))
+    expect(postMessage).toHaveBeenCalledWith({ type: 'window', action: 'setResolution', resolution: '1920x1080' })
+
+    delete (window as { chrome?: unknown }).chrome
+  })
+
+  it('renders Stage 18 formation collaboration trace, leases, review bundle, and context drawer in Inspector', async () => {
+    stubFetchForBdtool()
+    const subagents = vi.fn(async (seatId: string) => ({
+      seatId,
+      runningCount: 1,
+      totalCount: 2,
+      updatedAt: '2026-12-05T10:00:00Z',
+      formationRunId: 'fmt-demo',
+      formationObjective: '角色跳跃手感重构',
+      formationStatus: 'InProgress',
+      cards: [
+        {
+          id: 'formation:exec-1',
+          source: 'formation' as const,
+          state: 'running' as const,
+          title: '执行 · 跳跃控制器',
+          agentName: '执行',
+          provider: 'dsh' as const,
+          stage: '执行中',
+          detail: '角色：执行 · 任务：调整跳跃重力 (ManualInProgress)',
+          progressNow: '处理中 · 调整跳跃重力',
+          seatId: 'seat-exec-1',
+          startedAt: '2026-12-05T09:50:00Z',
+          updatedAt: '2026-12-05T10:00:00Z',
+          role: 'executor',
+          taskId: 'task-jump',
+          taskTitle: '调整跳跃重力',
+          taskState: 'ManualInProgress',
+          heldLeases: ['Assets/Scripts/PlayerJump.cs'],
+          changedPaths: ['Assets/Scripts/PlayerJump.cs'],
+        },
+        {
+          id: 'formation:rev-1',
+          source: 'formation' as const,
+          state: 'idle' as const,
+          title: '审核 · 质量门禁',
+          agentName: '审核',
+          provider: 'dsh' as const,
+          stage: '等待交接审核',
+          detail: '角色：审核',
+          seatId: 'seat-rev-1',
+          startedAt: '2026-12-05T09:50:00Z',
+          updatedAt: '2026-12-05T09:55:00Z',
+          role: 'reviewer',
+        },
+      ],
+      collaborationTrace: [
+        {
+          timestamp: '2026-12-05T09:52:00Z',
+          kind: 'task.submitted',
+          taskId: 'task-jump',
+          taskTitle: '调整跳跃重力',
+          fromSeatId: 'exec-1',
+          toSeatId: 'rev-1',
+          actorId: 'exec-1',
+          summary: '已完成二段跳重力与地面检测修复',
+          changedPaths: ['Assets/Scripts/PlayerJump.cs'],
+        },
+      ],
+      activeLeases: [
+        {
+          leaseId: 'lease-1',
+          relativePath: 'Assets/Scripts/PlayerJump.cs',
+          holderId: 'exec-1',
+          worktreePath: '.worktrees/jump-fix',
+          acquiredAtUtc: '2026-12-05T09:50:00Z',
+          expiresAtUtc: '2026-12-05T10:10:00Z',
+        },
+      ],
+      reviewBundle: {
+        formationId: 'fmt-demo',
+        objective: '角色跳跃手感重构',
+        formationStatus: 'InProgress',
+        generatedAtUtc: '2026-12-05T10:00:00Z',
+        changedFiles: ['Assets/Scripts/PlayerJump.cs'],
+        diffSummary: '',
+        collaborationTrace: [],
+        activeLeases: [],
+        activityIds: ['act-jump-001'],
+        artifactPaths: ['artifacts/jump.png'],
+        unityZeroErrorsVerified: true,
+        unverifiedItems: [],
+        message: '变更 1 项 · 轨迹 1 条 · Activity 1 条',
+      },
+    }))
+    const subagentContext = vi.fn(async () => ({
+      card: {
+        id: 'formation:exec-1',
+        source: 'formation' as const,
+        state: 'running' as const,
+        title: '执行 · 跳跃控制器',
+        agentName: '执行',
+        stage: '执行中',
+        detail: '角色：执行',
+        seatId: 'seat-exec-1',
+        startedAt: '2026-12-05T09:50:00Z',
+        updatedAt: '2026-12-05T10:00:00Z',
+        heldLeases: ['Assets/Scripts/PlayerJump.cs'],
+        changedPaths: ['Assets/Scripts/PlayerJump.cs'],
+        taskTitle: '调整跳跃重力',
+        taskState: 'ManualInProgress',
+      },
+      items: [],
+      summary: '- **席位角色**: 执行',
+      sourceLabel: '编队成员 · 执行',
+      updatedAt: '2026-12-05T10:00:00Z',
+    }))
+
+    const api = { ...createApi('test'), bootstrap: async () => bootstrap, subagents, subagentContext }
+    const workbench = createWorkbench(api as unknown as ReturnType<typeof createApi>, () => 'ws://127.0.0.1')
+    vi.spyOn(workbench, 'start').mockImplementation(() => {})
+    workbench.store.setState({
+      ...bootstrap,
+      workspaceId: bootstrap.workspaces[0].id,
+      seatId: bootstrap.seats[0].id,
+      bootstrapReady: true,
+      connection: 'online',
+    })
+
+    render(<App workbench={workbench} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Git Diff' }))
+    fireEvent.click(await screen.findByRole('tab', { name: '子智能体' }))
+
+    await waitFor(() => expect(screen.getByText('已完成二段跳重力与地面检测修复')).toBeTruthy())
+    expect(screen.getByText('Console 零报错')).toBeTruthy()
+    expect(screen.getByText('act-jump-001')).toBeTruthy()
+    expect(screen.getByText(/持有者：exec-1/)).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: '执行 · 跳跃控制器' }))
+    const drawer = await screen.findByRole('dialog')
+    await waitFor(() => expect(within(drawer).getByText('调整跳跃重力')).toBeTruthy())
+    expect(within(drawer).getAllByText('Assets/Scripts/PlayerJump.cs').length).toBeGreaterThanOrEqual(1)
+  })
 })

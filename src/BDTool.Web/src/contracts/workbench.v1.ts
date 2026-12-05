@@ -414,6 +414,44 @@ export interface WorkbenchSubagentActivityItem {
   updatedAt: string;
 }
 
+export interface WorkbenchFormationCollaborationEvent {
+  timestamp: string;
+  kind: string;
+  taskId: string;
+  taskTitle: string;
+  fromSeatId: string;
+  toSeatId: string;
+  actorId: string;
+  summary: string;
+  changedPaths: string[];
+}
+
+export interface WorkbenchWorkspaceLeaseEntry {
+  leaseId: string;
+  relativePath: string;
+  holderId: string;
+  worktreePath?: string | null;
+  reason?: string | null;
+  acquiredAtUtc: string;
+  expiresAtUtc: string;
+}
+
+export interface WorkbenchFormationReviewBundle {
+  formationId?: string | null;
+  objective: string;
+  formationStatus: string;
+  generatedAtUtc: string;
+  changedFiles: string[];
+  diffSummary: string;
+  collaborationTrace: WorkbenchFormationCollaborationEvent[];
+  activeLeases: WorkbenchWorkspaceLeaseEntry[];
+  activityIds: string[];
+  artifactPaths: string[];
+  unityZeroErrorsVerified: boolean;
+  unverifiedItems: string[];
+  message: string;
+}
+
 export interface WorkbenchSeatSubagentCard {
   id: string;
   source: WorkbenchSubagentSource;
@@ -430,6 +468,12 @@ export interface WorkbenchSeatSubagentCard {
   seatId?: string;
   startedAt: string;
   updatedAt: string;
+  role?: string;
+  taskId?: string | null;
+  taskTitle?: string | null;
+  taskState?: string | null;
+  heldLeases?: string[];
+  changedPaths?: string[];
 }
 
 export interface WorkbenchSeatSubagentsResponse {
@@ -438,6 +482,12 @@ export interface WorkbenchSeatSubagentsResponse {
   totalCount: number;
   cards: WorkbenchSeatSubagentCard[];
   updatedAt: string;
+  formationRunId?: string | null;
+  formationObjective?: string | null;
+  formationStatus?: string | null;
+  collaborationTrace?: WorkbenchFormationCollaborationEvent[];
+  activeLeases?: WorkbenchWorkspaceLeaseEntry[];
+  reviewBundle?: WorkbenchFormationReviewBundle | null;
 }
 
 export interface WorkbenchSubagentContextResponse {
@@ -564,6 +614,7 @@ export interface WorkbenchPreferences {
   monoFontFamily: string;
   fontSize: number;
   shortcuts: Record<string, string>;
+  windowResolution?: string;
 }
 
 export type WorkbenchUpdatePreferencesRequest = Partial<WorkbenchPreferences>;

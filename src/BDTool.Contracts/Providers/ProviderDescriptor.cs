@@ -47,8 +47,14 @@ namespace BDTool.Contracts.Providers
         public const string WorkspaceList = "workspace.list";
         public const string WorkspaceMove = "workspace.move";
         public const string WorkspaceDelete = "workspace.delete";
+        public const string WorkspaceLease = "workspace.lease";
         public const string WorkspaceSearch = "workspace.search";
         public const string WorkspaceFingerprint = "workspace.fingerprint";
+        public const string FormationStatus = "formation.status";
+        public const string FormationTaskClaim = "formation.task-claim";
+        public const string FormationTaskSubmit = "formation.task-submit";
+        public const string FormationTaskReview = "formation.task-review";
+        public const string FormationReviewBundle = "formation.review-bundle";
         public const string GitStatus = "git.status";
         public const string GitDiff = "git.diff";
         public const string GitGraph = "git.graph";
