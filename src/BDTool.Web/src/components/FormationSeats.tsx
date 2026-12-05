@@ -3,6 +3,7 @@ import type { WorkbenchAgentTarget, WorkbenchFormationMemberRequest, WorkbenchFo
 import { allowedThinking, defaultThinkingForModel } from '../lib/modelThinking'
 import { formatModelSelectionLabel } from '../lib/bdtoolApi'
 import { AgentMark, IconButton } from './ui'
+import { StyledSelect } from './StyledSelect'
 
 export const formationRoles: Record<WorkbenchFormationRole, string> = {
   coordinator: '统筹', executor: '执行', reviewer: '审核', outsider: '外援', learner: '学习',
@@ -86,29 +87,29 @@ export function FormationSeats({ rows, targets, update }: {
       return <article className="formation-seat" key={row.id} aria-label={name}>
         <header><AgentMark target={target} />
           {leader ? <strong>统筹</strong> :
-            <select aria-label={`${name}角色`} value={row.role} onChange={(event) => changeSeat(row, { role: event.target.value as WorkbenchFormationRole })}>
+            <StyledSelect variant="inline" aria-label={`${name}角色`} value={row.role} onChange={(val) => changeSeat(row, { role: val as WorkbenchFormationRole })}>
               {roles.map((role) => <option key={role} value={role} disabled={role !== row.role && (count(role) >= limits[role] ||
                 (row.role === 'executor' && count('executor') === 1))}>{formationRoles[role]}</option>)}
-            </select>}
+            </StyledSelect>}
           {!leader && <IconButton label={`移除${name}`} disabled={row.role === 'executor' && count('executor') === 1}
             onClick={() => reconcile(rows.filter((entry) => entry.id !== row.id))}><X size={15} /></IconButton>}
         </header>
-        <label>{leader ? '统筹实例' : 'Agent'}<select aria-label={leader ? '统筹实例' : `${name} Agent`} value={row.targetKey}
-          onChange={(event) => changeSeat(row, { targetKey: event.target.value, model: '' })}>
+        <label>{leader ? '统筹实例' : 'Agent'}<StyledSelect aria-label={leader ? '统筹实例' : `${name} Agent`} value={row.targetKey}
+          onChange={(val) => changeSeat(row, { targetKey: val, model: '' })}>
           {!row.targetKey && <option value="">{leader ? '请选择已连接的 Agent' : '未发现 Agent'}</option>}
           {targets.map((entry) => <option key={entry.key} value={entry.key} disabled={leader && entry.availability !== 'ready'}>{entry.displayName}</option>)}
-        </select></label>
+        </StyledSelect></label>
         {target && <div className="formation-field-grid">
-          {!desktopModel(target) && target.capabilities.supportsModelSelection ? <label>模型<select aria-label={`${name}模型`} value={row.model}
-            onChange={(event) => change(row, { model: event.target.value })}>
+          {!desktopModel(target) && target.capabilities.supportsModelSelection ? <label>模型<StyledSelect aria-label={`${name}模型`} value={row.model}
+            onChange={(val) => change(row, { model: val })}>
             <option value="">{target.defaultModel ? formatModelSelectionLabel(target.defaultModel) : '实例默认'}</option>
             {models.map((model) => <option key={model} value={model}>{formatModelSelectionLabel(model)}</option>)}
-          </select></label> : target.defaultModel && <div className="formation-readonly" title="沿用原生会话模型"><span>模型 · 桌面端</span><strong className="truncate">{formatModelSelectionLabel(target.defaultModel)}</strong></div>}
-          {!!effortList.length && <label>思考档位<select aria-label={`${name}思考档位`} value={effortList.includes(row.effort) ? row.effort : ''}
-            onChange={(event) => change(row, { effort: event.target.value }, true)}>
+          </StyledSelect></label> : target.defaultModel && <div className="formation-readonly" title="沿用原生会话模型"><span>模型 · 桌面端</span><strong className="truncate">{formatModelSelectionLabel(target.defaultModel)}</strong></div>}
+          {!!effortList.length && <label>思考档位<StyledSelect aria-label={`${name}思考档位`} value={effortList.includes(row.effort) ? row.effort : ''}
+            onChange={(val) => change(row, { effort: val }, true)}>
             <option value="">{defaultEffort && effortList.includes(defaultEffort) ? defaultEffort : '默认档位'}</option>
             {effortList.map((effort) => <option key={effort}>{effort}</option>)}
-          </select></label>}
+          </StyledSelect></label>}
           {desktopModel(target) && target.defaultThinking && <div className="formation-readonly" title="沿用原生会话思考档位"><span>思考档位 · 桌面端</span><strong>{target.defaultThinking}</strong></div>}
         </div>}
       </article>

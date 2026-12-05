@@ -9,7 +9,12 @@
     <RootNamespace>BDTool.Desktop</RootNamespace>
     <AssemblyName>BDTool.Desktop</AssemblyName>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\app.ico</ApplicationIcon>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\app.ico" />
+  </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\BDTool.Composition\BDTool.Composition.csproj" />

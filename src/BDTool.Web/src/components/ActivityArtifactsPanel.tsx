@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Activity, Image, RefreshCw, Search } from 'lucide-react'
+import { Activity, Copy, Image, RefreshCw, Search } from 'lucide-react'
 import { artifactContentSrc, bdtoolApi } from '../lib/bdtoolApi'
 import type { BdtoolActivitySummary, BdtoolArtifactItem } from '../lib/bdtoolApi'
 import { errorText } from '../lib/api'
+import { copyText } from '../lib/clipboard'
 import { relativeTime } from '../lib/time'
+import { useContextMenu } from './ContextMenu'
 import { ErrorLine } from './ui'
 
 export function ActivityArtifactsPanel({
@@ -22,6 +24,7 @@ export function ActivityArtifactsPanel({
   const [previewArtifact, setPreviewArtifact] = useState<BdtoolArtifactItem | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+  const { openContextMenu } = useContextMenu()
 
   useEffect(() => {
     if (focusedActivityId) setLookupId(focusedActivityId)
@@ -69,7 +72,12 @@ export function ActivityArtifactsPanel({
         <div className="bdtool-op-list">
           {summaries.map((item) => (
             <button type="button" key={item.activityId} className={`bdtool-op-item ${lookupId === item.activityId ? 'selected' : ''}`}
-              onClick={() => { setLookupId(item.activityId); void load(item.activityId) }}>
+              onClick={() => { setLookupId(item.activityId); void load(item.activityId) }}
+              onContextMenu={(event) => openContextMenu(event, [
+                { id: 'act-read', label: '查看完整审计详情', icon: <Search size={13} />, onSelect: () => { setLookupId(item.activityId); void load(item.activityId) } },
+                { id: 'act-copy', label: '复制 ActivityId', icon: <Copy size={13} />, onSelect: () => { void copyText(item.activityId).catch(() => {}) } },
+                { id: 'act-refresh', label: '刷新活动列表', icon: <RefreshCw size={13} />, onSelect: () => void load() },
+              ])}>
               <div>
                 <strong className="mono">{item.operationId}</strong>
                 <small>{item.source} · {item.providerId} · {relativeTime(item.startedAt)}</small>
@@ -88,7 +96,15 @@ export function ActivityArtifactsPanel({
       {artifacts.length === 0 ? <p className="panel-empty">暂无生成产物</p> : (
         <div className="bdtool-sublist">
           {artifacts.map((art) => (
-            <div key={art.artifactId} className="bdtool-mini-row">
+            <div key={art.artifactId} className="bdtool-mini-row"
+              onContextMenu={(event) => openContextMenu(event, [
+                ...(art.contentType.startsWith('image/') ? [{
+                  id: 'art-preview', label: previewArtifact?.artifactId === art.artifactId ? '收起预览' : '预览截图', icon: <Image size={13} />,
+                  onSelect: () => setPreviewArtifact(previewArtifact?.artifactId === art.artifactId ? null : art),
+                }] : []),
+                { id: 'art-copy-name', label: '复制文件名', icon: <Copy size={13} />, onSelect: () => { void copyText(art.fileName).catch(() => {}) } },
+                { id: 'art-copy-id', label: '复制 ArtifactId', icon: <Copy size={13} />, onSelect: () => { void copyText(art.artifactId).catch(() => {}) } },
+              ])}>
               <div className="truncate">
                 <strong className="truncate">{art.fileName}</strong>
                 <small className="mono">{art.contentType} · {Math.max(1, Math.round(art.sizeBytes / 1024))} KB</small>

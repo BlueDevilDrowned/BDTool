@@ -9,6 +9,7 @@ import type {
 import { errorText } from '../lib/api'
 import type { Workbench } from '../store/workbenchStore'
 import { AgentMark, Dialog, ErrorLine } from './ui'
+import { StyledSelect } from './StyledSelect'
 import { FormationSeats, formationMembers, formationRoles, newFormationSeat } from './FormationSeats'
 import type { FormationSeat } from './FormationSeats'
 
@@ -111,19 +112,19 @@ export function FormationDialog({ workbench, workspaceId, workspaces, targets, c
         <button type="button" disabled={busy} aria-pressed={mode === 'existing'} onClick={() => setMode('existing')}><Users size={15} />已有编队</button>
       </div>
       <div className="dialog-form formation-form">
-        <label>工作区<select value={project} disabled={busy || !workspaces.length} onChange={(event) => setProject(event.target.value)}>
+        <label>工作区<StyledSelect aria-label="工作区" value={project} disabled={busy || !workspaces.length} onChange={setProject}>
           {!workspaces.length && <option value="">请先添加工作区</option>}
           {workspaces.map((workspace) => <option key={workspace.id} value={workspace.id}>{workspace.name}</option>)}
-        </select></label>
+        </StyledSelect></label>
         {loading && !formations && <p className="muted" role="status">正在读取编队…</p>}
         <ErrorLine>{error}</ErrorLine>
         {mode === 'new' && formations && <form onSubmit={create}>
           <fieldset disabled={busy}>
             <label>主题<input name="theme" placeholder="可选" /></label>
-            <label>模板<select value={templateId} onChange={(event) => setTemplateId(event.target.value)}>
+            <label>模板<StyledSelect aria-label="模板" value={templateId} onChange={setTemplateId}>
               <option value="">使用预设</option>
               {templates.map((template) => <option key={template.id} value={template.id}>{template.name} · {template.memberCount} 席</option>)}
-            </select></label>
+            </StyledSelect></label>
             {!templateId && <>
               <div className="formation-presets" aria-label="编队预设">
                 {presets.map((entry) => <label key={entry.id} className={`preset-card ${preset?.id === entry.id ? 'selected' : ''}`}>

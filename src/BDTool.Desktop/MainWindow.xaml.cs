@@ -22,6 +22,8 @@ public partial class MainWindow : Window
     private long _lastDragTicks;
     private Point _lastDragPoint;
 
+    private string _currentTheme = "dark";
+
     public MainWindow(WorkbenchLoopbackGateway gateway, Action<string> onThemeChanged)
     {
         _gateway = gateway ?? throw new ArgumentNullException(nameof(gateway));
@@ -30,7 +32,11 @@ public partial class MainWindow : Window
 
         SourceInitialized += (_, _) => ApplyTitleBarTheme(_gateway.ReadTheme());
         Loaded += async (_, _) => await EnsureInitializedAsync();
-        StateChanged += (_, _) => PostWindowState();
+        StateChanged += (_, _) =>
+        {
+            ApplyWindowChromeRounding(_currentTheme);
+            PostWindowState();
+        };
     }
 
     public async Task InitializeAndCaptureAsync(string capturePath, string? themeOverride, string? script)
@@ -126,7 +132,8 @@ public partial class MainWindow : Window
 
             var core = Browser.CoreWebView2;
             core.Settings.IsStatusBarEnabled = false;
-            core.Settings.AreDefaultContextMenusEnabled = true;
+            core.Settings.AreDefaultContextMenusEnabled = false;
+            core.Settings.IsBuiltInErrorPageEnabled = false;
             core.Settings.AreDevToolsEnabled = true;
 
             var exactOrigin = _gateway.BaseUri.GetLeftPart(UriPartial.Authority);
@@ -260,6 +267,15 @@ public partial class MainWindow : Window
             return;
         }
 
+        // WebView2 子窗口捕获鼠标后 WPF DragMove 会失效，改用 Win32 ReleaseCapture + WM_NCLBUTTONDOWN(HTCAPTION)
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd != IntPtr.Zero && (GetAsyncKeyState(VkLbutton) & 0x8000) != 0)
+        {
+            ReleaseCapture();
+            SendMessage(hwnd, WmNclButtonDown, (IntPtr)HtCaption, IntPtr.Zero);
+            return;
+        }
+
         try { DragMove(); } catch { }
     }
 
@@ -277,18 +293,35 @@ public partial class MainWindow : Window
     private void ApplyTitleBarTheme(string theme)
     {
         var isDark = !string.Equals(theme, "light", StringComparison.OrdinalIgnoreCase);
-        _onThemeChanged(isDark ? "dark" : "light");
+        _currentTheme = isDark ? "dark" : "light";
+        _onThemeChanged(_currentTheme);
 
         if (FindResource("brush.background.canvas") is SolidColorBrush brush)
         {
             Browser.DefaultBackgroundColor = System.Drawing.Color.FromArgb(brush.Color.A, brush.Color.R, brush.Color.G, brush.Color.B);
         }
 
+        ApplyWindowChromeRounding(_currentTheme);
+    }
+
+    private void ApplyWindowChromeRounding(string theme)
+    {
         var hwnd = new WindowInteropHelper(this).Handle;
-        if (hwnd != IntPtr.Zero && OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000))
+        if (hwnd == IntPtr.Zero) return;
+
+        var isDark = !string.Equals(theme, "light", StringComparison.OrdinalIgnoreCase);
+        if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000))
         {
             var darkAttr = isDark ? 1 : 0;
-            _ = DwmSetWindowAttribute(hwnd, 20, ref darkAttr, sizeof(int));
+            _ = DwmSetWindowAttribute(hwnd, DwmwaUseImmersiveDarkMode, ref darkAttr, sizeof(int));
+
+            // Windows 11 原生圆角矩形（最大化时自动切回直角以贴合屏幕边缘）
+            var cornerPref = WindowState == WindowState.Maximized ? DwmwcpDoNotRound : DwmwcpRound;
+            _ = DwmSetWindowAttribute(hwnd, DwmwaWindowCornerPreference, ref cornerPref, sizeof(int));
+
+            // 细微的 DWM 边框色调（BGR 格式）
+            var borderColor = isDark ? 0x002E3033 : 0x00C8D6D9;
+            _ = DwmSetWindowAttribute(hwnd, DwmwaBorderColor, ref borderColor, sizeof(int));
         }
     }
 
@@ -336,11 +369,29 @@ public partial class MainWindow : Window
     private async void OnRetryInitializeClick(object sender, RoutedEventArgs e) =>
         await EnsureInitializedAsync();
 
+    private const int VkLbutton = 0x01;
+    private const int WmNclButtonDown = 0x00A1;
+    private const int HtCaption = 2;
+    private const int DwmwaUseImmersiveDarkMode = 20;
+    private const int DwmwaWindowCornerPreference = 33;
+    private const int DwmwaBorderColor = 34;
+    private const int DwmwcpDoNotRound = 1;
+    private const int DwmwcpRound = 2;
+
     [StructLayout(LayoutKind.Sequential)]
     private struct NativePoint { public int X; public int Y; }
 
     [DllImport("user32.dll")]
     private static extern bool GetCursorPos(out NativePoint pt);
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int vKey);
+
+    [DllImport("user32.dll")]
+    private static extern bool ReleaseCapture();
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);

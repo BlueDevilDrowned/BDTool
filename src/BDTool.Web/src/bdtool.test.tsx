@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { App } from './App'
 import { createApi } from './lib/api'
 import { createWorkbench } from './store/workbenchStore'
@@ -284,5 +284,78 @@ describe('BDTool Studio Web Fusion', () => {
       expect.stringContaining('/api/v1/bdtool/profiles/prof-1/models'),
       expect.objectContaining({ method: 'PUT' }),
     ))
+  })
+
+  it('opens custom StyledSelect listbox and rich context menus across sidebar, header, operations, and model key cards', async () => {
+    stubFetchForBdtool()
+    const directTarget = {
+      ...bootstrap.targets[0],
+      key: 'dsh:direct-model',
+      provider: 'dsh' as const,
+      instanceId: 'direct-model',
+      displayName: 'Direct Model API',
+      defaultModel: 'agg::prof-1::gpt-5.2',
+      modelList: ['agg::prof-1::gpt-5.2', 'agg::prof-1::gpt-5-mini', 'agg::prof-2::deepseek-chat'],
+    }
+    const directBootstrap = { ...bootstrap, targets: [directTarget] }
+    const api = {
+      ...createApi('test'),
+      bootstrap: async () => directBootstrap,
+    }
+    const workbench = createWorkbench(api as unknown as ReturnType<typeof createApi>, () => 'ws://127.0.0.1')
+    vi.spyOn(workbench, 'start').mockImplementation(() => {})
+    workbench.store.setState({
+      ...directBootstrap,
+      workspaceId: directBootstrap.workspaces[0].id,
+      seatId: '',
+      bootstrapReady: true,
+      connection: 'online',
+    })
+
+    render(<App workbench={workbench} />)
+
+    // StyledSelect custom dropdown opens a portal listbox instead of ugly OS popup
+    const triggers = document.querySelectorAll('.bd-select-trigger')
+    expect(triggers.length).toBeGreaterThanOrEqual(3)
+    fireEvent.click(triggers[1]!)
+    const listbox = await screen.findByRole('listbox', { name: '新会话模型' })
+    expect(listbox.textContent).toContain('OpenAI Main')
+    expect(listbox.textContent).toContain('deepseek-chat')
+    fireEvent.click(within(listbox).getByRole('option', { name: 'deepseek-chat' }))
+    expect((screen.getByRole('combobox', { name: '新会话模型' }) as HTMLSelectElement).value).toBe('agg::prof-2::deepseek-chat')
+
+    // Context menu on Unity header pill
+    await waitFor(() => expect(screen.getByText('Unity 6000.6.0f1')).toBeTruthy())
+    fireEvent.contextMenu(screen.getByText('Unity 6000.6.0f1'))
+    const headerMenu = await screen.findByRole('menu')
+    expect(headerMenu.textContent).toContain('打开 71 项操作目录')
+    fireEvent.click(screen.getByRole('menuitem', { name: '打开 71 项操作目录' }))
+
+    // Context menu on Operations item
+    const opItems = await screen.findAllByText('unity.scene.inspect')
+    fireEvent.contextMenu(opItems[0]!)
+    const opMenu = await screen.findByRole('menu')
+    expect(opMenu.textContent).toContain('Dry Run 预演此操作')
+    expect(opMenu.textContent).toContain('复制操作 ID')
+
+    // Context menu on Sidebar workspace heading
+    const projectHeading = document.querySelector('.project-heading')!
+    fireEvent.contextMenu(projectHeading)
+    const wsMenu = await screen.findByRole('menu')
+    expect(wsMenu.textContent).toContain('在此项目新建会话')
+    expect(wsMenu.textContent).toContain('在此项目拉编队')
+
+    // Context menu on Model Key card inside Settings dialog
+    fireEvent.click(screen.getByText('OpenAI Main (gpt-5.2)'))
+    await waitFor(() => expect(screen.getByText(/多 Key 模型配置（嵌合模式）/)).toBeTruthy())
+    const profileCard = await waitFor(() => {
+      const el = document.querySelector('.bdtool-profile-item')
+      if (!el) throw new Error('missing profile card')
+      return el
+    })
+    fireEvent.contextMenu(profileCard)
+    const keyMenu = await screen.findByRole('menu')
+    expect(keyMenu.textContent).toContain('全选此 Key 模型')
+    expect(keyMenu.textContent).toContain('拉取可用模型')
   })
 })

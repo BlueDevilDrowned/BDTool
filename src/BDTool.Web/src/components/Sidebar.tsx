@@ -3,7 +3,7 @@ import type { FormEvent, MouseEvent, ReactNode } from 'react'
 import { useStore } from 'zustand'
 import { useShallow } from 'zustand/react/shallow'
 import {
-  Archive, ChevronDown, Folder, FolderInput, FolderOpen, FolderPlus, MessagesSquare,
+  Archive, ChevronDown, Copy, Folder, FolderInput, FolderOpen, FolderPlus, MessagesSquare,
   Moon, Network, PanelLeftClose, Pause, Pencil, Pin, Play, Plus, Radio, RefreshCw, Search, Settings, Sparkles, Sun, Trash2,
 } from 'lucide-react'
 import type {
@@ -12,11 +12,15 @@ import type {
 import { formationMemberForSeat } from '../store/workbenchStore'
 import type { Workbench } from '../store/workbenchStore'
 import { errorText } from '../lib/api'
+import { copyText } from '../lib/clipboard'
 import type { WorkbenchTheme } from '../lib/theme'
 import { relativeTime } from '../lib/time'
 import { shortcutTitle } from '../lib/shortcuts'
 import { AgentStatusRow, agentStatusLabels } from './AgentStatusRow'
 import { AppUpdate } from './AppUpdate'
+import { useContextMenu } from './ContextMenu'
+import { StyledSelect } from './StyledSelect'
+import { startWindowDrag } from './TitleBar'
 import { WorkspaceActions } from './WorkspaceActions'
 import { EditWorkspace, ImportWorkspaces } from './WorkspaceDialogs'
 import { FormationDialog } from './FormationDialog'
@@ -52,6 +56,7 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
   const [filter, setFilter] = useState<Filter>('all')
   const [pendingAction, setPendingAction] = useState('')
   const bottom = useRef<HTMLDivElement>(null)
+  const { openContextMenu } = useContextMenu()
   const workspace = workspaces.find((entry) => entry.id === workspaceId)
   const sessionWorkspace = modal?.type === 'session' && modal.workspaceId
     ? workspaces.find((entry) => entry.id === modal.workspaceId) : workspace
@@ -120,7 +125,23 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
     const member = formationMemberForSeat(state, seat)
     const running = seat.running || member?.running
     const attention = seatAttention(seat)
-    return <div className={`tree-row seat-row ${seat.id === seatId ? 'selected' : ''}`} key={seat.id}>
+    return <div className={`tree-row seat-row ${seat.id === seatId ? 'selected' : ''}`} key={seat.id}
+      onContextMenu={(event) => openContextMenu(event, [
+        { id: 'open', label: '切换到此会话', icon: <MessagesSquare size={13} />, onSelect: () => workbench.selectSeat(seat.id) },
+        { id: 'rename', label: '重命名会话', icon: <Pencil size={13} />, onSelect: () => setModal({ type: 'rename', entry: { kind: 'seat', id: seat.id, title: seat.title } }) },
+        { id: 'copy-title', label: '复制会话标题', icon: <Copy size={13} />, onSelect: () => { void copyText(seat.title).catch(() => {}) } },
+        { id: 'copy-id', label: '复制会话 ID', icon: <Copy size={13} />, onSelect: () => { void copyText(seat.id).catch(() => {}) } },
+        ...(!seat.nativeFormationSeat && member?.dispatchMode !== 'native' ? [
+          { id: 'sep-seat', separator: true as const },
+          {
+            id: 'archive', label: '归档会话', icon: <Archive size={13} />,
+            disabled: running || !!pendingAction || archivingGroupIds.includes(group.id),
+            onSelect: () => group.kind === 'single' && membersByGroup.get(group.id)?.length === 1
+              ? groupArchive(group, true) : void mutate(seat.id, () => workbench.archiveSeat(seat.id, true)),
+          },
+          { id: 'delete', label: '删除会话', icon: <Trash2 size={13} />, danger: true, onSelect: () => setModal({ type: 'delete', entry: { kind: 'seat', id: seat.id, title: seat.title } }) },
+        ] : []),
+      ])}>
       <button className="tree-link" type="button" aria-label={seat.title} aria-current={seat.id === seatId ? 'page' : undefined}
         onClick={() => workbench.selectSeat(seat.id)}>
         <AgentMark target={seatTarget(seat, targets)} provider={seat.provider} />
@@ -147,7 +168,18 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
     const run = formations?.runs.find((entry) => entry.runId === group.formationRunId)
     return <div className="tree-branch" key={group.id}>
       <details className="tree-group" open>
-        <summary className="tree-row group-heading"><ChevronDown className="group-chevron" size={13} /><Network size={15} />
+        <summary className="tree-row group-heading"
+          onContextMenu={(event) => openContextMenu(event, [
+            ...(run && run.state !== 'completed' ? [{
+              id: 'toggle-run',
+              label: run.state === 'paused' ? '恢复编队' : '暂停编队',
+              icon: run.state === 'paused' ? <Play size={13} /> : <Pause size={13} />,
+              disabled: !!pendingAction,
+              onSelect: () => void mutate(group.id, () => workbench.api.formationAction(run.runId, run.state === 'paused' ? 'resume' : 'pause')),
+            }] : []),
+            { id: 'rename-group', label: '重命名编队', icon: <Pencil size={13} />, onSelect: () => setModal({ type: 'rename', entry: { kind: 'group', id: group.id, title: group.title } }) },
+            { id: 'archive-group', label: '归档编队', icon: <Archive size={13} />, disabled: archivingGroupIds.includes(group.id), onSelect: () => groupArchive(group, true) },
+          ])}><ChevronDown className="group-chevron" size={13} /><Network size={15} />
           <span className="truncate" title={group.title}>{group.title}</span>
           {run?.state === 'paused' && <Pause size={12} aria-label="已暂停" />}
           {run?.status === 'blocked' && <span className="state-dot attention" title="待处理" />}
@@ -202,7 +234,7 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
   }).sort((left, right) => Date.parse(right.seat.updatedAt) - Date.parse(left.seat.updatedAt)).slice(0, recentLimit)
   return <>
     <aside id="workbench-sidebar" className="sidebar" style={paneStyle('sidebarWidth', width)} aria-label="工作区与会话" hidden={!visible}>
-      <div className="brand">
+      <div className="brand" onMouseDown={startWindowDrag}>
         <BrandMark />
         <div className="brand-name"><strong>BDTool Studio</strong><span>工作台</span></div>
         <IconButton label="收起侧边栏" title={shortcutTitle('隐藏左侧栏', shortcuts.toggleSidebar)} onClick={hide}><PanelLeftClose size={16} /></IconButton>
@@ -227,7 +259,14 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
             <IconButton className="project-add" label="添加工作区" disabled={!bootstrapReady || pickingFolder} onClick={addWorkspace}><FolderPlus size={15} /></IconButton>
           </div>
         </div>
-        <div className="session-scroll">
+        <div className="session-scroll"
+          onContextMenu={(event) => openContextMenu(event, [
+            { id: 'ws-new-session', label: '新建会话', icon: <Plus size={13} />, disabled: !workspace || !targets.length, onSelect: () => setModal({ type: 'session' }) },
+            { id: 'ws-formation', label: '拉编队', icon: <Network size={13} />, disabled: !bootstrapReady, onSelect: () => setModal({ type: 'formation' }) },
+            { id: 'sep-sc', separator: true },
+            { id: 'ws-add', label: '添加工作区', icon: <FolderPlus size={13} />, disabled: !bootstrapReady || pickingFolder, onSelect: addWorkspace },
+            { id: 'ws-refresh-agents', label: '刷新本机 Agent', icon: <RefreshCw size={13} />, disabled: !bootstrapReady || refreshing, onSelect: () => void refreshTargets() },
+          ])}>
           {filter === 'recent' ? <div className="recent-list" aria-label="最近会话">
             {!recent.length && <p className="rail-empty">{search ? '没有匹配的会话' : '暂无会话'}</p>}
             {recent.map(({ seat, group, project }) => seatRow(seat, group, project))}
@@ -235,7 +274,18 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
           {!projects.length && <p className="rail-empty">{search || filter !== 'all' ? '没有匹配的会话' : '添加工作区后开始会话'}</p>}
           {projects.map(({ project, rows }) => <div className="tree-branch project-branch" key={project.id}>
             <details className="project-tree" open>
-              <summary className={`tree-row project-heading ${project.id === workspaceId ? 'project-current' : ''}`} title={project.rootPath}>
+              <summary className={`tree-row project-heading ${project.id === workspaceId ? 'project-current' : ''}`} title={project.rootPath}
+                onContextMenu={(event) => openContextMenu(event, [
+                  { id: 'p-new', label: '在此项目新建会话', icon: <Plus size={13} />, disabled: !targets.length, onSelect: () => setModal({ type: 'session', workspaceId: project.id }) },
+                  { id: 'p-form', label: '在此项目拉编队', icon: <Network size={13} />, disabled: !bootstrapReady, onSelect: () => { workbench.selectWorkspace(project.id); setModal({ type: 'formation' }) } },
+                  { id: 'p-copy-path', label: '复制项目路径', icon: <Copy size={13} />, onSelect: () => { void copyText(project.rootPath).catch(() => {}) } },
+                  { id: 'sep-p1', separator: true },
+                  { id: 'p-pin', label: project.pinned ? '取消置顶' : '置顶项目', icon: <Pin size={13} />, onSelect: () => void mutate(project.id, async () => workbench.saveWorkspace(await workbench.api.updateWorkspace(project.id, { pinned: !project.pinned }), false)) },
+                  { id: 'p-edit', label: '编辑项目名称', icon: <Pencil size={13} />, onSelect: () => setModal({ type: 'workspace-edit', workspaceId: project.id }) },
+                  { id: 'p-archive', label: '归档该项目全部会话', icon: <Archive size={13} />, disabled: !groups.some((group) => group.workspaceId === project.id && !group.archived), onSelect: () => setModal({ type: 'workspace-archive', workspaceId: project.id }) },
+                  { id: 'sep-p2', separator: true },
+                  { id: 'p-remove', label: '移除工作区', icon: <Trash2 size={13} />, danger: true, onSelect: () => setModal({ type: 'delete', entry: { kind: 'workspace', id: project.id, title: project.name } }) },
+                ])}>
                 <ChevronDown className="group-chevron" size={13} /><Folder size={16} /><span className="truncate">{project.name}</span>
                 {project.pinned && <Pin className="workspace-pinned" size={11} aria-label="已置顶" />}
               </summary>
@@ -394,6 +444,7 @@ function NewSession({ workbench, workspace, targets, close }: {
     submitLabel={attach ? '挂载会话' : '创建会话'} disabled={!target || target.availability !== 'ready' || (attach && (!externalId || loadingSessions))}
     action={async (form) => {
       if (!target) return
+      if (attach && !externalId) throw new Error('请选择已有会话')
       const title = String(form.get('title')).trim() || undefined
       const result = await workbench.api.createGroup({ workspaceId: workspace.id, kind: 'single', title,
         provider: target.provider, instanceId: target.instanceId, ...(paths.length > 1 && { rootPath }),
@@ -405,24 +456,24 @@ function NewSession({ workbench, workspace, targets, close }: {
           ...(result.seat.permissionMode ? { permissionMode: result.seat.permissionMode } : {}) }, target.capabilities.supportsSteer === true)
       }
     }}>
-    {paths.length > 1 ? <label>工作目录<select value={rootPath} onChange={(event) => { setRootPath(event.target.value); setExternalId(''); setSessions([]) }}>
+    {paths.length > 1 ? <label>工作目录<StyledSelect aria-label="工作目录" value={rootPath} onChange={(val) => { setRootPath(val); setExternalId(''); setSessions([]) }}>
       {paths.map((path) => <option key={path} value={path}>{path}</option>)}
-    </select></label> : <div className="dialog-context"><Folder size={15} /><span className="truncate" title={workspace.rootPath}>{workspace.rootPath}</span></div>}
-    <label><span className="avatar-field"><AgentMark target={target} />Agent</span><select value={targetKey} onChange={(event) => { setTargetKey(event.target.value); setExternalId(''); setSessions([]); setAttach(false) }}>
+    </StyledSelect></label> : <div className="dialog-context"><Folder size={15} /><span className="truncate" title={workspace.rootPath}>{workspace.rootPath}</span></div>}
+    <label><span className="avatar-field"><AgentMark target={target} />Agent</span><StyledSelect aria-label="Agent" value={targetKey} onChange={(val) => { setTargetKey(val); setExternalId(''); setSessions([]); setAttach(false) }}>
       {targets.map((entry) => <option value={entry.key} key={entry.key}>{entry.displayName}{entry.availability === 'ready' ? '' : `（${agentStatusLabels[entry.availability]}）`}</option>)}
-    </select></label>
+    </StyledSelect></label>
     {target && target.availability !== 'ready' && <p className="muted">{target.statusDetail || '此 Agent 当前无法连接'}</p>}
     <div className="segmented" aria-label="会话来源">
       <button type="button" aria-pressed={!attach} onClick={() => setAttach(false)}>新建</button>
       <button type="button" aria-pressed={attach} disabled={!target || target.availability !== 'ready'} onClick={() => setAttach(true)}>挂载已有会话</button>
     </div>
     {attach && <>
-      <label>外部会话<select value={externalId} onChange={(event) => setExternalId(event.target.value)} required>
+      <label>外部会话<StyledSelect aria-label="外部会话" value={externalId} onChange={setExternalId}>
         <option value="">{loadingSessions ? '正在读取会话…' : sessions.length ? '选择已有会话' : '没有可挂载的会话'}</option>
         {sessions.map((session) => <option key={session.externalSessionId} value={session.externalSessionId}>
           {session.title || session.externalSessionId}{session.running ? ' · 运行中' : ''}
         </option>)}
-      </select></label>
+      </StyledSelect></label>
       <ErrorLine>{sessionError}</ErrorLine>
     </>}
     <label>会话标题 <span className="muted">可选</span><input name="title" placeholder="输入自定义标题" /></label>

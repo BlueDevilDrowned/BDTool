@@ -3,7 +3,7 @@ import { Copy, Minus, PanelLeft, Square, X } from 'lucide-react'
 import { sendWindowAction, useHostMaximized } from '../lib/hostWindow'
 import { BrandMark } from './ui'
 
-const interactive = 'button, select, input, textarea, a, [role="tab"], [role="separator"]'
+const interactive = 'button, select, input, textarea, a, [role="tab"], [role="separator"], [role="combobox"], [role="listbox"], [role="menu"], [role="menuitem"], .bd-select'
 
 /** 主键按在非交互区域时交给宿主开始拖动窗口 宿主据两次间隔判定双击最大化 */
 export function startWindowDrag(event: MouseEvent<HTMLElement>) {

@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Play, Search, Terminal } from 'lucide-react'
+import { Copy, Play, Search, Terminal } from 'lucide-react'
 import { bdtoolApi } from '../lib/bdtoolApi'
 import type { BdtoolOperationEntry } from '../lib/bdtoolApi'
 import { errorText } from '../lib/api'
+import { copyText } from '../lib/clipboard'
+import { useContextMenu } from './ContextMenu'
 import { ErrorLine } from './ui'
 
 function sampleFromSchema(schemaJson: string) {
@@ -44,6 +46,7 @@ export function OperationsPanel({
   const [resultText, setResultText] = useState('')
   const [lastActivityId, setLastActivityId] = useState('')
   const [error, setError] = useState('')
+  const { openContextMenu } = useContextMenu()
 
   useEffect(() => {
     if (!active) return
@@ -71,12 +74,13 @@ export function OperationsPanel({
 
   const selected = operations.find((op) => op.id === selectedId)
 
-  async function execute() {
-    if (!selected) return
+  async function execute(opOverride?: BdtoolOperationEntry, dryRunOverride?: boolean, jsonOverride?: string) {
+    const target = opOverride ?? selected
+    if (!target) return
     setRunning(true)
     setError('')
     try {
-      const res = await bdtoolApi.executeOperation(workspaceId, selected.id, inputJson, dryRun)
+      const res = await bdtoolApi.executeOperation(workspaceId, target.id, jsonOverride ?? inputJson, dryRunOverride ?? dryRun)
       setLastActivityId(res.activityId)
       setResultText(JSON.stringify(res.result, null, 2))
     } catch (failure) {
@@ -105,6 +109,30 @@ export function OperationsPanel({
               setResultText('')
               setError('')
             }}
+            onContextMenu={(event) => openContextMenu(event, [
+              {
+                id: 'op-fill', label: '选中并填入参数模板', icon: <Terminal size={13} />,
+                onSelect: () => {
+                  setSelectedId(op.id)
+                  setInputJson(sampleFromSchema(op.inputSchemaJson))
+                  setResultText('')
+                  setError('')
+                },
+              },
+              {
+                id: 'op-dry', label: 'Dry Run 预演此操作', icon: <Play size={13} />, disabled: running,
+                onSelect: () => {
+                  const tpl = sampleFromSchema(op.inputSchemaJson)
+                  setSelectedId(op.id)
+                  setInputJson(tpl)
+                  setDryRun(true)
+                  void execute(op, true, tpl)
+                },
+              },
+              { id: 'sep-op', separator: true },
+              { id: 'op-copy-id', label: '复制操作 ID', icon: <Copy size={13} />, onSelect: () => { void copyText(op.id).catch(() => {}) } },
+              { id: 'op-copy-tpl', label: '复制参数模板 JSON', icon: <Copy size={13} />, onSelect: () => { void copyText(sampleFromSchema(op.inputSchemaJson)).catch(() => {}) } },
+            ])}
           >
             <strong className="mono">{op.id}</strong>
             <span className={`bdtool-badge ${op.availability === 'available' ? 'ready' : ''}`}>{op.effect}</span>

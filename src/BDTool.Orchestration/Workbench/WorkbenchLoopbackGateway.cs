@@ -2012,8 +2012,22 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable
         await context.Response.OutputStream.WriteAsync(bytes.AsMemory(), cancellationToken).ConfigureAwait(false);
     }
 
-    private static async Task ServeAvatarAsync(HttpListenerContext context, string name, CancellationToken cancellationToken)
+    private async Task ServeAvatarAsync(HttpListenerContext context, string name, CancellationToken cancellationToken)
     {
+        var safeName = Path.GetFileName(name);
+        if (!string.IsNullOrWhiteSpace(safeName))
+        {
+            var staticAvatar = await ResolveAssetAsync($"/avatars/{safeName}", cancellationToken).ConfigureAwait(false);
+            if (staticAvatar is { } resolved)
+            {
+                context.Response.ContentType = resolved.ContentType;
+                context.Response.Headers["Cache-Control"] = "public, max-age=86400";
+                context.Response.ContentLength64 = resolved.Content.Length;
+                await context.Response.OutputStream.WriteAsync(resolved.Content.AsMemory(), cancellationToken).ConfigureAwait(false);
+                return;
+            }
+        }
+
         var key = Path.GetFileNameWithoutExtension(name).ToLowerInvariant();
         var (bg, fg, label) = key switch
         {

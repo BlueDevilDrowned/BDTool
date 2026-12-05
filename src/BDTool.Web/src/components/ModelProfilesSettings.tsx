@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { CheckCircle2, KeyRound, Layers, Plus, RefreshCw, ShieldCheck, Trash2, Zap } from 'lucide-react'
+import { CheckCircle2, KeyRound, Layers, Pencil, Plus, RefreshCw, ShieldCheck, Star, Trash2, Zap } from 'lucide-react'
 import { bdtoolApi } from '../lib/bdtoolApi'
 import type { BdtoolModelProbeResult, BdtoolModelProfile, ModelProviderKind } from '../lib/bdtoolApi'
 import { errorText } from '../lib/api'
+import { useContextMenu } from './ContextMenu'
+import { StyledSelect } from './StyledSelect'
 import { ErrorLine } from './ui'
 
 interface Preset {
@@ -78,6 +80,7 @@ export function ModelProfilesSettings({ workspaceId, onProfilesChanged }: { work
   const [systemPrompt, setSystemPrompt] = useState('')
   const [apiKeyInput, setApiKeyInput] = useState('')
   const [clearKey, setClearKey] = useState(false)
+  const { openContextMenu } = useContextMenu()
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -329,7 +332,20 @@ export function ModelProfilesSettings({ workspaceId, onProfilesChanged }: { work
             const expanded = expandedModelIds[p.id] ?? (candidates.length > 1)
             const busyModels = updatingModelsId === p.id
             return (
-              <li key={p.id} className={`bdtool-profile-item ${active ? 'active' : ''}`}>
+              <li key={p.id} className={`bdtool-profile-item ${active ? 'active' : ''}`}
+                onContextMenu={(event) => openContextMenu(event, [
+                  ...(!active ? [{ id: 'activate', label: '设为默认 Key', icon: <Star size={13} />, onSelect: () => void activate(p.id) }] : []),
+                  { id: 'probe', label: '拉取可用模型', icon: <Zap size={13} />, disabled: probingId === p.id, onSelect: () => void probe(p.id) },
+                  { id: 'expand', label: expanded ? '收起模型勾选' : '展开模型勾选', icon: <Layers size={13} />, onSelect: () => setExpandedModelIds((prev) => ({ ...prev, [p.id]: !expanded })) },
+                  { id: 'select-all', label: '全选此 Key 模型', disabled: busyModels || candidates.length === 0, onSelect: () => void saveModelsForProfile(p, candidates) },
+                  { id: 'clear-models', label: '清空此 Key 模型', disabled: busyModels || enabled.length === 0, onSelect: () => void saveModelsForProfile(p, []) },
+                  { id: 'sep-1', separator: true },
+                  { id: 'sync-codex', label: '同步至 Codex CLI', onSelect: () => void syncCli(p.id, 'codex') },
+                  { id: 'sync-claude', label: '同步至 Claude Code CLI', onSelect: () => void syncCli(p.id, 'claude') },
+                  { id: 'sep-2', separator: true },
+                  { id: 'edit', label: '编辑配置', icon: <Pencil size={13} />, onSelect: () => startEdit(p) },
+                  { id: 'delete', label: '删除 Key', icon: <Trash2 size={13} />, danger: true, onSelect: () => void remove(p.id) },
+                ])}>
                 <div className="bdtool-row-between">
                   <div>
                     <strong className="bdtool-profile-title">
@@ -406,18 +422,18 @@ export function ModelProfilesSettings({ workspaceId, onProfilesChanged }: { work
       <div className="bdtool-form-grid">
         <label>Key 名称<input value={displayName} onChange={(e) => setDisplayName(e.target.value)} placeholder="如：OpenAI 主力 / DeepSeek" /></label>
         <label>协议类型
-          <select value={providerKind} onChange={(e) => setProviderKind(e.target.value as ModelProviderKind)}>
+          <StyledSelect aria-label="协议类型" value={providerKind} onChange={(val) => setProviderKind(val as ModelProviderKind)}>
             {Object.entries(providerLabels).map(([k, label]) => <option key={k} value={k}>{label}</option>)}
-          </select>
+          </StyledSelect>
         </label>
         <label>API Base URL<input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="https://api.openai.com/v1" /></label>
         <label>默认模型 ID<input value={modelId} onChange={(e) => setModelId(e.target.value)} placeholder="gpt-5.2 / claude-sonnet-4-5" /></label>
         <label>推理强度
-          <select value={reasoningEffort} onChange={(e) => setReasoningEffort(e.target.value)}>
+          <StyledSelect aria-label="推理强度" value={reasoningEffort} onChange={setReasoningEffort}>
             <option value="low">low</option>
             <option value="medium">medium</option>
             <option value="high">high</option>
-          </select>
+          </StyledSelect>
         </label>
         <label>API Key（留空保持原密钥）
           <input type="password" value={apiKeyInput} onChange={(e) => { setApiKeyInput(e.target.value); setClearKey(false) }} placeholder={editingId ? '••••••••（留空不改）' : 'sk-...'} />

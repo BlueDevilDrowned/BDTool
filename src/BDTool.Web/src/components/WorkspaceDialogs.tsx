@@ -5,6 +5,7 @@ import type { WorkbenchAgentTarget, WorkbenchWorkspace } from '../types/workbenc
 import type { Workbench } from '../store/workbenchStore'
 import { errorText } from '../lib/api'
 import { Dialog, ErrorLine, IconButton } from './ui'
+import { StyledSelect } from './StyledSelect'
 
 export function ImportWorkspaces({ workbench, sources, close }: {
   workbench: Workbench; sources: WorkbenchAgentTarget[]; close: () => void
@@ -30,9 +31,9 @@ export function ImportWorkspaces({ workbench, sources, close }: {
   return <Dialog title="同步工作区" close={busy ? undefined : close}>
     <form className="dialog-form" onSubmit={(event) => void submit(event)}>
       {result ? <p role="status">{result}</p> : <fieldset disabled={busy}>
-        <label>来源 Codex 实例<select value={instanceId} onChange={(event) => setInstanceId(event.target.value)}>
+        <label>来源 Codex 实例<StyledSelect aria-label="来源 Codex 实例" value={instanceId} onChange={setInstanceId}>
           {sources.map((source) => <option key={source.instanceId} value={source.instanceId}>{source.displayName}</option>)}
-        </select></label>
+        </StyledSelect></label>
         <p className="muted">同步项目名称和源文件夹，自动跳过已登记的主要路径</p>
       </fieldset>}
       <ErrorLine>{error}</ErrorLine>

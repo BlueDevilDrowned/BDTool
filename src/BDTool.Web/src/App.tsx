@@ -2,12 +2,13 @@ import { Component, lazy, Suspense, useCallback, useEffect, useRef, useState } f
 import type { ReactNode } from 'react'
 import { useStore } from 'zustand'
 import { useShallow } from 'zustand/react/shallow'
-import { ChevronRight, Cpu, Folder, FolderPlus, KeyRound, PanelRight, PanelLeftOpen, RefreshCw, TerminalSquare, X } from 'lucide-react'
+import { ChevronRight, Cpu, Folder, FolderPlus, KeyRound, Moon, Network, PanelRight, PanelLeftOpen, Plus, RefreshCw, Settings, Sun, TerminalSquare, X } from 'lucide-react'
 import type { Workbench } from './store/workbenchStore'
 import { emptyTranscript } from './store/transcript'
 import { Sidebar } from './components/Sidebar'
 import type { SidebarModal } from './components/Sidebar'
 import { Chat } from './components/Chat'
+import { ContextMenuProvider, useContextMenu } from './components/ContextMenu'
 import { AgentMark, BrandMark, IconButton, seatTarget } from './components/ui'
 import { useWorkbenchFonts } from './lib/font'
 import { transitionTheme, useWorkbenchTheme } from './lib/theme'
@@ -17,7 +18,7 @@ import { desktopWidth, PaneResize, paneStyle, paneWidths, threePaneWidth } from 
 import { PreferencesCheck } from './components/PreferencesCheck'
 import { HomeComposer } from './components/HomeComposer'
 import { startWindowDrag, TitleBar } from './components/TitleBar'
-import { usesCustomTitleBar } from './lib/hostWindow'
+import { useHostMaximized, usesCustomTitleBar } from './lib/hostWindow'
 import type { SettingsPage } from './components/SettingsView'
 import type { InspectorTab } from './components/Inspector'
 import { bdtoolApi } from './lib/bdtoolApi'
@@ -45,6 +46,14 @@ class WorkbenchErrorBoundary extends Component<{ children: ReactNode }, { error?
 }
 
 export function App({ workbench }: { workbench: Workbench }) {
+  return (
+    <ContextMenuProvider>
+      <WorkbenchApp workbench={workbench} />
+    </ContextMenuProvider>
+  )
+}
+
+function WorkbenchApp({ workbench }: { workbench: Workbench }) {
   const [viewport, setViewport] = useState(() => window.innerWidth)
   const [panes, setPanes] = useState<PaneVisibility>(() => ({ sidebar: viewport >= desktopWidth, inspector: viewport >= 1446 }))
   const [searchRequest, requestSearch] = useState(0)
@@ -58,6 +67,8 @@ export function App({ workbench }: { workbench: Workbench }) {
   const [unityStatus, setUnityStatus] = useState<BdtoolUnityStatus | null>(null)
   const [activeModelLabel, setActiveModelLabel] = useState('')
   const [customChrome] = useState(usesCustomTitleBar)
+  const hostMaximized = useHostMaximized(customChrome)
+  const { openContextMenu } = useContextMenu()
   const folderLock = useRef(false)
   const preferenceChecking = useStore(workbench.store, (state) => !!state.preferencesCheck)
   const { workspaces, groups, seats, targets, workspaceId, seatId, bootstrapReady, bootstrapError, notice, connection, transcript, themePreference, preferences } = useStore(workbench.store,
@@ -219,7 +230,20 @@ export function App({ workbench }: { workbench: Workbench }) {
     }
   }
 
-  return <WorkbenchErrorBoundary><div className={`workbench-frame ${customChrome ? 'custom-chrome' : ''}`}>
+  return <WorkbenchErrorBoundary><div
+    className={`workbench-frame ${customChrome ? 'custom-chrome' : ''} ${hostMaximized ? 'window-maximized' : ''}`}
+    onContextMenu={(event) => openContextMenu(event, [
+      { id: 'new-session', label: '新建会话', icon: <Plus size={13} />, shortcut: shortcuts.newSession || undefined, disabled: !workspace || !targets.length, onSelect: () => setModal({ type: 'session' }) },
+      { id: 'formation', label: '拉编队', icon: <Network size={13} />, disabled: !bootstrapReady, onSelect: () => setModal({ type: 'formation' }) },
+      { id: 'sep-nav', separator: true },
+      { id: 'toggle-terminal', label: terminalOpen ? '隐藏终端' : '打开终端', icon: <TerminalSquare size={13} />, shortcut: shortcuts.toggleTerminal || undefined, onSelect: toggleTerminal },
+      { id: 'toggle-inspector', label: gitOpen ? '收起检视面板' : '打开检视面板', icon: <PanelRight size={13} />, shortcut: shortcuts.toggleInspector || undefined, onSelect: () => showPane('inspector') },
+      { id: 'sep-prefs', separator: true },
+      { id: 'models', label: '模型与密钥', icon: <KeyRound size={13} />, onSelect: () => { setSettingsPage('models'); setSettingsOpen(true) } },
+      { id: 'settings', label: '打开设置', icon: <Settings size={13} />, shortcut: shortcuts.openSettings || undefined, onSelect: () => { setSettingsPage('general'); setSettingsOpen(true) } },
+      { id: 'theme', label: theme === 'dark' ? '切换浅色主题' : '切换深色主题', icon: theme === 'dark' ? <Sun size={13} /> : <Moon size={13} />, onSelect: () => workbench.setPreferences({ theme: theme === 'dark' ? 'light' : 'dark' }) },
+    ])}
+  >
     {customChrome && <TitleBar toggleSidebar={() => showPane('sidebar')} sidebarTitle={shortcutTitle('切换左侧栏', shortcuts.toggleSidebar)} />}
     <div className="workbench-shell">
     <Sidebar workbench={workbench} visible={sidebarOpen} width={widths.sidebar} hide={() => showPane('sidebar', false)} modal={modal} setModal={setModal} shortcuts={shortcuts}
@@ -237,14 +261,32 @@ export function App({ workbench }: { workbench: Workbench }) {
           </div>
         </div>
         <div className="workspace-tools">
-          <button type="button" className="bdtool-header-pill" title="查看与配置 Unity 编辑器/插件/工程设置" onClick={() => openInspectorTab('unity')}>
+          <button type="button" className="bdtool-header-pill" title="查看与配置 Unity 编辑器/插件/工程设置"
+            onClick={() => openInspectorTab('unity')}
+            onContextMenu={(event) => openContextMenu(event, [
+              { id: 'open-unity', label: '打开 Unity 状态面板', icon: <Cpu size={13} />, onSelect: () => openInspectorTab('unity') },
+              { id: 'open-ops', label: '打开 71 项操作目录', icon: <TerminalSquare size={13} />, onSelect: () => openInspectorTab('operations') },
+              { id: 'open-act', label: '查看活动与产物审计', onSelect: () => openInspectorTab('activity') },
+              { id: 'sep-u', separator: true },
+              { id: 'refresh-u', label: '刷新 Unity 状态', icon: <RefreshCw size={13} />, onSelect: () => { void bdtoolApi.unityStatus(workspace?.id).then(setUnityStatus, () => {}) } },
+            ])}>
             <Cpu size={13} />
             <span>{unityStatus?.snapshot?.editor?.connected
               ? `Unity ${unityStatus.snapshot.editor.unityVersion || ''}`
               : (unityStatus?.discover?.currentProjectUnityVersion ? `Unity ${unityStatus.discover.currentProjectUnityVersion}` : 'Unity')}</span>
             {unityStatus?.activeProviderId && <em className="bdtool-pill-sub">{unityStatus.activeProviderId}</em>}
           </button>
-          <button type="button" className="bdtool-header-pill" title="配置 CC-Switch 模型与 API Key" onClick={() => { setSettingsPage('models'); setSettingsOpen(true) }}>
+          <button type="button" className="bdtool-header-pill" title="配置 CC-Switch 模型与 API Key"
+            onClick={() => { setSettingsPage('models'); setSettingsOpen(true) }}
+            onContextMenu={(event) => openContextMenu(event, [
+              { id: 'open-models', label: '打开模型与密钥设置', icon: <KeyRound size={13} />, onSelect: () => { setSettingsPage('models'); setSettingsOpen(true) } },
+              { id: 'refresh-models', label: '刷新模型状态', icon: <RefreshCw size={13} />, onSelect: () => {
+                void bdtoolApi.profiles().then((res) => {
+                  const active = res.profiles.find((p) => p.isActive || p.id === res.activeProfileId)
+                  setActiveModelLabel(active ? `${active.displayName} (${active.modelId})` : '')
+                }, () => {})
+              } },
+            ])}>
             <KeyRound size={13} />
             <span className="truncate">{activeModelLabel || '模型配置'}</span>
           </button>

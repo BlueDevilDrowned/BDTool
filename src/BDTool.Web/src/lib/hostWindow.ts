@@ -68,7 +68,7 @@ export function useHostMaximized(enabled: boolean) {
   const [maximized, setMaximized] = useState(false)
   useEffect(() => {
     const webview = hostWebView()
-    if (!enabled || !webview) return
+    if (!enabled || !webview || typeof webview.addEventListener !== 'function') return
     function receive(event: { data: unknown }) {
       const message = event.data as HostMessage | null
       if (message?.type === 'windowState') setMaximized(message.maximized)

@@ -1,6 +1,6 @@
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useStore } from 'zustand'
-import { ArrowDown, ArrowUp, Brain, Check, ChevronDown, CircleAlert, CircleCheck, Copy, Inbox, KeyRound, LoaderCircle, Monitor, Paperclip, Pencil, Square, TerminalSquare, Wrench, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, Brain, Check, ChevronDown, CircleAlert, CircleCheck, ClipboardPaste, Copy, Eraser, Inbox, KeyRound, LoaderCircle, Monitor, Paperclip, Pencil, Quote, Sparkles, Square, TerminalSquare, Wrench, X } from 'lucide-react'
 import type { WorkbenchAgentTarget, WorkbenchApprovalDecision, WorkbenchCommandReceipt, WorkbenchPermissionMode, WorkbenchSeatSession, WorkbenchSendMessageRequest, WorkbenchTranscriptItem } from '../types/workbench'
 import type { ComposerDraft, Workbench } from '../store/workbenchStore'
 import { formationMemberForSeat } from '../store/workbenchStore'
@@ -13,6 +13,8 @@ import { imageMimeTypes } from '../lib/attachment'
 import { DraftImages, MessageImages } from './ChatImages'
 import { ChatOutputContext, OutputMedia } from './ChatOutput'
 import { Markdown } from './Markdown'
+import { useContextMenu } from './ContextMenu'
+import { StyledSelect } from './StyledSelect'
 import { AgentMark, ErrorLine, IconButton } from './ui'
 import { TypewriterMarkdown } from './TypewriterMarkdown'
 import { UserInputCard } from './UserInputCard'
@@ -96,6 +98,7 @@ function UserMessage({ item, actions, resend }: {
   const [error, setError] = useState('')
   const editButton = useRef<HTMLButtonElement>(null)
   const restoreFocus = useRef(false)
+  const { openContextMenu } = useContextMenu()
   const images = item.attachments
   useLayoutEffect(() => {
     if (draft === undefined && restoreFocus.current) {
@@ -104,7 +107,15 @@ function UserMessage({ item, actions, resend }: {
     }
   }, [draft])
   function close(focus = false) { restoreFocus.current = focus; setDraft(undefined); setError('') }
-  return <article className="message-user">
+  return <article className="message-user"
+    onContextMenu={(event) => {
+      if (draft !== undefined) return
+      openContextMenu(event, [
+        { id: 'copy-user', label: '复制消息内容', icon: <Copy size={13} />, disabled: !item.text, onSelect: () => { void copyText(item.text).catch(() => {}) } },
+        { id: 'quote-user', label: '填入输入框重发', icon: <Quote size={13} />, disabled: !item.text, onSelect: () => window.dispatchEvent(new CustomEvent('bdtool:quote-to-composer', { detail: item.text })) },
+        ...(resend ? [{ id: 'edit-user', label: '修改并重新发送', icon: <Pencil size={13} />, onSelect: () => setDraft(item.text) }] : []),
+      ])
+    }}>
     {draft === undefined ? <>
       <div className="user-bubble">
         {!!images?.length && <MessageImages images={images} />}
@@ -142,6 +153,7 @@ export const TranscriptRow = memo(function TranscriptRow({ item, workbench, targ
   item: WorkbenchTranscriptItem; workbench?: Workbench; target?: WorkbenchAgentTarget; speaker?: string; online?: boolean; typewriter?: boolean; reveal?: boolean;
   copyReply?: boolean; userActions?: boolean; resend?: (text: string) => boolean
 }) {
+  const { openContextMenu } = useContextMenu()
   const status = itemLabels[item.status]
   switch (item.kind) {
     case 'userMessage':
@@ -149,7 +161,17 @@ export const TranscriptRow = memo(function TranscriptRow({ item, workbench, targ
     case 'assistantMessage': {
       const markerStart = item.text.search(questionMarker)
       const text = markerStart < 0 ? item.text : item.text.slice(0, markerStart).trimEnd()
-      return <article className={`message-assistant ${item.status === 'streaming' ? 'streaming' : ''}`}><header className="message-meta">
+      return <article className={`message-assistant ${item.status === 'streaming' ? 'streaming' : ''}`}
+        onContextMenu={(event) => openContextMenu(event, [
+          { id: 'copy-reply', label: '复制回复原文', icon: <Copy size={13} />, disabled: !text, onSelect: () => { void copyText(text).catch(() => {}) } },
+          {
+            id: 'quote-reply', label: '引用此回复继续追问', icon: <Quote size={13} />, disabled: !text,
+            onSelect: () => {
+              const snippet = text.split('\n').slice(0, 6).map((line) => `> ${line}`).join('\n')
+              window.dispatchEvent(new CustomEvent('bdtool:quote-to-composer', { detail: `${snippet}\n\n` }))
+            },
+          },
+        ])}><header className="message-meta">
         <AgentMark target={target} /><strong>{target?.displayName ?? speaker ?? 'Agent'}</strong><time dateTime={item.updatedAt}>{formattedTime(item.updatedAt)}</time>
         {item.status === 'streaming' && <span className="activity-dot" aria-label={status} />}
       </header><TypewriterMarkdown text={text} streaming={item.status === 'streaming'} enabled={!!typewriter} reveal={!!reveal} />
@@ -561,6 +583,7 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
   const filePicker = useRef<HTMLInputElement>(null)
   const [dragging, setDragging] = useState(false)
   const [aggregatedGroups, setAggregatedGroups] = useState<BdtoolAggregatedModelGroup[]>([])
+  const { openContextMenu } = useContextMenu()
 
   useEffect(() => {
     if (!online || target?.instanceId !== 'direct-model') return
@@ -576,6 +599,17 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
   const observing = seat.owner === 'formation' && !!formationMember?.running && !seat.running
   const readOnly = seat.archived || seat.nativeFormationSeat || formationMember?.dispatchMode === 'native' || observing ||
     seat.owner === 'relay' || (seat.owner === 'formation' && !seat.formationMemberId)
+
+  useEffect(() => {
+    function onQuote(event: Event) {
+      const text = (event as CustomEvent<string>).detail
+      if (!text || readOnly) return
+      workbench.editDraft(seat.id, (current) => ({ ...current, prompt: current.prompt ? `${current.prompt}\n${text}` : text }))
+      input.current?.focus()
+    }
+    window.addEventListener('bdtool:quote-to-composer', onQuote)
+    return () => window.removeEventListener('bdtool:quote-to-composer', onQuote)
+  }, [workbench, seat.id, readOnly])
   const permissionMode = draft.permissionMode ?? seat.permissionMode ?? legacyPermission ?? defaultPermissionMode
   const savedModel = baseModelSelection(target, seat.model || '')
   const model = draft.model ?? savedModel.model
@@ -698,6 +732,20 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
       <textarea ref={input} rows={1} value={draft.prompt} readOnly={readOnly} aria-label="消息内容"
         placeholder={observing ? '此席位正在原生 Agent 中执行' : readOnly ? '此席位由编队或联调控制' :
           !online ? '等待网关连接…' : questionPending ? '请先回答或跳过 Agent 的提问' : '给 Agent 发消息…'} onChange={(event) => edit({ prompt: event.target.value })}
+        onContextMenu={(event) => openContextMenu(event, [
+          {
+            id: 'chat-paste', label: '从剪贴板粘贴', icon: <ClipboardPaste size={13} />, disabled: readOnly,
+            onSelect: () => {
+              void navigator.clipboard?.readText().then((clip) => {
+                if (clip) edit({ prompt: draft.prompt ? `${draft.prompt}${clip}` : clip })
+              }, () => {})
+            },
+          },
+          { id: 'chat-clear', label: '清空输入框', icon: <Eraser size={13} />, disabled: readOnly || !draft.prompt, onSelect: () => edit({ prompt: '' }) },
+          { id: 'sep-c1', separator: true },
+          { id: 'chat-tpl-1', label: '插入：检查当前 Unity 场景与报错', icon: <Sparkles size={13} />, disabled: readOnly, onSelect: () => { edit({ prompt: '检查当前 Unity 场景结构与 Console 报错' }); input.current?.focus() } },
+          { id: 'chat-tpl-2', label: '插入：检查最近修改的脚本与 Prefab', icon: <Sparkles size={13} />, disabled: readOnly, onSelect: () => { edit({ prompt: '审查最近修改的脚本与 Prefab 是否有潜在问题' }); input.current?.focus() } },
+        ])}
         onPaste={(event) => {
           if (!canAddImages) return
           const files = Array.from(event.clipboardData.files ?? [])
@@ -722,7 +770,7 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
           }} />
           <span title={supportsImages ? undefined : '此 Agent 暂不支持图片'}><IconButton label="添加图片" disabled={!canAddImages} onClick={() => filePicker.current?.click()}><Paperclip size={15} /></IconButton></span>
           {target?.capabilities.supportsModelSelection && (target.modelList.length > 0 || aggregatedGroups.some((g) => g.models.length > 0)) ? (
-            <select aria-label="模型" value={model} disabled={readOnly} onChange={(event) => changeModel(event.target.value)}>
+            <StyledSelect variant="chip" aria-label="模型" value={model} disabled={readOnly} onChange={changeModel}>
               <option value="">{target.defaultModel ? `默认模型 · ${formatModelSelectionLabel(target.defaultModel, aggregatedGroups)}` : '默认模型'}</option>
               {target.instanceId === 'direct-model' && aggregatedGroups.some((g) => g.models.length > 0)
                 ? aggregatedGroups.map((group) => (
@@ -735,7 +783,7 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
                 : [...new Set([model, ...target.modelList].filter(Boolean))].map((value) => (
                     <option key={value} value={value}>{formatModelSelectionLabel(value, aggregatedGroups)}</option>
                   ))}
-            </select>
+            </StyledSelect>
           ) : target?.instanceId === 'direct-model' && (
             <button type="button" className="home-chip home-more" title="前往模型与密钥添加 API Key 并启用模型"
               onClick={() => window.dispatchEvent(new CustomEvent('bdtool:open-models'))}>
@@ -744,10 +792,10 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
           )}
           {!target?.capabilities.supportsModelSelection && managedModel &&
             <span className="composer-meta-pill" title="模型由原生端控制">{managedModel}</span>}
-          {!!thinkingList.length && <select aria-label="思考档位" value={thinking} disabled={readOnly} onChange={(event) => edit({ thinking: event.target.value })}>
+          {!!thinkingList.length && <StyledSelect variant="chip" aria-label="思考档位" value={thinking} disabled={readOnly} onChange={(val) => edit({ thinking: val })}>
             <option value="">{defaultThinking && thinkingList.includes(defaultThinking) ? `默认思考档位 · ${defaultThinking}` : '默认思考档位'}</option>
             {thinkingList.map((value) => <option key={value}>{value}</option>)}
-          </select>}
+          </StyledSelect>}
           {!target?.capabilities.supportsThinking && managedThinking &&
             <span className="composer-meta-pill" title="思考档位由原生端控制">{managedThinking}</span>}
           {target && <PermissionPicker value={permissionMode} change={(permissionMode) => edit({ permissionMode })}

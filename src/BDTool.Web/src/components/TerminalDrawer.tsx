@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
-import { ChevronDown, Plus, TerminalSquare, X } from 'lucide-react'
+import { ChevronDown, ClipboardPaste, Copy, Eraser, Plus, TerminalSquare, X } from 'lucide-react'
 import type { WorkbenchTerminalInfo } from '../types/workbench'
 import type { Workbench } from '../store/workbenchStore'
 import { errorText } from '../lib/api'
+import { copyText } from '../lib/clipboard'
+import { useContextMenu } from './ContextMenu'
 import { ErrorLine, IconButton } from './ui'
 import '@xterm/xterm/css/xterm.css'
 import type { WorkbenchTheme } from '../lib/theme'
@@ -26,6 +28,7 @@ export default function TerminalDrawer({ workbench, workspaceId, visible, online
   const [loading, setLoading] = useState(false)
   const [closing, setClosing] = useState<string[]>([])
   const mutation = useRef(0)
+  const { openContextMenu } = useContextMenu()
 
   useEffect(() => {
     if (!workspaceId || !online) return
@@ -79,7 +82,13 @@ export default function TerminalDrawer({ workbench, workspaceId, visible, online
     <header className="terminal-header">
       <div className="terminal-heading"><TerminalSquare size={16} /><h2>终端</h2></div>
       <div className="terminal-tabs" aria-label="终端标签">
-        {terminals.map((info, index) => <div key={info.terminalId} className={`terminal-tab ${current === info.terminalId ? 'selected' : ''}`}>
+        {terminals.map((info, index) => <div key={info.terminalId} className={`terminal-tab ${current === info.terminalId ? 'selected' : ''}`}
+          onContextMenu={(event) => openContextMenu(event, [
+            { id: 'term-new', label: '新建终端', icon: <Plus size={13} />, disabled: !online || !workspaceId || busy || loading, onSelect: () => void create() },
+            { id: 'term-cwd', label: '复制工作目录', icon: <Copy size={13} />, onSelect: () => { void copyText(info.cwd).catch(() => {}) } },
+            { id: 'sep-t1', separator: true },
+            { id: 'term-close', label: `关闭终端 ${index + 1}`, icon: <X size={13} />, danger: true, disabled: !online || loading || closing.includes(info.terminalId), onSelect: () => void remove(info.terminalId) },
+          ])}>
           <button type="button" aria-pressed={current === info.terminalId} onClick={() => setCurrent(info.terminalId)} title={info.cwd}>
             <i className={info.running ? 'running' : ''} />终端 {index + 1}
           </button>
@@ -95,13 +104,14 @@ export default function TerminalDrawer({ workbench, workspaceId, visible, online
     </div>}
     {terminals.map((info) => <TerminalPane key={info.terminalId} workbench={workbench} info={info} visible={visible && current === info.terminalId} online={online} theme={theme}
       monoFontFamily={monoFontFamily} fontSize={fontSize}
+      onCreateTerminal={() => void create()}
       onExit={(exitCode) => setTerminals((entries) => entries.map((entry) => entry.terminalId === info.terminalId ? { ...entry, running: false, exitCode } : entry))} />)}
   </section>
 }
 
-function TerminalPane({ workbench, info, visible, online, theme, monoFontFamily, fontSize, onExit }: {
+function TerminalPane({ workbench, info, visible, online, theme, monoFontFamily, fontSize, onCreateTerminal, onExit }: {
   workbench: Workbench; info: WorkbenchTerminalInfo; visible: boolean; online: boolean; theme: WorkbenchTheme;
-  monoFontFamily: string; fontSize: number; onExit: (exitCode: number) => void
+  monoFontFamily: string; fontSize: number; onCreateTerminal: () => void; onExit: (exitCode: number) => void
 }) {
   const host = useRef<HTMLDivElement>(null)
   const state = useRef({ info, online, theme, monoFontFamily, fontSize, onExit })
@@ -109,6 +119,7 @@ function TerminalPane({ workbench, info, visible, online, theme, monoFontFamily,
   const terminalRef = useRef<Terminal>(null)
   const fitVisible = useRef<() => void>(() => {})
   const terminalId = info.terminalId
+  const { openContextMenu } = useContextMenu()
 
   useEffect(() => {
     const container = host.current
@@ -176,7 +187,24 @@ function TerminalPane({ workbench, info, visible, online, theme, monoFontFamily,
     return () => cancelAnimationFrame(frame)
   }, [monoFontFamily, fontSize, visible])
 
-  return <div className="terminal-viewport" hidden={!visible}>
+  return <div className="terminal-viewport" hidden={!visible}
+    onContextMenu={(event) => {
+      const selectedText = terminalRef.current?.getSelection() ?? ''
+      openContextMenu(event, [
+        { id: 'tp-copy', label: '复制选中文本', icon: <Copy size={13} />, disabled: !selectedText, onSelect: () => { void copyText(selectedText).catch(() => {}) } },
+        {
+          id: 'tp-paste', label: '粘贴到终端', icon: <ClipboardPaste size={13} />, disabled: !online || !info.running,
+          onSelect: () => {
+            void navigator.clipboard?.readText().then((clip) => {
+              if (clip) workbench.terminalInput(terminalId, clip)
+            }, () => {})
+          },
+        },
+        { id: 'tp-clear', label: '清空终端屏幕', icon: <Eraser size={13} />, onSelect: () => { terminalRef.current?.clear(); if (online && info.running) workbench.terminalInput(terminalId, '\x0c') } },
+        { id: 'sep-tp', separator: true },
+        { id: 'tp-new', label: '新建终端标签', icon: <Plus size={13} />, disabled: !online, onSelect: onCreateTerminal },
+      ])
+    }}>
     {!online && <div className="terminal-disconnected">连接中断 · 等待重连</div>}
     <div className="terminal-host" ref={host} />
   </div>

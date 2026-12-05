@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { CircleCheck, File, FileCode2, GitBranch, GitCommitHorizontal, RefreshCw, X } from 'lucide-react'
+import { CircleCheck, Copy, File, FileCode2, GitBranch, GitCommitHorizontal, RefreshCw, X } from 'lucide-react'
 import type { WorkbenchGitDiffResult, WorkbenchGitFileStatus, WorkbenchGitSnapshot } from '../types/workbench'
 import type { Workbench } from '../store/workbenchStore'
 import { errorText } from '../lib/api'
+import { copyText } from '../lib/clipboard'
+import { useContextMenu } from './ContextMenu'
 import { ErrorLine, IconButton } from './ui'
 
 interface FileEntry {
@@ -34,9 +36,10 @@ export function parseDiff(text: string) {
   })
 }
 
-function FileSection({ title, entries, active, choose }: {
-  title: string; entries: FileEntry[]; active: FileEntry | null; choose: (entry: FileEntry) => void
+function FileSection({ title, entries, active, choose, onRefresh }: {
+  title: string; entries: FileEntry[]; active: FileEntry | null; choose: (entry: FileEntry) => void; onRefresh: () => void
 }) {
+  const { openContextMenu } = useContextMenu()
   if (!entries.length) return null
   return <details className="git-section" open>
     <summary>{title}<span className="count">{entries.length}</span></summary>
@@ -45,7 +48,13 @@ function FileSection({ title, entries, active, choose }: {
       const name = file.path.split(/[\\/]/).at(-1)
       const selected = active?.file.path === file.path && active.staged === entry.staged
       return <button type="button" className={`git-file ${selected ? 'selected' : ''}`} key={file.path} title={file.path}
-        aria-pressed={selected} onClick={() => choose(entry)}>
+        aria-pressed={selected} onClick={() => choose(entry)}
+        onContextMenu={(event) => openContextMenu(event, [
+          { id: 'git-diff', label: '查看 Diff 详情', icon: <FileCode2 size={13} />, onSelect: () => choose(entry) },
+          { id: 'git-copy', label: '复制相对路径', icon: <Copy size={13} />, onSelect: () => { void copyText(file.path).catch(() => {}) } },
+          { id: 'sep-git', separator: true },
+          { id: 'git-refresh', label: '刷新 Git 状态', icon: <RefreshCw size={13} />, onSelect: onRefresh },
+        ])}>
         {file.isBinary ? <File size={15} /> : <FileCode2 size={15} />}
         <span className="truncate">{name}</span>
         {file.additions > 0 && <span className="additions">+{file.additions}</span>}
@@ -132,9 +141,9 @@ export default function GitPanel({ workbench, workspaceId, active, revision }: {
       {!files.length && !snapshot.isEmptyRepo && <div className="panel-empty clean-git"><CircleCheck size={17} />工作区无改动</div>}
       {!!files.length && <><div className="git-total"><span>未提交的变更</span><span className="additions">+{stats.additions}</span><span className="deletions">−{stats.deletions}</span></div>
         <div className="git-files">
-          <FileSection title="已暂存" entries={staged} active={selection} choose={choose} />
-          <FileSection title="未暂存" entries={unstaged} active={selection} choose={choose} />
-          <FileSection title="未跟踪" entries={untracked} active={selection} choose={choose} />
+          <FileSection title="已暂存" entries={staged} active={selection} choose={choose} onRefresh={() => void load()} />
+          <FileSection title="未暂存" entries={unstaged} active={selection} choose={choose} onRefresh={() => void load()} />
+          <FileSection title="未跟踪" entries={untracked} active={selection} choose={choose} onRefresh={() => void load()} />
         </div></>}
     </>}
     {selection && <section className="diff-view" aria-label="文件差异">

@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from 'react'
-import { CheckCircle2, Cpu, Download, Play, RefreshCw, Rocket, Settings, Trash2 } from 'lucide-react'
+import { CheckCircle2, Copy, Cpu, Download, Play, RefreshCw, Rocket, Settings, Trash2 } from 'lucide-react'
 import { bdtoolApi } from '../lib/bdtoolApi'
 import type { BdtoolUnityStatus } from '../lib/bdtoolApi'
 import { errorText } from '../lib/api'
+import { copyText } from '../lib/clipboard'
+import { useContextMenu } from './ContextMenu'
 import { ErrorLine } from './ui'
 
 export function UnityPanel({
@@ -28,6 +30,7 @@ export function UnityPanel({
   const [runInBg, setRunInBg] = useState(true)
   const [pkgName, setPkgName] = useState('')
   const [pkgVer, setPkgVer] = useState('')
+  const { openContextMenu } = useContextMenu()
 
   const refresh = useCallback(async () => {
     if (!active) return
@@ -76,7 +79,12 @@ export function UnityPanel({
   const plugins = status?.packages?.plugins ?? []
 
   return <div className="bdtool-stack">
-    <section className="inspector-card">
+    <section className="inspector-card"
+      onContextMenu={(event) => openContextMenu(event, [
+        { id: 'u-refresh', label: '刷新 Unity 状态', icon: <RefreshCw size={13} />, onSelect: () => void refresh() },
+        ...(status?.projectPath ? [{ id: 'u-copy-path', label: '复制工程路径', icon: <Copy size={13} />, onSelect: () => { void copyText(status.projectPath).catch(() => {}) } }] : []),
+        { id: 'u-plugin', label: '一键安装 / 校验双轨插件', icon: <Download size={13} />, onSelect: () => void runAction('setupPlugins', async () => (await bdtoolApi.setupUnityPlugins(workspaceId, 'both', false)).data?.summary || '双轨插件配置完成') },
+      ])}>
       <header className="inspector-section-header">
         <h3><Cpu size={14} /> Unity 编辑器与 Provider</h3>
         <button type="button" className="icon-button" aria-label="刷新 Unity 状态" onClick={() => void refresh()} disabled={loading}>

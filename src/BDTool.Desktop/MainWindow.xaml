@@ -4,6 +4,7 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
     Title="BDTool Studio"
+    Icon="pack://application:,,,/Assets/app.ico"
     Width="1440"
     Height="900"
     MinWidth="1024"
@@ -16,8 +17,8 @@
     <WindowChrome.WindowChrome>
         <WindowChrome
             CaptionHeight="0"
-            CornerRadius="0"
-            GlassFrameThickness="0"
+            CornerRadius="12"
+            GlassFrameThickness="1"
             ResizeBorderThickness="6"
             UseAeroCaptionButtons="False" />
     </WindowChrome.WindowChrome>

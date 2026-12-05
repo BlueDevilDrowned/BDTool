@@ -10,6 +10,7 @@ import { fontSizeLimits, paneLimits } from '../lib/preferences'
 import { relativeTime } from '../lib/time'
 import type { Workbench } from '../store/workbenchStore'
 import { AgentMark, Dialog, ErrorLine } from './ui'
+import { StyledSelect } from './StyledSelect'
 import { agentStatusLabels, QuotaDetails, QuotaRing } from './AgentStatusRow'
 import { permissionLabels } from './PermissionPicker'
 import { PreferencesCheck } from './PreferencesCheck'
@@ -71,17 +72,16 @@ function General({ workbench, theme }: { workbench: Workbench; theme: WorkbenchP
   return <>
     <fieldset className="settings-card" disabled={checking}>
       <label className="settings-row"><span><strong>外观主题</strong><small>应用到工作台和窗口标题栏</small></span>
-        <select value={theme} onChange={(event) => {
-          const next = event.target.value as WorkbenchPreferences['theme']
-          transitionTheme(event.currentTarget, () => workbench.setPreferences({ theme: next }))
+        <StyledSelect aria-label="外观主题" value={theme} onChange={(next, el) => {
+          transitionTheme(el ?? document.documentElement, () => workbench.setPreferences({ theme: next as WorkbenchPreferences['theme'] }))
         }}>
           <option value="dark">深色</option><option value="light">浅色</option>
-        </select>
+        </StyledSelect>
       </label>
       <label className="settings-row"><span><strong>默认访问权限</strong><small>新会话继承此设置</small></span>
-        <select value={preferences.defaultPermissionMode} onChange={(event) => workbench.setPreferences({ defaultPermissionMode: event.target.value as WorkbenchPreferences['defaultPermissionMode'] })}>
+        <StyledSelect aria-label="默认访问权限" value={preferences.defaultPermissionMode} onChange={(next) => workbench.setPreferences({ defaultPermissionMode: next as WorkbenchPreferences['defaultPermissionMode'] })}>
           {Object.entries(permissionLabels).map(([mode, label]) => <option key={mode} value={mode}>{label}</option>)}
-        </select>
+        </StyledSelect>
       </label>
       <label className="settings-row"><span><strong>默认折叠过程步骤</strong><small>回答结束时收起思考与工具调用</small></span>
         <input className="settings-switch" type="checkbox" role="switch" aria-label="默认折叠过程步骤" checked={preferences.collapseStepsByDefault}
@@ -92,10 +92,10 @@ function General({ workbench, theme }: { workbench: Workbench; theme: WorkbenchP
           onChange={(event) => workbench.setPreferences({ typewriterStreaming: event.target.checked })} />
       </label>
       <label className="settings-row"><span><strong>后续消息模式</strong><small>决定运行中发送的消息何时交付</small></span>
-        <select aria-label="后续消息模式" value={preferences.followUpMode}
-          onChange={(event) => workbench.setPreferences({ followUpMode: event.target.value as WorkbenchPreferences['followUpMode'] })}>
+        <StyledSelect aria-label="后续消息模式" value={preferences.followUpMode}
+          onChange={(next) => workbench.setPreferences({ followUpMode: next as WorkbenchPreferences['followUpMode'] })}>
           <option value="steer">引导</option><option value="queue">排队</option>
-        </select>
+        </StyledSelect>
       </label>
       <div className="settings-row"><span><strong>面板宽度</strong><small>侧栏 {preferences.sidebarWidth}px · 检视栏 {preferences.inspectorWidth}px</small></span>
         <button className="secondary-button" type="button" onClick={() => workbench.setPreferences({
@@ -106,22 +106,22 @@ function General({ workbench, theme }: { workbench: Workbench; theme: WorkbenchP
     <fieldset className="settings-card settings-font-card" disabled={checking} aria-label="字体与排版">
       <h3>字体与排版</h3>
       <label className="settings-row"><span><strong>界面字体</strong><small>用于侧栏、对话正文与输入框（支持本机已安装字体）</small></span>
-        <select aria-label="界面字体" value={fontFamily}
-          onChange={(event) => workbench.setPreferences({ fontFamily: event.target.value })}>
+        <StyledSelect aria-label="界面字体" value={fontFamily}
+          onChange={(next) => workbench.setPreferences({ fontFamily: next })}>
           <FontOptions current={fontFamily} recommended={recommendedSansFonts} installed={installedFonts} />
-        </select>
+        </StyledSelect>
       </label>
       <label className="settings-row"><span><strong>代码与终端字体</strong><small>用于代码块、Diff 与内置终端的等宽字体</small></span>
-        <select aria-label="代码与终端字体" value={monoFontFamily}
-          onChange={(event) => workbench.setPreferences({ monoFontFamily: event.target.value })}>
+        <StyledSelect aria-label="代码与终端字体" value={monoFontFamily}
+          onChange={(next) => workbench.setPreferences({ monoFontFamily: next })}>
           <FontOptions current={monoFontFamily} recommended={recommendedMonoFonts} installed={installedFonts} />
-        </select>
+        </StyledSelect>
       </label>
       <label className="settings-row"><span><strong>正文字号</strong><small>调整聊天正文、输入框与代码的阅读大小</small></span>
-        <select aria-label="正文字号" value={String(fontSize)}
-          onChange={(event) => workbench.setPreferences({ fontSize: Number(event.target.value) })}>
+        <StyledSelect aria-label="正文字号" value={String(fontSize)}
+          onChange={(next) => workbench.setPreferences({ fontSize: Number(next) })}>
           {fontSizes.map((size) => <option key={size} value={String(size)}>{size === fontSizeLimits.initial ? `${size}px（默认）` : `${size}px`}</option>)}
-        </select>
+        </StyledSelect>
       </label>
       <div className="settings-row"><span><strong>字体恢复默认</strong><small>{isDefaultFont ? '当前使用系统默认字体与 14px 字号' : `${fontFamily || '系统默认'} · ${monoFontFamily || '默认等宽'} · ${fontSize}px`}</small></span>
         <button className="secondary-button" type="button" disabled={isDefaultFont} onClick={() => workbench.setPreferences({
@@ -282,12 +282,12 @@ function Skills({ workbench, skills, reload }: { workbench: Workbench; skills: E
         <div><dt>全局规则</dt><dd>{skills.ruleSource}</dd></div>
       </dl>
       <div className="settings-sync-options">
-        <label>同步来源<select value={source} disabled={syncing} onChange={(event) => setSource(event.target.value as typeof source)}>
+        <label>同步来源<StyledSelect aria-label="同步来源" value={source} disabled={syncing} onChange={(next) => setSource(next as typeof source)}>
           <option value="primary">主实例</option><option value="library">Skill 库</option>
-        </select></label>
-        <label>同步范围<select value={scope} disabled={syncing} onChange={(event) => setScope(event.target.value as typeof scope)}>
+        </StyledSelect></label>
+        <label>同步范围<StyledSelect aria-label="同步范围" value={scope} disabled={syncing} onChange={(next) => setScope(next as typeof scope)}>
           <option value="all">所有 Agent</option><option value="codex">仅 Codex</option>
-        </select></label>
+        </StyledSelect></label>
         <button type="button" className="primary-button" disabled={syncing} onClick={() => void sync()}>
           <Sparkles size={15} />{syncing ? '同步中…' : scope === 'all' ? '一键同步所有 Agent Skill' : '同步 Codex Skill'}
         </button>
