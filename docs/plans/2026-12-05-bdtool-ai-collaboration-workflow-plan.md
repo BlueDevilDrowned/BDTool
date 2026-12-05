@@ -63,5 +63,14 @@
   - `formation.task.claim` / `formation.task.submit` / `formation.task.review`：让不同终端/客户端的 AI 能按同一份持久化状态机流转交接；
   - **文件写租约（`workspace.lease`）**：多 Agent 并行工作时可按相对路径/目录申请短期协作锁（或绑定独立 Git Worktree），在修改前提示冲突归属，从源头避免盲目覆盖。
 
-#### S18.2 统一结构化交付审查包（Review Bundle）
-- 在任务提交与工作台对话结束时自动汇总：本次变更的文件 Diff 摘要、关联 `ActivityId` 列表、Unity Console 零报错证明与截图 Artifact，供 Reviewer 席位与开发者一键审阅或按 Git 安全点回退。
+#### S18.2 编队实时工作痕迹与 AI 间协同可视化（Formation Collaboration Trace）
+- **现状断档**：`WorkbenchLoopbackGateway.cs` 中 `GET /api/v1/seats/{seatId}/subagents` 目前返回空列表，导致检视栏「子智能体 / 编队成员」为空白；用户无法直观看到统筹（Coordinator）、执行（Executor）、审核（Reviewer）之间究竟如何分工、消息如何流转、各自改了哪些文件。
+- **规划补齐**：
+  1. **打通实时编队成员与活动投影**：将 `GET /api/v1/seats/{seatId}/subagents` 与 `bdtool.formation` 插件后端接入 `FileFormationService` + `AgentWorkbenchService` + `Activity` 存储，实时投影同编队所有席位状态（运行中/等待交接/审核中/阻塞）、当前进度摘要（`progressNow`）、已运行耗时与最近输出预览（`SubagentContextDrawer` 可直接下钻查看每个席位的完整对话与工具调用）。
+  2. **编队协作关系图与交接时间线（Collaboration Timeline）**：
+     - 在检视栏 / 编队视图新增「协作轨迹（Trace）」面板，按时间轴展示 **AI 间协作事件**：`Coordinator 派发任务 → Executor 认领并修改某文件 / 执行某 Unity 操作 → 提交给 Reviewer → Reviewer 提出问题或验收通过`；
+     - 直观标出**谁在和谁协作、传递了什么需求/上下文、卡在哪个依赖步骤**，点击节点可直接跳转到对应席位对话、文件 Diff 或 `ActivityId` 审计详情。
+  3. **单席位工作痕迹汇总**：在编队成员卡片上展示其认领的任务、持有的文件租约（`workspace.lease`）、改动文件列表与关联测试/Console 结果。
+
+#### S18.3 统一结构化交付审查包（Review Bundle）
+- 在任务提交与工作台对话结束时自动汇总：本次变更的文件 Diff 摘要、编队协作轨迹摘要、关联 `ActivityId` 列表、Unity Console 零报错证明与截图 Artifact，供 Reviewer 席位与开发者一键审阅或按 Git 安全点回退。
