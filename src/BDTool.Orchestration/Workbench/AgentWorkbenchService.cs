@@ -228,6 +228,10 @@ public sealed class AgentWorkbenchService : IAgentWorkbenchService
             session.Title = BuildSessionTitleFromPrompt(request.Prompt);
         }
 
+        var resolvedModelId = !string.IsNullOrWhiteSpace(request.ModelId)
+            ? request.ModelId.Trim()
+            : (profile?.ModelId ?? string.Empty);
+
         var turnId = Guid.NewGuid().ToString("N")[..16];
         var userNow = DateTimeOffset.UtcNow;
         var userMessage = new AgentMessageRecord
@@ -238,7 +242,7 @@ public sealed class AgentWorkbenchService : IAgentWorkbenchService
             TimestampUtc = userNow,
             BackendId = effectiveBackendId,
             ProfileId = session.ProfileId,
-            ModelId = profile?.ModelId ?? string.Empty
+            ModelId = resolvedModelId
         };
 
         session.Messages.Add(userMessage);
@@ -268,7 +272,7 @@ public sealed class AgentWorkbenchService : IAgentWorkbenchService
             TimestampUtc = DateTimeOffset.UtcNow,
             BackendId = effectiveBackendId,
             ProfileId = session.ProfileId,
-            ModelId = profile?.ModelId ?? string.Empty
+            ModelId = resolvedModelId
         };
 
         var apiKeyForRedaction = profile is not null

@@ -124,7 +124,7 @@ public sealed class Stage10WebViewGatewayTests : IDisposable
         var actDoc = JsonDocument.Parse(await http.GetStringAsync($"/api/v1/bdtool/activity?workspaceId={wsId}&activityId={activityId}"));
         Assert.Equal(activityId, actDoc.RootElement.GetProperty("detail").GetProperty("activityId").GetString());
 
-        // 7. CC-Switch profile save & mask
+        // 7. CC-Switch profile save & mask + per-key enabled models + aggregated pool
         var saveProfRes = await http.PostAsync("/api/v1/bdtool/profiles",
             new StringContent(JsonSerializer.Serialize(new
             {
@@ -134,6 +134,7 @@ public sealed class Stage10WebViewGatewayTests : IDisposable
                 modelId = "gpt-5.2",
                 reasoningEffort = "medium",
                 apiKey = "sk-stage10-secret-123456",
+                enabledModels = new[] { "gpt-5.2", "gpt-5-mini" },
                 setActive = true
             }), Encoding.UTF8, "application/json"));
         Assert.Equal(HttpStatusCode.OK, saveProfRes.StatusCode);
@@ -143,6 +144,69 @@ public sealed class Stage10WebViewGatewayTests : IDisposable
 
         using var profDoc = JsonDocument.Parse(profBody);
         var createdProfId = profDoc.RootElement.GetProperty("profile").GetProperty("id").GetString()!;
+
+        var updateModelsRes = await http.PutAsync($"/api/v1/bdtool/profiles/{createdProfId}/models",
+            new StringContent(JsonSerializer.Serialize(new
+            {
+                enabledModels = new[] { "gpt-5.2", "gpt-5-mini", "o3" }
+            }), Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.OK, updateModelsRes.StatusCode);
+
+        var saveProf2Res = await http.PostAsync("/api/v1/bdtool/profiles",
+            new StringContent(JsonSerializer.Serialize(new
+            {
+                displayName = "Stage10 DeepSeek",
+                providerKind = "openAiCompatible",
+                baseUrl = "https://api.deepseek.com/v1",
+                modelId = "deepseek-chat",
+                reasoningEffort = "medium",
+                apiKey = "sk-deepseek-secret-654321",
+                enabledModels = new[] { "deepseek-chat", "deepseek-reasoner" },
+                setActive = false
+            }), Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.OK, saveProf2Res.StatusCode);
+        using var prof2Doc = JsonDocument.Parse(await saveProf2Res.Content.ReadAsStringAsync());
+        var createdProf2Id = prof2Doc.RootElement.GetProperty("profile").GetProperty("id").GetString()!;
+
+        var aggDoc = JsonDocument.Parse(await http.GetStringAsync("/api/v1/bdtool/models/aggregated"));
+        var aggGroups = aggDoc.RootElement.GetProperty("groups").EnumerateArray().ToList();
+        var prof1Group = aggGroups.First(g => g.GetProperty("profileId").GetString() == createdProfId);
+        var prof2Group = aggGroups.First(g => g.GetProperty("profileId").GetString() == createdProf2Id);
+        Assert.Equal(3, prof1Group.GetProperty("models").GetArrayLength());
+        Assert.Equal(2, prof2Group.GetProperty("models").GetArrayLength());
+
+        // Clearing all enabled models on a key persists 0 models without reverting to ModelId
+        var clearModelsRes = await http.PutAsync($"/api/v1/bdtool/profiles/{createdProf2Id}/models",
+            new StringContent(JsonSerializer.Serialize(new { enabledModels = Array.Empty<string>() }), Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.OK, clearModelsRes.StatusCode);
+        using var clearModelsDoc = JsonDocument.Parse(await clearModelsRes.Content.ReadAsStringAsync());
+        Assert.Equal(0, clearModelsDoc.RootElement.GetProperty("profile").GetProperty("enabledModels").GetArrayLength());
+
+        var aggAfterClear = JsonDocument.Parse(await http.GetStringAsync("/api/v1/bdtool/models/aggregated"));
+        Assert.DoesNotContain(aggAfterClear.RootElement.GetProperty("groups").EnumerateArray(),
+            g => g.GetProperty("profileId").GetString() == createdProf2Id);
+
+        // 8. Formations GET returns runs, templates, and presets + POST creates group & seats
+        var formListDoc = JsonDocument.Parse(await http.GetStringAsync("/api/v1/formations"));
+        Assert.True(formListDoc.RootElement.GetProperty("presets").GetArrayLength() >= 3);
+        Assert.Equal(JsonValueKind.Array, formListDoc.RootElement.GetProperty("templates").ValueKind);
+
+        var createFormRes = await http.PostAsync("/api/v1/formations",
+            new StringContent(JsonSerializer.Serialize(new
+            {
+                workspaceId = wsId,
+                theme = "Stage10 Test Formation",
+                members = new[]
+                {
+                    new { role = "coordinator", instanceId = "direct-model", model = $"agg::{createdProfId}::gpt-5.2", effort = "medium" },
+                    new { role = "executor", instanceId = "direct-model", model = $"agg::{createdProfId}::gpt-5-mini", effort = "medium" }
+                }
+            }), Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.Created, createFormRes.StatusCode);
+        var createFormDoc = JsonDocument.Parse(await createFormRes.Content.ReadAsStringAsync());
+        Assert.Equal(2, createFormDoc.RootElement.GetProperty("seats").GetArrayLength());
+
+        Assert.Equal(HttpStatusCode.OK, (await http.DeleteAsync($"/api/v1/bdtool/profiles/{createdProf2Id}")).StatusCode);
         var delProfRes = await http.DeleteAsync($"/api/v1/bdtool/profiles/{createdProfId}");
         Assert.Equal(HttpStatusCode.OK, delProfRes.StatusCode);
     }

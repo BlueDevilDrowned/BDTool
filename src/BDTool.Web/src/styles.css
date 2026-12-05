@@ -897,13 +897,15 @@ button.agent-identity:hover, button.agent-identity[aria-expanded="true"] { backg
 .bdtool-chip-list { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
 .bdtool-chip { padding: 4px 10px; border: 1px solid var(--line); border-radius: 14px; background: var(--panel); color: var(--muted); font-size: 11px; }
 .bdtool-chip:hover, .bdtool-chip.selected { border-color: var(--brand); color: var(--text); background: color-mix(in srgb, var(--brand) 12%, transparent); }
-.bdtool-badge { padding: 2px 7px; border: 1px solid var(--line); border-radius: 10px; color: var(--muted); font-size: 10px; font-weight: 600; }
-.bdtool-badge.brand { border-color: var(--brand); color: var(--brand); background: color-mix(in srgb, var(--brand) 12%, transparent); }
+.bdtool-badge { display: inline-flex; align-items: center; padding: 2px 7px; border: 1px solid var(--line); border-radius: 10px; color: var(--muted); font-size: 10px; font-weight: 600; line-height: 1.3; }
+.bdtool-badge.is-brand { border-color: var(--brand); color: var(--brand); background: color-mix(in srgb, var(--brand) 12%, transparent); }
 .bdtool-badge.ready { border-color: var(--ready); color: var(--ready); background: color-mix(in srgb, var(--ready) 12%, transparent); }
 .bdtool-banner { display: flex; align-items: flex-start; gap: 8px; padding: 9px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); font-size: 12px; }
 .bdtool-banner.success { border-color: color-mix(in srgb, var(--ready) 45%, var(--line)); color: var(--text); }
 .bdtool-banner.warn { border-color: color-mix(in srgb, var(--brand) 45%, var(--line)); color: var(--text); }
 .bdtool-profile-item.active { border-left: 2px solid var(--brand); padding-left: 10px; }
+.bdtool-profile-title { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 3px; }
+.bdtool-profile-meta { display: block; margin-top: 2px; }
 .bdtool-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin: 10px 0; }
 .bdtool-form-grid label, .bdtool-field-full, .bdtool-form-compact label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
 .bdtool-form-grid input, .bdtool-form-grid select, .bdtool-field-full textarea, .bdtool-form-compact input, .bdtool-inline-add input, .bdtool-json-input {
@@ -924,3 +926,9 @@ button.agent-identity:hover, button.agent-identity[aria-expanded="true"] { backg
 .bdtool-json-output { max-height: 240px; overflow: auto; margin-top: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--canvas); color: var(--text); font: 11px/1.45 var(--mono); white-space: pre-wrap; word-break: break-word; }
 .bdtool-artifact-preview { margin-top: 8px; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--canvas); }
 .bdtool-artifact-preview img { display: block; width: 100%; height: auto; }
+.bdtool-model-picker-box { margin-top: 10px; padding: 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--canvas); display: grid; gap: 8px; }
+.bdtool-model-grid { display: flex; flex-wrap: wrap; gap: 6px; }
+.bdtool-model-toggle { display: inline-flex; align-items: center; gap: 6px; max-width: 240px; padding: 4px 9px; border: 1px solid var(--line); border-radius: 14px; background: var(--panel); color: var(--muted); font-size: 11px; cursor: pointer; }
+.bdtool-model-toggle.checked { border-color: var(--brand); color: var(--text); background: color-mix(in srgb, var(--brand) 12%, transparent); }
+.bdtool-model-toggle input { accent-color: var(--brand); }
+.bdtool-error-boundary { display: grid; place-content: center; gap: 10px; height: 100dvh; padding: 32px; background: var(--canvas); color: var(--text); text-align: center; }

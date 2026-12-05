@@ -158,6 +158,21 @@ public sealed class FileModelProfileStore : IModelProfileStore
                 ? "{}"
                 : request.ExtraHeadersJson.Trim();
             entry.SystemPrompt = request.SystemPrompt ?? string.Empty;
+            if (request.EnabledModels is not null)
+            {
+                entry.EnabledModels = NormalizeModelList(request.EnabledModels);
+                entry.EnabledModelsConfigured = true;
+            }
+            else if (!entry.EnabledModelsConfigured && entry.EnabledModels.Count == 0 && !string.IsNullOrWhiteSpace(entry.ModelId))
+            {
+                entry.EnabledModels = new List<string> { entry.ModelId };
+            }
+
+            if (request.DiscoveredModels is not null)
+            {
+                entry.DiscoveredModels = NormalizeModelList(request.DiscoveredModels);
+            }
+
             entry.UpdatedAtUtc = now;
 
             if (request.ApiKey is not null)
@@ -326,12 +341,34 @@ public sealed class FileModelProfileStore : IModelProfileStore
             }
         }
 
-        return profile.ProviderKind switch
+        var result = profile.ProviderKind switch
         {
             ModelProviderKind.CodexCli or ModelProviderKind.ClaudeCli or ModelProviderKind.AcpCli
                 => await ProbeCliProfileAsync(profile, cancellationToken).ConfigureAwait(false),
             _ => await ProbeHttpProfileAsync(profile, apiKey, cancellationToken).ConfigureAwait(false)
         };
+
+        if (result.Reachable && result.DiscoveredModels.Count > 0)
+        {
+            lock (_syncRoot)
+            {
+                var store = LoadProfilesDocument();
+                var entry = store.Profiles.FirstOrDefault(
+                    p => string.Equals(p.Id, profile.Id, StringComparison.Ordinal));
+                if (entry is not null)
+                {
+                    entry.DiscoveredModels = NormalizeModelList(result.DiscoveredModels);
+                    if (!entry.EnabledModelsConfigured && entry.EnabledModels.Count == 0 && !string.IsNullOrWhiteSpace(entry.ModelId))
+                    {
+                        entry.EnabledModels = new List<string> { entry.ModelId };
+                    }
+                    entry.UpdatedAtUtc = DateTimeOffset.UtcNow;
+                    SaveProfilesDocument(store);
+                }
+            }
+        }
+
+        return result;
     }
 
     public CliHostSyncResult SyncToCliHost(
@@ -1530,10 +1567,36 @@ public sealed class FileModelProfileStore : IModelProfileStore
             SystemPrompt = entry.SystemPrompt,
             HasApiKey = hasKey,
             MaskedApiKey = hasKey ? entry.MaskedApiKey : string.Empty,
+            EnabledModels = entry.EnabledModelsConfigured || entry.EnabledModels.Count > 0
+                ? NormalizeModelList(entry.EnabledModels)
+                : (!string.IsNullOrWhiteSpace(entry.ModelId) ? new List<string> { entry.ModelId } : new List<string>()),
+            EnabledModelsConfigured = entry.EnabledModelsConfigured,
+            DiscoveredModels = NormalizeModelList(entry.DiscoveredModels),
             IsActive = string.Equals(entry.Id, activeProfileId, StringComparison.Ordinal),
             CreatedAtUtc = entry.CreatedAtUtc,
             UpdatedAtUtc = entry.UpdatedAtUtc
         };
+    }
+
+    private static List<string> NormalizeModelList(IEnumerable<string>? models)
+    {
+        if (models is null)
+        {
+            return new List<string>();
+        }
+
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in models)
+        {
+            var trimmed = item?.Trim();
+            if (!string.IsNullOrWhiteSpace(trimmed) && seen.Add(trimmed))
+            {
+                result.Add(trimmed);
+            }
+        }
+
+        return result;
     }
 
     private static string GenerateUniqueProfileId(
@@ -1645,6 +1708,9 @@ public sealed class FileModelProfileStore : IModelProfileStore
         public string ExtraHeadersJson { get; set; } = "{}";
         public string SystemPrompt { get; set; } = string.Empty;
         public string MaskedApiKey { get; set; } = string.Empty;
+        public List<string> EnabledModels { get; set; } = new();
+        public bool EnabledModelsConfigured { get; set; }
+        public List<string> DiscoveredModels { get; set; } = new();
         public DateTimeOffset CreatedAtUtc { get; set; }
         public DateTimeOffset UpdatedAtUtc { get; set; }
     }

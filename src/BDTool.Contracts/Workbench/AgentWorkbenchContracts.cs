@@ -112,6 +112,7 @@ namespace BDTool.Contracts.Workbench
         public string Prompt { get; set; } = string.Empty;
         public string BackendId { get; set; } = string.Empty;
         public string ProfileId { get; set; } = string.Empty;
+        public string ModelId { get; set; } = string.Empty;
         public AgentPermissionMode PermissionMode { get; set; } = AgentPermissionMode.ConfirmWrites;
         public List<string> ReferencedAssets { get; set; } = new List<string>();
         public string ActiveProviderId { get; set; } = "akio";

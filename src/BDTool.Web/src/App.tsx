@@ -1,4 +1,5 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
+import { Component, lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import { useStore } from 'zustand'
 import { useShallow } from 'zustand/react/shallow'
 import { ChevronRight, Cpu, Folder, FolderPlus, KeyRound, PanelRight, PanelLeftOpen, RefreshCw, TerminalSquare, X } from 'lucide-react'
@@ -27,6 +28,21 @@ const TerminalDrawer = lazy(() => import('./components/TerminalDrawer'))
 const SettingsView = lazy(() => import('./components/SettingsView'))
 const connectionLabels = { online: '网关已连接', connecting: '正在连接', reconnecting: '正在重连', offline: '网关未连接' }
 type PaneVisibility = { sidebar: boolean; inspector: boolean }
+
+class WorkbenchErrorBoundary extends Component<{ children: ReactNode }, { error?: Error }> {
+  state: { error?: Error } = {}
+  static getDerivedStateFromError(error: Error) { return { error } }
+  render() {
+    if (!this.state.error) return this.props.children
+    return (
+      <div className="bdtool-error-boundary" role="alert">
+        <h2>界面渲染出现异常</h2>
+        <p>{this.state.error.message}</p>
+        <button type="button" className="primary-button" onClick={() => this.setState({ error: undefined })}>恢复界面</button>
+      </div>
+    )
+  }
+}
 
 export function App({ workbench }: { workbench: Workbench }) {
   const [viewport, setViewport] = useState(() => window.innerWidth)
@@ -126,8 +142,16 @@ export function App({ workbench }: { workbench: Workbench }) {
       const activityId = (event as CustomEvent<string>).detail
       if (activityId) openInspectorTab('activity', activityId)
     }
+    function onOpenModels() {
+      setSettingsPage('models')
+      setSettingsOpen(true)
+    }
     window.addEventListener('bdtool:inspect-activity', onInspectActivity)
-    return () => window.removeEventListener('bdtool:inspect-activity', onInspectActivity)
+    window.addEventListener('bdtool:open-models', onOpenModels)
+    return () => {
+      window.removeEventListener('bdtool:inspect-activity', onInspectActivity)
+      window.removeEventListener('bdtool:open-models', onOpenModels)
+    }
   }, [openInspectorTab])
 
   useEffect(() => {
@@ -195,7 +219,7 @@ export function App({ workbench }: { workbench: Workbench }) {
     }
   }
 
-  return <div className={`workbench-frame ${customChrome ? 'custom-chrome' : ''}`}>
+  return <WorkbenchErrorBoundary><div className={`workbench-frame ${customChrome ? 'custom-chrome' : ''}`}>
     {customChrome && <TitleBar toggleSidebar={() => showPane('sidebar')} sidebarTitle={shortcutTitle('切换左侧栏', shortcuts.toggleSidebar)} />}
     <div className="workbench-shell">
     <Sidebar workbench={workbench} visible={sidebarOpen} width={widths.sidebar} hide={() => showPane('sidebar', false)} modal={modal} setModal={setModal} shortcuts={shortcuts}
@@ -275,5 +299,5 @@ export function App({ workbench }: { workbench: Workbench }) {
     </main>
     {settingsOpen && <Suspense fallback={null}><SettingsView workbench={workbench} theme={theme} initialPage={settingsPage} workspaceId={workspace?.id} close={() => setSettingsOpen(false)} /></Suspense>}
     </div>
-  </div>
+  </div></WorkbenchErrorBoundary>
 }

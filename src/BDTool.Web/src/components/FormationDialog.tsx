@@ -37,9 +37,11 @@ export function FormationDialog({ workbench, workspaceId, workspaces, targets, c
   const [error, setError] = useState('')
   const [confirmArchive, setConfirmArchive] = useState('')
   const [recentArchives, setRecentArchives] = useState<WorkbenchFormationSummary[]>([])
-  const preset = formations?.presets.find((entry) => entry.id === presetId) ?? formations?.presets[0]
+  const presets = formations?.presets ?? []
+  const templates = formations?.templates ?? []
+  const preset = presets.find((entry) => entry.id === presetId) ?? presets[0]
   const rows = preset ? configured?.presetId === preset.id ? configured.rows
-    : preset.roles.map((role, index) => newFormationSeat(role, targets, `${preset.id}:${index}`)) : []
+    : (preset.roles ?? []).map((role, index) => newFormationSeat(role, targets, `${preset.id}:${index}`)) : []
   const members = formationMembers(rows, targets)
   const listedRuns = formations?.runs ?? []
   const runs = [...listedRuns, ...recentArchives.filter((run) => !listedRuns.some((entry) => entry.runId === run.runId))]
@@ -120,14 +122,14 @@ export function FormationDialog({ workbench, workspaceId, workspaces, targets, c
             <label>主题<input name="theme" placeholder="可选" /></label>
             <label>模板<select value={templateId} onChange={(event) => setTemplateId(event.target.value)}>
               <option value="">使用预设</option>
-              {formations.templates.map((template) => <option key={template.id} value={template.id}>{template.name} · {template.memberCount} 席</option>)}
+              {templates.map((template) => <option key={template.id} value={template.id}>{template.name} · {template.memberCount} 席</option>)}
             </select></label>
             {!templateId && <>
               <div className="formation-presets" aria-label="编队预设">
-                {formations.presets.map((entry) => <label key={entry.id} className={`preset-card ${preset?.id === entry.id ? 'selected' : ''}`}>
+                {presets.map((entry) => <label key={entry.id} className={`preset-card ${preset?.id === entry.id ? 'selected' : ''}`}>
                   <input type="radio" name="preset" value={entry.id} checked={preset?.id === entry.id} onChange={() => { setPresetId(entry.id); setConfigured(undefined) }} />
                   <strong>{entry.name}</strong><span>{entry.description}</span>
-                  <span className="preset-roles">{entry.roles.map((role, index) => <span key={`${role}:${index}`}>{formationRoles[role]}</span>)}</span>
+                  <span className="preset-roles">{(entry.roles ?? []).map((role, index) => <span key={`${role}:${index}`}>{formationRoles[role]}</span>)}</span>
                 </label>)}
               </div>
               {preset && <FormationSeats rows={rows} targets={targets} update={(next) => setConfigured({ presetId: preset.id, rows: next })} />}
@@ -143,7 +145,7 @@ export function FormationDialog({ workbench, workspaceId, workspaces, targets, c
             <header><span className="formation-run-icon"><Network size={17} /></span><h3>{run.theme || '未命名编队'}</h3>
               <span className={`run-state ${run.status === 'blocked' ? 'attention' : ''}`}>{runLabel(run)}</span></header>
             <div className="formation-members"><div className="formation-avatars">
-              {run.members.map((member) => <AgentMark key={member.id} provider={member.provider} name={`${formationRoles[member.role]} · ${member.displayName}`}
+              {(run.members ?? []).map((member) => <AgentMark key={member.id} provider={member.provider} name={`${formationRoles[member.role]} · ${member.displayName}`}
                 target={targets.find((target) => target.instanceId === member.instanceId && target.provider === member.provider)} />)}
             </div><span>{run.memberCount} 位成员 · {run.runningCount} 运行中</span></div>
             {confirmArchive === run.runId ? <div className="formation-run-actions">

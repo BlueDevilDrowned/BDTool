@@ -1,11 +1,13 @@
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useStore } from 'zustand'
-import { ArrowDown, ArrowUp, Brain, Check, ChevronDown, CircleAlert, CircleCheck, Copy, Inbox, LoaderCircle, Monitor, Paperclip, Pencil, Square, TerminalSquare, Wrench, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, Brain, Check, ChevronDown, CircleAlert, CircleCheck, Copy, Inbox, KeyRound, LoaderCircle, Monitor, Paperclip, Pencil, Square, TerminalSquare, Wrench, X } from 'lucide-react'
 import type { WorkbenchAgentTarget, WorkbenchApprovalDecision, WorkbenchCommandReceipt, WorkbenchPermissionMode, WorkbenchSeatSession, WorkbenchSendMessageRequest, WorkbenchTranscriptItem } from '../types/workbench'
 import type { ComposerDraft, Workbench } from '../store/workbenchStore'
 import { formationMemberForSeat } from '../store/workbenchStore'
 import type { Transcript } from '../store/transcript'
 import { ApiError, errorText } from '../lib/api'
+import { bdtoolApi, formatModelSelectionLabel } from '../lib/bdtoolApi'
+import type { BdtoolAggregatedModelGroup } from '../lib/bdtoolApi'
 import { allowedThinking, baseModelSelection, defaultThinkingForModel } from '../lib/modelThinking'
 import { imageMimeTypes } from '../lib/attachment'
 import { DraftImages, MessageImages } from './ChatImages'
@@ -553,10 +555,21 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
   const legacyPermission = useStore(workbench.store, (state) => state.legacyPermissions[seat.id])
   const followUpMode = useStore(workbench.store, (state) => state.preferences.followUpMode)
   const formationMember = useStore(workbench.store, (state) => formationMemberForSeat(state, seat))
+  const targets = useStore(workbench.store, (state) => state.targets)
   const cancelling = !!draft.busy
   const input = useRef<HTMLTextAreaElement>(null)
   const filePicker = useRef<HTMLInputElement>(null)
   const [dragging, setDragging] = useState(false)
+  const [aggregatedGroups, setAggregatedGroups] = useState<BdtoolAggregatedModelGroup[]>([])
+
+  useEffect(() => {
+    if (!online || target?.instanceId !== 'direct-model') return
+    let active = true
+    void bdtoolApi.aggregatedModels().then((res) => {
+      if (active && Array.isArray(res?.groups)) setAggregatedGroups(res.groups)
+    }, () => {})
+    return () => { active = false }
+  }, [online, target?.instanceId, targets])
   const receipt = transcript.receipts.at(-1)
   const current = pendingReceipt(transcript.receipts)
   const active = seat.running || !!current
@@ -708,12 +721,27 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
             if (canAddImages && files.length) void workbench.addImages(seat.id, files)
           }} />
           <span title={supportsImages ? undefined : '此 Agent 暂不支持图片'}><IconButton label="添加图片" disabled={!canAddImages} onClick={() => filePicker.current?.click()}><Paperclip size={15} /></IconButton></span>
-          {target?.capabilities.supportsModelSelection && <select aria-label="模型" value={model} disabled={readOnly} onChange={(event) => changeModel(event.target.value)}>
-            <option value="">{target.defaultModel ? `默认模型 · ${target.defaultModel.includes('::') ? target.defaultModel.split('::', 2)[1] : target.defaultModel}` : '默认模型'}</option>
-            {[...new Set([model, ...target.modelList].filter(Boolean))].map((value) => (
-              <option key={value} value={value}>{value.includes('::') ? value.split('::', 2)[1] : value}</option>
-            ))}
-          </select>}
+          {target?.capabilities.supportsModelSelection && (target.modelList.length > 0 || aggregatedGroups.some((g) => g.models.length > 0)) ? (
+            <select aria-label="模型" value={model} disabled={readOnly} onChange={(event) => changeModel(event.target.value)}>
+              <option value="">{target.defaultModel ? `默认模型 · ${formatModelSelectionLabel(target.defaultModel, aggregatedGroups)}` : '默认模型'}</option>
+              {target.instanceId === 'direct-model' && aggregatedGroups.some((g) => g.models.length > 0)
+                ? aggregatedGroups.map((group) => (
+                    <optgroup key={group.profileId} label={group.displayName}>
+                      {group.models.map((m) => (
+                        <option key={m.selectionKey} value={m.selectionKey}>{m.modelId}</option>
+                      ))}
+                    </optgroup>
+                  ))
+                : [...new Set([model, ...target.modelList].filter(Boolean))].map((value) => (
+                    <option key={value} value={value}>{formatModelSelectionLabel(value, aggregatedGroups)}</option>
+                  ))}
+            </select>
+          ) : target?.instanceId === 'direct-model' && (
+            <button type="button" className="home-chip home-more" title="前往模型与密钥添加 API Key 并启用模型"
+              onClick={() => window.dispatchEvent(new CustomEvent('bdtool:open-models'))}>
+              <KeyRound size={12} />配置模型
+            </button>
+          )}
           {!target?.capabilities.supportsModelSelection && managedModel &&
             <span className="composer-meta-pill" title="模型由原生端控制">{managedModel}</span>}
           {!!thinkingList.length && <select aria-label="思考档位" value={thinking} disabled={readOnly} onChange={(event) => edit({ thinking: event.target.value })}>

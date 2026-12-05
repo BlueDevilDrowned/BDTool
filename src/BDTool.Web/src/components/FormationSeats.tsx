@@ -1,6 +1,7 @@
 import { Plus, X } from 'lucide-react'
 import type { WorkbenchAgentTarget, WorkbenchFormationMemberRequest, WorkbenchFormationRole } from '../types/workbench'
 import { allowedThinking, defaultThinkingForModel } from '../lib/modelThinking'
+import { formatModelSelectionLabel } from '../lib/bdtoolApi'
 import { AgentMark, IconButton } from './ui'
 
 export const formationRoles: Record<WorkbenchFormationRole, string> = {
@@ -10,7 +11,7 @@ export const formationRoles: Record<WorkbenchFormationRole, string> = {
 export type FormationSeat = { id: string; role: WorkbenchFormationRole; targetKey: string; model: string; effort: string }
 const roles: WorkbenchFormationRole[] = ['executor', 'reviewer', 'outsider', 'learner']
 const limits = { coordinator: 1, executor: 4, reviewer: 63, outsider: 2, learner: 1 }
-const desktopModel = (target?: WorkbenchAgentTarget) => target?.provider === 'antigravity' || target?.provider === 'dsh'
+const desktopModel = (target?: WorkbenchAgentTarget) => target?.provider === 'antigravity' || (target?.provider === 'dsh' && target.instanceId !== 'direct-model')
 const targetOf = (targets: WorkbenchAgentTarget[], row: FormationSeat) => targets.find((target) => target.key === row.targetKey)
 
 export function newFormationSeat(role: WorkbenchFormationRole, targets: WorkbenchAgentTarget[], id: string): FormationSeat {
@@ -100,9 +101,9 @@ export function FormationSeats({ rows, targets, update }: {
         {target && <div className="formation-field-grid">
           {!desktopModel(target) && target.capabilities.supportsModelSelection ? <label>模型<select aria-label={`${name}模型`} value={row.model}
             onChange={(event) => change(row, { model: event.target.value })}>
-            <option value="">{target.defaultModel || '实例默认'}</option>
-            {models.map((model) => <option key={model}>{model}</option>)}
-          </select></label> : target.defaultModel && <div className="formation-readonly" title="沿用原生会话模型"><span>模型 · 桌面端</span><strong className="truncate">{target.defaultModel}</strong></div>}
+            <option value="">{target.defaultModel ? formatModelSelectionLabel(target.defaultModel) : '实例默认'}</option>
+            {models.map((model) => <option key={model} value={model}>{formatModelSelectionLabel(model)}</option>)}
+          </select></label> : target.defaultModel && <div className="formation-readonly" title="沿用原生会话模型"><span>模型 · 桌面端</span><strong className="truncate">{formatModelSelectionLabel(target.defaultModel)}</strong></div>}
           {!!effortList.length && <label>思考档位<select aria-label={`${name}思考档位`} value={effortList.includes(row.effort) ? row.effort : ''}
             onChange={(event) => change(row, { effort: event.target.value }, true)}>
             <option value="">{defaultEffort && effortList.includes(defaultEffort) ? defaultEffort : '默认档位'}</option>

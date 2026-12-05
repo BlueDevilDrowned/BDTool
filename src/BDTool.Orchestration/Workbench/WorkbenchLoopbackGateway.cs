@@ -455,6 +455,22 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable
                 result = await ListFormationsSummaryAsync(cancellationToken).ConfigureAwait(false);
                 break;
 
+            case ["formations"] when method == "POST":
+                var formBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+                result = await CreateFormationAsync(formBody, cancellationToken).ConfigureAwait(false);
+                status = 201;
+                break;
+
+            case ["formations", var runId, "attach"] when method == "POST":
+                var attachBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+                result = await AttachFormationAsync(runId, RequiredText(attachBody, "workspaceId"), cancellationToken).ConfigureAwait(false);
+                break;
+
+            case ["formations", var runId, "action"] when method == "POST":
+                var actBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+                result = await ApplyFormationActionAsync(runId, RequiredText(actBody, "action"), cancellationToken).ConfigureAwait(false);
+                break;
+
             case ["workspaces"] when method == "GET":
                 result = _store.ListWorkspaces();
                 break;
@@ -647,10 +663,31 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable
 
         var directProfiles = profiles.Where(p => p.ProviderKind is ModelProviderKind.OpenAiCompatible
             or ModelProviderKind.OpenAiResponses or ModelProviderKind.Anthropic or ModelProviderKind.Gemini).ToList();
-        var directModels = directProfiles.Select(p => $"{p.Id}::{p.DisplayName} ({p.ModelId})").ToList();
-        var defaultDirectModel = activeProfile is not null && directProfiles.Any(p => p.Id == activeProfile.Id)
-            ? $"{activeProfile.Id}::{activeProfile.DisplayName} ({activeProfile.ModelId})"
-            : directModels.FirstOrDefault() ?? "default";
+
+        // 嵌合模式：汇总所有启用 Key 下勾选的模型，每个选项编码为 agg::{profileId}::{modelId}
+        var directModels = new List<string>();
+        foreach (var profile in directProfiles)
+        {
+            var models = GetEffectiveEnabledModels(profile);
+            foreach (var model in models)
+            {
+                directModels.Add(BuildAggregatedModelKey(profile.Id, model));
+            }
+        }
+
+        string defaultDirectModel = string.Empty;
+        if (activeProfile is not null && directProfiles.Any(p => p.Id == activeProfile.Id))
+        {
+            var activeEnabled = GetEffectiveEnabledModels(activeProfile);
+            if (activeEnabled.Count > 0)
+            {
+                defaultDirectModel = BuildAggregatedModelKey(activeProfile.Id, activeEnabled[0]);
+            }
+        }
+        if (string.IsNullOrEmpty(defaultDirectModel))
+        {
+            defaultDirectModel = directModels.FirstOrDefault() ?? string.Empty;
+        }
 
         var result = new List<WorkbenchAgentTargetDto>();
         foreach (var backend in backends)
@@ -660,10 +697,12 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable
             var modelList = isDirect
                 ? directModels
                 : profiles.Where(p => MatchesBackend(p.ProviderKind, backend.Id))
-                    .Select(p => $"{p.Id}::{p.DisplayName} ({p.ModelId})")
+                    .SelectMany(p => GetEffectiveEnabledModels(p).Select(m => BuildAggregatedModelKey(p.Id, m)))
                     .ToList();
             var defaultModel = isDirect ? defaultDirectModel : (modelList.FirstOrDefault() ?? backend.Id);
-            var availability = backend.Available ? "ready" : "unavailable";
+            var availability = isDirect
+                ? (directModels.Count > 0 ? "ready" : "unavailable")
+                : (backend.Available ? "ready" : "unavailable");
 
             result.Add(new WorkbenchAgentTargetDto(
                 $"{provider}:{instanceId}",
@@ -679,7 +718,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable
                     SupportsTools: true,
                     SupportsApprovals: true,
                     SupportsCancel: true,
-                    SupportsModelSelection: modelList.Count > 0,
+                    SupportsModelSelection: isDirect || modelList.Count > 0,
                     SupportsThinking: isDirect,
                     SupportsExternalHistory: false,
                     HistoryScope: "workspace",
@@ -691,7 +730,9 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable
                     SupportsSteer: false,
                     SupportsPermissionMode: true,
                     SupportsContextUsage: false),
-                backend.StatusNote,
+                isDirect && directModels.Count == 0
+                    ? "请先在「模型与密钥」添加 API Key 并启用至少一个模型"
+                    : backend.StatusNote,
                 DefaultThinking: isDirect ? (activeProfile?.ReasoningEffort ?? "medium") : null,
                 Badge: isDirect ? "AI" : backend.Id switch
                 {
@@ -703,6 +744,22 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable
 
         return result;
     }
+
+    private static List<string> GetEffectiveEnabledModels(ModelProfile profile)
+    {
+        if (profile.EnabledModelsConfigured || profile.EnabledModels is { Count: > 0 })
+        {
+            return (profile.EnabledModels ?? [])
+                .Where(m => !string.IsNullOrWhiteSpace(m))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+        }
+
+        return string.IsNullOrWhiteSpace(profile.ModelId) ? [] : [profile.ModelId.Trim()];
+    }
+
+    internal static string BuildAggregatedModelKey(string profileId, string modelId) =>
+        $"agg::{profileId}::{modelId}";
 
     private static bool MatchesBackend(ModelProviderKind kind, string backendId) => backendId switch
     {
@@ -916,7 +973,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable
         }
 
         var requestedModel = OptionalText(body, "model");
-        var requestedProfileId = OptionalText(body, "profileId") ?? ResolveProfileIdFromSelection(requestedModel);
+        var (resolvedProfileId, resolvedModelId) = ResolveModelSelection(requestedModel, OptionalText(body, "profileId"));
         var thinking = OptionalText(body, "thinking");
         var permissionWire = OptionalText(body, "permissionMode");
 
@@ -934,7 +991,11 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable
             }
 
             var workspace = RequireWorkspace(seat.WorkspaceId);
-            var effectiveModel = requestedModel ?? seat.Model;
+            var effectiveModel = !string.IsNullOrWhiteSpace(requestedModel) ? requestedModel : seat.Model;
+            if (string.IsNullOrWhiteSpace(resolvedProfileId) && string.IsNullOrWhiteSpace(resolvedModelId))
+            {
+                (resolvedProfileId, resolvedModelId) = ResolveModelSelection(seat.Model, null);
+            }
             var effectiveThinking = thinking ?? seat.Thinking;
             var effectivePermission = permissionWire ?? seat.PermissionMode;
             var turnId = "turn-" + Guid.NewGuid().ToString("N")[..12];
@@ -975,7 +1036,8 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable
                 ProjectPath = workspace.RootPath,
                 Prompt = prompt,
                 BackendId = backendId,
-                ProfileId = requestedProfileId ?? _modelProfiles.GetActiveProfile()?.Id ?? string.Empty,
+                ProfileId = resolvedProfileId ?? _modelProfiles.GetActiveProfile()?.Id ?? string.Empty,
+                ModelId = resolvedModelId ?? string.Empty,
                 PermissionMode = WorkbenchWorkspaceStore.MapWireToPermission(effectivePermission),
                 ActiveProviderId = activeProviderId
             };
@@ -1276,18 +1338,41 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable
         }
     }
 
-    private string? ResolveProfileIdFromSelection(string? selection)
+    private string? ResolveProfileIdFromSelection(string? selection) =>
+        ResolveModelSelection(selection, null).ProfileId;
+
+    private (string? ProfileId, string? ModelId) ResolveModelSelection(string? selection, string? explicitProfileId)
     {
-        if (string.IsNullOrWhiteSpace(selection))
+        if (!string.IsNullOrWhiteSpace(selection) && selection.StartsWith("agg::", StringComparison.Ordinal))
         {
-            return null;
+            var parts = selection.Split("::", 3, StringSplitOptions.None);
+            if (parts.Length == 3)
+            {
+                return (string.IsNullOrWhiteSpace(parts[1]) ? explicitProfileId : parts[1],
+                    string.IsNullOrWhiteSpace(parts[2]) ? null : parts[2]);
+            }
         }
 
-        var marker = selection.IndexOf("::", StringComparison.Ordinal);
-        var candidate = marker > 0 ? selection[..marker] : selection.Trim();
         var profiles = _modelProfiles.ListProfiles();
-        return profiles.FirstOrDefault(p => string.Equals(p.Id, candidate, StringComparison.OrdinalIgnoreCase))?.Id
-            ?? profiles.FirstOrDefault(p => string.Equals(p.ModelId, candidate, StringComparison.OrdinalIgnoreCase))?.Id;
+        if (!string.IsNullOrWhiteSpace(selection))
+        {
+            var marker = selection.IndexOf("::", StringComparison.Ordinal);
+            var candidate = marker > 0 ? selection[..marker] : selection.Trim();
+            var byId = profiles.FirstOrDefault(p => string.Equals(p.Id, candidate, StringComparison.OrdinalIgnoreCase));
+            if (byId is not null)
+            {
+                return (byId.Id, byId.ModelId);
+            }
+
+            var byEnabled = profiles.FirstOrDefault(p => GetEffectiveEnabledModels(p)
+                .Any(m => string.Equals(m, candidate, StringComparison.OrdinalIgnoreCase)));
+            if (byEnabled is not null)
+            {
+                return (byEnabled.Id, candidate);
+            }
+        }
+
+        return (explicitProfileId, null);
     }
 
     private WorkbenchActivitySnapshotDto BuildActivitySnapshot()
@@ -1326,17 +1411,308 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable
     {
         var services = ResolveWorkspaceServices(_store.ListWorkspaces().FirstOrDefault()?.Id);
         var result = await services.Formation.ListFormationsAsync(cancellationToken).ConfigureAwait(false);
-        return new
+        var groups = _store.ListGroups();
+        var seats = _store.ListSeats();
+
+        var runs = result.Data.Formations.Select(r =>
         {
-            runs = result.Data.Formations.Select(r => new
+            var group = groups.FirstOrDefault(g => string.Equals(g.FormationRunId, r.Id, StringComparison.Ordinal));
+            var groupSeats = group is not null ? seats.Where(s => s.GroupId == group.Id).ToList() : [];
+            var archived = group?.Archived ?? string.Equals(r.Status, "Archived", StringComparison.OrdinalIgnoreCase);
+            var state = archived ? "completed" : string.Equals(r.Status, "Completed", StringComparison.OrdinalIgnoreCase) ? "completed" : "active";
+            var status = archived ? "archived" : string.Equals(r.Status, "Blocked", StringComparison.OrdinalIgnoreCase) ? "blocked" : "inProgress";
+            var members = groupSeats.Select(s => new
+            {
+                id = s.FormationMemberId ?? s.Id,
+                role = s.FormationMemberId?.Split(':')[0] ?? "executor",
+                displayName = s.Title,
+                instanceId = s.InstanceId,
+                provider = s.Provider,
+                model = s.Model,
+                effort = s.Thinking,
+                sessionId = s.Id,
+                dispatchMode = "session",
+                running = _activeTurns.ContainsKey(s.Id) || s.Running
+            }).ToList();
+
+            return new
             {
                 runId = r.Id,
                 theme = r.Objective,
-                state = r.Status.ToLowerInvariant(),
-                status = r.Status.ToLowerInvariant(),
+                state,
+                status,
+                setupOnly = false,
+                archived,
+                maxParallel = 4,
+                memberCount = Math.Max(r.SeatCount, members.Count),
+                runningCount = members.Count(m => m.running),
+                groupId = group?.Id,
+                createdAt = r.CreatedAt,
+                members
+            };
+        }).ToList();
+
+        var presets = new[]
+        {
+            new
+            {
+                id = "solo-review",
+                name = "统筹 + 执行 + 审核（标准三席）",
+                description = "1 位统筹拆解 Unity 任务，1 位执行操作/编码，1 位审核把关",
+                roles = new[] { "coordinator", "executor", "reviewer" }
+            },
+            new
+            {
+                id = "dual-exec",
+                name = "统筹 + 双执行 + 审核（并行四席）",
+                description = "并行推进多个独立场景或脚本子任务",
+                roles = new[] { "coordinator", "executor", "executor", "reviewer" }
+            },
+            new
+            {
+                id = "fast-pair",
+                name = "统筹 + 执行（轻量双席）",
+                description = "快速拆解并直接执行",
+                roles = new[] { "coordinator", "executor" }
+            }
+        };
+
+        return new
+        {
+            runs,
+            templates = Array.Empty<object>(),
+            presets
+        };
+    }
+
+    private async Task<object> CreateFormationAsync(JsonElement body, CancellationToken cancellationToken)
+    {
+        var workspaceId = RequiredText(body, "workspaceId");
+        var workspace = RequireWorkspace(workspaceId);
+        var services = ResolveWorkspaceServices(workspaceId);
+        var theme = OptionalText(body, "theme")?.Trim();
+        var requirement = OptionalText(body, "requirement")?.Trim();
+        var objective = !string.IsNullOrWhiteSpace(theme) ? theme : (!string.IsNullOrWhiteSpace(requirement) ? requirement : "协作编队");
+        var formationId = "fmt-" + Guid.NewGuid().ToString("N")[..12];
+
+        var createRes = await services.Formation.CreateFormationAsync(new BDTool.Contracts.Formation.CreateFormationRequest
+        {
+            FormationId = formationId,
+            Objective = objective,
+            RequestId = "req-" + Guid.NewGuid().ToString("N")[..12]
+        }, cancellationToken).ConfigureAwait(false);
+
+        if (createRes.Status != BDTool.Contracts.OperationStatus.Completed)
+        {
+            throw new InvalidOperationException(createRes.Errors.FirstOrDefault()?.Message ?? "创建编队失败");
+        }
+
+        var memberElements = Field(body, "members");
+        var members = new List<(string Role, string InstanceId, string Model, string Effort)>();
+        if (memberElements.ValueKind == JsonValueKind.Array && memberElements.GetArrayLength() > 0)
+        {
+            foreach (var item in memberElements.EnumerateArray())
+            {
+                var role = OptionalText(item, "role") ?? "executor";
+                var inst = OptionalText(item, "instanceId") ?? AgentWorkbenchService.DirectModelBackendId;
+                var model = OptionalText(item, "model") ?? string.Empty;
+                var effort = OptionalText(item, "effort") ?? string.Empty;
+                members.Add((role, inst, model, effort));
+            }
+        }
+        else
+        {
+            members.Add(("coordinator", AgentWorkbenchService.DirectModelBackendId, string.Empty, string.Empty));
+            members.Add(("executor", AgentWorkbenchService.DirectModelBackendId, string.Empty, string.Empty));
+            members.Add(("reviewer", AgentWorkbenchService.DirectModelBackendId, string.Empty, string.Empty));
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        var groupId = "grp-" + formationId;
+        var group = new WorkbenchThreadGroupDto(groupId, workspace.Id, "formation", objective, formationId, false, now, now);
+        var seats = new List<WorkbenchSeatSessionDto>();
+        var memberSummaries = new List<object>();
+
+        lock (_seatGate)
+        {
+            _store.SaveGroup(group);
+            for (var i = 0; i < members.Count; i++)
+            {
+                var m = members[i];
+                var (provider, instanceId) = WorkbenchWorkspaceStore.MapBackendToWire(m.InstanceId);
+                var roleLabel = m.Role switch
+                {
+                    "coordinator" => "统筹",
+                    "reviewer" => "审核",
+                    "outsider" => "外援",
+                    "learner" => "学习",
+                    _ => "执行"
+                };
+                var seatTitle = $"{roleLabel} · {objective}";
+                var (profId, _) = ResolveModelSelection(m.Model, null);
+                var session = _agentWorkbench.CreateSession(workspace.RootPath, seatTitle, m.InstanceId, profId ?? string.Empty);
+                var memberId = $"{m.Role}:{i + 1}";
+                var seat = new WorkbenchSeatSessionDto(
+                    session.SessionId,
+                    groupId,
+                    workspace.Id,
+                    provider,
+                    instanceId,
+                    session.SessionId,
+                    seatTitle,
+                    m.Model,
+                    m.Effort,
+                    "workbench",
+                    memberId,
+                    WorkbenchWorkspaceStore.MapPermissionToWire(_agentWorkbench.GetSession(workspace.RootPath, session.SessionId)?.PermissionMode ?? AgentPermissionMode.ConfirmWrites),
+                    false,
+                    null,
+                    workspace.RootPath,
+                    false,
+                    false,
+                    0,
+                    now,
+                    now);
+                _store.SaveSeat(seat);
+                seats.Add(seat);
+                memberSummaries.Add(new
+                {
+                    id = memberId,
+                    role = m.Role,
+                    displayName = seatTitle,
+                    instanceId,
+                    provider,
+                    model = m.Model,
+                    effort = m.Effort,
+                    sessionId = seat.Id,
+                    dispatchMode = "session",
+                    running = false
+                });
+            }
+        }
+
+        return new
+        {
+            formation = new
+            {
+                runId = formationId,
+                theme = objective,
+                state = "active",
+                status = "inProgress",
+                setupOnly = false,
+                archived = false,
+                maxParallel = 4,
+                memberCount = seats.Count,
                 runningCount = 0,
-                updatedAt = r.UpdatedAt
-            })
+                groupId,
+                createdAt = now,
+                members = memberSummaries,
+                requirement
+            },
+            group,
+            seats,
+            startupError = (string?)null
+        };
+    }
+
+    private async Task<object> AttachFormationAsync(string runId, string workspaceId, CancellationToken cancellationToken)
+    {
+        var workspace = RequireWorkspace(workspaceId);
+        var services = ResolveWorkspaceServices(workspaceId);
+        var getRes = await services.Formation.GetFormationAsync(runId, includeReceipts: false, cancellationToken).ConfigureAwait(false);
+        var group = _store.ListGroups().FirstOrDefault(g => string.Equals(g.FormationRunId, runId, StringComparison.Ordinal));
+        if (group is null)
+        {
+            var now = DateTimeOffset.UtcNow;
+            var title = !string.IsNullOrWhiteSpace(getRes.Data?.Objective) ? getRes.Data.Objective : runId;
+            group = new WorkbenchThreadGroupDto("grp-" + runId, workspace.Id, "formation", title, runId, false, now, now);
+            _store.SaveGroup(group);
+        }
+
+        var seats = _store.ListSeats(group.Id);
+        return new
+        {
+            formation = new
+            {
+                runId,
+                theme = group.Title,
+                state = group.Archived ? "completed" : "active",
+                status = group.Archived ? "archived" : "inProgress",
+                setupOnly = false,
+                archived = group.Archived,
+                maxParallel = 4,
+                memberCount = seats.Count,
+                runningCount = 0,
+                groupId = group.Id,
+                createdAt = group.CreatedAt,
+                members = seats.Select(s => new
+                {
+                    id = s.FormationMemberId ?? s.Id,
+                    role = s.FormationMemberId?.Split(':')[0] ?? "executor",
+                    displayName = s.Title,
+                    instanceId = s.InstanceId,
+                    provider = s.Provider,
+                    model = s.Model,
+                    effort = s.Thinking,
+                    sessionId = s.Id,
+                    dispatchMode = "session",
+                    running = false
+                }).ToList()
+            },
+            group,
+            seats
+        };
+    }
+
+    private async Task<object> ApplyFormationActionAsync(string runId, string action, CancellationToken cancellationToken)
+    {
+        var group = _store.ListGroups().FirstOrDefault(g => string.Equals(g.FormationRunId, runId, StringComparison.Ordinal));
+        var archived = action == "archive" ? true : (action == "unarchive" ? false : (group?.Archived ?? false));
+        var paused = action == "pause";
+
+        if (group is not null)
+        {
+            group = group with { Archived = archived, UpdatedAt = DateTimeOffset.UtcNow };
+            _store.SaveGroup(group);
+        }
+
+        if (action == "archive")
+        {
+            var services = ResolveWorkspaceServices(group?.WorkspaceId);
+            await services.Formation.ArchiveFormationAsync(new BDTool.Contracts.Formation.TaskCommandRequest
+            {
+                FormationId = runId,
+                RequestId = "req-" + Guid.NewGuid().ToString("N")[..12]
+            }, cancellationToken).ConfigureAwait(false);
+        }
+
+        var seats = group is not null ? _store.ListSeats(group.Id) : [];
+        return new
+        {
+            runId,
+            theme = group?.Title ?? runId,
+            state = paused ? "paused" : (archived ? "completed" : "active"),
+            status = archived ? "archived" : "inProgress",
+            setupOnly = false,
+            archived,
+            maxParallel = 4,
+            memberCount = seats.Count,
+            runningCount = 0,
+            groupId = group?.Id,
+            createdAt = group?.CreatedAt ?? DateTimeOffset.UtcNow,
+            members = seats.Select(s => new
+            {
+                id = s.FormationMemberId ?? s.Id,
+                role = s.FormationMemberId?.Split(':')[0] ?? "executor",
+                displayName = s.Title,
+                instanceId = s.InstanceId,
+                provider = s.Provider,
+                model = s.Model,
+                effort = s.Thinking,
+                sessionId = s.Id,
+                dispatchMode = "session",
+                running = false
+            }).ToList()
         };
     }
 

@@ -1,8 +1,10 @@
-import { useLayoutEffect, useRef, useState } from 'react'
-import { ArrowUp, Folder, LoaderCircle, SlidersHorizontal } from 'lucide-react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { ArrowUp, Cpu, Folder, KeyRound, LoaderCircle, SlidersHorizontal } from 'lucide-react'
 import type { WorkbenchAgentTarget, WorkbenchPermissionMode, WorkbenchWorkspace } from '../types/workbench'
 import type { Workbench } from '../store/workbenchStore'
 import { errorText } from '../lib/api'
+import { bdtoolApi, formatModelSelectionLabel } from '../lib/bdtoolApi'
+import type { BdtoolAggregatedModelGroup } from '../lib/bdtoolApi'
 import { agentStatusLabels } from './AgentStatusRow'
 import { AgentMark, BrandMark, ErrorLine } from './ui'
 
@@ -18,7 +20,13 @@ export function HomeComposer({ workbench, workspace, workspaces, targets, permis
   workbench: Workbench; workspace: WorkbenchWorkspace; workspaces: WorkbenchWorkspace[]; targets: WorkbenchAgentTarget[]
   permissionMode: WorkbenchPermissionMode; online: boolean; more: () => void
 }) {
-  const [targetKey, setTargetKey] = useState(() => targets.find((entry) => entry.availability === 'ready')?.key ?? targets[0]?.key ?? '')
+  const [targetKey, setTargetKey] = useState(() =>
+    targets.find((entry) => entry.instanceId === 'direct-model' && entry.availability === 'ready')?.key
+    ?? targets.find((entry) => entry.availability === 'ready')?.key
+    ?? targets[0]?.key
+    ?? '')
+  const [selectedModel, setSelectedModel] = useState('')
+  const [aggregatedGroups, setAggregatedGroups] = useState<BdtoolAggregatedModelGroup[]>([])
   const [prompt, setPrompt] = useState('')
   const [pending, setPending] = useState('')
   const [error, setError] = useState('')
@@ -28,6 +36,15 @@ export function HomeComposer({ workbench, workspace, workspaces, targets, permis
   const target = targets.find((entry) => entry.key === targetKey)
   const ready = target?.availability === 'ready'
   const canSend = online && ready && !!prompt.trim()
+
+  useEffect(() => {
+    if (!online) return
+    let active = true
+    void bdtoolApi.aggregatedModels().then((res) => {
+      if (active && Array.isArray(res?.groups)) setAggregatedGroups(res.groups)
+    }, () => {})
+    return () => { active = false }
+  }, [online, targets])
 
   useLayoutEffect(() => {
     mounted.current = true
@@ -45,21 +62,28 @@ export function HomeComposer({ workbench, workspace, workspaces, targets, permis
     if (error) input.current?.focus()
   }, [error])
 
+  const hasAggregated = aggregatedGroups.some((g) => g.models.length > 0)
+  const fallbackModels = target?.modelList ?? []
+  const showModelSelect = (target?.capabilities.supportsModelSelection ?? false) || hasAggregated
+  const effectiveDefault = target?.defaultModel || aggregatedGroups.find((g) => g.isActive)?.models[0]?.selectionKey || aggregatedGroups[0]?.models[0]?.selectionKey || ''
+
   async function submit() {
     if (!canSend || !target || creating.current) return
     const text = prompt.trim()
     const clientRequestId = crypto.randomUUID()
+    const modelToUse = selectedModel || undefined
     creating.current = true
     setPending(text)
     setPrompt('')
     setError('')
     try {
       const result = await workbench.api.createGroup({ workspaceId: workspace.id, kind: 'single', title: sessionTitle(text),
-        provider: target.provider, instanceId: target.instanceId, deferNativeSession: true })
+        provider: target.provider, instanceId: target.instanceId, ...(modelToUse ? { model: modelToUse } : {}), deferNativeSession: true })
       const current = workbench.store.getState()
       workbench.saveSession(result.group, result.seat, mounted.current && !current.seatId && current.workspaceId === workspace.id)
-      workbench.editDraft(result.seat.id, (draft) => ({ ...draft, prompt: text }))
+      workbench.editDraft(result.seat.id, (draft) => ({ ...draft, prompt: text, ...(modelToUse ? { model: modelToUse } : {}) }))
       workbench.outgoing.submit(result.seat.id, { clientRequestId, prompt: text,
+        ...(modelToUse ? { model: modelToUse } : {}),
         ...(target.capabilities.supportsPermissionMode ? { permissionMode } : {}) }, target.capabilities.supportsSteer === true)
     } catch (failure) {
       if (mounted.current) {
@@ -83,7 +107,7 @@ export function HomeComposer({ workbench, workspace, workspaces, targets, permis
     <div className="home-hero">
       <div className="empty-icon"><BrandMark /></div>
       <h2>今天想让 Agent 做点什么</h2>
-      <p>输入任务直接开始，或在下方切换 Agent 与项目</p>
+      <p>输入任务直接开始，或在下方切换模型、Agent 与项目</p>
     </div>
     <form className="composer home-composer" aria-label="开始新会话" onSubmit={(event) => { event.preventDefault(); void submit() }}>
       <textarea ref={input} rows={2} value={prompt} aria-label="新会话首条消息"
@@ -98,12 +122,35 @@ export function HomeComposer({ workbench, workspace, workspaces, targets, permis
       <div className="composer-controls">
         <div className="composer-options">
           <label className="home-chip"><AgentMark target={target} />
-            <select aria-label="新会话 Agent" value={targetKey} onChange={(event) => setTargetKey(event.target.value)}>
+            <select aria-label="新会话 Agent" value={targetKey} onChange={(event) => { setTargetKey(event.target.value); setSelectedModel('') }}>
               {targets.map((entry) => <option key={entry.key} value={entry.key}>
                 {entry.displayName}{entry.availability === 'ready' ? '' : `（${agentStatusLabels[entry.availability]}）`}
               </option>)}
             </select>
           </label>
+          {showModelSelect && (hasAggregated || fallbackModels.length > 0) ? (
+            <label className="home-chip"><Cpu size={13} />
+              <select aria-label="新会话模型" value={selectedModel} onChange={(event) => setSelectedModel(event.target.value)}>
+                <option value="">{effectiveDefault ? `默认 · ${formatModelSelectionLabel(effectiveDefault, aggregatedGroups)}` : '默认模型'}</option>
+                {target?.instanceId === 'direct-model' && hasAggregated
+                  ? aggregatedGroups.map((group) => (
+                      <optgroup key={group.profileId} label={group.displayName}>
+                        {group.models.map((m) => (
+                          <option key={m.selectionKey} value={m.selectionKey}>{m.modelId}</option>
+                        ))}
+                      </optgroup>
+                    ))
+                  : [...new Set(fallbackModels.filter(Boolean))].map((value) => (
+                      <option key={value} value={value}>{formatModelSelectionLabel(value, aggregatedGroups)}</option>
+                    ))}
+              </select>
+            </label>
+          ) : (
+            <button type="button" className="home-chip home-more" title="前往模型与密钥添加 API Key 并启用模型"
+              onClick={() => window.dispatchEvent(new CustomEvent('bdtool:open-models'))}>
+              <KeyRound size={13} />配置模型 / Key
+            </button>
+          )}
           <label className="home-chip"><Folder size={14} />
             <select aria-label="新会话项目" value={workspace.id} onChange={(event) => workbench.selectWorkspace(event.target.value)}>
               {workspaces.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}

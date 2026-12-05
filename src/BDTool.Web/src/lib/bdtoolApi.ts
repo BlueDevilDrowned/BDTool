@@ -23,9 +23,34 @@ export interface BdtoolModelProfile {
   systemPrompt: string
   hasApiKey: boolean
   maskedApiKey: string
+  enabledModels: string[]
+  enabledModelsConfigured?: boolean
+  discoveredModels: string[]
   isActive: boolean
   createdAtUtc: string
   updatedAtUtc: string
+}
+
+export interface BdtoolAggregatedModelEntry {
+  selectionKey: string
+  profileId: string
+  profileName: string
+  modelId: string
+}
+
+export interface BdtoolAggregatedModelGroup {
+  profileId: string
+  displayName: string
+  providerKind: ModelProviderKind | number
+  hasApiKey: boolean
+  isActive: boolean
+  models: BdtoolAggregatedModelEntry[]
+}
+
+export interface BdtoolAggregatedModelsResponse {
+  activeProfileId: string
+  groups: BdtoolAggregatedModelGroup[]
+  totalModels: number
 }
 
 export interface BdtoolModelProfilesResponse {
@@ -158,6 +183,19 @@ export function artifactContentSrc(url: string) {
   return parsed.pathname + parsed.search
 }
 
+export function formatModelSelectionLabel(value: string, groups?: BdtoolAggregatedModelGroup[]): string {
+  if (!value) return ''
+  if (value.startsWith('agg::')) {
+    const [, profileId, modelId] = value.split('::', 3)
+    const groupName = groups?.find((g) => g.profileId === profileId)?.displayName
+    return groupName ? `${modelId} · ${groupName}` : (modelId || value)
+  }
+  if (value.includes('::')) {
+    return value.split('::', 2)[1] || value
+  }
+  return value
+}
+
 export const bdtoolApi = {
   profiles: () => bdRequest<BdtoolModelProfilesResponse>('/profiles'),
   saveProfile: (payload: {
@@ -172,8 +210,13 @@ export const bdtoolApi = {
     extraHeadersJson?: string
     systemPrompt?: string
     apiKey?: string | null
+    enabledModels?: string[]
+    discoveredModels?: string[]
     setActive?: boolean
   }) => bdRequest<{ profile: BdtoolModelProfile } & BdtoolModelProfilesResponse>('/profiles', 'POST', payload),
+  updateProfileModels: (id: string, enabledModels: string[], discoveredModels?: string[]) =>
+    bdRequest<{ profile: BdtoolModelProfile } & BdtoolModelProfilesResponse>(`/profiles/${encodeURIComponent(id)}/models`, 'PUT', { enabledModels, discoveredModels }),
+  aggregatedModels: () => bdRequest<BdtoolAggregatedModelsResponse>('/models/aggregated'),
   activateProfile: (id: string) => bdRequest<BdtoolModelProfilesResponse>(`/profiles/${encodeURIComponent(id)}/activate`, 'POST', {}),
   probeProfile: (id: string) => bdRequest<BdtoolModelProbeResult>(`/profiles/${encodeURIComponent(id)}/probe`, 'POST', {}),
   syncCli: (id: string, targetHost: 'codex' | 'claude', workspaceId?: string) =>

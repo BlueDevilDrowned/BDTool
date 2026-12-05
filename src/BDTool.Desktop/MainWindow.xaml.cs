@@ -48,11 +48,11 @@ public partial class MainWindow : Window
             ApplyTitleBarTheme(themeOverride);
         }
 
-        // 等待前端连接状态变为 online 且主头部渲染完毕
+        // 等待前端连接状态变为 online 且工作台主内容（bootstrapReady）渲染完毕
         for (var i = 0; i < 60; i++)
         {
             var ready = await core.ExecuteScriptAsync(
-                "(() => Boolean(document.querySelector('.workspace-header') && !document.querySelector('.connection-banner')))()");
+                "(() => Boolean(document.querySelector('.workspace-header') && !document.querySelector('.connection-banner') && (document.querySelector('.home-composer') || document.querySelector('.chat-main'))))()");
             if (string.Equals(ready, "true", StringComparison.OrdinalIgnoreCase))
             {
                 break;

@@ -342,6 +342,47 @@ public sealed partial class WorkbenchLoopbackGateway
 
             case ["bdtool", "profiles", var profileId, "probe"] when method == "POST":
                 result = await _modelProfiles.ProbeProfileAsync(profileId, cancellationToken).ConfigureAwait(false);
+                BroadcastTargetsUpdated();
+                break;
+
+            case ["bdtool", "profiles", var profileId, "models"] when method == "PUT":
+                var modelsBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+                var current = _modelProfiles.ListProfiles().FirstOrDefault(p => string.Equals(p.Id, profileId, StringComparison.Ordinal))
+                    ?? throw NotFound("配置档不存在");
+                var enabledList = Field(modelsBody, "enabledModels").ValueKind == JsonValueKind.Array
+                    ? Field(modelsBody, "enabledModels").EnumerateArray().Where(e => e.ValueKind == JsonValueKind.String).Select(e => e.GetString()!).ToList()
+                    : current.EnabledModels.ToList();
+                var discoveredList = Field(modelsBody, "discoveredModels").ValueKind == JsonValueKind.Array
+                    ? Field(modelsBody, "discoveredModels").EnumerateArray().Where(e => e.ValueKind == JsonValueKind.String).Select(e => e.GetString()!).ToList()
+                    : current.DiscoveredModels.ToList();
+                var updatedProfile = _modelProfiles.SaveProfile(new ModelProfileSaveRequest
+                {
+                    Id = current.Id,
+                    DisplayName = current.DisplayName,
+                    ProviderKind = current.ProviderKind,
+                    BaseUrl = current.BaseUrl,
+                    ModelId = enabledList.FirstOrDefault() ?? current.ModelId,
+                    ReasoningEffort = current.ReasoningEffort,
+                    CustomCliCommand = current.CustomCliCommand,
+                    CustomCliArgs = current.CustomCliArgs,
+                    ExtraHeadersJson = current.ExtraHeadersJson,
+                    SystemPrompt = current.SystemPrompt,
+                    ApiKey = null,
+                    EnabledModels = enabledList,
+                    DiscoveredModels = discoveredList,
+                    SetActive = current.IsActive
+                });
+                BroadcastTargetsUpdated();
+                result = new
+                {
+                    profile = updatedProfile,
+                    profiles = _modelProfiles.ListProfiles(),
+                    activeProfileId = _modelProfiles.GetActiveProfile()?.Id ?? string.Empty
+                };
+                break;
+
+            case ["bdtool", "models", "aggregated"] when method == "GET":
+                result = BuildAggregatedModelsResponse();
                 break;
 
             case ["bdtool", "profiles", var profileId, "sync-cli"] when method == "POST":
@@ -436,6 +477,43 @@ public sealed partial class WorkbenchLoopbackGateway
         }
 
         await WriteJsonAsync(context.Response, 200, result!, cancellationToken).ConfigureAwait(false);
+    }
+
+    private object BuildAggregatedModelsResponse()
+    {
+        var profiles = _modelProfiles.ListProfiles();
+        var activeId = _modelProfiles.GetActiveProfile()?.Id ?? string.Empty;
+        var groups = profiles
+            .Where(p => p.ProviderKind is ModelProviderKind.OpenAiCompatible
+                or ModelProviderKind.OpenAiResponses or ModelProviderKind.Anthropic or ModelProviderKind.Gemini)
+            .Select(p =>
+            {
+                var enabled = GetEffectiveEnabledModels(p);
+                return new
+                {
+                    profileId = p.Id,
+                    displayName = p.DisplayName,
+                    providerKind = p.ProviderKind,
+                    hasApiKey = p.HasApiKey,
+                    isActive = p.Id == activeId,
+                    models = enabled.Select(m => new
+                    {
+                        selectionKey = BuildAggregatedModelKey(p.Id, m),
+                        profileId = p.Id,
+                        profileName = p.DisplayName,
+                        modelId = m
+                    }).ToList()
+                };
+            })
+            .Where(g => g.models.Count > 0)
+            .ToList();
+
+        return new
+        {
+            activeProfileId = activeId,
+            groups,
+            totalModels = groups.Sum(g => g.models.Count)
+        };
     }
 
     private async Task<object> ReadUnityStatusAsync(string? workspaceId, CancellationToken cancellationToken)

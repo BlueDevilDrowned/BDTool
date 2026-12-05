@@ -51,9 +51,11 @@ public sealed class DirectLlmAgentRunner
         ArgumentNullException.ThrowIfNull(onEvent);
 
         var apiKey = _profileStore.ResolveDecryptedApiKey(profile.Id);
-        var modelId = string.IsNullOrWhiteSpace(profile.ModelId)
-            ? GetDefaultModelId(profile.ProviderKind)
-            : profile.ModelId.Trim();
+        var modelId = !string.IsNullOrWhiteSpace(request.ModelId)
+            ? request.ModelId.Trim()
+            : (string.IsNullOrWhiteSpace(profile.ModelId)
+                ? GetDefaultModelId(profile.ProviderKind)
+                : profile.ModelId.Trim());
         assistantMessage.ModelId = modelId;
 
         var systemPrompt = BuildSystemPrompt(profile, request);

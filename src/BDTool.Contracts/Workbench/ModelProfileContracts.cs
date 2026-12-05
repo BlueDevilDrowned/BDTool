@@ -32,6 +32,9 @@ namespace BDTool.Contracts.Workbench
         public string SystemPrompt { get; set; } = string.Empty;
         public bool HasApiKey { get; set; }
         public string MaskedApiKey { get; set; } = string.Empty;
+        public List<string> EnabledModels { get; set; } = new List<string>();
+        public bool EnabledModelsConfigured { get; set; }
+        public List<string> DiscoveredModels { get; set; } = new List<string>();
         public bool IsActive { get; set; }
         public DateTimeOffset CreatedAtUtc { get; set; }
         public DateTimeOffset UpdatedAtUtc { get; set; }
@@ -51,6 +54,8 @@ namespace BDTool.Contracts.Workbench
         public string ExtraHeadersJson { get; set; } = "{}";
         public string SystemPrompt { get; set; } = string.Empty;
         public string? ApiKey { get; set; }
+        public List<string>? EnabledModels { get; set; }
+        public List<string>? DiscoveredModels { get; set; }
         public bool SetActive { get; set; }
     }
 
