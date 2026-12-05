@@ -31,7 +31,52 @@ namespace BDTool.Contracts.Unity
 
         public int StatesCount { get; set; }
 
+        public int LayersCount { get; set; }
+
+        public int TransitionsCount { get; set; }
+
+        public List<string> Layers { get; set; } = new List<string>();
+
+        public List<UnityAnimatorParameterSummary> Parameters { get; set; } = new List<UnityAnimatorParameterSummary>();
+
+        public List<UnityAnimatorStateSummary> States { get; set; } = new List<UnityAnimatorStateSummary>();
+
+        public List<UnityAnimatorTransitionSummary> Transitions { get; set; } = new List<UnityAnimatorTransitionSummary>();
+
         public string Message { get; set; } = string.Empty;
+    }
+
+    public sealed class UnityAnimatorParameterSummary
+    {
+        public string Name { get; set; } = string.Empty;
+        public string Type { get; set; } = string.Empty;
+        public string DefaultValue { get; set; } = string.Empty;
+    }
+
+    public sealed class UnityAnimatorStateSummary
+    {
+        public string Name { get; set; } = string.Empty;
+        public string LayerName { get; set; } = string.Empty;
+        public int LayerIndex { get; set; }
+        public bool IsDefault { get; set; }
+        public bool IsBlendTree { get; set; }
+        public string? MotionAssetPath { get; set; }
+        public string? MotionName { get; set; }
+        public int TransitionsCount { get; set; }
+    }
+
+    public sealed class UnityAnimatorTransitionSummary
+    {
+        public string LayerName { get; set; } = string.Empty;
+        public int LayerIndex { get; set; }
+        public string SourceState { get; set; } = string.Empty;
+        public string DestinationState { get; set; } = string.Empty;
+        public bool IsAnyState { get; set; }
+        public bool IsExit { get; set; }
+        public bool HasExitTime { get; set; }
+        public float ExitTime { get; set; }
+        public float Duration { get; set; }
+        public int ConditionsCount { get; set; }
     }
 
     public sealed class VerifyAnimatorWorkflowData

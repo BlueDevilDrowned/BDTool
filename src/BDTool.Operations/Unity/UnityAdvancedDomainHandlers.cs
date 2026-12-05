@@ -32,10 +32,34 @@ public sealed class UnityAnimatorControllerHandler : IOperationHandler
         "assetPath",
         "overwrite",
         "dryRun",
+        "layerIndex",
+        "layerName",
+        "layerWeight",
         "parameterName",
         "parameterType",
-        "stateName"
+        "stateName",
+        "clipAssetPath",
+        "sourceState",
+        "destinationState",
+        "isAnyState",
+        "isExit",
+        "hasExitTime",
+        "exitTime",
+        "transitionDuration",
+        "transitionIndex",
+        "conditionMode",
+        "conditionThreshold",
+        "blendTreeName",
+        "blendType",
+        "blendParameter",
+        "blendParameterY",
+        "blendChildren"
     ];
+
+    private static readonly JsonSerializerOptions s_animatorJsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    };
 
     public string OperationId => StableOperationId;
 
@@ -49,31 +73,36 @@ public sealed class UnityAnimatorControllerHandler : IOperationHandler
 
         string action;
         string assetPath;
-        bool overwrite;
         bool dryRun;
-        string? parameterName;
-        string? parameterType;
-        string? stateName;
+        string editorInput;
         try
         {
             using var doc = OperationInputParser.ParseObject(request.InputJson, s_allowedProperties);
             var root = doc.RootElement;
             action = (OperationInputParser.GetNullableString(root, "action")?.Trim() ?? "create").ToLowerInvariant();
             assetPath = OperationInputParser.RequireString(root, "assetPath").Trim().Replace('\\', '/');
-            overwrite = OperationInputParser.GetBoolean(root, "overwrite", false);
             dryRun = OperationInputParser.GetBoolean(root, "dryRun", true) || request.DryRun;
-            parameterName = OperationInputParser.GetNullableString(root, "parameterName")?.Trim();
-            parameterType = OperationInputParser.GetNullableString(root, "parameterType")?.Trim();
-            stateName = OperationInputParser.GetNullableString(root, "stateName")?.Trim();
 
             if (!assetPath.StartsWith("Assets/", StringComparison.Ordinal) || !assetPath.EndsWith(".controller", StringComparison.OrdinalIgnoreCase) || assetPath.Contains("..", StringComparison.Ordinal))
             {
                 throw new OperationInputException("assetPath 必须是项目 Assets/ 下的 .controller 相对路径。");
             }
-            if (action is not ("create" or "add_parameter" or "add_state" or "inspect"))
+            if (action is not (
+                "create" or "inspect" or "add_parameter" or "add_state" or
+                "add_layer" or "set_state_motion" or "add_transition" or "remove_transition" or
+                "add_condition" or "add_blend_tree"))
             {
-                throw new OperationInputException("action 仅支持 create、add_parameter、add_state 或 inspect。");
+                throw new OperationInputException("不支持的 Animator action：" + action);
             }
+
+            var parameterName = OperationInputParser.GetNullableString(root, "parameterName")?.Trim();
+            var stateName = OperationInputParser.GetNullableString(root, "stateName")?.Trim();
+            var clipAssetPath = OperationInputParser.GetNullableString(root, "clipAssetPath")?.Trim().Replace('\\', '/');
+            if (!string.IsNullOrWhiteSpace(clipAssetPath) && (!clipAssetPath.StartsWith("Assets/", StringComparison.Ordinal) || clipAssetPath.Contains("..", StringComparison.Ordinal)))
+            {
+                throw new OperationInputException("clipAssetPath 必须是 Assets/ 下的安全路径。");
+            }
+
             if (action == "add_parameter" && string.IsNullOrWhiteSpace(parameterName))
             {
                 throw new OperationInputException("add_parameter 需要提供 parameterName。");
@@ -82,6 +111,35 @@ public sealed class UnityAnimatorControllerHandler : IOperationHandler
             {
                 throw new OperationInputException("add_state 需要提供 stateName。");
             }
+            if (action == "add_layer" && string.IsNullOrWhiteSpace(OperationInputParser.GetNullableString(root, "layerName")))
+            {
+                throw new OperationInputException("add_layer 需要提供 layerName。");
+            }
+            if (action == "set_state_motion" && (string.IsNullOrWhiteSpace(stateName) || string.IsNullOrWhiteSpace(clipAssetPath)))
+            {
+                throw new OperationInputException("set_state_motion 需要提供 stateName 与 clipAssetPath。");
+            }
+            if (action == "add_condition" && string.IsNullOrWhiteSpace(parameterName))
+            {
+                throw new OperationInputException("add_condition 需要提供 parameterName。");
+            }
+            if (action == "add_blend_tree" && string.IsNullOrWhiteSpace(OperationInputParser.GetNullableString(root, "blendParameter")))
+            {
+                throw new OperationInputException("add_blend_tree 需要提供 blendParameter。");
+            }
+
+            var payload = new Dictionary<string, object?>(StringComparer.Ordinal);
+            foreach (var prop in root.EnumerateObject())
+            {
+                if (prop.Value.ValueKind != JsonValueKind.Null)
+                {
+                    payload[prop.Name] = prop.Value.Clone();
+                }
+            }
+            payload["action"] = action;
+            payload["assetPath"] = assetPath;
+            payload["dryRun"] = dryRun;
+            editorInput = JsonSerializer.Serialize(payload, s_animatorJsonOptions);
         }
         catch (OperationInputException exception)
         {
@@ -97,17 +155,6 @@ public sealed class UnityAnimatorControllerHandler : IOperationHandler
         {
             return OperationResults.Failure<UnityAnimatorControllerData>(ErrorCodes.InvalidArgument, "input", exception.Message);
         }
-
-        var editorInput = JsonSerializer.Serialize(new
-        {
-            action,
-            assetPath,
-            overwrite,
-            dryRun,
-            parameterName,
-            parameterType,
-            stateName
-        }, new JsonSerializerOptions(JsonSerializerDefaults.Web) { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull });
 
         EditorOperationResult editorResult;
         try

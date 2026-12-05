@@ -315,6 +315,14 @@ public static class BDToolComposition
         handlers.Register(new UnityAssetFindHandler());
         handlers.Register(new UnityGameObjectComponentRemoveHandler());
         handlers.Register(new UnityComponentInspectHandler());
+        handlers.Register(new UnityGenericComponentAddHandler());
+        handlers.Register(new UnitySerializedWriteHandler());
+        handlers.Register(new UnityMaterialManageHandler());
+        handlers.Register(new UnityScriptableObjectManageHandler());
+        handlers.Register(new UnityUiManageHandler());
+        handlers.Register(new UnityAssetImporterHandler());
+        handlers.Register(new UnityAssetUsagesHandler());
+        handlers.Register(new UnityAssetRefactorHandler());
         // 隔离移除没有普通 Handler，由同一绑定的专用路由执行；基础目录仍须与注册表完全一致。
         handlers.EnsureConsistent(baseCatalog);
 

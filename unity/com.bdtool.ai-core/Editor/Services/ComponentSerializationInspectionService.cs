@@ -160,7 +160,7 @@ namespace BDTool.UnityCore
             }
         }
 
-        private static GameObject ResolvePrefabChild(GameObject prefabRoot, string objectPath, out string resolvedObjectPath)
+        internal static GameObject ResolvePrefabChild(GameObject prefabRoot, string objectPath, out string resolvedObjectPath)
         {
             string rootPath = "/" + prefabRoot.name;
             if (string.IsNullOrWhiteSpace(objectPath) || objectPath == "/")
@@ -302,7 +302,7 @@ namespace BDTool.UnityCore
             }
         }
 
-        private static Component ResolveComponent(
+        internal static Component ResolveComponent(
             GameObject target,
             string componentType,
             int? componentIndex,
@@ -360,8 +360,8 @@ namespace BDTool.UnityCore
             return matching[matchPos].Value;
         }
 
-        private static List<SerializedPropertyEntryModel> ReadSerializedProperties(
-            Component component,
+        internal static List<SerializedPropertyEntryModel> ReadSerializedProperties(
+            UnityEngine.Object targetObject,
             string propertyFilter,
             int maxDepth,
             bool includeArrayElements,
@@ -373,7 +373,7 @@ namespace BDTool.UnityCore
             truncated = false;
             string filter = string.IsNullOrWhiteSpace(propertyFilter) ? null : propertyFilter.Trim();
 
-            using (var serializedObject = new SerializedObject(component))
+            using (var serializedObject = new SerializedObject(targetObject))
             {
                 SerializedProperty iterator = serializedObject.GetIterator();
                 bool enterChildren = true;

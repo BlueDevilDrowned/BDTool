@@ -50,7 +50,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             [CapabilityIds.UnityScreenshotCapture] = new(AkioTestsAndScreenshotProtocol.CaptureScreenshotToolName, true),
             [CapabilityIds.UnityBuildValidate] = new(AkioStage5Protocol.BuildPlayerToolName, true),
             [CapabilityIds.UnityBuildStatus] = new(AkioStage5Protocol.GetBuildStatusToolName, false),
-            [CapabilityIds.UnityAnimatorController] = new(AkioStage5Protocol.CreateAnimatorControllerToolName, true),
+            [CapabilityIds.UnityAnimatorController] = new(AkioStage13Protocol.AnimatorControllerToolName, true),
             [CapabilityIds.UnityProfilerSnapshot] = new(AkioStage5Protocol.ProfilerGetMetricsToolName, false),
             [CapabilityIds.UnityRuntimePlayMode] = new(AkioStage5Protocol.GetEditorStateToolName, false),
             ["unity.project.settings.get"] = new(AkioStage67Protocol.GetProjectSettingsToolName, false),
@@ -64,7 +64,15 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             ["project.console-get"] = new(AkioConsoleProtocol.GetToolName, false),
             [CapabilityIds.UnitySceneInspect] = new(AkioSceneInspectionProtocol.ToolName, false),
             ["unity.gameobject.inspect"] = new(AkioSceneInspectionProtocol.ToolName, false),
-            [CapabilityIds.UnityComponentInspect] = new(AkioComponentInspectProtocol.ToolName, false)
+            [CapabilityIds.UnityComponentInspect] = new(AkioComponentInspectProtocol.ToolName, false),
+            [CapabilityIds.UnityComponentAddGeneric] = new(AkioStage13Protocol.GenericComponentAddToolName, true),
+            [CapabilityIds.UnitySerializedWrite] = new(AkioStage13Protocol.SerializedWriteToolName, true),
+            [CapabilityIds.UnityMaterialManage] = new(AkioStage13Protocol.MaterialManageToolName, true),
+            [CapabilityIds.UnityScriptableObjectManage] = new(AkioStage13Protocol.ScriptableObjectManageToolName, true),
+            [CapabilityIds.UnityUiManage] = new(AkioStage13Protocol.UiManageToolName, true),
+            [CapabilityIds.UnityAssetImporter] = new(AkioStage13Protocol.AssetImporterToolName, true),
+            [CapabilityIds.UnityAssetUsages] = new(AkioStage13Protocol.AssetUsagesToolName, false),
+            [CapabilityIds.UnityAssetRefactor] = new(AkioStage13Protocol.AssetRefactorToolName, true)
         };
 
     /// <summary>一个操作声明对应的上游工具及其是否允许写入。</summary>
@@ -137,6 +145,14 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 [CapabilityIds.UnityAssetDependencies] = true,
                 [CapabilityIds.UnitySceneInspect] = true,
                 [CapabilityIds.UnityComponentInspect] = true,
+                [CapabilityIds.UnityComponentAddGeneric] = true,
+                [CapabilityIds.UnitySerializedWrite] = true,
+                [CapabilityIds.UnityMaterialManage] = true,
+                [CapabilityIds.UnityScriptableObjectManage] = true,
+                [CapabilityIds.UnityUiManage] = true,
+                [CapabilityIds.UnityAssetImporter] = true,
+                [CapabilityIds.UnityAssetUsages] = true,
+                [CapabilityIds.UnityAssetRefactor] = true,
                 [CapabilityIds.UnityPrefabInspect] = true,
                 [CapabilityIds.UnityPrefabPatch] = true,
                 [CapabilityIds.UnityPrefabCreate] = true,
@@ -337,12 +353,20 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             ValidateNonMutatingPublicRequest(request);
             inputDryRun = false;
         }
-        else if (string.Equals(operationId, CapabilityIds.UnityAnimatorController, StringComparison.Ordinal))
+        else if (AkioStage13Protocol.IsStage13Operation(operationId))
         {
-            var animReq = AkioStage5Protocol.ParseAnimatorRequest(inputJson);
-            stage5Request = animReq;
-            ValidateOperationRequest(request, operation, inputJson);
-            inputDryRun = animReq.DryRun;
+            if (string.Equals(operationId, CapabilityIds.UnityAssetUsages, StringComparison.Ordinal))
+            {
+                ValidateNonMutatingPublicRequest(request);
+                inputJson = AkioStage13Protocol.NormalizeUsagesInput(inputJson);
+                inputDryRun = false;
+            }
+            else
+            {
+                ValidateOperationRequest(request, operation, inputJson);
+                inputJson = AkioStage13Protocol.NormalizePayloadToolInput(inputJson, out var stage13DryRun);
+                inputDryRun = stage13DryRun;
+            }
         }
         else if (string.Equals(operationId, CapabilityIds.UnityProfilerSnapshot, StringComparison.Ordinal))
         {
@@ -3264,6 +3288,8 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 AkioSceneInspectionProtocol.Unwrap(document.RootElement, ToolCallStage),
             AkioComponentInspectProtocol.ToolName =>
                 AkioComponentInspectProtocol.Unwrap(document.RootElement, ToolCallStage),
+            var name when AkioStage13Protocol.IsCoreStage13Tool(name) =>
+                AkioStage13Protocol.Unwrap(name, document.RootElement, ToolCallStage),
             _ => AkioCliProtocol.GetDataJson(document.RootElement, ToolCallStage)
         };
     }
@@ -3508,7 +3534,8 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         if ((toolName == AkioConsoleProtocol.StatusToolName
                 || toolName == AkioConsoleProtocol.GetToolName
                 || toolName == AkioSceneInspectionProtocol.ToolName
-                || toolName == AkioComponentInspectProtocol.ToolName)
+                || toolName == AkioComponentInspectProtocol.ToolName
+                || AkioStage13Protocol.IsCoreStage13Tool(toolName))
             && AkioCoreEnvelopeProtocol.IsUnknownTool(processResult, toolName))
         {
             throw new EditorException(

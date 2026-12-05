@@ -96,6 +96,14 @@ namespace BDTool.Contracts.Providers
         public const string UnityScriptAttach = "unity.script.attach";
         public const string UnityAssetFind = "unity.asset.find";
         public const string UnityGameObjectComponentRemove = "unity.gameobject.component-remove";
+        public const string UnityComponentAddGeneric = "unity.component.add-generic";
+        public const string UnitySerializedWrite = "unity.serialized.write";
+        public const string UnityMaterialManage = "unity.material.manage";
+        public const string UnityScriptableObjectManage = "unity.scriptableobject.manage";
+        public const string UnityUiManage = "unity.ui.manage";
+        public const string UnityAssetImporter = "unity.asset.importer";
+        public const string UnityAssetUsages = "unity.asset.usages";
+        public const string UnityAssetRefactor = "unity.asset.refactor";
         public const string EditorJob = "editor.job";
         public const string EditorCancel = "editor.cancel";
     }

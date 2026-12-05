@@ -53,7 +53,13 @@ namespace BDTool.UnityCore
         /// 允许反斜杠等价的路径分隔符：替换后按段严格校验，拒绝空段、点段、盘符、
         /// UNC/ADS、Windows 保留名以及规范化后越出 Assets 的输入。
         /// </summary>
-        public string ResolvePrefab(string assetPath, out string normalizedAssetPath)
+        public string ResolvePrefab(string assetPath, out string normalizedAssetPath) =>
+            ResolveAssetsFile(assetPath, PrefabExtension, out normalizedAssetPath);
+
+        /// <summary>
+        /// 返回 Assets/ 下任意资产的绝对文件路径并做重解析点与安全段校验。
+        /// </summary>
+        public string ResolveAssetsFile(string assetPath, string requiredExtension, out string normalizedAssetPath)
         {
             normalizedAssetPath = string.Empty;
 
@@ -75,7 +81,7 @@ namespace BDTool.UnityCore
             string[] segments = assetPath.Replace('\\', '/').Split('/');
             if (segments.Length < 2)
             {
-                throw InvalidPath("资产路径至少需要 Assets/ 和一个 Prefab 文件名。", assetPath);
+                throw InvalidPath("资产路径至少需要 Assets/ 和一个文件名。", assetPath);
             }
 
             if (!string.Equals(segments[0], AssetRootName, StringComparison.Ordinal))
@@ -89,16 +95,21 @@ namespace BDTool.UnityCore
             }
 
             string fileName = segments[segments.Length - 1];
-            if (!fileName.EndsWith(PrefabExtension, StringComparison.OrdinalIgnoreCase))
+            if (!string.IsNullOrEmpty(requiredExtension))
             {
-                throw new UnityCoreException(
-                    UnityCoreErrorCode.NotPrefab,
-                    "只允许检查 .prefab 资产：" + assetPath);
-            }
+                if (!fileName.EndsWith(requiredExtension, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new UnityCoreException(
+                        string.Equals(requiredExtension, PrefabExtension, StringComparison.OrdinalIgnoreCase)
+                            ? UnityCoreErrorCode.NotPrefab
+                            : UnityCoreErrorCode.InvalidArgument,
+                        "资产扩展名必须为 " + requiredExtension + "：" + assetPath);
+                }
 
-            if (fileName.Length == PrefabExtension.Length)
-            {
-                throw InvalidPath("Prefab 文件名不能为空。", assetPath);
+                if (fileName.Length == requiredExtension.Length)
+                {
+                    throw InvalidPath("资产文件名不能为空。", assetPath);
+                }
             }
 
             string portablePath = string.Join("/", segments);
