@@ -20,6 +20,24 @@ namespace BDTool.Contracts.Projects
         public List<ProviderDescriptor> Providers { get; set; } = new List<ProviderDescriptor>();
         public CapabilitySnapshot Capabilities { get; set; } = new CapabilitySnapshot();
         public ProjectActivityLimits ActivityLimits { get; set; } = new ProjectActivityLimits();
+        public ProjectWorkflowGuidance? WorkflowGuidance { get; set; }
+    }
+
+    /// <summary>Stage 17 标准 4 阶段 AI 协作工作流指引。</summary>
+    public sealed class ProjectWorkflowGuidance
+    {
+        public string StandardVersion { get; set; } = "bdtool-workflow-v1";
+        public List<WorkflowPhaseGuidance> Phases { get; set; } = new List<WorkflowPhaseGuidance>();
+        public List<string> SafetyRules { get; set; } = new List<string>();
+    }
+
+    public sealed class WorkflowPhaseGuidance
+    {
+        public int Order { get; set; }
+        public string Id { get; set; } = string.Empty;
+        public string Title { get; set; } = string.Empty;
+        public string Summary { get; set; } = string.Empty;
+        public List<string> RecommendedOperations { get; set; } = new List<string>();
     }
 
     /// <summary>

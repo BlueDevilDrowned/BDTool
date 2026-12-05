@@ -102,6 +102,16 @@ public sealed class DoctorHandler : IOperationHandler
             .ConfigureAwait(false);
         var result = new OperationResult<DoctorReport> { Data = report };
 
+        var driftCheck = report.Checks.Find(check => check.Id == "integration.drift");
+        if (driftCheck is not null && driftCheck.Status == DoctorCheckStatuses.Warn)
+        {
+            result.Next = new NextAction
+            {
+                Command = "bdtool run project.bootstrap --input-json '{\"dryRun\":false}'",
+                Description = "检测到项目接入配置或 Skills/Agents 存在漂移，建议运行 project.bootstrap 一键同步。"
+            };
+        }
+
         var failed = report.Checks.FindAll(check => check.Status == DoctorCheckStatuses.Fail);
         if (failed.Count == 0)
         {
@@ -279,6 +289,39 @@ public sealed class DoctorHandler : IOperationHandler
                     DoctorCheckStatuses.Skipped,
                     report.Unity.Detail));
             }
+        }
+
+        if (snapshot.IntegrationDrift is null)
+        {
+            report.Checks.Add(Check(
+                "integration.drift",
+                "接入配置与资产漂移",
+                DoctorCheckStatuses.Skipped,
+                "未启用接入漂移探测。"));
+        }
+        else if (!snapshot.IntegrationDrift.HasAnyIntegrationArtifact)
+        {
+            report.Checks.Add(Check(
+                "integration.drift",
+                "接入配置与资产漂移",
+                DoctorCheckStatuses.Skipped,
+                "尚未检测到 .mcp.json / .codex / .agents 接入配置（可选）；如需一键接入请调用 project.bootstrap。"));
+        }
+        else if (snapshot.IntegrationDrift.DriftItems.Count == 0)
+        {
+            report.Checks.Add(Check(
+                "integration.drift",
+                "接入配置与资产漂移",
+                DoctorCheckStatuses.Pass,
+                ".mcp.json、.codex/config.toml、Skills 与 Agent Profiles 均已就绪且与当前版本一致。"));
+        }
+        else
+        {
+            report.Checks.Add(Check(
+                "integration.drift",
+                "接入配置与资产漂移",
+                DoctorCheckStatuses.Warn,
+                string.Join("；", snapshot.IntegrationDrift.DriftItems) + " 建议调用 project.bootstrap（dryRun=false）一键同步。"));
         }
 
         if (report.Checks.Exists(check => check.Status == DoctorCheckStatuses.Fail))

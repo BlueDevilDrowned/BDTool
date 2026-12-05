@@ -15,6 +15,18 @@ namespace BDTool.Application.Diagnostics;
 public sealed class FileSystemDoctorEnvironmentProbe : IDoctorEnvironmentProbe
 {
     private const string ProbeFileNamePrefix = ".bdtool-write-probe-";
+    private readonly ProjectIntegrationDriftInspector _driftInspector;
+
+    public FileSystemDoctorEnvironmentProbe(
+        string? skillsSourceRoot = null,
+        string? agentsSourceRoot = null,
+        string? mcpServerAssemblyPath = null)
+    {
+        _driftInspector = new ProjectIntegrationDriftInspector(
+            skillsSourceRoot,
+            agentsSourceRoot,
+            mcpServerAssemblyPath);
+    }
 
     /// <inheritdoc />
     public async Task<DoctorEnvironmentSnapshot> ProbeAsync(
@@ -66,6 +78,34 @@ public sealed class FileSystemDoctorEnvironmentProbe : IDoctorEnvironmentProbe
         var activityResult = await ProbeWritableAsync(snapshot.ActivityRoot, cancellationToken).ConfigureAwait(false);
         snapshot.ActivityRootWritable = activityResult.Writable;
         snapshot.ActivityRootDetail = activityResult.Detail;
+
+        try
+        {
+            var drift = await _driftInspector.InspectAsync(projectRoot, cancellationToken).ConfigureAwait(false);
+            snapshot.IntegrationDrift = new DoctorIntegrationDriftSnapshot
+            {
+                HasAnyIntegrationArtifact = drift.HasAnyIntegrationArtifact,
+                HasMcpJson = drift.HasMcpJson,
+                McpJsonUpToDate = drift.McpJsonUpToDate,
+                HasCodexConfig = drift.HasCodexConfig,
+                CodexConfigUpToDate = drift.CodexConfigUpToDate,
+                SkillsAligned = drift.SkillsAligned,
+                AgentsAligned = drift.AgentsAligned,
+                DriftItems = new System.Collections.Generic.List<string>(drift.DriftItems)
+            };
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            snapshot.IntegrationDrift = new DoctorIntegrationDriftSnapshot
+            {
+                HasAnyIntegrationArtifact = true,
+                DriftItems = { "接入漂移检测异常：" + ex.Message }
+            };
+        }
 
         return snapshot;
     }

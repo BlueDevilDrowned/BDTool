@@ -13,6 +13,13 @@ description: 用于用户明确要求通过 BDTool 检查或修改 Unity 项目�
 - 写入前必须获得用户对“项目 + 目标资产 + 预期变更”的明确授权；一次授权只覆盖当次目标。
 - 先读后写。本页的单 Prefab 根对象 activeSelf 流程只说明这个示例的边界，不是 BDTool 的能力上限。其他任务先查实时目录和能力，再走对应契约。
 
+## 4 阶段标准协作节奏
+
+1. **探查对齐**：`system.doctor` → `project.context` → `workspace.list` / `workspace.search` / `workspace.read` + `git.status`
+2. **局部实现**：代码修改优先 `workspace.patch`（必要时 `workspace.apply`）；Unity 场景/组件/资产编辑使用对应 `unity.*` / `workflow.*`（写前先做 `dryRun: true` 与 `git.checkpoint`）
+3. **编译与真实验证**：`project.console-status` / `project.console-get` → `unity.tests.run` / `unity.screenshot.capture` / `unity.runtime.interact` → `workflow.validate-build`
+4. **审查交付**：`git.diff` + `Activity` / `Proof` 证据汇总 → 人工审批或 Reviewer 验收
+
 ## 工作流
 
 ### 1. 检查环境

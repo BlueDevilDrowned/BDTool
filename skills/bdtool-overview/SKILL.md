@@ -23,11 +23,20 @@ bdtool doctor --json
 bdtool context --json
 ```
 
-若新项目尚未配置插件、Skills 或 MCP，可先 dry-run 预览并执行一键初始化：
+若新项目尚未配置插件、Skills 或 MCP（或 `system.doctor` 的 `integration.drift` 检查提示配置/版本漂移），可先 dry-run 预览并执行一键初始化同步：
 
 ```powershell
 bdtool init --dry-run --json
 ```
+
+## 标准 4 阶段 AI 协作工作流
+
+通过 BDTool / `bdtool-mcp` 推进工程任务时，按以下 4 个阶段依次执行：
+
+1. **探查对齐**：`system.doctor` + `project.context` + `workspace.list` / `workspace.search` / `workspace.read` + `git.status`
+2. **局部实现**：代码优先使用 `workspace.patch`（配合 `expectedSha256` CAS 与 `dryRun` Diff 预览，必要时 `workspace.apply`）；Unity 资产与场景使用对应 `unity.*` / `workflow.*`
+3. **编译与真实验证**：`project.console-status` / `project.console-get` → `unity.tests.run` / `unity.screenshot.capture` / `unity.runtime.interact` → `workflow.validate-build`
+4. **审查交付**：`git.diff` + `Activity` / `Proof` 审计汇总 → 人工审批或 Reviewer 验收（高风险改动前建议 `git.checkpoint` 建立还原点）
 
 需要选择操作时，查询当前 CLI 的公开操作目录与能力注册表：
 

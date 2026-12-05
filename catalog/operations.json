@@ -265,7 +265,8 @@
               "editor": { "type": "object" },
               "providers": { "type": "array" },
               "capabilities": { "type": "object" },
-              "activityLimits": { "type": "object" }
+              "activityLimits": { "type": "object" },
+              "workflowGuidance": { "type": "object" }
             }
           },
           "changedAssets": { "type": "array" },

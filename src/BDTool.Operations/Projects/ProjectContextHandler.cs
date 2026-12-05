@@ -80,7 +80,8 @@ public sealed class ProjectContextHandler : IOperationHandler
             {
                 LargeContentThresholdBytes = ActivityPolicy.LargeContentThresholdBytes,
                 RetentionDays = ActivityPolicy.DefaultRetentionDays
-            }
+            },
+            WorkflowGuidance = CreateStandardWorkflowGuidance()
         };
 
         try
@@ -254,4 +255,78 @@ public sealed class ProjectContextHandler : IOperationHandler
 
         return null;
     }
+
+    private static ProjectWorkflowGuidance CreateStandardWorkflowGuidance() => new()
+    {
+        StandardVersion = "bdtool-workflow-v1",
+        Phases = new List<WorkflowPhaseGuidance>
+        {
+            new()
+            {
+                Order = 1,
+                Id = "explore-align",
+                Title = "探查对齐",
+                Summary = "先核对环境健康度、项目上下文、工作区文件与 Git 状态，再决定修改范围。",
+                RecommendedOperations = new List<string>
+                {
+                    "system.doctor",
+                    "project.context",
+                    "workspace.list",
+                    "workspace.search",
+                    "workspace.read",
+                    "git.status"
+                }
+            },
+            new()
+            {
+                Order = 2,
+                Id = "local-implement",
+                Title = "局部实现",
+                Summary = "代码修改优先使用 workspace.patch（CAS + Unified Diff）；Unity 资产与场景使用对应 unity.* / workflow.*。",
+                RecommendedOperations = new List<string>
+                {
+                    "workspace.patch",
+                    "workspace.apply",
+                    "git.checkpoint",
+                    "unity.serialized.write",
+                    "unity.scene.modify"
+                }
+            },
+            new()
+            {
+                Order = 3,
+                Id = "compile-verify",
+                Title = "编译与真实验证",
+                Summary = "核查 Console 零编译报错，并运行真实 Editor NUnit 测试、截图或 PlayMode 交互验收。",
+                RecommendedOperations = new List<string>
+                {
+                    "project.console-status",
+                    "project.console-get",
+                    "unity.tests.run",
+                    "unity.screenshot.capture",
+                    "unity.runtime.interact",
+                    "workflow.validate-build"
+                }
+            },
+            new()
+            {
+                Order = 4,
+                Id = "review-deliver",
+                Title = "审查交付",
+                Summary = "汇总 git.diff 与 Activity/Proof 审计证据，交付人工审批或 Reviewer 席位验收。",
+                RecommendedOperations = new List<string>
+                {
+                    "git.diff",
+                    "git.commit-inspect",
+                    "git.restore"
+                }
+            }
+        },
+        SafetyRules = new List<string>
+        {
+            "写入前优先 dryRun=true 预检并持有最新 SHA-256（CAS）。",
+            "未通过真实编译/测试/回读验证的结果不得报告为成功。",
+            "发现 integration.drift 告警时调用 project.bootstrap 同步接入配置与 Skills/Agents。"
+        }
+    };
 }

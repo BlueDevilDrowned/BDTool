@@ -238,7 +238,7 @@ public static class BDToolComposition
         // 一致性校验保证目录不会谎报可用，也不会遗漏已注册 Handler。
         var handlers = new OperationHandlerRegistry();
         handlers.Register(new DoctorHandler(
-            new FileSystemDoctorEnvironmentProbe(),
+            new FileSystemDoctorEnvironmentProbe(resolvedSkillsRoot, resolvedAgentsRoot, resolvedMcpAssembly),
             catalog,
             options.AppVersion,
             projectPath,

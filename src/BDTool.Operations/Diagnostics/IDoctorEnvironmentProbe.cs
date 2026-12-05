@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -26,4 +27,18 @@ public sealed class DoctorEnvironmentSnapshot
     public string ActivityRoot { get; set; } = string.Empty;
     public bool ActivityRootWritable { get; set; }
     public string ActivityRootDetail { get; set; } = string.Empty;
+    public DoctorIntegrationDriftSnapshot? IntegrationDrift { get; set; }
+}
+
+/// <summary>Stage 17 项目接入漂移探测快照（.mcp.json / .codex / .agents/skills / .codex/agents）。</summary>
+public sealed class DoctorIntegrationDriftSnapshot
+{
+    public bool HasAnyIntegrationArtifact { get; set; }
+    public bool HasMcpJson { get; set; }
+    public bool McpJsonUpToDate { get; set; }
+    public bool HasCodexConfig { get; set; }
+    public bool CodexConfigUpToDate { get; set; }
+    public bool SkillsAligned { get; set; }
+    public bool AgentsAligned { get; set; }
+    public List<string> DriftItems { get; set; } = new List<string>();
 }
