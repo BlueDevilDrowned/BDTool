@@ -4754,6 +4754,142 @@
       "implemented": true,
       "milestone": "S14",
       "availability": "available"
+    },
+    {
+      "id": "unity.runtime.interact",
+      "description": "在 PlayMode 下注入键鼠/InputSystem 模拟输入、触发 UGUI 点击或按安全策略调用场景组件方法。",
+      "effect": "editor-write",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.runtime.interact"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action"],
+        "properties": {
+          "action": { "type": "string", "enum": ["key", "mouse", "ui_click", "invoke_method"] },
+          "keyCode": { "type": "string" },
+          "keyState": { "type": "string", "enum": ["press", "down", "up"], "default": "press" },
+          "mouseButton": { "type": "integer", "minimum": 0, "maximum": 2, "default": 0 },
+          "mouseAction": { "type": "string", "enum": ["move", "click", "down", "up"], "default": "click" },
+          "screenPosition": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["x", "y"],
+            "properties": {
+              "x": { "type": "number" },
+              "y": { "type": "number" }
+            }
+          },
+          "scenePath": { "type": "string" },
+          "objectPath": { "type": "string", "pattern": "^/.+" },
+          "componentType": { "type": "string" },
+          "componentIndex": { "type": "integer", "minimum": 0, "default": 0 },
+          "methodName": { "type": "string" },
+          "arguments": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["valueKind", "value"],
+              "properties": {
+                "valueKind": { "type": "string", "enum": ["string", "int", "float", "bool"] },
+                "value": { "type": "string" }
+              }
+            }
+          },
+          "dryRun": { "type": "boolean", "default": true }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data", "changedAssets", "warnings", "errors", "artifacts", "proof", "next"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["action", "isPlaying", "dryRun", "executed", "verified"],
+            "properties": {
+              "action": { "type": "string" },
+              "isPlaying": { "type": "boolean" },
+              "dryRun": { "type": "boolean" },
+              "executed": { "type": "boolean" },
+              "verified": { "type": "boolean" },
+              "inputBackend": { "type": ["string", "null"] },
+              "objectPath": { "type": ["string", "null"] },
+              "componentType": { "type": ["string", "null"] },
+              "methodName": { "type": ["string", "null"] },
+              "returnValueText": { "type": ["string", "null"] },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S15",
+      "availability": "available"
+    },
+    {
+      "id": "unity.editor.menu",
+      "description": "只读枚举工程内 [MenuItem] 路径或按安全策略执行指定 Editor MenuItem，并回报 Console 错误增量与资产变更。",
+      "effect": "editor-write",
+      "environment": ["editor"],
+      "requiredCapabilities": ["editor.status", "unity.editor.menu"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action"],
+        "properties": {
+          "action": { "type": "string", "enum": ["list", "execute"] },
+          "menuPath": { "type": "string" },
+          "filter": { "type": "string" },
+          "includeBuiltIn": { "type": "boolean", "default": false },
+          "maxResults": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 },
+          "dryRun": { "type": "boolean", "default": true }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data", "changedAssets", "warnings", "errors", "artifacts", "proof", "next"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["action", "dryRun", "executed", "verified", "riskLevel", "consoleNewErrors", "changedAssets", "items"],
+            "properties": {
+              "action": { "type": "string" },
+              "menuPath": { "type": ["string", "null"] },
+              "dryRun": { "type": "boolean" },
+              "executed": { "type": "boolean" },
+              "verified": { "type": "boolean" },
+              "riskLevel": { "type": "string" },
+              "consoleNewErrors": { "type": "integer", "minimum": 0 },
+              "changedAssets": { "type": "array" },
+              "items": { "type": "array" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 120,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S15",
+      "availability": "available"
     }
   ]
 }

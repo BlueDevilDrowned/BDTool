@@ -169,6 +169,8 @@ public static class CapabilityRegistryFactory
             AdditionalRequirements = new[] { CapabilityIds.EditorStatus }
         },
         Definition(CapabilityIds.UnityRuntimePlayMode, "Control Editor PlayMode", "runtime", "control", "查询或安全切换 Editor PlayMode（start/stop/pause/status），编译失败时拒绝进入。", CapabilityEffects.Observe, CapabilityRiskLevels.R1, ProviderKinds.Editor, CapabilityIds.UnityRuntimePlayMode, requiresEditor: true, supportsDryRun: false),
+        Definition(CapabilityIds.UnityRuntimeInteract, "Simulate PlayMode interactions", "runtime", "interact", "在 PlayMode 下注入键鼠/InputSystem 模拟输入、触发 UGUI 点击或按安全策略调用场景组件方法。", CapabilityEffects.Write, CapabilityRiskLevels.R2, ProviderKinds.Editor, CapabilityIds.UnityRuntimeInteract, requiresEditor: true, supportsDryRun: true),
+        Definition(CapabilityIds.UnityEditorMenu, "List and safely execute Editor MenuItems", "editor", "menu", "只读枚举工程内 Editor [MenuItem] 路径，或按风险策略安全触发指定 MenuItem 并回报 Console 错误增量与资产变更。", CapabilityEffects.Write, CapabilityRiskLevels.R2, ProviderKinds.Editor, CapabilityIds.UnityEditorMenu, requiresEditor: true, supportsDryRun: true),
         Definition("workflow.runtime-debug", "Runtime debug loop", "runtime", "debug", "按可控配置执行 PlayMode、Runtime Trace、Profiler 快照与 Console 检查闭环。", CapabilityEffects.Observe, CapabilityRiskLevels.R1, ProviderKinds.Editor, CapabilityIds.UnityRuntimePlayMode, requiresEditor: true, supportsDryRun: false) with
         {
             AdditionalRequirements = new[] { CapabilityIds.EditorStatus, CapabilityIds.UnityProfilerSnapshot }

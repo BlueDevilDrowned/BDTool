@@ -328,6 +328,8 @@ public static class BDToolComposition
         handlers.Register(new UnityTimelineManageHandler());
         handlers.Register(new UnityVfxManageHandler());
         handlers.Register(new UnitySceneModifyHandler());
+        handlers.Register(new UnityRuntimeInteractHandler());
+        handlers.Register(new UnityEditorMenuHandler());
         // 隔离移除没有普通 Handler，由同一绑定的专用路由执行；基础目录仍须与注册表完全一致。
         handlers.EnsureConsistent(baseCatalog);
 

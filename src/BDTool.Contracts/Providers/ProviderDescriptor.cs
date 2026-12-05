@@ -80,6 +80,8 @@ namespace BDTool.Contracts.Providers
         public const string UnityAnimatorController = "unity.animator.controller";
         public const string UnityProfilerSnapshot = "unity.profiler.snapshot";
         public const string UnityRuntimePlayMode = "unity.runtime.playmode";
+        public const string UnityRuntimeInteract = "unity.runtime.interact";
+        public const string UnityEditorMenu = "unity.editor.menu";
         public const string UnityTimelineManage = "unity.timeline.manage";
         public const string UnityAddressablesBuild = "unity.addressables.build";
         public const string UnityVfxManage = "unity.vfx.manage";
