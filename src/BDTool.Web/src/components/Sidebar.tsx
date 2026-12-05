@@ -3,7 +3,7 @@ import type { FormEvent, MouseEvent, ReactNode } from 'react'
 import { useStore } from 'zustand'
 import { useShallow } from 'zustand/react/shallow'
 import {
-  Archive, ChevronDown, Copy, Folder, FolderInput, FolderOpen, FolderPlus, MessagesSquare,
+  Archive, Blocks, ChevronDown, Copy, Folder, FolderInput, FolderOpen, FolderPlus, MessagesSquare,
   Moon, Network, PanelLeftClose, Pause, Pencil, Pin, Play, Plus, Radio, RefreshCw, Search, Settings, Sparkles, Sun, Trash2,
 } from 'lucide-react'
 import type {
@@ -20,6 +20,8 @@ import { AgentStatusRow, agentStatusLabels } from './AgentStatusRow'
 import { AppUpdate } from './AppUpdate'
 import { useContextMenu } from './ContextMenu'
 import { StyledSelect } from './StyledSelect'
+import { usePluginHost } from '../plugins/pluginRegistry'
+import { PLUGIN_IDS } from '../plugins/types'
 import { startWindowDrag } from './TitleBar'
 import { WorkspaceActions } from './WorkspaceActions'
 import { EditWorkspace, ImportWorkspaces } from './WorkspaceDialogs'
@@ -57,6 +59,9 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
   const [pendingAction, setPendingAction] = useState('')
   const bottom = useRef<HTMLDivElement>(null)
   const { openContextMenu } = useContextMenu()
+  const { isEnabled } = usePluginHost()
+  const formationEnabled = isEnabled(PLUGIN_IDS.formation)
+  const ecosystemEnabled = isEnabled(PLUGIN_IDS.ecosystem)
   const workspace = workspaces.find((entry) => entry.id === workspaceId)
   const sessionWorkspace = modal?.type === 'session' && modal.workspaceId
     ? workspaces.find((entry) => entry.id === modal.workspaceId) : workspace
@@ -242,8 +247,9 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
       <div className="workspace-controls">
         <nav className="sidebar-nav" aria-label="快捷入口">
           <button type="button" className="nav-row" title={shortcutTitle('新建会话', shortcuts.newSession)} disabled={!workspace || !targets.length} onClick={() => setModal({ type: 'session' })}><Plus size={16} /><span>新建会话</span>{shortcuts.newSession && <kbd aria-hidden="true">{shortcuts.newSession}</kbd>}</button>
-          <button type="button" className="nav-row" disabled={!bootstrapReady} onClick={() => setModal({ type: 'formation' })}><Network size={15} /><span>拉编队</span></button>
-          <button type="button" className="nav-row" onClick={() => openSettings('skills')}><Sparkles size={15} /><span>Skill 与规则</span></button>
+          {formationEnabled && <button type="button" className="nav-row" disabled={!bootstrapReady} onClick={() => setModal({ type: 'formation' })}><Network size={15} /><span>拉编队</span></button>}
+          {ecosystemEnabled && <button type="button" className="nav-row" onClick={() => openSettings('skills')}><Sparkles size={15} /><span>Skill 与规则</span></button>}
+          <button type="button" className="nav-row" onClick={() => openSettings('plugins')}><Blocks size={15} /><span>插件专区</span></button>
           <button type="button" className="nav-row" onClick={() => openSettings('archive')}><Archive size={15} /><span>已归档的聊天</span></button>
         </nav>
         <label className="sidebar-search"><Search size={14} /><input id="workbench-search" type="search" aria-label="搜索项目与会话" title={shortcutTitle('搜索项目与会话', shortcuts.focusSearch)} value={query} placeholder="搜索项目与会话" onChange={(event) => setQuery(event.target.value)} /></label>
@@ -262,8 +268,9 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
         <div className="session-scroll"
           onContextMenu={(event) => openContextMenu(event, [
             { id: 'ws-new-session', label: '新建会话', icon: <Plus size={13} />, disabled: !workspace || !targets.length, onSelect: () => setModal({ type: 'session' }) },
-            { id: 'ws-formation', label: '拉编队', icon: <Network size={13} />, disabled: !bootstrapReady, onSelect: () => setModal({ type: 'formation' }) },
+            ...(formationEnabled ? [{ id: 'ws-formation', label: '拉编队', icon: <Network size={13} />, disabled: !bootstrapReady, onSelect: () => setModal({ type: 'formation' }) }] : []),
             { id: 'sep-sc', separator: true },
+            { id: 'ws-plugins', label: '打开插件专区', icon: <Blocks size={13} />, onSelect: () => openSettings('plugins') },
             { id: 'ws-add', label: '添加工作区', icon: <FolderPlus size={13} />, disabled: !bootstrapReady || pickingFolder, onSelect: addWorkspace },
             { id: 'ws-refresh-agents', label: '刷新本机 Agent', icon: <RefreshCw size={13} />, disabled: !bootstrapReady || refreshing, onSelect: () => void refreshTargets() },
           ])}>
@@ -277,7 +284,7 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
               <summary className={`tree-row project-heading ${project.id === workspaceId ? 'project-current' : ''}`} title={project.rootPath}
                 onContextMenu={(event) => openContextMenu(event, [
                   { id: 'p-new', label: '在此项目新建会话', icon: <Plus size={13} />, disabled: !targets.length, onSelect: () => setModal({ type: 'session', workspaceId: project.id }) },
-                  { id: 'p-form', label: '在此项目拉编队', icon: <Network size={13} />, disabled: !bootstrapReady, onSelect: () => { workbench.selectWorkspace(project.id); setModal({ type: 'formation' }) } },
+                  ...(formationEnabled ? [{ id: 'p-form', label: '在此项目拉编队', icon: <Network size={13} />, disabled: !bootstrapReady, onSelect: () => { workbench.selectWorkspace(project.id); setModal({ type: 'formation' }) } }] : []),
                   { id: 'p-copy-path', label: '复制项目路径', icon: <Copy size={13} />, onSelect: () => { void copyText(project.rootPath).catch(() => {}) } },
                   { id: 'sep-p1', separator: true },
                   { id: 'p-pin', label: project.pinned ? '取消置顶' : '置顶项目', icon: <Pin size={13} />, onSelect: () => void mutate(project.id, async () => workbench.saveWorkspace(await workbench.api.updateWorkspace(project.id, { pinned: !project.pinned }), false)) },

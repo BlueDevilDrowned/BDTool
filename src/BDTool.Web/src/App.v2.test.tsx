@@ -1131,7 +1131,7 @@ it('edits, opens, copies, previews and syncs rules from the independent Rule pag
   fireEvent.click(sidebar().getByRole('button', { name: '设置' }))
   const dialog = within(await screen.findByRole('dialog', { name: '设置' }))
   const nav = within(dialog.getByRole('navigation', { name: '设置分类' }))
-  expect(nav.getAllByRole('button').map((button) => button.textContent)).toEqual(['常规', '模型与密钥', '快捷键', '已归档的聊天', 'Agent', 'Rule', 'Skill', 'MCP'])
+  expect(nav.getAllByRole('button').map((button) => button.textContent)).toEqual(['常规', '插件专区', '模型与密钥', '快捷键', '已归档的聊天', 'Agent', 'Rule', 'Skill', 'MCP'])
   fireEvent.click(nav.getByRole('button', { name: 'Rule' }))
   const field = await dialog.findByRole('textbox', { name: '规则正文' })
   expect(field).toHaveProperty('value', original)

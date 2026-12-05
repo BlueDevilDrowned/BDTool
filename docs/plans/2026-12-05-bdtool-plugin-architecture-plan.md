@@ -1,7 +1,8 @@
 # BDTool Studio 插件化重构与「插件专区」演进规划（Stage 11 Plan）
 
-- 文档状态：**待审批规划（Proposed Plan）**
+- 文档状态：**已实现并验证（Implemented & Verified）**
 - 提出日期：`2026-12-05`
+- 完成日期：`2026-12-05`
 - 基线版本：`main` (`9f97ecb`) — Stage 1–10 已完成（WebView2 + AIMoreMoreWork 融合、多 Key 嵌合模型池、全局右键菜单与自定义控件）
 - 关联文档：[`2026-12-02-unity-ai-capability-fusion-active-plan.md`](2026-12-02-unity-ai-capability-fusion-active-plan.md)
 

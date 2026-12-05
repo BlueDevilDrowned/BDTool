@@ -17,6 +17,9 @@ import { UnityPanel } from './UnityPanel'
 import { OperationsPanel } from './OperationsPanel'
 import { ActivityArtifactsPanel } from './ActivityArtifactsPanel'
 import type { BdtoolUnityStatus } from '../lib/bdtoolApi'
+import { pluginApi } from '../lib/pluginApi'
+import { usePluginHost } from '../plugins/pluginRegistry'
+import { PLUGIN_IDS } from '../plugins/types'
 
 function Elapsed({ startedAt }: { startedAt: string }) {
   const [now, setNow] = useState(Date.now)
@@ -93,8 +96,7 @@ function SeatSubagents({ workbench, seatId, active, revision }: { workbench: Wor
   </section>
 }
 
-const tabs = { changes: '变更', unity: 'Unity', operations: '操作', activity: '活动', subagents: '子智能体', session: '会话' } as const
-export type InspectorTab = keyof typeof tabs
+export type InspectorTab = 'changes' | 'unity' | 'operations' | 'activity' | 'subagents' | 'session' | `ext:${string}`
 
 function SessionInfo({ workbench, seat, target }: { workbench: Workbench; seat: WorkbenchSeatSession; target?: WorkbenchAgentTarget }) {
   const items = useStore(workbench.store, (state) => state.transcripts[seat.id]?.items)
@@ -123,6 +125,23 @@ export default function Inspector({ workbench, workspace, seat, target, visible,
   const [focusedActivityId, setFocusedActivityId] = useState<string>()
   const id = useId()
   const active = visible && online
+  const { isEnabled, externalInspectorTabs } = usePluginHost()
+  const gitEnabled = isEnabled(PLUGIN_IDS.git)
+  const unityEnabled = isEnabled(PLUGIN_IDS.unity)
+
+  const visibleTabs: Array<{ id: InspectorTab; label: string }> = [
+    ...(gitEnabled ? [{ id: 'changes' as const, label: '变更' }] : []),
+    ...(unityEnabled ? [
+      { id: 'unity' as const, label: 'Unity' },
+      { id: 'operations' as const, label: '操作' },
+      { id: 'activity' as const, label: '活动' },
+    ] : []),
+    ...externalInspectorTabs.map((ext) => ({ id: `ext:${ext.pluginId}:${ext.id}` as InspectorTab, label: ext.title })),
+    { id: 'subagents', label: '子智能体' },
+    { id: 'session', label: '会话' },
+  ]
+  const currentTab: InspectorTab = visibleTabs.some((t) => t.id === tab) ? tab : (visibleTabs[0]?.id ?? 'session')
+
   useEffect(() => {
     if (!tabRequest) return
     setTab(tabRequest.tab)
@@ -133,36 +152,55 @@ export default function Inspector({ workbench, workspace, seat, target, visible,
       <div className="inspector-tabs" role="tablist" aria-label="检视分类" onKeyDown={(event) => {
         if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
         event.preventDefault()
-        const keys = Object.keys(tabs) as InspectorTab[]
-        const next = keys[(keys.indexOf(tab) + keys.length + (event.key === 'ArrowRight' ? 1 : -1)) % keys.length]
+        const keys = visibleTabs.map((t) => t.id)
+        const next = keys[(keys.indexOf(currentTab) + keys.length + (event.key === 'ArrowRight' ? 1 : -1)) % keys.length]
         setTab(next)
         document.getElementById(`${id}-${next}-tab`)?.focus()
       }}>
-        {(Object.keys(tabs) as InspectorTab[]).map((key) => <button type="button" role="tab" key={key} id={`${id}-${key}-tab`}
-          aria-selected={tab === key} aria-controls={`${id}-${key}`} tabIndex={tab === key ? 0 : -1} onClick={() => setTab(key)}>{tabs[key]}</button>)}
+        {visibleTabs.map(({ id: key, label }) => <button type="button" role="tab" key={key} id={`${id}-${key}-tab`}
+          aria-selected={currentTab === key} aria-controls={`${id}-${key}`} tabIndex={currentTab === key ? 0 : -1} onClick={() => setTab(key)}>{label}</button>)}
       </div>
       <IconButton label="关闭检视面板" onClick={close}><PanelRightClose size={16} /></IconButton>
     </header>
     <ContextMeter key={JSON.stringify([seat?.id, seat?.externalSessionId])} workbench={workbench} seat={seat} active={active} />
-    <div className="inspector-scroll" role="tabpanel" id={`${id}-changes`} aria-labelledby={`${id}-changes-tab`} hidden={tab !== 'changes'}>
+    {gitEnabled && <div className="inspector-scroll" role="tabpanel" id={`${id}-changes`} aria-labelledby={`${id}-changes-tab`} hidden={currentTab !== 'changes'}>
       <GitPanel workbench={workbench} workspaceId={workspace?.id ?? ''} active={active} revision={revision} />
-    </div>
-    <div className="inspector-scroll" role="tabpanel" id={`${id}-unity`} aria-labelledby={`${id}-unity-tab`} hidden={tab !== 'unity'}>
-      <UnityPanel workspaceId={workspace?.id} active={active && tab === 'unity'} onStatusLoaded={onUnityStatus} />
-    </div>
-    <div className="inspector-scroll" role="tabpanel" id={`${id}-operations`} aria-labelledby={`${id}-operations-tab`} hidden={tab !== 'operations'}>
-      <OperationsPanel workspaceId={workspace?.id} active={active && tab === 'operations'} onJumpActivity={(actId) => {
+    </div>}
+    {unityEnabled && <div className="inspector-scroll" role="tabpanel" id={`${id}-unity`} aria-labelledby={`${id}-unity-tab`} hidden={currentTab !== 'unity'}>
+      <UnityPanel workspaceId={workspace?.id} active={active && currentTab === 'unity'} onStatusLoaded={onUnityStatus} />
+    </div>}
+    {unityEnabled && <div className="inspector-scroll" role="tabpanel" id={`${id}-operations`} aria-labelledby={`${id}-operations-tab`} hidden={currentTab !== 'operations'}>
+      <OperationsPanel workspaceId={workspace?.id} active={active && currentTab === 'operations'} onJumpActivity={(actId) => {
         setFocusedActivityId(actId)
         setTab('activity')
       }} />
-    </div>
-    <div className="inspector-scroll" role="tabpanel" id={`${id}-activity`} aria-labelledby={`${id}-activity-tab`} hidden={tab !== 'activity'}>
-      <ActivityArtifactsPanel workspaceId={workspace?.id} active={active && tab === 'activity'} focusedActivityId={focusedActivityId} />
-    </div>
-    <div className="inspector-scroll" role="tabpanel" id={`${id}-subagents`} aria-labelledby={`${id}-subagents-tab`} hidden={tab !== 'subagents'}>
+    </div>}
+    {unityEnabled && <div className="inspector-scroll" role="tabpanel" id={`${id}-activity`} aria-labelledby={`${id}-activity-tab`} hidden={currentTab !== 'activity'}>
+      <ActivityArtifactsPanel workspaceId={workspace?.id} active={active && currentTab === 'activity'} focusedActivityId={focusedActivityId} />
+    </div>}
+    {externalInspectorTabs.map((ext) => {
+      const extKey: InspectorTab = `ext:${ext.pluginId}:${ext.id}`
+      return (
+        <div key={extKey} className="inspector-scroll" role="tabpanel" id={`${id}-${extKey}`} aria-labelledby={`${id}-${extKey}-tab`} hidden={currentTab !== extKey}>
+          <section className="inspector-card bdtool-plugin-frame-card">
+            <header className="inspector-section-header">
+              <h3>{ext.title}</h3>
+              <span className="bdtool-badge">{ext.pluginName}</span>
+            </header>
+            <iframe
+              className="bdtool-plugin-iframe"
+              title={`${ext.pluginName} - ${ext.title}`}
+              sandbox="allow-scripts"
+              src={pluginApi.externalUiUrl(ext.pluginId, ext.entryHtml, workspace?.id)}
+            />
+          </section>
+        </div>
+      )
+    })}
+    <div className="inspector-scroll" role="tabpanel" id={`${id}-subagents`} aria-labelledby={`${id}-subagents-tab`} hidden={currentTab !== 'subagents'}>
       <SeatSubagents key={seat?.id} workbench={workbench} seatId={seat?.id ?? ''} active={active} revision={revision} />
     </div>
-    <div className="inspector-scroll" role="tabpanel" id={`${id}-session`} aria-labelledby={`${id}-session-tab`} hidden={tab !== 'session'}>
+    <div className="inspector-scroll" role="tabpanel" id={`${id}-session`} aria-labelledby={`${id}-session-tab`} hidden={currentTab !== 'session'}>
       {seat && <SessionInfo workbench={workbench} seat={seat} target={target} />}
       <section className="inspector-card" aria-label="来源">
         <header className="inspector-section-header"><h3>来源</h3></header>

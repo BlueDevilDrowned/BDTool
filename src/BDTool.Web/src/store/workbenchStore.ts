@@ -456,6 +456,7 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
         case 'seat.event': receiveEvent(message.event); break
         case 'seat.snapshot': receiveSnapshot(message); break
         case 'targets.updated': store.setState({ targets: message.targets }); break
+        case 'plugins.updated': window.dispatchEvent(new CustomEvent('bdtool:plugins-updated', { detail: message.payload })); break
         case 'terminal.output':
         case 'terminal.exit': terminalChannels.get(message.terminalId)?.onMessage(message); break
         case 'error': reportError(message.message); break

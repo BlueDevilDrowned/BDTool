@@ -64,10 +64,11 @@ export function StyledSelect({
 }) {
   const [open, setOpen] = useState(false)
   const [filter, setFilter] = useState('')
-  const [coords, setCoords] = useState<{ left: number; top: number; minWidth: number; maxHeight: number }>({
+  const [coords, setCoords] = useState<{ left: number; top?: number; bottom?: number; minWidth: number; maxWidth: number; maxHeight: number }>({
     left: 0,
     top: 0,
     minWidth: 180,
+    maxWidth: 360,
     maxHeight: 280,
   })
   const triggerRef = useRef<HTMLButtonElement>(null)
@@ -101,22 +102,41 @@ export function StyledSelect({
     return sections
   }, [filtered])
 
-  useLayoutEffect(() => {
-    if (!open || !triggerRef.current) return
+  const updatePosition = () => {
+    if (!triggerRef.current) return
     const rect = triggerRef.current.getBoundingClientRect()
-    const popupWidth = Math.max(rect.width, variant === 'chip' ? 230 : 210)
+    const hostDialog = triggerRef.current.closest('dialog[open]')
+    const dialogRect = hostDialog instanceof HTMLElement ? hostDialog.getBoundingClientRect() : null
+    const originLeft = dialogRect ? dialogRect.left : 0
+    const originTop = dialogRect ? dialogRect.top : 0
+    const boundsWidth = dialogRect && dialogRect.width > 0 ? dialogRect.width : window.innerWidth
+    const boundsHeight = dialogRect && dialogRect.height > 0 ? dialogRect.height : window.innerHeight
     const margin = 8
-    const spaceBelow = window.innerHeight - rect.bottom - margin
-    const spaceAbove = rect.top - margin
-    const openUp = spaceBelow < 180 && spaceAbove > spaceBelow
-    const availableHeight = Math.max(130, Math.min(320, openUp ? spaceAbove - 6 : spaceBelow - 6))
-    const left = Math.min(Math.max(margin, rect.left), Math.max(margin, window.innerWidth - popupWidth - margin))
-    const popupHeight = popupRef.current?.getBoundingClientRect().height ?? Math.min(availableHeight, 260)
-    const top = openUp
-      ? Math.max(margin, rect.top - Math.min(popupHeight, availableHeight) - 6)
-      : Math.min(window.innerHeight - margin - 60, rect.bottom + 6)
-    setCoords({ left, top, minWidth: popupWidth, maxHeight: availableHeight })
-  }, [open, variant, filtered.length])
+    const maxAllowedWidth = Math.max(160, boundsWidth - margin * 2)
+    const minWidth = Math.min(maxAllowedWidth, Math.max(rect.width, variant === 'chip' ? 220 : 190))
+    const measuredWidth = popupRef.current ? Math.min(maxAllowedWidth, Math.max(minWidth, popupRef.current.offsetWidth)) : minWidth
+    const localTop = rect.top - originTop
+    const localBottom = rect.bottom - originTop
+    const localLeft = rect.left - originLeft
+    const spaceBelow = boundsHeight - localBottom - margin
+    const spaceAbove = localTop - margin
+    const openUp = spaceBelow < 185 && spaceAbove > spaceBelow
+    const availableHeight = Math.max(110, Math.min(320, openUp ? spaceAbove - 6 : spaceBelow - 6))
+    const left = Math.min(Math.max(margin, localLeft), Math.max(margin, boundsWidth - measuredWidth - margin))
+    if (openUp) {
+      const bottom = Math.min(boundsHeight - margin - 40, Math.max(margin, boundsHeight - localTop + 6))
+      setCoords({ left, bottom, top: undefined, minWidth, maxWidth: maxAllowedWidth, maxHeight: availableHeight })
+    } else {
+      const top = Math.max(margin, Math.min(boundsHeight - margin - 40, localBottom + 6))
+      setCoords({ left, top, bottom: undefined, minWidth, maxWidth: maxAllowedWidth, maxHeight: availableHeight })
+    }
+  }
+
+  useLayoutEffect(() => {
+    if (!open) return
+    updatePosition()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, variant, filtered.length, value])
 
   useEffect(() => {
     if (!open) {
@@ -140,18 +160,26 @@ export function StyledSelect({
         triggerRef.current?.focus()
       }
     }
+    function onScroll(event: Event) {
+      const target = event.target
+      if (target instanceof Node && popupRef.current?.contains(target)) return
+      updatePosition()
+    }
     function onResize() {
       setOpen(false)
     }
     window.addEventListener('pointerdown', onPointerDown, true)
     window.addEventListener('keydown', onKeyDown, true)
+    window.addEventListener('scroll', onScroll, true)
     window.addEventListener('resize', onResize)
     return () => {
       window.removeEventListener('pointerdown', onPointerDown, true)
       window.removeEventListener('keydown', onKeyDown, true)
+      window.removeEventListener('scroll', onScroll, true)
       window.removeEventListener('resize', onResize)
     }
-  }, [open, showSearch])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, showSearch, variant])
 
   function handleNativeChange(event: ChangeEvent<HTMLSelectElement>) {
     onChange(event.target.value, triggerRef.current ?? event.currentTarget)
@@ -206,8 +234,10 @@ export function StyledSelect({
             className="bd-select-popup"
             style={{
               left: `${coords.left}px`,
-              top: `${coords.top}px`,
+              ...(coords.top !== undefined ? { top: `${coords.top}px` } : {}),
+              ...(coords.bottom !== undefined ? { bottom: `${coords.bottom}px` } : {}),
               minWidth: `${coords.minWidth}px`,
+              maxWidth: `${coords.maxWidth}px`,
               maxHeight: `${coords.maxHeight}px`,
             }}
           >

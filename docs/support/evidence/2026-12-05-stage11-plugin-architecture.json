@@ -1,0 +1,50 @@
+{
+  "stage": "Stage 11 (Plugin Microkernel, Plugin Hub, Git Graph & Multi-Resolution Desktop UX)",
+  "verifiedAtUtc": "2026-12-05T08:57:15Z",
+  "decisionRecord": "docs/support/decisions/0043-stage11-plugin-architecture-and-git-graph.md",
+  "checks": [
+    {
+      "name": "BDTool.Web Vitest + TypeScript + Vite Build",
+      "command": "npm test && npm run build",
+      "result": "passed",
+      "passedCount": 137,
+      "failedCount": 0,
+      "suitesPassed": 9
+    },
+    {
+      "name": "Stage 5-11 & Architecture .NET Tests",
+      "command": "dotnet test tests/BDTool.Tests/BDTool.Tests.csproj --filter \"FullyQualifiedName~ArchitectureTests|Stage5|Stage6|Stage7|Stage8|Stage9|Stage10|Stage11\"",
+      "result": "passed",
+      "passedCount": 50,
+      "failedCount": 0,
+      "notes": "Includes Stage11PluginArchitectureTests covering built-in/workspace plugin toggles, external bdtool-plugin.json import/UI/traversal block, and multi-branch Git graph & commit detail endpoints."
+    },
+    {
+      "name": "P1VerificationRunner Offline Self-Test",
+      "command": "dotnet run --project tools/catalog-review/P1VerificationRunner/P1VerificationRunner.csproj -- --offline-self-test",
+      "result": "passed",
+      "casesPassed": 60
+    },
+    {
+      "name": "Debug & Release Solution Builds",
+      "command": "dotnet build BDTool.sln -c Debug && dotnet build BDTool.sln -c Release",
+      "result": "passed",
+      "errors": 0,
+      "warnings": 0
+    },
+    {
+      "name": "Live WebView2 Multi-Resolution & Dialog Alignment Captures",
+      "command": "BDTool.Desktop.exe --project <tempSampleUnityGit> with BDTOOL_CAPTURE_PATH",
+      "result": "passed",
+      "captures": [
+        "git-graph-1440.png (113,070 bytes)",
+        "plugin-hub-1440.png (182,290 bytes)",
+        "settings-dropdown-1440.png (144,018 bytes)",
+        "composer-dropdown-1440.png (107,396 bytes)",
+        "home-960x600.png (71,975 bytes)",
+        "settings-960x600.png (85,742 bytes)",
+        "compact-680x540.png (43,265 bytes)"
+      ]
+    }
+  ]
+}

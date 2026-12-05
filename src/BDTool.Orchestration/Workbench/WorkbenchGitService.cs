@@ -144,6 +144,339 @@ public sealed class WorkbenchGitService
         return new WorkbenchGitDiffResultDto(path, staged, binary, false, diff);
     }
 
+    public async Task<WorkbenchGitGraphDto> GetGraphAsync(
+        WorkbenchWorkspaceDto workspace,
+        int limit,
+        bool allBranches,
+        CancellationToken cancellationToken)
+    {
+        var clampedLimit = Math.Clamp(limit, 10, 200);
+        var root = await FindRootAsync(workspace.RootPath, cancellationToken).ConfigureAwait(false);
+        if (root is null)
+        {
+            return new WorkbenchGitGraphDto(workspace.Id, false, string.Empty, string.Empty, false, [], []);
+        }
+
+        var headTask = RunAsync(root, cancellationToken, [], "rev-parse", "--verify", "-q", "HEAD");
+        var branchTask = RunAsync(root, cancellationToken, [], "symbolic-ref", "--quiet", "--short", "HEAD");
+        var refsTask = RunAsync(
+            root,
+            cancellationToken,
+            [],
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(refname)\t%(refname:short)\t%(objectname)\t%(HEAD)\t%(upstream:short)\t%(upstream:track,nobracket)",
+            "refs/heads",
+            "refs/remotes");
+
+        await Task.WhenAll(headTask, branchTask, refsTask).ConfigureAwait(false);
+
+        var head = await headTask.ConfigureAwait(false);
+        if (head.ExitCode is not (0 or 1))
+        {
+            RequireSuccess(head);
+        }
+
+        var headSha = head.ExitCode == 0 ? head.Output.Trim() : string.Empty;
+        var unbornHead = headSha.Length == 0;
+        var branchRes = await branchTask.ConfigureAwait(false);
+        var currentBranch = branchRes.ExitCode == 0 ? branchRes.Output.Trim() : (unbornHead ? string.Empty : "HEAD");
+
+        var refsRes = await refsTask.ConfigureAwait(false);
+        var branches = ParseBranches(refsRes.ExitCode == 0 ? refsRes.Output : string.Empty);
+
+        var commits = new List<WorkbenchGitCommitDto>();
+        if (!unbornHead)
+        {
+            var args = new List<string> { "log" };
+            if (allBranches)
+            {
+                args.Add("--all");
+            }
+
+            args.AddRange([
+                "--topo-order",
+                "--date-order",
+                "--decorate=full",
+                "-n",
+                clampedLimit.ToString(CultureInfo.InvariantCulture),
+                "--format=%x1e%H%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%D%x1f%s"
+            ]);
+
+            var logRes = await RunAsync(root, cancellationToken, [], args.ToArray()).ConfigureAwait(false);
+            if (logRes.ExitCode == 0)
+            {
+                commits = ParseCommitLog(logRes.Output);
+            }
+        }
+
+        return new WorkbenchGitGraphDto(workspace.Id, true, currentBranch, headSha, unbornHead, branches, commits);
+    }
+
+    public async Task<WorkbenchGitCommitDetailDto> GetCommitDetailAsync(
+        WorkbenchWorkspaceDto workspace,
+        string sha,
+        CancellationToken cancellationToken)
+    {
+        var normalizedSha = ValidateCommitSha(sha);
+        var root = await FindRootAsync(workspace.RootPath, cancellationToken).ConfigureAwait(false)
+            ?? throw new InvalidOperationException("当前工作区不是 Git 仓库");
+
+        var overrideList = await ReadFilterOverridesAsync(root, cancellationToken).ConfigureAwait(false);
+        var metaTask = RunAsync(
+            root,
+            cancellationToken,
+            [],
+            "show",
+            "--no-patch",
+            "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%s%x1f%b",
+            normalizedSha);
+        var statusTask = RunAsync(
+            root,
+            cancellationToken,
+            overrideList,
+            "show",
+            "--no-color",
+            "--root",
+            "-m",
+            "--first-parent",
+            "--name-status",
+            "--format=",
+            normalizedSha);
+        var numstatTask = RunAsync(
+            root,
+            cancellationToken,
+            overrideList,
+            "show",
+            "--no-color",
+            "--root",
+            "-m",
+            "--first-parent",
+            "--numstat",
+            "--format=",
+            normalizedSha);
+        var diffTask = RunAsync(
+            root,
+            cancellationToken,
+            overrideList,
+            "show",
+            "--no-color",
+            "--root",
+            "-m",
+            "--first-parent",
+            "--patch",
+            "--format=",
+            normalizedSha);
+
+        await Task.WhenAll(metaTask, statusTask, numstatTask, diffTask).ConfigureAwait(false);
+
+        var metaRaw = RequireSuccess(await metaTask.ConfigureAwait(false)).TrimEnd('\r', '\n');
+        var parts = metaRaw.Split('\x1f', 7);
+        if (parts.Length < 6)
+        {
+            throw new InvalidDataException("Git 提交元信息格式无效");
+        }
+
+        var fullSha = parts[0].Trim();
+        var parents = parts[1].Split(' ', StringSplitOptions.RemoveEmptyEntries).ToList();
+        var authorName = parts[2];
+        var authorEmail = parts[3];
+        var authoredAt = DateTimeOffset.TryParse(parts[4], CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var dto)
+            ? dto
+            : DateTimeOffset.UtcNow;
+        var subject = parts[5];
+        var body = parts.Length > 6 ? parts[6].Trim() : string.Empty;
+
+        var statusMap = ParseCommitStatuses(RequireSuccess(await statusTask.ConfigureAwait(false)));
+        var files = ParseCommitNumstats(RequireSuccess(await numstatTask.ConfigureAwait(false)), statusMap);
+        var diff = RequireSuccess(await diffTask.ConfigureAwait(false));
+        if (diff.Length > DiffCharacters)
+        {
+            diff = diff[..DiffCharacters] + "\n[diff truncated]\n";
+        }
+
+        return new WorkbenchGitCommitDetailDto(
+            fullSha,
+            fullSha.Length >= 7 ? fullSha[..7] : fullSha,
+            parents,
+            authorName,
+            authorEmail,
+            authoredAt,
+            subject,
+            body,
+            files,
+            diff);
+    }
+
+    private static string ValidateCommitSha(string sha)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sha);
+        var trimmed = sha.Trim();
+        if (trimmed.Length is < 4 or > 40 || !trimmed.All(Uri.IsHexDigit))
+        {
+            throw new ArgumentException("提交哈希必须是 4-40 位十六进制字符", nameof(sha));
+        }
+
+        return trimmed;
+    }
+
+    private static List<WorkbenchGitBranchDto> ParseBranches(string output)
+    {
+        var list = new List<WorkbenchGitBranchDto>();
+        foreach (var rawLine in output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            var cols = rawLine.Split('\t');
+            if (cols.Length < 4)
+            {
+                continue;
+            }
+
+            var fullName = cols[0];
+            var shortName = cols[1];
+            var tipSha = cols[2];
+            var isCurrent = cols[3] == "*";
+            var upstream = cols.Length > 4 && !string.IsNullOrWhiteSpace(cols[4]) ? cols[4] : null;
+            var track = cols.Length > 5 && !string.IsNullOrWhiteSpace(cols[5]) ? cols[5] : null;
+            var isRemote = fullName.StartsWith("refs/remotes/", StringComparison.Ordinal);
+
+            if (isRemote && shortName.EndsWith("/HEAD", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            list.Add(new WorkbenchGitBranchDto(shortName, fullName, tipSha, isCurrent, isRemote, upstream, track));
+        }
+
+        return list;
+    }
+
+    private static List<WorkbenchGitCommitDto> ParseCommitLog(string output)
+    {
+        var commits = new List<WorkbenchGitCommitDto>();
+        foreach (var rawRecord in output.Split('\x1e', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var record = rawRecord.Trim('\r', '\n');
+            if (record.Length == 0)
+            {
+                continue;
+            }
+
+            var fields = record.Split('\x1f', 7);
+            if (fields.Length < 7)
+            {
+                continue;
+            }
+
+            var sha = fields[0].Trim();
+            if (sha.Length == 0)
+            {
+                continue;
+            }
+
+            var parents = fields[1].Split(' ', StringSplitOptions.RemoveEmptyEntries).ToList();
+            var authoredAt = DateTimeOffset.TryParse(fields[4], CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var dto)
+                ? dto
+                : DateTimeOffset.UtcNow;
+            var refs = ParseDecorations(fields[5]);
+
+            commits.Add(new WorkbenchGitCommitDto(
+                sha,
+                sha.Length >= 7 ? sha[..7] : sha,
+                parents,
+                fields[2],
+                fields[3],
+                authoredAt,
+                fields[6],
+                refs));
+        }
+
+        return commits;
+    }
+
+    private static List<WorkbenchGitRefTagDto> ParseDecorations(string rawRefs)
+    {
+        var list = new List<WorkbenchGitRefTagDto>();
+        if (string.IsNullOrWhiteSpace(rawRefs))
+        {
+            return list;
+        }
+
+        foreach (var rawToken in rawRefs.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (rawToken.StartsWith("HEAD -> ", StringComparison.Ordinal))
+            {
+                var target = rawToken["HEAD -> ".Length..];
+                var name = target.StartsWith("refs/heads/", StringComparison.Ordinal) ? target["refs/heads/".Length..] : target;
+                list.Add(new WorkbenchGitRefTagDto(name, "head"));
+            }
+            else if (rawToken == "HEAD")
+            {
+                list.Add(new WorkbenchGitRefTagDto("HEAD", "head"));
+            }
+            else if (rawToken.StartsWith("tag: ", StringComparison.Ordinal))
+            {
+                var target = rawToken["tag: ".Length..];
+                var name = target.StartsWith("refs/tags/", StringComparison.Ordinal) ? target["refs/tags/".Length..] : target;
+                list.Add(new WorkbenchGitRefTagDto(name, "tag"));
+            }
+            else if (rawToken.StartsWith("refs/remotes/", StringComparison.Ordinal))
+            {
+                var name = rawToken["refs/remotes/".Length..];
+                if (!name.EndsWith("/HEAD", StringComparison.Ordinal))
+                {
+                    list.Add(new WorkbenchGitRefTagDto(name, "remote"));
+                }
+            }
+            else if (rawToken.StartsWith("refs/heads/", StringComparison.Ordinal))
+            {
+                list.Add(new WorkbenchGitRefTagDto(rawToken["refs/heads/".Length..], "branch"));
+            }
+        }
+
+        return list;
+    }
+
+    private static Dictionary<string, string> ParseCommitStatuses(string output)
+    {
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var line in output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            var cols = line.Split('\t');
+            if (cols.Length < 2)
+            {
+                continue;
+            }
+
+            var status = cols[0].Length > 0 ? cols[0][..1] : "M";
+            var path = cols.Length >= 3 ? cols[2] : cols[1];
+            map[path] = status;
+        }
+
+        return map;
+    }
+
+    private static List<WorkbenchGitCommitFileDto> ParseCommitNumstats(string output, Dictionary<string, string> statusMap)
+    {
+        var files = new List<WorkbenchGitCommitFileDto>();
+        foreach (var line in output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            var cols = line.Split('\t', 3);
+            if (cols.Length < 3)
+            {
+                continue;
+            }
+
+            var binary = cols[0] == "-" && cols[1] == "-";
+            var additions = !binary && int.TryParse(cols[0], CultureInfo.InvariantCulture, out var a) ? a : 0;
+            var deletions = !binary && int.TryParse(cols[1], CultureInfo.InvariantCulture, out var d) ? d : 0;
+            var path = cols[2];
+            var status = statusMap.GetValueOrDefault(path, "M");
+            files.Add(new WorkbenchGitCommitFileDto(path, status, additions, deletions, binary));
+        }
+
+        return files;
+    }
+
     private async Task<string?> FindRootAsync(string cwd, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();

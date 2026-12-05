@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useStore } from 'zustand'
 import { useShallow } from 'zustand/react/shallow'
-import { Archive, Bot, Cable, FileText, FolderOpen, KeyRound, Keyboard, Network, RotateCcw, Search, Settings2, Sparkles, Trash2 } from 'lucide-react'
+import { Archive, Blocks, Bot, Cable, FileText, FolderOpen, KeyRound, Keyboard, Network, RotateCcw, Search, Settings2, Sparkles, Trash2 } from 'lucide-react'
 import type { WorkbenchPreferences, WorkbenchEcosystemSection, WorkbenchEcosystemResponse as EcosystemResponse, WorkbenchSkillSyncRequest as SkillSyncRequest, WorkbenchSkillSyncResult as SkillSyncResult } from '../types/workbench'
 import { errorText } from '../lib/api'
 import { recommendedMonoFonts, recommendedSansFonts } from '../lib/font'
@@ -17,9 +17,13 @@ import { PreferencesCheck } from './PreferencesCheck'
 import { ShortcutSettings } from './ShortcutSettings'
 import { RuleSettings } from './RuleSettings'
 import { ModelProfilesSettings } from './ModelProfilesSettings'
+import { PluginHubView } from '../plugins/PluginHubView'
+import { usePluginHost } from '../plugins/pluginRegistry'
+import { PLUGIN_IDS } from '../plugins/types'
 
 const pages = {
   general: { title: '常规', icon: Settings2 },
+  plugins: { title: '插件专区', icon: Blocks },
   models: { title: '模型与密钥', icon: KeyRound },
   shortcuts: { title: '快捷键', icon: Keyboard },
   archive: { title: '已归档的聊天', icon: Archive },
@@ -345,12 +349,20 @@ function Mcp({ servers }: { servers: EcosystemResponse['mcp'] }) {
   </>
 }
 
-export default function SettingsView({ workbench, theme, close, initialPage = 'general', workspaceId }: { workbench: Workbench; theme: WorkbenchPreferences['theme']; close: () => void; initialPage?: Page; workspaceId?: string }) {
+export default function SettingsView({ workbench, theme, close, initialPage = 'general', workspaceId, workspaceName }: { workbench: Workbench; theme: WorkbenchPreferences['theme']; close: () => void; initialPage?: Page; workspaceId?: string; workspaceName?: string }) {
   const [page, setPage] = useState<Page>(initialPage)
   const [failure, setFailure] = useState<{ section: WorkbenchEcosystemSection; message: string }>()
   const [, refreshView] = useState(0)
   const [revision, setRevision] = useState(0)
   const notice = useStore(workbench.store, (state) => state.notice)
+  const { isEnabled } = usePluginHost()
+  const modelHubEnabled = isEnabled(PLUGIN_IDS.modelHub)
+  const ecosystemEnabled = isEnabled(PLUGIN_IDS.ecosystem)
+  const visiblePageKeys = (Object.keys(pages) as Page[]).filter((key) => {
+    if (key === 'models') return modelHubEnabled || page === 'models'
+    if (key === 'rules' || key === 'skills' || key === 'mcp') return ecosystemEnabled || page === key
+    return true
+  })
   const section = page === 'agents' || page === 'rules' || page === 'skills' || page === 'mcp' ? page : undefined
   const settings = workbench.settings
   const loadError = failure?.section === section ? failure?.message : undefined
@@ -378,7 +390,7 @@ export default function SettingsView({ workbench, theme, close, initialPage = 'g
   return <Dialog title="设置" className="settings-dialog" close={close}>
     <div className="settings-layout">
       <nav className="settings-nav" aria-label="设置分类">
-        {(Object.keys(pages) as Page[]).map((key) => {
+        {visiblePageKeys.map((key) => {
           const { icon: Icon, title } = pages[key]
           return <button type="button" key={key} aria-current={page === key ? 'page' : undefined} onClick={() => setPage(key)}>
             <Icon size={17} /><span>{title}</span>
@@ -390,6 +402,7 @@ export default function SettingsView({ workbench, theme, close, initialPage = 'g
         <ErrorLine>{notice}</ErrorLine>
         <PreferencesCheck workbench={workbench} />
         {page === 'general' && <General workbench={workbench} theme={theme} />}
+        {page === 'plugins' && <PluginHubView workspaceId={workspaceId} workspaceName={workspaceName} onOpenSettingsPage={(p) => setPage(p as Page)} />}
         {page === 'models' && <ModelProfilesSettings workspaceId={workspaceId} onProfilesChanged={() => void workbench.refresh()} />}
         {page === 'shortcuts' && <ShortcutSettings workbench={workbench} />}
         {page === 'archive' && <Archived workbench={workbench} />}

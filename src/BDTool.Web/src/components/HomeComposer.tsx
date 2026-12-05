@@ -9,6 +9,8 @@ import { agentStatusLabels } from './AgentStatusRow'
 import { useContextMenu } from './ContextMenu'
 import { StyledSelect } from './StyledSelect'
 import { AgentMark, BrandMark, ErrorLine } from './ui'
+import { usePluginHost } from '../plugins/pluginRegistry'
+import { PLUGIN_IDS } from '../plugins/types'
 
 const suggestions = ['检查当前 Unity 工程状态与场景结构', '在场景中创建一个测试空物体并检查组件', '梳理这个项目的结构与入口', '检查最近的改动有没有问题']
 const titleLength = 24
@@ -36,18 +38,23 @@ export function HomeComposer({ workbench, workspace, workspaces, targets, permis
   const mounted = useRef(false)
   const creating = useRef(false)
   const { openContextMenu } = useContextMenu()
+  const { isEnabled, externalQuickPrompts } = usePluginHost()
+  const modelHubEnabled = isEnabled(PLUGIN_IDS.modelHub)
   const target = targets.find((entry) => entry.key === targetKey)
   const ready = target?.availability === 'ready'
   const canSend = online && ready && !!prompt.trim()
 
   useEffect(() => {
-    if (!online) return
+    if (!online || !modelHubEnabled) {
+      if (!modelHubEnabled) setAggregatedGroups([])
+      return
+    }
     let active = true
     void bdtoolApi.aggregatedModels().then((res) => {
       if (active && Array.isArray(res?.groups)) setAggregatedGroups(res.groups)
     }, () => {})
     return () => { active = false }
-  }, [online, targets])
+  }, [online, targets, modelHubEnabled])
 
   useLayoutEffect(() => {
     mounted.current = true
@@ -133,6 +140,10 @@ export function HomeComposer({ workbench, workspace, workspaces, targets, permis
           ...suggestions.map((text, index) => ({
             id: `tpl-${index}`, label: `插入：${text}`, icon: <Sparkles size={13} />,
             onSelect: () => { setPrompt(text); input.current?.focus() },
+          })),
+          ...externalQuickPrompts.map((qp) => ({
+            id: `ext-qp-${qp.pluginId}-${qp.id}`, label: `[${qp.pluginName}] ${qp.label}`, icon: <Sparkles size={13} />,
+            onSelect: () => { setPrompt(qp.prompt); input.current?.focus() },
           })),
         ])}
         onKeyDown={(event) => {

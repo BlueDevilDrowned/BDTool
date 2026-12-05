@@ -16,6 +16,8 @@ import { Markdown } from './Markdown'
 import { useContextMenu } from './ContextMenu'
 import { StyledSelect } from './StyledSelect'
 import { AgentMark, ErrorLine, IconButton } from './ui'
+import { usePluginHost } from '../plugins/pluginRegistry'
+import { PLUGIN_IDS } from '../plugins/types'
 import { TypewriterMarkdown } from './TypewriterMarkdown'
 import { UserInputCard } from './UserInputCard'
 import { PlanCard } from './PlanCard'
@@ -584,15 +586,20 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
   const [dragging, setDragging] = useState(false)
   const [aggregatedGroups, setAggregatedGroups] = useState<BdtoolAggregatedModelGroup[]>([])
   const { openContextMenu } = useContextMenu()
+  const { isEnabled, externalQuickPrompts } = usePluginHost()
+  const modelHubEnabled = isEnabled(PLUGIN_IDS.modelHub)
 
   useEffect(() => {
-    if (!online || target?.instanceId !== 'direct-model') return
+    if (!online || target?.instanceId !== 'direct-model' || !modelHubEnabled) {
+      if (!modelHubEnabled) setAggregatedGroups([])
+      return
+    }
     let active = true
     void bdtoolApi.aggregatedModels().then((res) => {
       if (active && Array.isArray(res?.groups)) setAggregatedGroups(res.groups)
     }, () => {})
     return () => { active = false }
-  }, [online, target?.instanceId, targets])
+  }, [online, target?.instanceId, targets, modelHubEnabled])
   const receipt = transcript.receipts.at(-1)
   const current = pendingReceipt(transcript.receipts)
   const active = seat.running || !!current
@@ -745,6 +752,10 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
           { id: 'sep-c1', separator: true },
           { id: 'chat-tpl-1', label: '插入：检查当前 Unity 场景与报错', icon: <Sparkles size={13} />, disabled: readOnly, onSelect: () => { edit({ prompt: '检查当前 Unity 场景结构与 Console 报错' }); input.current?.focus() } },
           { id: 'chat-tpl-2', label: '插入：检查最近修改的脚本与 Prefab', icon: <Sparkles size={13} />, disabled: readOnly, onSelect: () => { edit({ prompt: '审查最近修改的脚本与 Prefab 是否有潜在问题' }); input.current?.focus() } },
+          ...externalQuickPrompts.map((qp) => ({
+            id: `chat-ext-${qp.pluginId}-${qp.id}`, label: `[${qp.pluginName}] ${qp.label}`, icon: <Sparkles size={13} />, disabled: readOnly,
+            onSelect: () => { edit({ prompt: qp.prompt }); input.current?.focus() },
+          })),
         ])}
         onPaste={(event) => {
           if (!canAddImages) return

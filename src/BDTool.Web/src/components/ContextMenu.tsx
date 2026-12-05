@@ -63,19 +63,25 @@ export function ContextMenuProvider({ children }: { children: ReactNode }) {
     const targetEl = event.currentTarget instanceof HTMLElement ? event.currentTarget : null
     const hostDialog = targetEl?.closest('dialog[open]')
     const portalHost = hostDialog instanceof HTMLElement ? hostDialog : document.body
-    setCoords({ left: event.clientX, top: event.clientY })
+    const dialogRect = hostDialog instanceof HTMLElement ? hostDialog.getBoundingClientRect() : null
+    setCoords({ left: event.clientX - (dialogRect?.left ?? 0), top: event.clientY - (dialogRect?.top ?? 0) })
     setMenu({ x: event.clientX, y: event.clientY, items: compact, portalHost })
   }, [])
 
   useLayoutEffect(() => {
     if (!menu || !menuRef.current) return
     const rect = menuRef.current.getBoundingClientRect()
+    const dialogRect = menu.portalHost !== document.body ? menu.portalHost.getBoundingClientRect() : null
+    const originLeft = dialogRect ? dialogRect.left : 0
+    const originTop = dialogRect ? dialogRect.top : 0
+    const boundsW = dialogRect && dialogRect.width > 0 ? dialogRect.width : window.innerWidth
+    const boundsH = dialogRect && dialogRect.height > 0 ? dialogRect.height : window.innerHeight
     const margin = 8
-    const maxLeft = Math.max(margin, window.innerWidth - rect.width - margin)
-    const maxTop = Math.max(margin, window.innerHeight - rect.height - margin)
+    const maxLeft = Math.max(margin, boundsW - rect.width - margin)
+    const maxTop = Math.max(margin, boundsH - rect.height - margin)
     setCoords({
-      left: Math.min(Math.max(margin, menu.x), maxLeft),
-      top: Math.min(Math.max(margin, menu.y), maxTop),
+      left: Math.min(Math.max(margin, menu.x - originLeft), maxLeft),
+      top: Math.min(Math.max(margin, menu.y - originTop), maxTop),
     })
   }, [menu])
 
@@ -96,11 +102,13 @@ export function ContextMenuProvider({ children }: { children: ReactNode }) {
     }
     window.addEventListener('pointerdown', onPointerDown, true)
     window.addEventListener('keydown', onKeyDown, true)
+    window.addEventListener('scroll', onDismiss, true)
     window.addEventListener('resize', onDismiss)
     window.addEventListener('blur', onDismiss)
     return () => {
       window.removeEventListener('pointerdown', onPointerDown, true)
       window.removeEventListener('keydown', onKeyDown, true)
+      window.removeEventListener('scroll', onDismiss, true)
       window.removeEventListener('resize', onDismiss)
       window.removeEventListener('blur', onDismiss)
     }

@@ -10,17 +10,21 @@ using System.Text.Json;
 using System.Threading.Channels;
 using BDTool.Contracts.Activity;
 using BDTool.Contracts.Gateway;
+using BDTool.Contracts.Plugins;
 using BDTool.Contracts.Workbench;
+using BDTool.Core.Plugins;
+using BDTool.Orchestration.Plugins;
+using BDTool.Orchestration.Plugins.BuiltIn;
 
 namespace BDTool.Orchestration.Workbench;
 
 /// <summary>
-/// 本地回环 HTTP + WebSocket 工作台网关：
+/// 本地回环 HTTP + WebSocket 工作台网关（微内核宿主）：
 /// 1) 托管 BDTool.Web 前端（静态资源 + 鉴权码兑换）；
-/// 2) 兼容 AIMoreMoreWork 工作台 REST + WebSocket 实时事件、Git Diff 与 ConPTY 终端协议；
-/// 3) 暴露 /api/v1/bdtool/* 原生接口（CC-Switch 模型与密钥、Unity 环境与插件、71 项操作目录、Activity 与 Artifacts）。
+/// 2) 提供核心工作区、会话、消息流、Git Diff 与 ConPTY 终端协议；
+/// 3) 通过 PluginHostService 挂载与调度内置/外部插件（ModelHub / Unity / Formation / Ecosystem 等）。
 /// </summary>
-public sealed partial class WorkbenchLoopbackGateway : IDisposable
+public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostContext
 {
     private const int MaxRequestBytes = 1024 * 1024;
     private const int MaxAttachmentRequestBytes = 16 * 1024 * 1024;
@@ -38,6 +42,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable
     private readonly WorkbenchWorkspaceStore _store;
     private readonly WorkbenchGitService _git;
     private readonly WorkbenchTerminalService _terminals;
+    private readonly PluginHostService _plugins;
     private readonly WorkbenchGatewayOptions _options;
     private readonly HashSet<string> _allowedOrigins;
     private readonly byte[] _tokenBytes;
@@ -76,6 +81,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable
         _store = new WorkbenchWorkspaceStore(_options.StorageRoot);
         _git = new WorkbenchGitService();
         _terminals = new WorkbenchTerminalService();
+        _plugins = new PluginHostService(_options.PluginStore ?? new FilePluginRegistryStore(_options.StorageRoot));
         _terminals.OutputReceived += OnTerminalOutput;
         _terminals.Exited += OnTerminalExit;
 
@@ -377,20 +383,53 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable
     private async Task ServeApiAsync(HttpListenerContext context, string pathValue, CancellationToken cancellationToken)
     {
         var parts = pathValue.Split('/').Skip(3).Select(Uri.UnescapeDataString).ToArray();
-        if (parts.Length > 0 && parts[0] == "bdtool")
-        {
-            await ServeBdtoolAsync(context, parts, cancellationToken).ConfigureAwait(false);
-            return;
-        }
-
-        if (parts.Length > 0 && parts[0] == "settings")
-        {
-            await ServeEcosystemAsync(context, parts, cancellationToken).ConfigureAwait(false);
-            return;
-        }
-
         var method = context.Request.HttpMethod;
         var query = context.Request.QueryString;
+
+        if (parts is ["settings", "fonts"] && method == "GET")
+        {
+            await WriteJsonAsync(context.Response, 200, new { fonts = ReadSystemFontList() }, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        if (parts.Length > 0 && parts[0] is "plugins" or "bdtool" or "formations" or "settings")
+        {
+            var pluginCtx = new PluginHttpContext
+            {
+                Http = context,
+                Method = method,
+                SubParts = parts,
+                Query = query,
+                Host = this,
+                ReadBodyAsync = (req, ct, max) => ReadBodyAsync(req, ct, false, max),
+                WriteJsonAsync = WriteJsonAsync,
+                BadRequest = BadRequest,
+                NotFound = NotFound,
+                Conflict = Conflict
+            };
+            var pluginResult = await _plugins.TryHandleManagementOrPluginRouteAsync(pluginCtx, parts, cancellationToken).ConfigureAwait(false);
+            if (pluginResult is not null)
+            {
+                if (!pluginResult.ResponseAlreadyWritten)
+                {
+                    if (pluginResult.Body is null && pluginResult.StatusCode == 204)
+                    {
+                        context.Response.StatusCode = 204;
+                    }
+                    else
+                    {
+                        await WriteJsonAsync(context.Response, pluginResult.StatusCode, pluginResult.Body!, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+                return;
+            }
+
+            if (parts[0] is "plugins" or "bdtool" or "settings")
+            {
+                throw NotFound("插件或扩展接口不存在");
+            }
+        }
+
         object? result;
         var status = 200;
 
@@ -451,26 +490,6 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable
                 result = BuildActivitySnapshot();
                 break;
 
-            case ["formations"] when method == "GET":
-                result = await ListFormationsSummaryAsync(cancellationToken).ConfigureAwait(false);
-                break;
-
-            case ["formations"] when method == "POST":
-                var formBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
-                result = await CreateFormationAsync(formBody, cancellationToken).ConfigureAwait(false);
-                status = 201;
-                break;
-
-            case ["formations", var runId, "attach"] when method == "POST":
-                var attachBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
-                result = await AttachFormationAsync(runId, RequiredText(attachBody, "workspaceId"), cancellationToken).ConfigureAwait(false);
-                break;
-
-            case ["formations", var runId, "action"] when method == "POST":
-                var actBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
-                result = await ApplyFormationActionAsync(runId, RequiredText(actBody, "action"), cancellationToken).ConfigureAwait(false);
-                break;
-
             case ["workspaces"] when method == "GET":
                 result = _store.ListWorkspaces();
                 break;
@@ -521,6 +540,16 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable
             case ["workspaces", var wsId, "git", "diff"] when method == "GET":
                 var staged = bool.TryParse(query["staged"], out var parsedStaged) && parsedStaged;
                 result = await _git.GetDiffAsync(RequireWorkspace(wsId), Required(query["path"], "path"), staged, cancellationToken).ConfigureAwait(false);
+                break;
+
+            case ["workspaces", var wsId, "git", "graph"] when method == "GET":
+                var limit = int.TryParse(query["limit"], out var parsedLimit) ? parsedLimit : 80;
+                var allBranches = !string.Equals(query["scope"], "current", StringComparison.OrdinalIgnoreCase);
+                result = await _git.GetGraphAsync(RequireWorkspace(wsId), limit, allBranches, cancellationToken).ConfigureAwait(false);
+                break;
+
+            case ["workspaces", var wsId, "git", "commit"] when method == "GET":
+                result = await _git.GetCommitDetailAsync(RequireWorkspace(wsId), Required(query["sha"], "sha"), cancellationToken).ConfigureAwait(false);
                 break;
 
             case ["groups"] when method == "POST":
@@ -658,8 +687,9 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable
     private List<WorkbenchAgentTargetDto> BuildTargets()
     {
         var backends = _agentWorkbench.ListBackends();
-        var profiles = _modelProfiles.ListProfiles();
-        var activeProfile = _modelProfiles.GetActiveProfile();
+        var modelHubEnabled = _plugins.Store.IsPluginEnabled(ModelHubPlugin.PluginId);
+        var profiles = modelHubEnabled ? _modelProfiles.ListProfiles() : [];
+        var activeProfile = modelHubEnabled ? _modelProfiles.GetActiveProfile() : null;
 
         var directProfiles = profiles.Where(p => p.ProviderKind is ModelProviderKind.OpenAiCompatible
             or ModelProviderKind.OpenAiResponses or ModelProviderKind.Anthropic or ModelProviderKind.Gemini).ToList();
@@ -730,9 +760,11 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable
                     SupportsSteer: false,
                     SupportsPermissionMode: true,
                     SupportsContextUsage: false),
-                isDirect && directModels.Count == 0
-                    ? "请先在「模型与密钥」添加 API Key 并启用至少一个模型"
-                    : backend.StatusNote,
+                isDirect && !modelHubEnabled
+                    ? "「多 Key 模型与嵌合池」插件已停用，可在插件专区重新启用"
+                    : isDirect && directModels.Count == 0
+                        ? "请先在「模型与密钥」添加 API Key 并启用至少一个模型"
+                        : backend.StatusNote,
                 DefaultThinking: isDirect ? (activeProfile?.ReasoningEffort ?? "medium") : null,
                 Badge: isDirect ? "AI" : backend.Id switch
                 {
@@ -1405,315 +1437,6 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable
 
             return new WorkbenchActivitySnapshotDto(runningCount, 0, 0, 0, items);
         }
-    }
-
-    private async Task<object> ListFormationsSummaryAsync(CancellationToken cancellationToken)
-    {
-        var services = ResolveWorkspaceServices(_store.ListWorkspaces().FirstOrDefault()?.Id);
-        var result = await services.Formation.ListFormationsAsync(cancellationToken).ConfigureAwait(false);
-        var groups = _store.ListGroups();
-        var seats = _store.ListSeats();
-
-        var runs = result.Data.Formations.Select(r =>
-        {
-            var group = groups.FirstOrDefault(g => string.Equals(g.FormationRunId, r.Id, StringComparison.Ordinal));
-            var groupSeats = group is not null ? seats.Where(s => s.GroupId == group.Id).ToList() : [];
-            var archived = group?.Archived ?? string.Equals(r.Status, "Archived", StringComparison.OrdinalIgnoreCase);
-            var state = archived ? "completed" : string.Equals(r.Status, "Completed", StringComparison.OrdinalIgnoreCase) ? "completed" : "active";
-            var status = archived ? "archived" : string.Equals(r.Status, "Blocked", StringComparison.OrdinalIgnoreCase) ? "blocked" : "inProgress";
-            var members = groupSeats.Select(s => new
-            {
-                id = s.FormationMemberId ?? s.Id,
-                role = s.FormationMemberId?.Split(':')[0] ?? "executor",
-                displayName = s.Title,
-                instanceId = s.InstanceId,
-                provider = s.Provider,
-                model = s.Model,
-                effort = s.Thinking,
-                sessionId = s.Id,
-                dispatchMode = "session",
-                running = _activeTurns.ContainsKey(s.Id) || s.Running
-            }).ToList();
-
-            return new
-            {
-                runId = r.Id,
-                theme = r.Objective,
-                state,
-                status,
-                setupOnly = false,
-                archived,
-                maxParallel = 4,
-                memberCount = Math.Max(r.SeatCount, members.Count),
-                runningCount = members.Count(m => m.running),
-                groupId = group?.Id,
-                createdAt = r.CreatedAt,
-                members
-            };
-        }).ToList();
-
-        var presets = new[]
-        {
-            new
-            {
-                id = "solo-review",
-                name = "统筹 + 执行 + 审核（标准三席）",
-                description = "1 位统筹拆解 Unity 任务，1 位执行操作/编码，1 位审核把关",
-                roles = new[] { "coordinator", "executor", "reviewer" }
-            },
-            new
-            {
-                id = "dual-exec",
-                name = "统筹 + 双执行 + 审核（并行四席）",
-                description = "并行推进多个独立场景或脚本子任务",
-                roles = new[] { "coordinator", "executor", "executor", "reviewer" }
-            },
-            new
-            {
-                id = "fast-pair",
-                name = "统筹 + 执行（轻量双席）",
-                description = "快速拆解并直接执行",
-                roles = new[] { "coordinator", "executor" }
-            }
-        };
-
-        return new
-        {
-            runs,
-            templates = Array.Empty<object>(),
-            presets
-        };
-    }
-
-    private async Task<object> CreateFormationAsync(JsonElement body, CancellationToken cancellationToken)
-    {
-        var workspaceId = RequiredText(body, "workspaceId");
-        var workspace = RequireWorkspace(workspaceId);
-        var services = ResolveWorkspaceServices(workspaceId);
-        var theme = OptionalText(body, "theme")?.Trim();
-        var requirement = OptionalText(body, "requirement")?.Trim();
-        var objective = !string.IsNullOrWhiteSpace(theme) ? theme : (!string.IsNullOrWhiteSpace(requirement) ? requirement : "协作编队");
-        var formationId = "fmt-" + Guid.NewGuid().ToString("N")[..12];
-
-        var createRes = await services.Formation.CreateFormationAsync(new BDTool.Contracts.Formation.CreateFormationRequest
-        {
-            FormationId = formationId,
-            Objective = objective,
-            RequestId = "req-" + Guid.NewGuid().ToString("N")[..12]
-        }, cancellationToken).ConfigureAwait(false);
-
-        if (createRes.Status != BDTool.Contracts.OperationStatus.Completed)
-        {
-            throw new InvalidOperationException(createRes.Errors.FirstOrDefault()?.Message ?? "创建编队失败");
-        }
-
-        var memberElements = Field(body, "members");
-        var members = new List<(string Role, string InstanceId, string Model, string Effort)>();
-        if (memberElements.ValueKind == JsonValueKind.Array && memberElements.GetArrayLength() > 0)
-        {
-            foreach (var item in memberElements.EnumerateArray())
-            {
-                var role = OptionalText(item, "role") ?? "executor";
-                var inst = OptionalText(item, "instanceId") ?? AgentWorkbenchService.DirectModelBackendId;
-                var model = OptionalText(item, "model") ?? string.Empty;
-                var effort = OptionalText(item, "effort") ?? string.Empty;
-                members.Add((role, inst, model, effort));
-            }
-        }
-        else
-        {
-            members.Add(("coordinator", AgentWorkbenchService.DirectModelBackendId, string.Empty, string.Empty));
-            members.Add(("executor", AgentWorkbenchService.DirectModelBackendId, string.Empty, string.Empty));
-            members.Add(("reviewer", AgentWorkbenchService.DirectModelBackendId, string.Empty, string.Empty));
-        }
-
-        var now = DateTimeOffset.UtcNow;
-        var groupId = "grp-" + formationId;
-        var group = new WorkbenchThreadGroupDto(groupId, workspace.Id, "formation", objective, formationId, false, now, now);
-        var seats = new List<WorkbenchSeatSessionDto>();
-        var memberSummaries = new List<object>();
-
-        lock (_seatGate)
-        {
-            _store.SaveGroup(group);
-            for (var i = 0; i < members.Count; i++)
-            {
-                var m = members[i];
-                var (provider, instanceId) = WorkbenchWorkspaceStore.MapBackendToWire(m.InstanceId);
-                var roleLabel = m.Role switch
-                {
-                    "coordinator" => "统筹",
-                    "reviewer" => "审核",
-                    "outsider" => "外援",
-                    "learner" => "学习",
-                    _ => "执行"
-                };
-                var seatTitle = $"{roleLabel} · {objective}";
-                var (profId, _) = ResolveModelSelection(m.Model, null);
-                var session = _agentWorkbench.CreateSession(workspace.RootPath, seatTitle, m.InstanceId, profId ?? string.Empty);
-                var memberId = $"{m.Role}:{i + 1}";
-                var seat = new WorkbenchSeatSessionDto(
-                    session.SessionId,
-                    groupId,
-                    workspace.Id,
-                    provider,
-                    instanceId,
-                    session.SessionId,
-                    seatTitle,
-                    m.Model,
-                    m.Effort,
-                    "workbench",
-                    memberId,
-                    WorkbenchWorkspaceStore.MapPermissionToWire(_agentWorkbench.GetSession(workspace.RootPath, session.SessionId)?.PermissionMode ?? AgentPermissionMode.ConfirmWrites),
-                    false,
-                    null,
-                    workspace.RootPath,
-                    false,
-                    false,
-                    0,
-                    now,
-                    now);
-                _store.SaveSeat(seat);
-                seats.Add(seat);
-                memberSummaries.Add(new
-                {
-                    id = memberId,
-                    role = m.Role,
-                    displayName = seatTitle,
-                    instanceId,
-                    provider,
-                    model = m.Model,
-                    effort = m.Effort,
-                    sessionId = seat.Id,
-                    dispatchMode = "session",
-                    running = false
-                });
-            }
-        }
-
-        return new
-        {
-            formation = new
-            {
-                runId = formationId,
-                theme = objective,
-                state = "active",
-                status = "inProgress",
-                setupOnly = false,
-                archived = false,
-                maxParallel = 4,
-                memberCount = seats.Count,
-                runningCount = 0,
-                groupId,
-                createdAt = now,
-                members = memberSummaries,
-                requirement
-            },
-            group,
-            seats,
-            startupError = (string?)null
-        };
-    }
-
-    private async Task<object> AttachFormationAsync(string runId, string workspaceId, CancellationToken cancellationToken)
-    {
-        var workspace = RequireWorkspace(workspaceId);
-        var services = ResolveWorkspaceServices(workspaceId);
-        var getRes = await services.Formation.GetFormationAsync(runId, includeReceipts: false, cancellationToken).ConfigureAwait(false);
-        var group = _store.ListGroups().FirstOrDefault(g => string.Equals(g.FormationRunId, runId, StringComparison.Ordinal));
-        if (group is null)
-        {
-            var now = DateTimeOffset.UtcNow;
-            var title = !string.IsNullOrWhiteSpace(getRes.Data?.Objective) ? getRes.Data.Objective : runId;
-            group = new WorkbenchThreadGroupDto("grp-" + runId, workspace.Id, "formation", title, runId, false, now, now);
-            _store.SaveGroup(group);
-        }
-
-        var seats = _store.ListSeats(group.Id);
-        return new
-        {
-            formation = new
-            {
-                runId,
-                theme = group.Title,
-                state = group.Archived ? "completed" : "active",
-                status = group.Archived ? "archived" : "inProgress",
-                setupOnly = false,
-                archived = group.Archived,
-                maxParallel = 4,
-                memberCount = seats.Count,
-                runningCount = 0,
-                groupId = group.Id,
-                createdAt = group.CreatedAt,
-                members = seats.Select(s => new
-                {
-                    id = s.FormationMemberId ?? s.Id,
-                    role = s.FormationMemberId?.Split(':')[0] ?? "executor",
-                    displayName = s.Title,
-                    instanceId = s.InstanceId,
-                    provider = s.Provider,
-                    model = s.Model,
-                    effort = s.Thinking,
-                    sessionId = s.Id,
-                    dispatchMode = "session",
-                    running = false
-                }).ToList()
-            },
-            group,
-            seats
-        };
-    }
-
-    private async Task<object> ApplyFormationActionAsync(string runId, string action, CancellationToken cancellationToken)
-    {
-        var group = _store.ListGroups().FirstOrDefault(g => string.Equals(g.FormationRunId, runId, StringComparison.Ordinal));
-        var archived = action == "archive" ? true : (action == "unarchive" ? false : (group?.Archived ?? false));
-        var paused = action == "pause";
-
-        if (group is not null)
-        {
-            group = group with { Archived = archived, UpdatedAt = DateTimeOffset.UtcNow };
-            _store.SaveGroup(group);
-        }
-
-        if (action == "archive")
-        {
-            var services = ResolveWorkspaceServices(group?.WorkspaceId);
-            await services.Formation.ArchiveFormationAsync(new BDTool.Contracts.Formation.TaskCommandRequest
-            {
-                FormationId = runId,
-                RequestId = "req-" + Guid.NewGuid().ToString("N")[..12]
-            }, cancellationToken).ConfigureAwait(false);
-        }
-
-        var seats = group is not null ? _store.ListSeats(group.Id) : [];
-        return new
-        {
-            runId,
-            theme = group?.Title ?? runId,
-            state = paused ? "paused" : (archived ? "completed" : "active"),
-            status = archived ? "archived" : "inProgress",
-            setupOnly = false,
-            archived,
-            maxParallel = 4,
-            memberCount = seats.Count,
-            runningCount = 0,
-            groupId = group?.Id,
-            createdAt = group?.CreatedAt ?? DateTimeOffset.UtcNow,
-            members = seats.Select(s => new
-            {
-                id = s.FormationMemberId ?? s.Id,
-                role = s.FormationMemberId?.Split(':')[0] ?? "executor",
-                displayName = s.Title,
-                instanceId = s.InstanceId,
-                provider = s.Provider,
-                model = s.Model,
-                effort = s.Thinking,
-                sessionId = s.Id,
-                dispatchMode = "session",
-                running = false
-            }).ToList()
-        };
     }
 
     private WorkbenchSeatSessionDto WithActiveTurn(WorkbenchSeatSessionDto seat) =>

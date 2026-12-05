@@ -7,8 +7,8 @@
     Icon="pack://application:,,,/Assets/app.ico"
     Width="1440"
     Height="900"
-    MinWidth="1024"
-    MinHeight="680"
+    MinWidth="640"
+    MinHeight="480"
     WindowStartupLocation="CenterScreen"
     Background="{DynamicResource brush.background.canvas}"
     FontFamily="{StaticResource font.ui}"
@@ -19,12 +19,13 @@
             CaptionHeight="0"
             CornerRadius="12"
             GlassFrameThickness="1"
-            ResizeBorderThickness="6"
+            ResizeBorderThickness="7"
             UseAeroCaptionButtons="False" />
     </WindowChrome.WindowChrome>
     <Grid Background="{DynamicResource brush.background.canvas}">
         <wv2:WebView2
             x:Name="Browser"
+            Margin="4"
             HorizontalAlignment="Stretch"
             VerticalAlignment="Stretch" />
 

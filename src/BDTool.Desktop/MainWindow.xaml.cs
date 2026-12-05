@@ -29,14 +29,35 @@ public partial class MainWindow : Window
         _gateway = gateway ?? throw new ArgumentNullException(nameof(gateway));
         _onThemeChanged = onThemeChanged ?? throw new ArgumentNullException(nameof(onThemeChanged));
         InitializeComponent();
+        FitToWorkArea();
 
         SourceInitialized += (_, _) => ApplyTitleBarTheme(_gateway.ReadTheme());
         Loaded += async (_, _) => await EnsureInitializedAsync();
         StateChanged += (_, _) =>
         {
+            Browser.Margin = WindowState == WindowState.Maximized ? new Thickness(0) : new Thickness(4);
             ApplyWindowChromeRounding(_currentTheme);
             PostWindowState();
         };
+    }
+
+    private void FitToWorkArea()
+    {
+        if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("BDTOOL_CAPTURE_PATH")))
+        {
+            return;
+        }
+
+        var area = SystemParameters.WorkArea;
+        if (area.Width <= 0 || area.Height <= 0)
+        {
+            return;
+        }
+
+        Width = Math.Min(1440, Math.Max(MinWidth, Math.Floor(area.Width * 0.92)));
+        Height = Math.Min(900, Math.Max(MinHeight, Math.Floor(area.Height * 0.92)));
+        Left = area.Left + (area.Width - Width) / 2;
+        Top = area.Top + (area.Height - Height) / 2;
     }
 
     public async Task InitializeAndCaptureAsync(string capturePath, string? themeOverride, string? script)
@@ -219,7 +240,10 @@ public partial class MainWindow : Window
                 case "window":
                     if (root.TryGetProperty("action", out var actionProp) && actionProp.ValueKind == JsonValueKind.String)
                     {
-                        HandleWindowAction(actionProp.GetString());
+                        var edge = root.TryGetProperty("edge", out var edgeProp) && edgeProp.ValueKind == JsonValueKind.String
+                            ? edgeProp.GetString()
+                            : null;
+                        HandleWindowAction(actionProp.GetString(), edge);
                     }
                     break;
             }
@@ -230,7 +254,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private void HandleWindowAction(string? action)
+    private void HandleWindowAction(string? action, string? edge = null)
     {
         switch (action)
         {
@@ -247,6 +271,34 @@ public partial class MainWindow : Window
             case "drag":
                 BeginWindowDragOrToggleMaximize();
                 break;
+            case "resize":
+                BeginWindowResize(edge);
+                break;
+        }
+    }
+
+    private void BeginWindowResize(string? edge)
+    {
+        if (WindowState == WindowState.Maximized) return;
+        var hitTest = edge switch
+        {
+            "left" => HtLeft,
+            "right" => HtRight,
+            "top" => HtTop,
+            "topLeft" => HtTopLeft,
+            "topRight" => HtTopRight,
+            "bottom" => HtBottom,
+            "bottomLeft" => HtBottomLeft,
+            "bottomRight" => HtBottomRight,
+            _ => 0
+        };
+        if (hitTest == 0) return;
+
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd != IntPtr.Zero && (GetAsyncKeyState(VkLbutton) & 0x00008000) != 0)
+        {
+            ReleaseCapture();
+            SendMessage(hwnd, WmNclButtonDown, (IntPtr)hitTest, IntPtr.Zero);
         }
     }
 
@@ -372,6 +424,14 @@ public partial class MainWindow : Window
     private const int VkLbutton = 0x01;
     private const int WmNclButtonDown = 0x00A1;
     private const int HtCaption = 2;
+    private const int HtLeft = 10;
+    private const int HtRight = 11;
+    private const int HtTop = 12;
+    private const int HtTopLeft = 13;
+    private const int HtTopRight = 14;
+    private const int HtBottom = 15;
+    private const int HtBottomLeft = 16;
+    private const int HtBottomRight = 17;
     private const int DwmwaUseImmersiveDarkMode = 20;
     private const int DwmwaWindowCornerPreference = 33;
     private const int DwmwaBorderColor = 34;

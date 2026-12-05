@@ -325,6 +325,63 @@ export interface WorkbenchGitDiffResult {
   diffText: string;
 }
 
+export interface WorkbenchGitBranch {
+  name: string;
+  fullName: string;
+  tipSha: string;
+  isCurrent: boolean;
+  isRemote: boolean;
+  upstream?: string | null;
+  trackSummary?: string | null;
+}
+
+export interface WorkbenchGitRefTag {
+  name: string;
+  kind: "head" | "branch" | "remote" | "tag";
+}
+
+export interface WorkbenchGitCommit {
+  sha: string;
+  shortSha: string;
+  parentShas: string[];
+  authorName: string;
+  authorEmail: string;
+  authoredAt: string;
+  subject: string;
+  refs: WorkbenchGitRefTag[];
+}
+
+export interface WorkbenchGitGraph {
+  workspaceId: string;
+  isGitRepository: boolean;
+  currentBranch: string;
+  headSha: string;
+  unbornHead: boolean;
+  branches: WorkbenchGitBranch[];
+  commits: WorkbenchGitCommit[];
+}
+
+export interface WorkbenchGitCommitFile {
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+  binary: boolean;
+}
+
+export interface WorkbenchGitCommitDetail {
+  sha: string;
+  shortSha: string;
+  parentShas: string[];
+  authorName: string;
+  authorEmail: string;
+  authoredAt: string;
+  subject: string;
+  body: string;
+  files: WorkbenchGitCommitFile[];
+  diffText: string;
+}
+
 export interface WorkbenchTerminalInfo {
   terminalId: string;
   workspaceId: string;
@@ -613,5 +670,6 @@ export type WorkbenchServerWsMessage =
   | { type: "terminal.output"; terminalId: string; data: string }
   | { type: "terminal.exit"; terminalId: string; exitCode: number }
   | { type: "targets.updated"; targets: WorkbenchAgentTarget[] }
+  | { type: "plugins.updated"; payload: unknown }
   | { type: "pong"; ts: number }
   | { type: "error"; code: string; message: string };

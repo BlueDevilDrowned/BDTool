@@ -3,6 +3,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { App } from './App'
+import { buildGitGraphLayout } from './components/GitGraphView'
 import { createApi } from './lib/api'
 import { createWorkbench } from './store/workbenchStore'
 import { bootstrap } from './test/fixtures'
@@ -29,8 +30,124 @@ afterEach(() => {
 })
 
 function stubFetchForBdtool() {
+  const pluginState = [
+    {
+      manifest: {
+        id: 'bdtool.model-hub', name: '多 Key 模型与嵌合池', version: '1.0.0',
+        description: '管理多组 API Key 并聚合为嵌合模型池。', author: 'BDTool', category: 'models',
+        coreRequired: false, defaultEnabled: true, icon: 'key-round',
+        permissions: ['secrets.access', 'network.outbound', 'cli.sync', 'ui.slot'],
+        slots: ['header.pills', 'settings.pages', 'composer.modelSources'], settingsPageId: 'models', sourceKind: 'builtin',
+      },
+      enabled: true, globalEnabled: true, workspaceOverrides: {}, settings: {},
+      health: { healthy: true, message: '已就绪', checkedAtUtc: '2026-12-05T00:00:00Z' },
+    },
+    {
+      manifest: {
+        id: 'bdtool.unity', name: 'Unity 工程与操作套件', version: '1.0.0',
+        description: 'Unity 编辑器关联、UPM 包管理、71 项操作与活动产物审计。', author: 'BDTool', category: 'engine',
+        coreRequired: false, defaultEnabled: true, icon: 'cpu',
+        permissions: ['workspace.read', 'workspace.write', 'unity.editor', 'operations.execute', 'ui.slot'],
+        slots: ['header.pills', 'inspector.tabs', 'contextMenu.contributions', 'composer.quickActions'], sourceKind: 'builtin',
+      },
+      enabled: true, globalEnabled: true, workspaceOverrides: {}, settings: {},
+      health: { healthy: true, message: '已就绪', checkedAtUtc: '2026-12-05T00:00:00Z' },
+    },
+    {
+      manifest: {
+        id: 'bdtool.formation', name: '多 Agent 协作编队', version: '1.0.0',
+        description: '统筹 + 执行 + 审核多席位协同调度。', author: 'BDTool', category: 'collaboration',
+        coreRequired: false, defaultEnabled: true, icon: 'network',
+        permissions: ['workspace.read', 'sessions.orchestrate', 'ui.slot'],
+        slots: ['sidebar.nav', 'modals', 'contextMenu.contributions'], sourceKind: 'builtin',
+      },
+      enabled: true, globalEnabled: true, workspaceOverrides: {}, settings: {},
+      health: { healthy: true, message: '已就绪', checkedAtUtc: '2026-12-05T00:00:00Z' },
+    },
+    {
+      manifest: {
+        id: 'bdtool.git', name: 'Git 变更与差异检视', version: '1.0.0',
+        description: '工作区文件变动与统一 Diff 查看。', author: 'BDTool', category: 'tools',
+        coreRequired: false, defaultEnabled: true, icon: 'git-branch',
+        permissions: ['workspace.read', 'ui.slot'],
+        slots: ['inspector.tabs', 'contextMenu.contributions'], sourceKind: 'builtin',
+      },
+      enabled: true, globalEnabled: true, workspaceOverrides: {}, settings: {},
+      health: { healthy: true, message: '已就绪', checkedAtUtc: '2026-12-05T00:00:00Z' },
+    },
+    {
+      manifest: {
+        id: 'bdtool.terminal', name: 'ConPTY 内置终端', version: '1.0.0',
+        description: '多标签本机交互式终端抽屉。', author: 'BDTool', category: 'tools',
+        coreRequired: false, defaultEnabled: true, icon: 'terminal-square',
+        permissions: ['process.spawn', 'workspace.read', 'workspace.write', 'ui.slot'],
+        slots: ['header.actions', 'drawers', 'contextMenu.contributions'], sourceKind: 'builtin',
+      },
+      enabled: true, globalEnabled: true, workspaceOverrides: {}, settings: {},
+      health: { healthy: true, message: '已就绪', checkedAtUtc: '2026-12-05T00:00:00Z' },
+    },
+    {
+      manifest: {
+        id: 'bdtool.ecosystem', name: 'Skill / Rule / MCP 生态中心', version: '1.0.0',
+        description: '跨宿主 Rule、Skill 与 MCP 状态管理。', author: 'BDTool', category: 'ecosystem',
+        coreRequired: false, defaultEnabled: true, icon: 'sparkles',
+        permissions: ['workspace.read', 'workspace.write', 'ui.slot'],
+        slots: ['sidebar.nav', 'settings.pages'], settingsPageId: 'skills', sourceKind: 'builtin',
+      },
+      enabled: true, globalEnabled: true, workspaceOverrides: {}, settings: {},
+      health: { healthy: true, message: '已就绪', checkedAtUtc: '2026-12-05T00:00:00Z' },
+    },
+  ] as Array<Record<string, unknown>>
+
+  const snapshotBody = () => ({ generatedAtUtc: '2026-12-05T00:00:00Z', plugins: pluginState })
+
   return vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
     const url = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input)
+    if (url.includes('/api/v1/plugins/external/import') && init?.method === 'POST') {
+      const ext = {
+        manifest: {
+          id: 'custom.shader-inspector', name: 'Shader 辅助检查器', version: '1.2.0',
+          description: '检查 URP Shader 变体与关键字', author: 'Community', category: 'external',
+          coreRequired: false, defaultEnabled: true, icon: 'puzzle',
+          permissions: ['workspace.read'], slots: ['inspector.tabs', 'composer.quickPrompts'], sourceKind: 'external',
+        },
+        enabled: true, globalEnabled: true, workspaceOverrides: {}, settings: { pipeline: 'URP' },
+        health: { healthy: true, message: '已加载', checkedAtUtc: '2026-12-05T00:00:00Z' },
+        externalContributions: {
+          quickPrompts: [{ id: 'scan', label: '扫描 URP Shader', prompt: '检查 Assets 下的 Shader 变体' }],
+          inspectorTabs: [{ id: 'shader', title: 'Shader', entryHtml: 'ui/index.html' }],
+          mcpServers: [],
+          settingsSchema: [{ key: 'pipeline', label: '渲染管线', type: 'select', options: ['URP', 'HDRP'], default: 'URP' }],
+        },
+      }
+      pluginState.push(ext)
+      return new Response(JSON.stringify({ plugin: ext, snapshot: snapshotBody() }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+    if (url.includes('/api/v1/plugins/external/') && init?.method === 'DELETE') {
+      const id = decodeURIComponent(url.split('/api/v1/plugins/external/')[1]?.split('?')[0] ?? '')
+      const idx = pluginState.findIndex((p) => (p.manifest as { id: string }).id === id)
+      if (idx >= 0) pluginState.splice(idx, 1)
+      return new Response(JSON.stringify({ removed: true, snapshot: snapshotBody() }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+    const enabledMatch = url.match(/\/api\/v1\/plugins\/([^/]+)\/enabled/)
+    if (enabledMatch && init?.method === 'PUT') {
+      const id = decodeURIComponent(enabledMatch[1]!)
+      const payload = JSON.parse(String(init.body ?? '{}')) as { enabled: boolean; workspaceId?: string }
+      const entry = pluginState.find((p) => (p.manifest as { id: string }).id === id)
+      if (entry) {
+        if (payload.workspaceId) {
+          (entry.workspaceOverrides as Record<string, boolean>)[payload.workspaceId] = payload.enabled
+          entry.enabled = payload.enabled
+        } else {
+          entry.globalEnabled = payload.enabled
+          entry.enabled = payload.enabled
+        }
+      }
+      return new Response(JSON.stringify({ plugin: entry, snapshot: snapshotBody() }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+    if (url.includes('/api/v1/plugins')) {
+      return new Response(JSON.stringify(snapshotBody()), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
     if (url.includes('/api/v1/bdtool/profiles/prof-1/models') && init?.method === 'PUT') {
       const payload = JSON.parse(String(init.body ?? '{}')) as { enabledModels?: string[]; discoveredModels?: string[] }
       const updated = {
@@ -357,5 +474,167 @@ describe('BDTool Studio Web Fusion', () => {
     const keyMenu = await screen.findByRole('menu')
     expect(keyMenu.textContent).toContain('全选此 Key 模型')
     expect(keyMenu.textContent).toContain('拉取可用模型')
+  })
+
+  it('opens 插件专区 (Plugin Hub), toggles built-in plugins dynamically, and imports external bdtool-plugin.json', async () => {
+    stubFetchForBdtool()
+    const directBootstrap = {
+      ...bootstrap,
+      seats: [],
+      targets: [bootstrap.targets[0]],
+    }
+    const api = {
+      ...createApi('test'),
+      bootstrap: async () => directBootstrap,
+    }
+    const workbench = createWorkbench(api as unknown as ReturnType<typeof createApi>, () => 'ws://127.0.0.1')
+    vi.spyOn(workbench, 'start').mockImplementation(() => {})
+    workbench.store.setState({
+      ...directBootstrap,
+      workspaceId: directBootstrap.workspaces[0].id,
+      seatId: '',
+      bootstrapReady: true,
+      connection: 'online',
+    })
+
+    render(<App workbench={workbench} />)
+
+    await waitFor(() => expect(screen.getByText('Unity 6000.6.0f1')).toBeTruthy())
+    expect(screen.getByRole('button', { name: '拉编队' })).toBeTruthy()
+    fireEvent.click(screen.getByText('Unity 6000.6.0f1'))
+    await waitFor(() => expect(screen.getByRole('tab', { name: 'Unity' })).toBeTruthy())
+
+    // Open 插件专区 from sidebar
+    fireEvent.click(screen.getByRole('button', { name: '插件专区' }))
+    await waitFor(() => expect(screen.getByText(/插件专区（Plugin Hub）/)).toBeTruthy())
+    expect(screen.getByText('Unity 工程与操作套件')).toBeTruthy()
+    expect(screen.getByText('多 Agent 协作编队')).toBeTruthy()
+
+    // Toggle Unity and Formation off -> slots disappear dynamically
+    fireEvent.click(screen.getByRole('switch', { name: '启用 Unity 工程与操作套件' }))
+    await waitFor(() => expect(screen.queryByText('Unity 6000.6.0f1')).toBeNull())
+    expect(screen.queryByRole('tab', { name: 'Unity' })).toBeNull()
+
+    fireEvent.click(screen.getByRole('switch', { name: '启用 多 Agent 协作编队' }))
+    await waitFor(() => expect(screen.queryByRole('button', { name: '拉编队' })).toBeNull())
+
+    // Import an external declarative plugin -> adds inspector tab and quick prompt
+    const importInput = screen.getByLabelText('外部插件目录路径')
+    fireEvent.change(importInput, { target: { value: 'E:/Plugins/shader-inspector' } })
+    fireEvent.click(screen.getByRole('button', { name: '导入插件' }))
+    await waitFor(() => expect(screen.getAllByText('Shader 辅助检查器').length).toBeGreaterThanOrEqual(1))
+    await waitFor(() => expect(screen.getByRole('tab', { name: 'Shader' })).toBeTruthy())
+
+    // Re-enable Unity and remove external plugin
+    fireEvent.click(screen.getByRole('switch', { name: '启用 Unity 工程与操作套件' }))
+    await waitFor(() => expect(screen.getByText('Unity 6000.6.0f1')).toBeTruthy())
+
+    fireEvent.click(screen.getByRole('button', { name: '卸载 Shader 辅助检查器' }))
+    await waitFor(() => expect(screen.queryByText('Shader 辅助检查器')).toBeNull())
+    expect(screen.queryByRole('tab', { name: 'Shader' })).toBeNull()
+  })
+
+  it('builds multi-lane Git graph layout and renders interactive branch graph & commit detail in GitPanel', async () => {
+    stubFetchForBdtool()
+    const commits = [
+      { sha: 'c444444', shortSha: 'c444444', parentShas: ['c333333', 'c222222'], authorName: 'Alice', authorEmail: 'a@b.c', authoredAt: '2026-12-05T08:00:00Z', subject: 'merge: feat/ui into main', refs: [{ name: 'main', kind: 'head' as const }] },
+      { sha: 'c333333', shortSha: 'c333333', parentShas: ['c111111'], authorName: 'Bob', authorEmail: 'b@b.c', authoredAt: '2026-12-05T07:00:00Z', subject: 'feat: core update', refs: [] },
+      { sha: 'c222222', shortSha: 'c222222', parentShas: ['c111111'], authorName: 'Alice', authorEmail: 'a@b.c', authoredAt: '2026-12-05T06:00:00Z', subject: 'feat: branch graph UI', refs: [{ name: 'feat/ui', kind: 'branch' as const }] },
+      { sha: 'c111111', shortSha: 'c111111', parentShas: [], authorName: 'Alice', authorEmail: 'a@b.c', authoredAt: '2026-12-05T05:00:00Z', subject: 'chore: init', refs: [{ name: 'v1.0.0', kind: 'tag' as const }] },
+    ]
+    const layout = buildGitGraphLayout(commits)
+    expect(layout.laneCount).toBe(2)
+    expect(layout.nodes[0]?.lane).toBe(0)
+    expect(layout.nodes[2]?.lane).toBe(1)
+    expect(layout.edges.some((e) => e.isMerge && e.fromRow === 0 && e.toRow === 2)).toBe(true)
+
+    const api = {
+      ...createApi('test'),
+      bootstrap: async () => ({ ...bootstrap, seats: [], targets: [bootstrap.targets[0]] }),
+      gitStatus: async () => ({
+        workspaceId: bootstrap.workspaces[0].id,
+        rootPath: bootstrap.workspaces[0].rootPath,
+        isGitRepository: true,
+        branch: 'main',
+        headSha: 'c444444',
+        isEmptyRepo: false,
+        fileList: [],
+      }),
+      gitGraph: async () => ({
+        workspaceId: bootstrap.workspaces[0].id,
+        isGitRepository: true,
+        currentBranch: 'main',
+        headSha: 'c444444',
+        unbornHead: false,
+        branches: [
+          { name: 'main', fullName: 'refs/heads/main', tipSha: 'c444444', isCurrent: true, isRemote: false, upstream: 'origin/main', trackSummary: 'ahead 1' },
+          { name: 'feat/ui', fullName: 'refs/heads/feat/ui', tipSha: 'c222222', isCurrent: false, isRemote: false },
+        ],
+        commits,
+      }),
+      gitCommit: async (_ws: string, sha: string) => ({
+        sha,
+        shortSha: sha.slice(0, 7),
+        parentShas: ['c111111'],
+        authorName: 'Alice',
+        authorEmail: 'a@b.c',
+        authoredAt: '2026-12-05T06:00:00Z',
+        subject: 'feat: branch graph UI',
+        body: 'Added SVG branch lanes',
+        files: [{ path: 'src/GitGraphView.tsx', status: 'A', additions: 42, deletions: 0, binary: false }],
+        diffText: '@@ -0,0 +1,2 @@\n+export function GitGraphView() {}',
+      }),
+    }
+    const workbench = createWorkbench(api as unknown as ReturnType<typeof createApi>, () => 'ws://127.0.0.1')
+    vi.spyOn(workbench, 'start').mockImplementation(() => {})
+    workbench.store.setState({
+      ...bootstrap,
+      seats: [],
+      targets: [bootstrap.targets[0]],
+      workspaceId: bootstrap.workspaces[0].id,
+      seatId: '',
+      bootstrapReady: true,
+      connection: 'online',
+    })
+
+    render(<App workbench={workbench} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Git Diff' }))
+    fireEvent.click(await screen.findByRole('tab', { name: '分支图' }))
+
+    await waitFor(() => expect(screen.getByText('merge: feat/ui into main')).toBeTruthy())
+    expect(screen.getByText('ahead 1')).toBeTruthy()
+    expect(screen.getByText('feat: branch graph UI')).toBeTruthy()
+
+    fireEvent.click(screen.getByText('feat: branch graph UI'))
+    await waitFor(() => expect(screen.getByText('Added SVG branch lanes')).toBeTruthy())
+    expect(screen.getByText('src/GitGraphView.tsx')).toBeTruthy()
+  })
+
+  it('triggers host window edge resize on mouseDown near edges when custom titlebar is active', () => {
+    const postMessage = vi.fn()
+    const listeners = new Set<(event: { data: unknown }) => void>()
+    window.__WORKBENCH_CONFIG__ = { titleBar: 'custom', token: 'test' }
+    Object.defineProperty(window, 'chrome', {
+      configurable: true,
+      value: {
+        webview: {
+          postMessage,
+          addEventListener: (_: string, l: (event: { data: unknown }) => void) => listeners.add(l),
+          removeEventListener: (_: string, l: (event: { data: unknown }) => void) => listeners.delete(l),
+        },
+      },
+    })
+
+    const api = { ...createApi('test'), bootstrap: async () => bootstrap }
+    const workbench = createWorkbench(api as unknown as ReturnType<typeof createApi>, () => 'ws://127.0.0.1')
+    vi.spyOn(workbench, 'start').mockImplementation(() => {})
+    workbench.store.setState({ ...bootstrap, workspaceId: bootstrap.workspaces[0].id, bootstrapReady: true, connection: 'online' })
+
+    render(<App workbench={workbench} />)
+    fireEvent.mouseDown(document.body, { button: 0, clientX: window.innerWidth - 2, clientY: window.innerHeight - 2 })
+    expect(postMessage).toHaveBeenCalledWith({ type: 'window', action: 'resize', edge: 'bottomRight' })
+
+    delete window.__WORKBENCH_CONFIG__
+    delete (window as { chrome?: unknown }).chrome
   })
 })

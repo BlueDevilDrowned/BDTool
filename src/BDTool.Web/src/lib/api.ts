@@ -2,7 +2,7 @@ import { WORKBENCH_TOKEN_HEADER } from '../types/workbench'
 import type {
   WorkbenchAgentTarget, WorkbenchAnswerUserInputRequest, WorkbenchApprovalDecision, WorkbenchBootstrapResponse, WorkbenchCommandReceipt,
   WorkbenchCreateGroupRequest, WorkbenchCreateGroupResponse, WorkbenchExternalSession,
-  WorkbenchGitDiffResult, WorkbenchGitSnapshot, WorkbenchHistoryResponse, WorkbenchSeatSession,
+  WorkbenchGitCommitDetail, WorkbenchGitDiffResult, WorkbenchGitGraph, WorkbenchGitSnapshot, WorkbenchHistoryResponse, WorkbenchSeatSession,
   WorkbenchContextUsage,
   WorkbenchSendMessageRequest, WorkbenchSendMessageResponse, WorkbenchTerminalInfo,
   WorkbenchThreadGroup, WorkbenchWorkspace, WorkbenchFolderPickResult, WorkbenchWorkspaceUpdate, WorkbenchWorkspaceImportResult,
@@ -167,6 +167,10 @@ export function createApi(token: string | (() => string)) {
     gitStatus: (value: string) => request<WorkbenchGitSnapshot>(`${workspace(value)}/git/status`),
     gitDiff: (value: string, path: string, staged: boolean) =>
       request<WorkbenchGitDiffResult>(`${workspace(value)}/git/diff?${query({ path, staged: String(staged) })}`),
+    gitGraph: (value: string, scope: 'all' | 'current' = 'all', limit = 80) =>
+      request<WorkbenchGitGraph>(`${workspace(value)}/git/graph?${query({ scope, limit: String(limit) })}`),
+    gitCommit: (value: string, sha: string) =>
+      request<WorkbenchGitCommitDetail>(`${workspace(value)}/git/commit?${query({ sha })}`),
     terminals: (workspaceId: string) => request<WorkbenchTerminalInfo[]>(`/terminals?${query({ workspaceId })}`),
     createTerminal: (workspaceId: string, columns: number, rows: number) =>
       request<WorkbenchTerminalInfo>('/terminals', 'POST', { workspaceId, columns, rows }),

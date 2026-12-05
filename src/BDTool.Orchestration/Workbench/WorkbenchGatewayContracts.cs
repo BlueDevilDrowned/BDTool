@@ -7,6 +7,7 @@ using BDTool.Contracts.Codex;
 using BDTool.Contracts.Formation;
 using BDTool.Contracts.Gateway;
 using BDTool.Contracts.Operations;
+using BDTool.Contracts.Plugins;
 using BDTool.Contracts.Settings;
 using BDTool.Contracts.Unity;
 using BDTool.Contracts.Workbench;
@@ -71,6 +72,7 @@ public sealed class WorkbenchGatewayOptions
     public Action<string>? OpenDirectory { get; init; }
     public string? InitialProjectPath { get; init; }
     public string InitialProviderId { get; init; } = "akio";
+    public IPluginRegistryStore? PluginStore { get; init; }
 }
 
 #region Wire DTOs (aligned with workbench.v1.ts & workbench.ecosystem.ts)
@@ -271,6 +273,57 @@ public sealed record WorkbenchGitDiffResultDto(
     bool Staged,
     bool Binary,
     bool Untracked,
+    string DiffText);
+
+public sealed record WorkbenchGitBranchDto(
+    string Name,
+    string FullName,
+    string TipSha,
+    bool IsCurrent,
+    bool IsRemote,
+    string? Upstream,
+    string? TrackSummary);
+
+public sealed record WorkbenchGitRefTagDto(
+    string Name,
+    string Kind);
+
+public sealed record WorkbenchGitCommitDto(
+    string Sha,
+    string ShortSha,
+    List<string> ParentShas,
+    string AuthorName,
+    string AuthorEmail,
+    DateTimeOffset AuthoredAt,
+    string Subject,
+    List<WorkbenchGitRefTagDto> Refs);
+
+public sealed record WorkbenchGitGraphDto(
+    string WorkspaceId,
+    bool IsGitRepository,
+    string CurrentBranch,
+    string HeadSha,
+    bool UnbornHead,
+    List<WorkbenchGitBranchDto> Branches,
+    List<WorkbenchGitCommitDto> Commits);
+
+public sealed record WorkbenchGitCommitFileDto(
+    string Path,
+    string Status,
+    int Additions,
+    int Deletions,
+    bool Binary);
+
+public sealed record WorkbenchGitCommitDetailDto(
+    string Sha,
+    string ShortSha,
+    List<string> ParentShas,
+    string AuthorName,
+    string AuthorEmail,
+    DateTimeOffset AuthoredAt,
+    string Subject,
+    string Body,
+    List<WorkbenchGitCommitFileDto> Files,
     string DiffText);
 
 public sealed record WorkbenchTerminalInfoDto(
