@@ -6,6 +6,7 @@
 - 关联文档：
   - [`2026-12-05-bdtool-plugin-architecture-plan.md`](2026-12-05-bdtool-plugin-architecture-plan.md)
   - [`2026-12-05-unity-plugin-expansion-handoff.md`](../handoffs/2026-12-05-unity-plugin-expansion-handoff.md)
+  - 后续联动规划（在 Unity Stage 12–15 完成后执行）：[`2026-12-05-bdtool-ai-collaboration-workflow-plan.md`](2026-12-05-bdtool-ai-collaboration-workflow-plan.md)（Stage 16–18：局部 Patch、文件管理、Git MCP 工具、漂移体检与多 Agent 协作流）
 
 ---
 

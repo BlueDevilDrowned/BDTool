@@ -2,7 +2,9 @@
 
 - 交接日期：`2026-12-05`
 - 仓库路径：`E:\AI\BDTools\BDTool`（主分支 `main`，与 `origin/main` 同步）
-- 关联规划：[`2026-12-05-unity-plugin-expansion-plan.md`](../plans/2026-12-05-unity-plugin-expansion-plan.md)
+- 关联规划：
+  - 当前优先执行：[`2026-12-05-unity-plugin-expansion-plan.md`](../plans/2026-12-05-unity-plugin-expansion-plan.md)（Stage 12–15：Unity 插件能力拓展）
+  - 后续紧接执行：[`2026-12-05-bdtool-ai-collaboration-workflow-plan.md`](../plans/2026-12-05-bdtool-ai-collaboration-workflow-plan.md)（Stage 16–18：BDTool 局部 Patch / Git MCP / 漂移体检 / 多 Agent 协作流）
 
 ---
 
