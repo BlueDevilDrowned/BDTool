@@ -66,6 +66,7 @@ namespace BDTool.Contracts.Unity
         public bool InstallAgents { get; set; } = true;
         public bool SetupCodexMcp { get; set; } = true;
         public bool SetupMcpJson { get; set; } = true;
+        public bool SetupGitignore { get; set; } = true;
         public bool DryRun { get; set; } = true;
     }
 

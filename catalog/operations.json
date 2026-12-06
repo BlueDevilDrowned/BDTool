@@ -1408,7 +1408,7 @@
     },
     {
       "id": "workspace.read",
-      "description": "读取项目内 UTF-8 文本文件，剥离 BOM 并对原始磁盘字节计算 SHA-256。",
+      "description": "读取项目内 UTF-8 文本文件（支持可选行号范围与行号前缀），剥离 BOM 并对完整磁盘字节计算 SHA-256。",
       "effect": "read",
       "environment": ["workspace"],
       "requiredCapabilities": ["workspace.read"],
@@ -1417,7 +1417,10 @@
         "additionalProperties": false,
         "required": ["relativePath"],
         "properties": {
-          "relativePath": { "type": "string" }
+          "relativePath": { "type": "string" },
+          "startLine": { "type": "integer", "minimum": 1 },
+          "endLine": { "type": "integer", "minimum": 1 },
+          "includeLineNumbers": { "type": "boolean", "default": false }
         }
       },
       "resultSchema": {
@@ -1432,7 +1435,11 @@
               "relativePath": { "type": "string" },
               "content": { "type": "string" },
               "sha256": { "type": "string" },
-              "length": { "type": "integer" }
+              "length": { "type": "integer" },
+              "startLine": { "type": ["integer", "null"] },
+              "endLine": { "type": ["integer", "null"] },
+              "totalLines": { "type": "integer" },
+              "truncated": { "type": "boolean" }
             }
           },
           "changedAssets": { "type": "array" },
@@ -1452,7 +1459,7 @@
     },
     {
       "id": "workspace.search",
-      "description": "在项目内执行大小写敏感的字面量文本搜索，跳过排除目录与二进制文件。",
+      "description": "在项目内执行文本或正则表达式搜索（支持忽略大小写与上下文行），跳过排除目录与二进制文件。",
       "effect": "read",
       "environment": ["workspace"],
       "requiredCapabilities": ["workspace.search"],
@@ -1463,7 +1470,10 @@
         "properties": {
           "query": { "type": "string" },
           "glob": { "type": "string" },
-          "maxResults": { "type": "integer" }
+          "maxResults": { "type": "integer" },
+          "regex": { "type": "boolean", "default": false },
+          "ignoreCase": { "type": "boolean", "default": false },
+          "contextLines": { "type": "integer", "minimum": 0, "maximum": 5, "default": 0 }
         }
       },
       "resultSchema": {
@@ -1483,7 +1493,9 @@
                   "properties": {
                     "relativePath": { "type": "string" },
                     "lineNumber": { "type": "integer" },
-                    "line": { "type": "string" }
+                    "line": { "type": "string" },
+                    "contextBefore": { "type": ["array", "null"], "items": { "type": "string" } },
+                    "contextAfter": { "type": ["array", "null"], "items": { "type": "string" } }
                   }
                 }
               },
@@ -1579,6 +1591,7 @@
           "content": { "type": "string" },
           "expectedSha256": { "type": ["string", "null"] },
           "createIfMissing": { "type": "boolean" },
+          "holderId": { "type": ["string", "null"] },
           "dryRun": { "type": "boolean" }
         }
       },
@@ -3294,6 +3307,104 @@
       "availability": "available"
     },
     {
+      "id": "unity.editor.connect",
+      "description": "在运行期动态检测并热挂载可用的 Unity Editor 集成端口（无需重启 MCP 进程），立即刷新能力快照与连接状态。",
+      "effect": "runtime",
+      "environment": ["workspace"],
+      "requiredCapabilities": [],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "provider": { "type": "string", "enum": ["auto", "akio", "official"], "default": "auto" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["connected", "assembled", "providerId", "projectPath", "editorStatus"],
+            "properties": {
+              "connected": { "type": "boolean" },
+              "assembled": { "type": "boolean" },
+              "providerId": { "type": "string" },
+              "previousProviderId": { "type": "string" },
+              "projectPath": { "type": "string" },
+              "unityVersion": { "type": "string" },
+              "processId": { "type": ["integer", "null"] },
+              "editorStatus": { "type": "string" },
+              "message": { "type": "string" },
+              "modeUsed": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S20",
+      "availability": "available"
+    },
+    {
+      "id": "unity.compile.diagnose",
+      "description": "离线诊断 Unity C# 编译错误（解析 Editor.log 编译段或只读运行 dotnet build 检查 .sln/.csproj），即使 Editor 因编译错误阻塞 Domain Reload 也可执行。",
+      "effect": "read",
+      "environment": ["workspace"],
+      "requiredCapabilities": [],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "mode": { "type": "string", "enum": ["auto", "editor-log", "dotnet"], "default": "auto" },
+          "editorLogPath": { "type": "string" },
+          "maxDiagnostics": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50 }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["projectPath", "modeUsed", "hasErrors", "errorCount", "warningCount", "diagnostics", "summary"],
+            "properties": {
+              "projectPath": { "type": "string" },
+              "modeUsed": { "type": "string" },
+              "hasErrors": { "type": "boolean" },
+              "errorCount": { "type": "integer" },
+              "warningCount": { "type": "integer" },
+              "editorLogPath": { "type": "string" },
+              "buildCommandRan": { "type": "boolean" },
+              "exitCode": { "type": ["integer", "null"] },
+              "diagnostics": { "type": "array" },
+              "summary": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S20",
+      "availability": "available"
+    },
+    {
       "id": "unity.package.list",
       "description": "列出 Unity 项目 Packages/manifest.json 依赖、锁版本与 BDTool/Provider 插件状态。",
       "effect": "read",
@@ -3565,13 +3676,14 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
-          "provider": { "type": "string", "enum": ["official", "akio", "both"] },
+          "provider": { "type": "string", "enum": ["auto", "official", "akio", "both"] },
           "sourceMode": { "type": "string", "enum": ["auto", "copy", "local-ref", "registry"] },
           "installPlugins": { "type": "boolean" },
           "installSkills": { "type": "boolean" },
           "installAgents": { "type": "boolean" },
           "setupCodexMcp": { "type": "boolean" },
           "setupMcpJson": { "type": "boolean" },
+          "setupGitignore": { "type": "boolean" },
           "dryRun": { "type": "boolean" }
         }
       },
@@ -3595,6 +3707,7 @@
               "agentsInstalledCount": { "type": "integer" },
               "codexMcpChanged": { "type": "boolean" },
               "mcpJsonChanged": { "type": "boolean" },
+              "gitignoreChanged": { "type": "boolean" },
               "changedFiles": { "type": "array" },
               "summary": { "type": "string" },
               "reportArtifact": { "type": ["object", "null"] }
@@ -3612,6 +3725,59 @@
       "artifacts": ["application/json"],
       "implemented": true,
       "milestone": "S6",
+      "availability": "available"
+    },
+    {
+      "id": "project.gc",
+      "description": "清理与归档 .bdtool/ 运行态垃圾（过期 artifacts/backups/jobs、空置僵尸编队与超大历史会话），支持 dryRun 预览。",
+      "effect": "workspace-write",
+      "environment": ["workspace"],
+      "requiredCapabilities": ["workspace.write"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "dryRun": { "type": "boolean", "default": true },
+          "artifactRetentionDays": { "type": "integer", "minimum": 0, "maximum": 3650, "default": 30 },
+          "backupRetentionDays": { "type": "integer", "minimum": 0, "maximum": 3650, "default": 30 },
+          "jobRetentionDays": { "type": "integer", "minimum": 0, "maximum": 3650, "default": 30 },
+          "archiveZombieFormations": { "type": "boolean", "default": true },
+          "maxAgentSessionBytes": { "type": "integer", "minimum": 1024, "maximum": 104857600, "default": 262144 }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data", "changedAssets", "warnings", "errors", "artifacts", "proof", "next"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["dryRun", "artifactsRemoved", "backupsRemoved", "jobsRemoved", "zombieFormationsArchived", "sessionsArchived", "bytesReclaimed", "summary"],
+            "properties": {
+              "dryRun": { "type": "boolean" },
+              "artifactsRemoved": { "type": "integer" },
+              "backupsRemoved": { "type": "integer" },
+              "jobsRemoved": { "type": "integer" },
+              "zombieFormationsArchived": { "type": "integer" },
+              "sessionsArchived": { "type": "integer" },
+              "bytesReclaimed": { "type": "integer" },
+              "removedPaths": { "type": "array" },
+              "archivedFormationIds": { "type": "array" },
+              "summary": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S22",
       "availability": "available"
     },
     {
@@ -4922,6 +5088,7 @@
               }
             }
           },
+          "holderId": { "type": ["string", "null"] },
           "dryRun": { "type": "boolean", "default": true }
         }
       },
@@ -5022,6 +5189,7 @@
           "expectedSha256": { "type": "string" },
           "overwrite": { "type": "boolean", "default": false },
           "includeMetaSidecar": { "type": "boolean", "default": true },
+          "holderId": { "type": ["string", "null"] },
           "dryRun": { "type": "boolean", "default": true }
         }
       },
@@ -5076,6 +5244,7 @@
           "expectedSha256": { "type": "string" },
           "createBackup": { "type": "boolean", "default": true },
           "includeMetaSidecar": { "type": "boolean", "default": true },
+          "holderId": { "type": ["string", "null"] },
           "dryRun": { "type": "boolean", "default": true }
         }
       },
@@ -5111,6 +5280,106 @@
       "artifacts": [],
       "implemented": true,
       "milestone": "S16",
+      "availability": "available"
+    },
+    {
+      "id": "workspace.symbols",
+      "description": "基于词法扫描的 C# 符号定义、类型成员与精准引用检索（自动跳过注释与字符串字面量）。",
+      "effect": "read",
+      "environment": ["workspace"],
+      "requiredCapabilities": ["workspace.read"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["query"],
+        "properties": {
+          "action": { "type": "string", "enum": ["definitions", "references", "members"], "default": "definitions" },
+          "query": { "type": "string", "minLength": 1 },
+          "glob": { "type": "string", "default": "**/*.cs" },
+          "maxResults": { "type": "integer", "minimum": 1, "maximum": 2000, "default": 200 }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data", "changedAssets", "warnings", "errors", "artifacts", "proof", "next"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["action", "query", "definitions", "references", "truncated", "scannedFiles"],
+            "properties": {
+              "action": { "type": "string" },
+              "query": { "type": "string" },
+              "definitions": { "type": "array" },
+              "references": { "type": "array" },
+              "truncated": { "type": "boolean" },
+              "scannedFiles": { "type": "integer" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S23",
+      "availability": "available"
+    },
+    {
+      "id": "workspace.rename-symbol",
+      "description": "跨文件安全重命名 C# 标识符（基于词法边界与跳过注释/字符串，支持 dryRun Diff 预览、SHA-256 CAS 与租约冲突检查）。",
+      "effect": "workspace-write",
+      "environment": ["workspace"],
+      "requiredCapabilities": ["workspace.write"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["oldName", "newName"],
+        "properties": {
+          "oldName": { "type": "string", "minLength": 1 },
+          "newName": { "type": "string", "minLength": 1 },
+          "glob": { "type": "string", "default": "**/*.cs" },
+          "holderId": { "type": ["string", "null"] },
+          "expectedFileSha256s": { "type": "object", "additionalProperties": { "type": "string" } },
+          "dryRun": { "type": "boolean", "default": true }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data", "changedAssets", "warnings", "errors", "artifacts", "proof", "next"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["oldName", "newName", "dryRun", "filesChanged", "totalReplacements", "changed", "fileDiffs"],
+            "properties": {
+              "oldName": { "type": "string" },
+              "newName": { "type": "string" },
+              "dryRun": { "type": "boolean" },
+              "filesChanged": { "type": "integer" },
+              "totalReplacements": { "type": "integer" },
+              "changed": { "type": "boolean" },
+              "fileDiffs": { "type": "array" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S23",
       "availability": "available"
     },
     {
@@ -5737,6 +6006,248 @@
       "artifacts": [],
       "implemented": true,
       "milestone": "S18",
+      "availability": "available"
+    },
+    {
+      "id": "formation.create",
+      "description": "创建多 Agent 编队（支持一次性声明初始席位与任务），支持 dryRun 预检。",
+      "effect": "workspace-write",
+      "environment": ["workspace"],
+      "requiredCapabilities": ["workspace.write"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["objective"],
+        "properties": {
+          "objective": { "type": "string", "minLength": 1 },
+          "formationId": { "type": "string" },
+          "requestId": { "type": "string" },
+          "budget": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "subagentMax": { "type": "integer", "minimum": 0 },
+              "sessionMax": { "type": "integer", "minimum": 1 },
+              "treeSessionMax": { "type": "integer", "minimum": 1 },
+              "maxDepth": { "type": "integer", "minimum": 1 },
+              "reviewRetryMax": { "type": "integer", "minimum": 0 },
+              "timeoutMinutes": { "type": "integer", "minimum": 1 }
+            }
+          },
+          "seats": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["seatId", "role"],
+              "properties": {
+                "seatId": { "type": "string", "minLength": 1 },
+                "role": { "type": "string", "enum": ["coordinator", "executor", "reviewer", "outsider", "learner"] },
+                "displayName": { "type": "string" },
+                "agentProfile": { "type": "string" },
+                "model": { "type": "string" },
+                "effort": { "type": "string" },
+                "dispatchMode": { "type": "string" },
+                "access": { "type": "string", "enum": ["read", "write"] },
+                "writePaths": { "type": "array", "items": { "type": "string" } },
+                "subagentMax": { "type": "integer", "minimum": 0 }
+              }
+            }
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["taskId", "title", "executorSeatId", "reviewerSeatId"],
+              "properties": {
+                "taskId": { "type": "string", "minLength": 1 },
+                "title": { "type": "string", "minLength": 1 },
+                "objective": { "type": "string" },
+                "instructions": { "type": "string" },
+                "acceptance": { "type": "string" },
+                "executorSeatId": { "type": "string", "minLength": 1 },
+                "reviewerSeatId": { "type": "string", "minLength": 1 },
+                "access": { "type": "string", "enum": ["read", "write"] },
+                "writePaths": { "type": "array", "items": { "type": "string" } },
+                "reviewRetryMax": { "type": "integer", "minimum": 0 }
+              }
+            }
+          },
+          "dryRun": { "type": "boolean", "default": false }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data", "changedAssets", "warnings", "errors", "artifacts", "proof", "next"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["formationId", "requestId", "formation", "seatsAdded", "tasksCreated", "dryRun"],
+            "properties": {
+              "formationId": { "type": "string" },
+              "requestId": { "type": "string" },
+              "formation": { "type": "object" },
+              "seatsAdded": { "type": "integer" },
+              "tasksCreated": { "type": "integer" },
+              "dryRun": { "type": "boolean" },
+              "message": { "type": "string" }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S21",
+      "availability": "available"
+    },
+    {
+      "id": "formation.seat-assign",
+      "description": "向已有编队添加或注册协同席位（Coordinator / Executor / Reviewer / Outsider / Learner）。",
+      "effect": "workspace-write",
+      "environment": ["workspace"],
+      "requiredCapabilities": ["workspace.write"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["formationId", "seatId", "role"],
+        "properties": {
+          "formationId": { "type": "string", "minLength": 1 },
+          "seatId": { "type": "string", "minLength": 1 },
+          "role": { "type": "string", "enum": ["coordinator", "executor", "reviewer", "outsider", "learner"] },
+          "displayName": { "type": "string" },
+          "agentProfile": { "type": "string" },
+          "model": { "type": "string" },
+          "effort": { "type": "string" },
+          "dispatchMode": { "type": "string" },
+          "access": { "type": "string", "enum": ["read", "write"] },
+          "writePaths": { "type": "array", "items": { "type": "string" } },
+          "subagentMax": { "type": "integer", "minimum": 0 },
+          "requestId": { "type": "string" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data", "changedAssets", "warnings", "errors", "artifacts", "proof", "next"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": { "type": "object" },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S21",
+      "availability": "available"
+    },
+    {
+      "id": "formation.task-create",
+      "description": "向已有编队新增并派发任务（绑定执行席位、审核席位、验收标准与可写范围）。",
+      "effect": "workspace-write",
+      "environment": ["workspace"],
+      "requiredCapabilities": ["workspace.write"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["formationId", "taskId", "title", "executorSeatId", "reviewerSeatId"],
+        "properties": {
+          "formationId": { "type": "string", "minLength": 1 },
+          "taskId": { "type": "string", "minLength": 1 },
+          "title": { "type": "string", "minLength": 1 },
+          "objective": { "type": "string" },
+          "instructions": { "type": "string" },
+          "acceptance": { "type": "string" },
+          "executorSeatId": { "type": "string", "minLength": 1 },
+          "reviewerSeatId": { "type": "string", "minLength": 1 },
+          "access": { "type": "string", "enum": ["read", "write"] },
+          "writePaths": { "type": "array", "items": { "type": "string" } },
+          "reviewRetryMax": { "type": "integer", "minimum": 0 },
+          "requestId": { "type": "string" }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data", "changedAssets", "warnings", "errors", "artifacts", "proof", "next"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": { "type": "object" },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S21",
+      "availability": "available"
+    },
+    {
+      "id": "formation.close",
+      "description": "中止、取消或归档完结指定编队，并可选自动释放该编队及席位持有的全部写租约。",
+      "effect": "workspace-write",
+      "environment": ["workspace"],
+      "requiredCapabilities": ["workspace.write"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["formationId"],
+        "properties": {
+          "formationId": { "type": "string", "minLength": 1 },
+          "mode": { "type": "string", "enum": ["archive", "cancel"], "default": "archive" },
+          "actorId": { "type": "string" },
+          "requestId": { "type": "string" },
+          "releaseLeases": { "type": "boolean", "default": true },
+          "dryRun": { "type": "boolean", "default": false }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": ["status", "data", "changedAssets", "warnings", "errors", "artifacts", "proof", "next"],
+        "properties": {
+          "status": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["formationId", "mode", "status", "releasedLeasesCount", "dryRun"],
+            "properties": {
+              "formationId": { "type": "string" },
+              "mode": { "type": "string" },
+              "status": { "type": "string" },
+              "releasedLeasesCount": { "type": "integer" },
+              "dryRun": { "type": "boolean" },
+              "message": { "type": "string" },
+              "formation": { "type": ["object", "null"] }
+            }
+          },
+          "changedAssets": { "type": "array" },
+          "warnings": { "type": "array" },
+          "errors": { "type": "array" },
+          "artifacts": { "type": "array" },
+          "proof": { "type": "object" },
+          "next": { "type": ["object", "null"] }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S21",
       "availability": "available"
     }
   ]

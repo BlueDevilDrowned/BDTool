@@ -53,7 +53,10 @@ public sealed class FileCodexMcpRegistration : ICodexMcpRegistration
     /// 绑定项目根和组合层提供的 MCP 程序集绝对路径。程序集存在性在每次操作前检查，
     /// 避免实例创建后环境变化形成过期结论。
     /// </summary>
-    public FileCodexMcpRegistration(string projectPath, string serverAssemblyPath)
+    public FileCodexMcpRegistration(
+        string projectPath,
+        string serverAssemblyPath,
+        string editorProvider = "auto")
     {
         _projectRoot = PathPolicy.NormalizeProjectRoot(projectPath);
         _configPath = PathPolicy.ResolveRelativePath(_projectRoot, ConfigRelativePath);
@@ -64,10 +67,15 @@ public sealed class FileCodexMcpRegistration : ICodexMcpRegistration
             serverAssemblyPath,
             out _serverAssemblyPath);
         _serverAssemblyPath ??= string.Empty;
+        var normalizedProvider = string.IsNullOrWhiteSpace(editorProvider)
+            ? "auto"
+            : editorProvider.Trim().ToLowerInvariant();
         _desiredArgs = "["
             + QuoteTomlString(_serverAssemblyPath)
             + ", \"--project\", "
             + QuoteTomlString(_projectRoot)
+            + ", \"--editor-provider\", "
+            + QuoteTomlString(normalizedProvider)
             + "]";
         _desiredValues = new Dictionary<string, string>(StringComparer.Ordinal)
         {
@@ -469,16 +477,34 @@ public sealed class FileCodexMcpRegistration : ICodexMcpRegistration
         byte[] originalBytes,
         CancellationToken cancellationToken)
     {
-        PathPolicy.EnsureNoReparsePoint(_projectRoot, _codexDirectory);
-        var backupPath = Path.Combine(
-            _codexDirectory,
-            Path.GetFileName(_configPath) + ".bak." + DateTimeOffset.UtcNow.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture)
-            + "." + Guid.NewGuid().ToString("N"));
+        const string backupDirRelativePath = ".bdtool/backups/codex";
+        var backupDir = PathPolicy.ResolveRelativePath(_projectRoot, backupDirRelativePath);
+        PathPolicy.EnsureNoReparsePoint(_projectRoot, backupDir);
+        if (File.Exists(backupDir) && !Directory.Exists(backupDir))
+        {
+            throw new PathPolicyException(PathPolicyViolation.InvalidPath, "Codex 备份目录被文件占据。");
+        }
+
+        Directory.CreateDirectory(backupDir);
+        PathPolicy.EnsureNoReparsePoint(_projectRoot, backupDir);
+
+        var timestamp = DateTimeOffset.UtcNow.ToString("yyyyMMddHHmmssfff", CultureInfo.InvariantCulture);
+        var backupPath = PathPolicy.ResolveRelativePath(
+            _projectRoot,
+            $"{backupDirRelativePath}/config.toml.{timestamp}.bak");
         PathPolicy.EnsureNoReparsePoint(_projectRoot, backupPath);
         if (!await AtomicFile.WriteAsync(backupPath, originalBytes, overwrite: false, cancellationToken)
             .ConfigureAwait(false))
         {
-            throw new IOException("无法创建 Codex 配置备份。");
+            backupPath = PathPolicy.ResolveRelativePath(
+                _projectRoot,
+                $"{backupDirRelativePath}/config.toml.{timestamp}.{Guid.NewGuid():N}.bak");
+            PathPolicy.EnsureNoReparsePoint(_projectRoot, backupPath);
+            if (!await AtomicFile.WriteAsync(backupPath, originalBytes, overwrite: false, cancellationToken)
+                .ConfigureAwait(false))
+            {
+                throw new IOException("无法创建 Codex 配置备份。");
+            }
         }
 
         return backupPath;

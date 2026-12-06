@@ -22,6 +22,7 @@
 
   <ItemGroup>
     <Content Include="..\..\catalog\operations.json" Link="catalog\operations.json" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\.tools\unity-cli\**\*" Link=".tools\unity-cli\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" Condition="Exists('..\..\.tools\unity-cli\win-x64\unity-cli.exe')" />
   </ItemGroup>
 
 </Project>

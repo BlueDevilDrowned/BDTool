@@ -6,6 +6,7 @@ using BDTool.Contracts.Operations;
 using BDTool.Contracts.Unity;
 using BDTool.Core.Agents;
 using BDTool.Core.Codex;
+using BDTool.Core.IO;
 using BDTool.Core.Skills;
 using BDTool.Core.Unity;
 using BDTool.Core.Workspace;
@@ -17,10 +18,14 @@ namespace BDTool.Core.Projects;
 /// 1. 探测项目 Unity 版本与运行中的 Editor；
 /// 2. 可选安装 Unity 插件包（com.bdtool.ai-core / com.unity.pipeline / com.akiojin.unity-cli-bridge / adapter）；
 /// 3. 安装项目级 Skills (.agents/skills) 与 Agent Profiles (.codex/agents)；
-/// 4. 注册 .codex/config.toml 与 .mcp.json。
+/// 4. 注册 .codex/config.toml 与 .mcp.json；
+/// 5. 治理项目根目录 .gitignore 中的 BDTool 受管区块。
 /// </summary>
 public sealed class ProjectBootstrapService : IProjectBootstrapService
 {
+    private const string GitignoreManagedStart = "# >>> BDTool Managed >>>";
+    private const string GitignoreManagedEnd = "# <<< BDTool Managed <<<";
+
     private readonly IUnityEnvironmentService _environmentService;
     private readonly IUnityPackageManagerService _packageManagerService;
     private readonly string _skillsSourceRoot;
@@ -278,12 +283,20 @@ public sealed class ProjectBootstrapService : IProjectBootstrapService
             }
         }
 
+        // 6. .gitignore 受管区块治理
+        if (request.SetupGitignore)
+        {
+            await ApplyGitignoreAsync(projectRoot, request.DryRun, data, errors, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
         var summaryBuilder = new StringBuilder();
         summaryBuilder.Append(request.DryRun ? "[Dry-Run] " : string.Empty);
         summaryBuilder.Append($"Unity={(!string.IsNullOrEmpty(unityVersion) ? unityVersion : "unknown")}");
         summaryBuilder.Append($", Plugins={data.PluginItems.Count}(changed={data.PluginsChanged})");
         summaryBuilder.Append($", Skills={data.SkillsInstalledCount}, Agents={data.AgentsInstalledCount}");
         summaryBuilder.Append($", CodexMcpChanged={data.CodexMcpChanged}, McpJsonChanged={data.McpJsonChanged}");
+        summaryBuilder.Append($", GitignoreChanged={data.GitignoreChanged}");
         data.Summary = summaryBuilder.ToString();
 
         var result = new OperationResult<ProjectBootstrapData>
@@ -295,6 +308,146 @@ public sealed class ProjectBootstrapService : IProjectBootstrapService
         };
         result.Errors.AddRange(errors);
         return result;
+    }
+
+    private static async Task ApplyGitignoreAsync(
+        string projectRoot,
+        bool dryRun,
+        ProjectBootstrapData data,
+        List<KernelError> errors,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var gitignorePath = PathPolicy.ResolveRelativePath(projectRoot, ".gitignore");
+            PathPolicy.EnsureNoReparsePoint(projectRoot, gitignorePath);
+            if (Directory.Exists(gitignorePath))
+            {
+                errors.Add(new KernelError
+                {
+                    Code = ErrorCodes.InvalidArgument,
+                    Stage = "bootstrap.gitignore",
+                    Message = ".gitignore 目标是目录，已跳过受管区块写入。",
+                    Retryable = false
+                });
+                return;
+            }
+
+            string? existingText = null;
+            if (File.Exists(gitignorePath))
+            {
+                existingText = await File.ReadAllTextAsync(gitignorePath, cancellationToken).ConfigureAwait(false);
+                PathPolicy.EnsureNoReparsePoint(projectRoot, gitignorePath);
+            }
+
+            var updatedText = BuildUpdatedGitignoreText(existingText);
+            if (string.Equals(updatedText, existingText, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            data.GitignoreChanged = true;
+            if (!dryRun)
+            {
+                await AtomicFile.WriteUtf8Async(gitignorePath, updatedText, overwrite: true, cancellationToken)
+                    .ConfigureAwait(false);
+                data.ChangedFiles.Add(".gitignore");
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is PathPolicyException or IOException or UnauthorizedAccessException)
+        {
+            errors.Add(new KernelError
+            {
+                Code = ex is PathPolicyException ? ErrorCodes.InvalidArgument : ErrorCodes.ExecutionFailed,
+                Stage = "bootstrap.gitignore",
+                Message = "更新 .gitignore 受管区块失败：" + ex.Message,
+                Retryable = false
+            });
+        }
+    }
+
+    private static string BuildUpdatedGitignoreText(string? existingText)
+    {
+        var newline = existingText is not null && existingText.Contains("\r\n", StringComparison.Ordinal)
+            ? "\r\n"
+            : "\n";
+        var managedBlock = BuildManagedGitignoreBlock(newline);
+
+        if (string.IsNullOrEmpty(existingText))
+        {
+            return managedBlock;
+        }
+
+        if (TryFindManagedBlockRange(existingText, out var startOffset, out var endOffset))
+        {
+            return existingText[..startOffset] + managedBlock + existingText[endOffset..];
+        }
+
+        if (existingText.EndsWith("\r\n\r\n", StringComparison.Ordinal)
+            || existingText.EndsWith("\n\n", StringComparison.Ordinal))
+        {
+            return existingText + managedBlock;
+        }
+
+        if (existingText.EndsWith("\r\n", StringComparison.Ordinal)
+            || existingText.EndsWith('\n'))
+        {
+            return existingText + newline + managedBlock;
+        }
+
+        return existingText + newline + newline + managedBlock;
+    }
+
+    private static string BuildManagedGitignoreBlock(string newline)
+    {
+        return string.Join(
+            newline,
+            [
+                GitignoreManagedStart,
+                ".bdtool/",
+                ".codex/config.toml.bak.*",
+                ".codex/config.toml",
+                ".mcp.json",
+                GitignoreManagedEnd
+            ]) + newline;
+    }
+
+    private static bool TryFindManagedBlockRange(string text, out int startOffset, out int endOffset)
+    {
+        startOffset = -1;
+        endOffset = -1;
+        var index = 0;
+
+        while (index < text.Length)
+        {
+            var lineStart = index;
+            var lfIndex = text.IndexOf('\n', index);
+            var hasLf = lfIndex >= 0;
+            var contentEnd = hasLf ? lfIndex : text.Length;
+            var lineEnd = hasLf ? lfIndex + 1 : text.Length;
+
+            var trimmed = text[lineStart..contentEnd].TrimEnd('\r').Trim();
+            if (startOffset < 0)
+            {
+                if (string.Equals(trimmed, GitignoreManagedStart, StringComparison.Ordinal))
+                {
+                    startOffset = lineStart;
+                }
+            }
+            else if (string.Equals(trimmed, GitignoreManagedEnd, StringComparison.Ordinal))
+            {
+                endOffset = lineEnd;
+                return true;
+            }
+
+            index = lineEnd;
+        }
+
+        return false;
     }
 
     private static OperationResult<ProjectBootstrapData> Fail(string code, string message)

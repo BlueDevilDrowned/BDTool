@@ -82,6 +82,27 @@ public sealed class DiagnoseEditorWorkflowHandler : IOperationHandler
             : data.Console is not null ? OperationStatus.Completed : OperationStatus.Partial;
         response.Errors.AddRange(connection.Errors);
         response.Errors.AddRange(console.Errors);
+        if (data.Console is null && response.Status != OperationStatus.Cancelled)
+        {
+            var failureCode = connection.Errors.FirstOrDefault()?.Code ?? console.Errors.FirstOrDefault()?.Code;
+            if (failureCode is ErrorCodes.ProviderNotFound or ErrorCodes.EditorNotFound)
+            {
+                response.Next = new NextAction
+                {
+                    Command = "unity.editor.connect",
+                    Description = "当前未找到或未装配可用的 Unity Editor Provider；可先调用 unity.editor.connect 探测并连接 Unity Editor。"
+                };
+            }
+            else if (failureCode is ErrorCodes.EditorDisconnected or ErrorCodes.EditorNotReady or ErrorCodes.PreconditionFailed or "EDITOR_COMPILING")
+            {
+                response.Next = new NextAction
+                {
+                    Command = "unity.compile.diagnose",
+                    Description = "Unity Editor 当前未就绪、已断开或项目前置校验未通过；可调用 unity.compile.diagnose 排查编译/连接状态。"
+                };
+            }
+        }
+
         return response;
     }
 

@@ -6,6 +6,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using BDTool.Activity;
+using BDTool.Application.Jobs;
 using BDTool.Contracts;
 using BDTool.Contracts.Activity;
 using BDTool.Contracts.Artifacts;
@@ -57,6 +58,8 @@ public sealed class ApplicationGateway : IApplicationGateway
     private readonly string _executionProviderId;
     private readonly IIsolatedPrefabRemovalRoute? _prefabRemovalRoute;
     private readonly IJobStore? _jobStore;
+    private readonly Func<IReadOnlyList<ProviderDescriptor>>? _providerSource;
+    private readonly IEditorWriteMutex? _editorWriteMutex;
 
     /// <summary>显式构造函数；所有依赖由组合根传入，网关不自行创建基础设施。</summary>
     public ApplicationGateway(
@@ -71,7 +74,9 @@ public sealed class ApplicationGateway : IApplicationGateway
         IArtifactStore? artifacts = null,
         string? executionProviderId = null,
         IIsolatedPrefabRemovalRoute? prefabRemovalRoute = null,
-        IJobStore? jobStore = null)
+        IJobStore? jobStore = null,
+        Func<IReadOnlyList<ProviderDescriptor>>? providerSource = null,
+        IEditorWriteMutex? editorWriteMutex = null)
     {
         _catalog = catalog ?? throw new ArgumentNullException(nameof(catalog));
         _handlers = handlers ?? throw new ArgumentNullException(nameof(handlers));
@@ -82,6 +87,8 @@ public sealed class ApplicationGateway : IApplicationGateway
         _artifacts = artifacts;
         _prefabRemovalRoute = prefabRemovalRoute;
         _jobStore = jobStore;
+        _providerSource = providerSource;
+        _editorWriteMutex = editorWriteMutex;
         _providers = providers is null
             ? Array.Empty<ProviderDescriptor>()
             : new List<ProviderDescriptor>(providers);
@@ -96,6 +103,7 @@ public sealed class ApplicationGateway : IApplicationGateway
     public async Task<ApplicationSnapshot> GetSnapshotAsync(CancellationToken cancellationToken)
     {
         var capabilitySnapshot = await _capabilities.GetAsync(cancellationToken).ConfigureAwait(false);
+        var liveProviders = _providerSource?.Invoke() ?? _providers;
         return new ApplicationSnapshot
         {
             AppVersion = _appVersion,
@@ -103,7 +111,7 @@ public sealed class ApplicationGateway : IApplicationGateway
             ProjectPath = _projectPath,
             ProjectExists = _projectPath.Length > 0 && Directory.Exists(_projectPath),
             // 快照来自组合根实际装配的 Provider；Application 不根据品牌 ID 推断能力。
-            Providers = new List<ProviderDescriptor>(_providers),
+            Providers = new List<ProviderDescriptor>(liveProviders),
             Capabilities = capabilitySnapshot,
             Editor = null,
             GeneratedAt = DateTimeOffset.UtcNow,
@@ -223,7 +231,7 @@ public sealed class ApplicationGateway : IApplicationGateway
             .ToList();
         if (missingCapabilities.Count > 0)
         {
-            return (Failure(
+            var failure = Failure(
                 ErrorCodes.CapabilityUnsupported,
                 "capability",
                 "当前 Provider 缺少操作所需能力：" + string.Join(", ", missingCapabilities) + "。",
@@ -232,8 +240,20 @@ public sealed class ApplicationGateway : IApplicationGateway
                     ["operationId"] = request.OperationId,
                     ["missingCapabilities"] = string.Join(",", missingCapabilities)
                 },
-                OperationStatus.Unsupported),
-                string.Empty);
+                OperationStatus.Unsupported);
+            if (missingCapabilities.Any(capability =>
+                capability.StartsWith("editor.", StringComparison.Ordinal)
+                || capability.StartsWith("unity.", StringComparison.Ordinal)
+                || capability.StartsWith("project.console", StringComparison.Ordinal)))
+            {
+                failure.Next = new NextAction
+                {
+                    Command = "unity.editor.connect",
+                    Description = "当前进程缺少 Editor Provider 装配或 Unity 未连接；可先调用 unity.editor.connect 或 unity.compile.diagnose。"
+                };
+            }
+
+            return (failure, string.Empty);
         }
 
         // 目录值是硬上限；请求只可缩短，不能延长。TimeSpan 与 CancelAfter 均避免毫秒乘法溢出。
@@ -248,8 +268,39 @@ public sealed class ApplicationGateway : IApplicationGateway
 
         using var executionCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         executionCts.CancelAfter(TimeSpan.FromSeconds(effectiveSeconds));
+        IEditorWriteLockLease? editorWriteLease = null;
         try
         {
+            if (_editorWriteMutex is not null
+                && string.Equals(descriptor.Effect, OperationEffects.EditorWrite, StringComparison.Ordinal)
+                && !IsEffectiveDryRun(request)
+                && _projectPath.Length > 0
+                && Directory.Exists(_projectPath))
+            {
+                editorWriteLease = await _editorWriteMutex.TryAcquireAsync(
+                    _projectPath,
+                    request.OperationId,
+                    holderId: null,
+                    executionCts.Token).ConfigureAwait(false);
+                if (editorWriteLease is null)
+                {
+                    var busy = Failure(
+                        ErrorCodes.PreconditionFailed,
+                        "editor-lock",
+                        $"当前有其他 Unity Editor 写操作正在执行，已拒绝并发写入（{request.OperationId}）。",
+                        new Dictionary<string, string>(StringComparer.Ordinal)
+                        {
+                            ["operationId"] = request.OperationId
+                        });
+                    busy.Next = new NextAction
+                    {
+                        Command = request.OperationId,
+                        Description = "等待当前 Editor 写操作完成后重试；若怀疑存在遗留锁，可先调用 project.context 检查 Editor 状态。"
+                    };
+                    return (busy, providerId);
+                }
+            }
+
             var result = await handler.ExecuteAsync(request, context, executionCts.Token).ConfigureAwait(false);
             result ??= Failure(ErrorCodes.InternalError, "execution", "Handler 返回了空结果。");
 
@@ -312,6 +363,38 @@ public sealed class ApplicationGateway : IApplicationGateway
                 "Handler 执行时发生未处理异常。",
                 new Dictionary<string, string> { ["exceptionType"] = exception.GetType().Name }),
                 providerId);
+        }
+        finally
+        {
+            if (editorWriteLease is not null)
+            {
+                await editorWriteLease.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static bool IsEffectiveDryRun(OperationRequest request)
+    {
+        if (request.DryRun)
+        {
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(request.InputJson))
+        {
+            return false;
+        }
+
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(request.InputJson);
+            return doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("dryRun", out var dryRunProp)
+                && dryRunProp.ValueKind == System.Text.Json.JsonValueKind.True;
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -483,7 +566,7 @@ public sealed class ApplicationGateway : IApplicationGateway
         string providerId)
     {
         if (_jobStore is null
-            || activity.OperationId.StartsWith("job.", StringComparison.Ordinal)
+            || !JobRecordingPolicy.ShouldRecordJob(activity, result)
             || _projectPath.Length == 0
             || !Directory.Exists(_projectPath))
         {
@@ -602,12 +685,13 @@ public sealed class ApplicationGateway : IApplicationGateway
     /// </summary>
     private string ResolveExecutionProviderId(OperationDescriptor descriptor)
     {
-        if (_providers.Count == 0)
+        var liveProviders = _providerSource?.Invoke() ?? _providers;
+        if (liveProviders.Count == 0)
         {
             return _executionProviderId;
         }
 
-        var candidates = _providers.Where(provider =>
+        var candidates = liveProviders.Where(provider =>
             descriptor.RequiredCapabilities.All(required =>
                 provider.Capabilities.TryGetValue(required, out var available) && available));
         var preferred = candidates.FirstOrDefault(provider =>

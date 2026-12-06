@@ -23,17 +23,20 @@ public sealed class CatalogCapabilityInspector : ICapabilityInspector
     private readonly IOperationHandlerRegistry _handlers;
     private readonly IReadOnlyList<ProviderDescriptor> _providers;
     private readonly IIsolatedPrefabRemovalRoute? _prefabRemovalRoute;
+    private readonly Func<IReadOnlyList<ProviderDescriptor>>? _providerSource;
 
     public CatalogCapabilityInspector(
         IOperationCatalog catalog,
         IOperationHandlerRegistry handlers,
         IReadOnlyList<ProviderDescriptor>? providers = null,
-        IIsolatedPrefabRemovalRoute? prefabRemovalRoute = null)
+        IIsolatedPrefabRemovalRoute? prefabRemovalRoute = null,
+        Func<IReadOnlyList<ProviderDescriptor>>? providerSource = null)
     {
         _catalog = catalog ?? throw new ArgumentNullException(nameof(catalog));
         _handlers = handlers ?? throw new ArgumentNullException(nameof(handlers));
         _providers = providers ?? Array.Empty<ProviderDescriptor>();
         _prefabRemovalRoute = prefabRemovalRoute;
+        _providerSource = providerSource;
     }
 
     /// <inheritdoc />
@@ -41,11 +44,13 @@ public sealed class CatalogCapabilityInspector : ICapabilityInspector
     {
         cancellationToken.ThrowIfCancellationRequested();
 
+        var liveProviders = _providerSource?.Invoke() ?? _providers;
+
         // 第一层：Provider 能力视图。只收录 Provider 真实上报的键；"未上报"在表里就是
         // 不存在，因为"不知道"不能当作"支持"。门禁稍后只认这一层。
         var providerCapabilities = new Dictionary<string, bool>(StringComparer.Ordinal);
         var limits = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var provider in _providers)
+        foreach (var provider in liveProviders)
         {
             foreach (var capability in provider.Capabilities)
             {
@@ -66,13 +71,28 @@ public sealed class CatalogCapabilityInspector : ICapabilityInspector
         var descriptors = _catalog.GetAll();
         var capabilities = new Dictionary<string, bool>(StringComparer.Ordinal);
 
+        bool AllRequiredEnabled(OperationDescriptor descriptor)
+        {
+            foreach (var req in descriptor.RequiredCapabilities)
+            {
+                if (!providerCapabilities.TryGetValue(req, out var enabled) || !enabled)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
         // 与 Gateway 的分流保持一致：隔离移除只能走专用路由，普通 Handler 无权顶替。
+        // 操作本身只有在分发入口存在且所有 requiredCapabilities 均由 Provider 满足时才可用。
         foreach (var descriptor in descriptors)
         {
-            capabilities[descriptor.Id] = descriptor.Id == "unity.component.remove"
+            var routeAvailable = descriptor.Id == "unity.component.remove"
                 ? _prefabRemovalRoute is not null && descriptor.Implemented
                     && descriptor.Availability == OperationAvailability.Available
                 : _handlers.Find(descriptor.Id) is not null;
+            capabilities[descriptor.Id] = routeAvailable && AllRequiredEnabled(descriptor);
         }
 
         // 第三层：门禁覆盖。requiredCapabilities 的可用性只能来自 Provider 上报，不能用
@@ -105,7 +125,7 @@ public sealed class CatalogCapabilityInspector : ICapabilityInspector
         {
             // 只有一个 Provider 时保留 M1 行为；零个为未知，多个则没有单一归属，
             // 都不能把第一个 Provider 当成整体身份。
-            ProviderId = _providers.Count == 1 ? _providers[0].Id : string.Empty,
+            ProviderId = liveProviders.Count == 1 ? liveProviders[0].Id : string.Empty,
             ContractVersion = BDToolContract.Version,
             Capabilities = capabilities,
             Limits = limits

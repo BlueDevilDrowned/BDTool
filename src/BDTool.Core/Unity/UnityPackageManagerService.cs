@@ -86,7 +86,7 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
                 });
             }
 
-            var plugins = BuildPluginHealth(deps);
+            var plugins = BuildPluginHealth(deps, projectRoot);
             return Task.FromResult(new OperationResult<UnityPackageListData>
             {
                 Status = OperationStatus.Completed,
@@ -177,7 +177,8 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
                 out var resolvedReference,
                 out var localSourceDirectory,
                 out var scopedRegistryNeeded,
-                out var resolveFailure))
+                out var resolveFailure,
+                beforeRef))
         {
             return FailChange(ErrorCodes.PreconditionFailed, resolveFailure!);
         }
@@ -224,13 +225,20 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
             backupPath = await CreateManifestBackupAsync(projectRoot, beforeBytes, cancellationToken).ConfigureAwait(false);
             if (copyDestDir is not null)
             {
-                if (Directory.Exists(copyDestDir))
+                var isSameDir = string.Equals(
+                    Path.TrimEndingDirectorySeparator(Path.GetFullPath(localSourceDirectory!)),
+                    Path.TrimEndingDirectorySeparator(Path.GetFullPath(copyDestDir)),
+                    PathPolicy.PathComparison);
+                if (!isSameDir)
                 {
-                    CreatePackageDirectoryBackup(projectRoot, packageName, copyDestDir);
-                }
+                    if (Directory.Exists(copyDestDir))
+                    {
+                        CreatePackageDirectoryBackup(projectRoot, packageName, copyDestDir);
+                    }
 
-                CopyDirectory(localSourceDirectory!, copyDestDir);
-                changedAssets.Add($"Packages/{packageName}");
+                    CopyDirectory(localSourceDirectory!, copyDestDir);
+                    changedAssets.Add($"Packages/{packageName}");
+                }
             }
 
             if (scopedRegistryNeeded)
@@ -472,9 +480,9 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
         cancellationToken.ThrowIfCancellationRequested();
 
         var provider = (request.Provider ?? "both").Trim().ToLowerInvariant();
-        if (provider is not ("official" or "akio" or "both"))
+        if (provider is not ("auto" or "official" or "akio" or "both"))
         {
-            return FailSetup(ErrorCodes.InvalidArgument, "provider 仅支持 official、akio 或 both。");
+            return FailSetup(ErrorCodes.InvalidArgument, "provider 仅支持 auto、official、akio 或 both。");
         }
 
         var sourceMode = NormalizeSourceMode(request.SourceMode);
@@ -491,23 +499,6 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
         if (!File.Exists(manifestPath))
         {
             return FailSetup(ErrorCodes.ProjectNotFound, "缺少 Packages/manifest.json：" + manifestPath);
-        }
-
-        var targets = new List<string> { BdtoolCorePackage };
-        if (provider is "official" or "both")
-        {
-            targets.Add(OfficialPipelinePackage);
-        }
-
-        if (provider is "akio" or "both")
-        {
-            targets.Add(AkioBridgePackage);
-            targets.Add(BdtoolAkioAdapterPackage);
-        }
-
-        if (request.IncludeTestFramework)
-        {
-            targets.Add(TestFrameworkPackage);
         }
 
         var beforeBytes = await File.ReadAllBytesAsync(manifestPath, cancellationToken).ConfigureAwait(false);
@@ -530,6 +521,50 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
 
         var deps = manifestObj["dependencies"]?.AsObject() ?? new JsonObject();
         manifestObj["dependencies"] = deps;
+
+        var effectiveProvider = provider;
+        if (effectiveProvider == "auto")
+        {
+            var officialInstalled = deps.ContainsKey(OfficialPipelinePackage);
+            var akioInstalled = deps.ContainsKey(AkioBridgePackage);
+            if (officialInstalled || akioInstalled)
+            {
+                effectiveProvider = (officialInstalled, akioInstalled) switch
+                {
+                    (true, false) => "official",
+                    (false, true) => "akio",
+                    _ => "both"
+                };
+            }
+            else
+            {
+                var hasOfficial = FindLocalPackageDirectory(OfficialPipelinePackage, projectRoot) is not null;
+                var hasAkio = FindLocalPackageDirectory(AkioBridgePackage, projectRoot) is not null;
+                effectiveProvider = (hasOfficial, hasAkio) switch
+                {
+                    (true, false) => "official",
+                    (false, true) => "akio",
+                    _ => "both"
+                };
+            }
+        }
+
+        var targets = new List<string> { BdtoolCorePackage };
+        if (effectiveProvider is "official" or "both")
+        {
+            targets.Add(OfficialPipelinePackage);
+        }
+
+        if (effectiveProvider is "akio" or "both")
+        {
+            targets.Add(AkioBridgePackage);
+            targets.Add(BdtoolAkioAdapterPackage);
+        }
+
+        if (request.IncludeTestFramework)
+        {
+            targets.Add(TestFrameworkPackage);
+        }
 
         var items = new List<UnityPluginSetupItem>();
         var plannedCopies = new List<(string PackageName, string SourceDir)>();
@@ -561,7 +596,8 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
                     out var resolvedRef,
                     out var localSourceDir,
                     out var scopedRegistry,
-                    out var failure))
+                    out var failure,
+                    existingRef))
             {
                 items.Add(new UnityPluginSetupItem
                 {
@@ -609,7 +645,7 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
                 Data = new UnityPluginSetupData
                 {
                     ProjectPath = projectRoot,
-                    Provider = provider,
+                    Provider = effectiveProvider,
                     SourceMode = sourceMode,
                     DryRun = true,
                     Changed = anyChanged,
@@ -626,17 +662,23 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
         var backupPath = string.Empty;
         try
         {
-            if (anyChanged || plannedCopies.Count > 0)
+            var plannedCopyTargets = new List<(string PackageName, string SourceDir, string DestDir)>();
+            foreach (var (pkg, srcDir) in plannedCopies)
             {
-                PathPolicy.EnsureNoReparsePoint(projectRoot, manifestPath);
-                var plannedCopyTargets = new List<(string PackageName, string SourceDir, string DestDir)>();
-                foreach (var (pkg, srcDir) in plannedCopies)
+                var destDir = PathPolicy.ResolveRelativePath(projectRoot, Path.Combine("Packages", pkg));
+                PathPolicy.EnsureNoReparsePoint(projectRoot, destDir);
+                if (!string.Equals(
+                        Path.TrimEndingDirectorySeparator(Path.GetFullPath(srcDir)),
+                        Path.TrimEndingDirectorySeparator(Path.GetFullPath(destDir)),
+                        PathPolicy.PathComparison))
                 {
-                    var destDir = PathPolicy.ResolveRelativePath(projectRoot, Path.Combine("Packages", pkg));
-                    PathPolicy.EnsureNoReparsePoint(projectRoot, destDir);
                     plannedCopyTargets.Add((pkg, srcDir, destDir));
                 }
+            }
 
+            if (anyChanged || plannedCopyTargets.Count > 0)
+            {
+                PathPolicy.EnsureNoReparsePoint(projectRoot, manifestPath);
                 backupPath = await CreateManifestBackupAsync(projectRoot, beforeBytes, cancellationToken).ConfigureAwait(false);
                 foreach (var (pkg, srcDir, destDir) in plannedCopyTargets)
                 {
@@ -688,7 +730,7 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
             Data = new UnityPluginSetupData
             {
                 ProjectPath = projectRoot,
-                Provider = provider,
+                Provider = effectiveProvider,
                 SourceMode = sourceMode,
                 DryRun = false,
                 Changed = anyChanged,
@@ -699,7 +741,7 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
                 Items = items,
                 ChangedAssets = changedAssets,
                 Message = verified
-                    ? $"插件安装完成并回读校验通过（provider={provider}）。"
+                    ? $"插件安装完成并回读校验通过（provider={effectiveProvider}）。"
                     : "部分插件安装未能通过回读校验，请检查明细。"
             }
         };
@@ -714,7 +756,8 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
         out string resolvedReference,
         out string? localSourceDir,
         out bool scopedRegistryNeeded,
-        out string? failureMessage)
+        out string? failureMessage,
+        string? existingReference = null)
     {
         resolvedMode = sourceMode;
         resolvedReference = string.Empty;
@@ -729,7 +772,8 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
             return true;
         }
 
-        localSourceDir = FindLocalPackageDirectory(packageName);
+        localSourceDir = FindLocalPackageDirectory(packageName)
+            ?? FindLocalPackageDirectory(packageName, projectRoot, existingReference);
         if (sourceMode is "auto" or "copy" or "local-ref")
         {
             if (localSourceDir is not null)
@@ -774,7 +818,7 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
         return false;
     }
 
-    private List<UnityPluginHealthItem> BuildPluginHealth(JsonObject deps)
+    private List<UnityPluginHealthItem> BuildPluginHealth(JsonObject deps, string? projectRoot = null)
     {
         var specs = new (string Name, string Role)[]
         {
@@ -789,7 +833,7 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
         foreach (var (name, role) in specs)
         {
             var refVal = deps[name]?.ToString() ?? string.Empty;
-            var localDir = FindLocalPackageDirectory(name);
+            var localDir = FindLocalPackageDirectory(name, projectRoot, refVal);
             items.Add(new UnityPluginHealthItem
             {
                 PackageName = name,
@@ -804,8 +848,38 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
         return items;
     }
 
-    public string? FindLocalPackageDirectory(string packageName)
+    public string? FindLocalPackageDirectory(
+        string packageName,
+        string? projectRoot = null,
+        string? declaredRef = null)
     {
+        if (!string.IsNullOrWhiteSpace(projectRoot))
+        {
+            if (!string.IsNullOrWhiteSpace(declaredRef)
+                && TryResolveLocalFileReference(projectRoot, declaredRef, out var declaredDir))
+            {
+                return declaredDir;
+            }
+
+            try
+            {
+                var normalizedRoot = PathPolicy.NormalizeProjectRoot(projectRoot);
+                var embeddedDir = PathPolicy.ResolveRelativePath(normalizedRoot, Path.Combine("Packages", packageName));
+                PathPolicy.EnsureNoReparsePoint(normalizedRoot, embeddedDir);
+                var packageJsonPath = Path.Combine(embeddedDir, "package.json");
+                if (Directory.Exists(embeddedDir)
+                    && File.Exists(packageJsonPath)
+                    && !PathPolicy.IsReparsePoint(packageJsonPath))
+                {
+                    return embeddedDir;
+                }
+            }
+            catch
+            {
+                // skip invalid or policy-rejected project package path
+            }
+        }
+
         var candidates = new List<string>();
         if (!string.IsNullOrWhiteSpace(_customPackagesRoot))
         {
@@ -845,7 +919,11 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
             try
             {
                 var full = Path.GetFullPath(candidate);
-                if (Directory.Exists(full) && File.Exists(Path.Combine(full, "package.json")))
+                var packageJsonPath = Path.Combine(full, "package.json");
+                if (Directory.Exists(full)
+                    && File.Exists(packageJsonPath)
+                    && !PathPolicy.IsReparsePoint(full)
+                    && !PathPolicy.IsReparsePoint(packageJsonPath))
                 {
                     return full;
                 }
@@ -857,6 +935,74 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
         }
 
         return null;
+    }
+
+    private static bool TryResolveLocalFileReference(string projectRoot, string declaredRef, out string? resolvedDir)
+    {
+        resolvedDir = null;
+        if (string.IsNullOrWhiteSpace(projectRoot)
+            || string.IsNullOrWhiteSpace(declaredRef)
+            || !declaredRef.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        try
+        {
+            var normalizedRoot = PathPolicy.NormalizeProjectRoot(projectRoot);
+            var rawSpec = declaredRef.Substring("file:".Length).Trim();
+            if (string.IsNullOrWhiteSpace(rawSpec) || rawSpec.IndexOf('\0') >= 0)
+            {
+                return false;
+            }
+
+            string candidatePath;
+            if (declaredRef.StartsWith("file://", StringComparison.OrdinalIgnoreCase)
+                && Uri.TryCreate(declaredRef, UriKind.Absolute, out var fileUri)
+                && fileUri.IsFile)
+            {
+                candidatePath = fileUri.LocalPath;
+            }
+            else
+            {
+                var nativeSpec = rawSpec.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar);
+                if (Path.IsPathRooted(nativeSpec))
+                {
+                    candidatePath = nativeSpec;
+                }
+                else
+                {
+                    var packagesDir = PathPolicy.ResolveRelativePath(normalizedRoot, "Packages");
+                    PathPolicy.EnsureNoReparsePoint(normalizedRoot, packagesDir);
+                    candidatePath = Path.Combine(packagesDir, nativeSpec);
+                }
+            }
+
+            var fullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(candidatePath));
+            if (PathPolicy.IsWithinProjectRoot(normalizedRoot, fullPath))
+            {
+                PathPolicy.EnsureNoReparsePoint(normalizedRoot, fullPath);
+            }
+            else if (PathPolicy.IsReparsePoint(fullPath))
+            {
+                return false;
+            }
+
+            var packageJsonPath = Path.Combine(fullPath, "package.json");
+            if (Directory.Exists(fullPath)
+                && File.Exists(packageJsonPath)
+                && !PathPolicy.IsReparsePoint(packageJsonPath))
+            {
+                resolvedDir = fullPath;
+                return true;
+            }
+        }
+        catch
+        {
+            // skip invalid or policy-rejected local file reference
+        }
+
+        return false;
     }
 
     private static void EnsureOpenUpmRegistryScope(JsonObject manifestObj, string scope)

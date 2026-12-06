@@ -17,24 +17,28 @@ public sealed class OperationContextFactory : IOperationContextFactory
     private readonly IArtifactStore _artifacts;
     private readonly ICapabilityInspector _capabilities;
     private readonly Contracts.Editor.IEditorKernel _editor;
+    private readonly Contracts.Editor.IRuntimeEditorProviderSlot? _editorSlot;
 
     public OperationContextFactory(
         IWorkspaceKernel workspace,
         IArtifactStore artifacts,
         ICapabilityInspector capabilities,
-        Contracts.Editor.IEditorKernel? editor = null)
+        Contracts.Editor.IEditorKernel? editor = null,
+        Contracts.Editor.IRuntimeEditorProviderSlot? editorSlot = null)
     {
         _workspace = workspace ?? throw new ArgumentNullException(nameof(workspace));
         _artifacts = artifacts ?? throw new ArgumentNullException(nameof(artifacts));
         _capabilities = capabilities ?? throw new ArgumentNullException(nameof(capabilities));
         _editor = editor ?? UnavailableEditorKernel.Instance;
+        _editorSlot = editorSlot;
     }
 
     /// <inheritdoc />
     public IOperationContext? TryCreate(OperationRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
-        return new OperationContext(_workspace, _editor, _artifacts, _capabilities);
+        var currentEditor = _editorSlot?.CurrentEditor ?? _editor;
+        return new OperationContext(_workspace, currentEditor, _artifacts, _capabilities);
     }
 
     private sealed class OperationContext : IOperationContext

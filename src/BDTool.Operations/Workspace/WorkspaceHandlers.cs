@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using BDTool.Contracts;
@@ -38,11 +39,17 @@ public sealed class WorkspaceReadHandler : IOperationHandler
             // 避免出现“schema 声明了但 Handler 会忽略或拒绝”的漂移。
             using var input = OperationInputParser.ParseObject(
                 request.InputJson,
-                "relativePath");
+                "relativePath",
+                "startLine",
+                "endLine",
+                "includeLineNumbers");
             workspaceRequest = new WorkspaceReadRequest
             {
                 ProjectPath = request.ProjectPath,
-                RelativePath = OperationInputParser.RequireString(input.RootElement, "relativePath")
+                RelativePath = OperationInputParser.RequireString(input.RootElement, "relativePath"),
+                StartLine = GetNullableInt32(input.RootElement, "startLine"),
+                EndLine = GetNullableInt32(input.RootElement, "endLine"),
+                IncludeLineNumbers = OperationInputParser.GetBoolean(input.RootElement, "includeLineNumbers")
             };
         }
         catch (OperationInputException exception)
@@ -70,6 +77,21 @@ public sealed class WorkspaceReadHandler : IOperationHandler
         {
             return OperationResults.FromWorkspaceException<WorkspaceReadResult>(exception);
         }
+    }
+
+    private static int? GetNullableInt32(JsonElement root, string propertyName)
+    {
+        if (!root.TryGetProperty(propertyName, out var value) || value.ValueKind == JsonValueKind.Null)
+        {
+            return null;
+        }
+
+        if (value.ValueKind != JsonValueKind.Number || !value.TryGetInt32(out var number))
+        {
+            throw new OperationInputException($"字段 {propertyName} 必须是 32 位整数或 null。");
+        }
+
+        return number;
     }
 
     private static OperationResult<TData> Cancelled<TData>() where TData : new()
@@ -104,13 +126,19 @@ public sealed class WorkspaceSearchHandler : IOperationHandler
                 request.InputJson,
                 "query",
                 "glob",
-                "maxResults");
+                "maxResults",
+                "regex",
+                "ignoreCase",
+                "contextLines");
             workspaceRequest = new WorkspaceSearchRequest
             {
                 ProjectPath = request.ProjectPath,
                 Query = OperationInputParser.RequireString(input.RootElement, "query"),
                 Glob = OperationInputParser.GetString(input.RootElement, "glob") ?? "**/*",
-                MaxResults = OperationInputParser.GetInt32(input.RootElement, "maxResults", 200)
+                MaxResults = OperationInputParser.GetInt32(input.RootElement, "maxResults", 200),
+                Regex = OperationInputParser.GetBoolean(input.RootElement, "regex"),
+                IgnoreCase = OperationInputParser.GetBoolean(input.RootElement, "ignoreCase"),
+                ContextLines = OperationInputParser.GetInt32(input.RootElement, "contextLines", 0)
             };
         }
         catch (OperationInputException exception)
@@ -210,9 +238,10 @@ public sealed class WorkspaceFingerprintHandler : IOperationHandler
 /// workspace.apply：写入 UTF-8 文本。请求级 dryRun 与输入 dryRun 取逻辑或，
 /// 因此 CLI 的 --dry-run 和 JSON 字段都能表达只预检。
 /// </summary>
-public sealed class WorkspaceApplyHandler : IOperationHandler
+public sealed class WorkspaceApplyHandler(IWorkspaceLeaseService? leaseService = null) : IOperationHandler
 {
     public const string StableOperationId = "workspace.apply";
+    private readonly IWorkspaceLeaseService? _leaseService = leaseService;
 
     public string OperationId => StableOperationId;
 
@@ -225,6 +254,7 @@ public sealed class WorkspaceApplyHandler : IOperationHandler
         ArgumentNullException.ThrowIfNull(context);
 
         WorkspaceChangeRequest workspaceRequest;
+        string? holderId;
         try
         {
             using var input = OperationInputParser.ParseObject(
@@ -233,7 +263,8 @@ public sealed class WorkspaceApplyHandler : IOperationHandler
                 "content",
                 "expectedSha256",
                 "createIfMissing",
-                "dryRun");
+                "dryRun",
+                "holderId");
             workspaceRequest = new WorkspaceChangeRequest
             {
                 ProjectPath = request.ProjectPath,
@@ -245,6 +276,8 @@ public sealed class WorkspaceApplyHandler : IOperationHandler
                 CreateIfMissing = OperationInputParser.GetBoolean(input.RootElement, "createIfMissing"),
                 DryRun = request.DryRun || OperationInputParser.GetBoolean(input.RootElement, "dryRun")
             };
+            holderId = WorkspaceLeaseGuard.NormalizeHolderId(
+                OperationInputParser.GetNullableString(input.RootElement, "holderId"));
         }
         catch (OperationInputException exception)
         {
@@ -256,6 +289,17 @@ public sealed class WorkspaceApplyHandler : IOperationHandler
 
         try
         {
+            var conflict = await WorkspaceLeaseGuard.CheckAsync<WorkspaceChangeResult>(
+                _leaseService,
+                workspaceRequest.ProjectPath,
+                workspaceRequest.RelativePath,
+                holderId,
+                cancellationToken).ConfigureAwait(false);
+            if (conflict is not null)
+            {
+                return conflict;
+            }
+
             var data = await context.Workspace.ApplyAsync(workspaceRequest, cancellationToken).ConfigureAwait(false);
             return new OperationResult<WorkspaceChangeResult>
             {

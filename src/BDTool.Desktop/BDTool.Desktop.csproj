@@ -29,6 +29,7 @@
     <Content Include="..\..\design\tokens.json" Link="design\tokens.json" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="..\..\design\themes\*.json" Link="design\themes\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="..\BDTool.Web\dist\**\*" Link="web\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\.tools\unity-cli\**\*" Link=".tools\unity-cli\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" Condition="Exists('..\..\.tools\unity-cli\win-x64\unity-cli.exe')" />
   </ItemGroup>
 
   <ItemGroup>

@@ -26,14 +26,21 @@ public sealed class FileMcpJsonRegistration
     private readonly string _projectRoot;
     private readonly string _configPath;
     private readonly string _serverAssemblyPath;
+    private readonly string _editorProvider;
 
-    public FileMcpJsonRegistration(string projectPath, string serverAssemblyPath)
+    public FileMcpJsonRegistration(
+        string projectPath,
+        string serverAssemblyPath,
+        string editorProvider = "auto")
     {
         _projectRoot = PathPolicy.NormalizeProjectRoot(projectPath);
         _configPath = PathPolicy.ResolveRelativePath(_projectRoot, ConfigRelativePath);
         _serverAssemblyPath = string.IsNullOrWhiteSpace(serverAssemblyPath)
             ? string.Empty
             : Path.GetFullPath(serverAssemblyPath);
+        _editorProvider = string.IsNullOrWhiteSpace(editorProvider)
+            ? "auto"
+            : editorProvider.Trim().ToLowerInvariant();
     }
 
     public async Task<OperationResult<CodexMcpRegistrationPreview>> PreviewAsync(
@@ -112,12 +119,28 @@ public sealed class FileMcpJsonRegistration
                     return Fail(ErrorCodes.PreconditionFailed, "项目 .mcp.json 修订已变化，请重新预览。");
                 }
 
-                var backupRel = string.Create(
-                    CultureInfo.InvariantCulture,
-                    $".bdtool/backups/mcp-json-{DateTimeOffset.UtcNow:yyyyMMddHHmmssfff}.json");
+                const string backupDirRelativePath = ".bdtool/backups/mcp";
+                var backupDirAbs = PathPolicy.ResolveRelativePath(_projectRoot, backupDirRelativePath);
+                PathPolicy.EnsureNoReparsePoint(_projectRoot, backupDirAbs);
+                if (File.Exists(backupDirAbs) && !Directory.Exists(backupDirAbs))
+                {
+                    throw new PathPolicyException(PathPolicyViolation.InvalidPath, "MCP 备份目录被文件占据。");
+                }
+
+                Directory.CreateDirectory(backupDirAbs);
+                PathPolicy.EnsureNoReparsePoint(_projectRoot, backupDirAbs);
+
+                var timestamp = DateTimeOffset.UtcNow.ToString("yyyyMMddHHmmssfff", CultureInfo.InvariantCulture);
+                var backupRel = $"{backupDirRelativePath}/mcp.json.{timestamp}.bak";
                 var backupAbs = PathPolicy.ResolveRelativePath(_projectRoot, backupRel);
                 PathPolicy.EnsureNoReparsePoint(_projectRoot, backupAbs);
-                await AtomicFile.WriteAsync(backupAbs, orig, overwrite: true, cancellationToken).ConfigureAwait(false);
+                if (!await AtomicFile.WriteAsync(backupAbs, orig, overwrite: false, cancellationToken).ConfigureAwait(false))
+                {
+                    backupRel = $"{backupDirRelativePath}/mcp.json.{timestamp}.{Guid.NewGuid():N}.bak";
+                    backupAbs = PathPolicy.ResolveRelativePath(_projectRoot, backupRel);
+                    PathPolicy.EnsureNoReparsePoint(_projectRoot, backupAbs);
+                    await AtomicFile.WriteAsync(backupAbs, orig, overwrite: true, cancellationToken).ConfigureAwait(false);
+                }
             }
 
             var servers = docObj["mcpServers"]?.AsObject() ?? new JsonObject();
@@ -125,7 +148,7 @@ public sealed class FileMcpJsonRegistration
             servers[ServerKey] = new JsonObject
             {
                 ["command"] = "dotnet",
-                ["args"] = new JsonArray(_serverAssemblyPath, "--project", _projectRoot),
+                ["args"] = CreateDesiredArgs(),
                 ["cwd"] = _projectRoot
             };
 
@@ -199,7 +222,7 @@ public sealed class FileMcpJsonRegistration
         var bdtool = doc["mcpServers"]?[ServerKey]?.AsObject();
         var currentCommand = bdtool?["command"]?.ToString() ?? string.Empty;
         var currentCwd = bdtool?["cwd"]?.ToString() ?? string.Empty;
-        var desiredArgsJson = new JsonArray(_serverAssemblyPath, "--project", _projectRoot).ToJsonString();
+        var desiredArgsJson = CreateDesiredArgs().ToJsonString();
         var currentArgsJson = bdtool?["args"]?.ToJsonString() ?? string.Empty;
 
         var hasChanges = !string.Equals(currentCommand, "dotnet", StringComparison.Ordinal)
@@ -246,7 +269,7 @@ public sealed class FileMcpJsonRegistration
 
             var command = bdtool["command"]?.ToString() ?? string.Empty;
             var cwd = bdtool["cwd"]?.ToString() ?? string.Empty;
-            var desiredArgsJson = new JsonArray(_serverAssemblyPath, "--project", _projectRoot).ToJsonString();
+            var desiredArgsJson = CreateDesiredArgs().ToJsonString();
             var argsJson = bdtool["args"]?.ToJsonString() ?? string.Empty;
 
             return string.Equals(command, "dotnet", StringComparison.Ordinal)
@@ -258,6 +281,9 @@ public sealed class FileMcpJsonRegistration
             return false;
         }
     }
+
+    private JsonArray CreateDesiredArgs() =>
+        new(_serverAssemblyPath, "--project", _projectRoot, "--editor-provider", _editorProvider);
 
     private static JsonObject ParseJsonObject(byte[] bytes)
     {

@@ -1,6 +1,8 @@
 using System.Globalization;
 using System.IO;
 using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
 using BDTool.Contracts;
 using BDTool.Contracts.Errors;
 using BDTool.Contracts.Providers;
@@ -94,6 +96,28 @@ public sealed partial class LocalWorkspaceKernel : IWorkspaceKernel, IWorkspaceE
             throw WorkspaceErrors.Invalid("workspace.read 请求不能为空。");
         }
 
+        if (request.StartLine.HasValue && request.StartLine.Value < 1)
+        {
+            throw WorkspaceErrors.Invalid(
+                "workspace.read 的 startLine 必须大于等于 1。",
+                ("startLine", request.StartLine.Value.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        if (request.EndLine.HasValue && request.EndLine.Value < 1)
+        {
+            throw WorkspaceErrors.Invalid(
+                "workspace.read 的 endLine 必须大于等于 1。",
+                ("endLine", request.EndLine.Value.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        if (request.StartLine.HasValue && request.EndLine.HasValue && request.EndLine.Value < request.StartLine.Value)
+        {
+            throw WorkspaceErrors.Invalid(
+                "workspace.read 的 endLine 不能小于 startLine。",
+                ("startLine", request.StartLine.Value.ToString(CultureInfo.InvariantCulture)),
+                ("endLine", request.EndLine.Value.ToString(CultureInfo.InvariantCulture)));
+        }
+
         cancellationToken.ThrowIfCancellationRequested();
         var projectRoot = ResolveProjectRoot(request.ProjectPath);
         EnsureProjectDirectory(projectRoot);
@@ -141,12 +165,65 @@ public sealed partial class LocalWorkspaceKernel : IWorkspaceKernel, IWorkspaceE
                     ("reason", failureReason));
             }
 
+            var sha256 = WorkspaceTextCodec.ComputeSha256(limitedRead.Bytes);
+            var lines = SplitLines(content);
+            var totalLines = lines.Count;
+            var hasRange = request.StartLine.HasValue || request.EndLine.HasValue;
+
+            string returnedContent;
+            int? resultStartLine;
+            int? resultEndLine;
+            bool truncated;
+
+            if (hasRange)
+            {
+                if (totalLines == 0)
+                {
+                    returnedContent = string.Empty;
+                    resultStartLine = 0;
+                    resultEndLine = 0;
+                    truncated = false;
+                }
+                else
+                {
+                    var effectiveStart = request.StartLine ?? 1;
+                    var effectiveEnd = Math.Min(request.EndLine ?? totalLines, totalLines);
+                    if (effectiveStart > totalLines)
+                    {
+                        returnedContent = string.Empty;
+                        resultStartLine = effectiveStart;
+                        resultEndLine = totalLines;
+                        truncated = false;
+                    }
+                    else
+                    {
+                        returnedContent = FormatLineRange(lines, effectiveStart, effectiveEnd, request.IncludeLineNumbers);
+                        resultStartLine = effectiveStart;
+                        resultEndLine = effectiveEnd;
+                        truncated = effectiveStart > 1 || effectiveEnd < totalLines;
+                    }
+                }
+            }
+            else
+            {
+                resultStartLine = totalLines > 0 ? 1 : 0;
+                resultEndLine = totalLines;
+                truncated = false;
+                returnedContent = request.IncludeLineNumbers && totalLines > 0
+                    ? FormatLineRange(lines, 1, totalLines, includeLineNumbers: true)
+                    : content;
+            }
+
             return new WorkspaceReadResult
             {
                 RelativePath = location.RelativePath,
-                Content = content,
-                Length = WorkspaceTextCodec.GetUtf8ByteCount(content),
-                Sha256 = WorkspaceTextCodec.ComputeSha256(limitedRead.Bytes)
+                Content = returnedContent,
+                Length = WorkspaceTextCodec.GetUtf8ByteCount(returnedContent),
+                Sha256 = sha256,
+                StartLine = resultStartLine,
+                EndLine = resultEndLine,
+                TotalLines = totalLines,
+                Truncated = truncated
             };
         }
         catch (PathPolicyException exception)
@@ -195,6 +272,34 @@ public sealed partial class LocalWorkspaceKernel : IWorkspaceKernel, IWorkspaceE
         {
             throw WorkspaceErrors.Invalid("workspace.search 的 MaxResults 必须大于 0。");
         }
+
+        if (request.ContextLines < 0 || request.ContextLines > 5)
+        {
+            throw WorkspaceErrors.Invalid(
+                "workspace.search 的 contextLines 必须在 0 到 5 之间。",
+                ("contextLines", request.ContextLines.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        Regex? compiledRegex = null;
+        if (request.Regex)
+        {
+            var regexOptions = RegexOptions.CultureInvariant
+                | (request.IgnoreCase ? RegexOptions.IgnoreCase : RegexOptions.None);
+            try
+            {
+                compiledRegex = new Regex(request.Query, regexOptions, TimeSpan.FromMilliseconds(200));
+            }
+            catch (ArgumentException exception)
+            {
+                throw WorkspaceErrors.Invalid(
+                    "workspace.search 的正则表达式无效：" + exception.Message,
+                    ("query", request.Query));
+            }
+        }
+
+        var stringComparison = request.IgnoreCase
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
 
         var glob = WorkspaceGlob.Parse(
             string.IsNullOrWhiteSpace(request.Glob) ? "**/*" : request.Glob);
@@ -291,7 +396,13 @@ public sealed partial class LocalWorkspaceKernel : IWorkspaceKernel, IWorkspaceE
                 continue;
             }
 
-            foreach (var match in FindLineMatches(file.RelativePath, content, request.Query))
+            foreach (var match in FindLineMatches(
+                file.RelativePath,
+                content,
+                request.Query,
+                compiledRegex,
+                stringComparison,
+                request.ContextLines))
             {
                 matches.Add(match);
                 if (matches.Count >= collectLimit)
@@ -867,26 +978,115 @@ public sealed partial class LocalWorkspaceKernel : IWorkspaceKernel, IWorkspaceE
         }
     }
 
-    private static IEnumerable<WorkspaceSearchMatch> FindLineMatches(
-        string relativePath,
-        string content,
-        string query)
+    private static List<string> SplitLines(string content)
     {
+        var lines = new List<string>();
         using var reader = new StringReader(content);
-        var lineNumber = 0;
         string? line;
         while ((line = reader.ReadLine()) is not null)
         {
-            lineNumber++;
-            if (line.Contains(query, StringComparison.Ordinal))
+            lines.Add(line);
+        }
+
+        return lines;
+    }
+
+    private static string FormatLineRange(
+        List<string> lines,
+        int startLine,
+        int endLine,
+        bool includeLineNumbers)
+    {
+        if (!includeLineNumbers)
+        {
+            if (startLine == 1 && endLine == lines.Count)
             {
-                yield return new WorkspaceSearchMatch
-                {
-                    RelativePath = relativePath,
-                    LineNumber = lineNumber,
-                    Line = line
-                };
+                return string.Join("\n", lines);
             }
+
+            return string.Join("\n", lines.GetRange(startLine - 1, endLine - startLine + 1));
+        }
+
+        var builder = new StringBuilder();
+        for (var lineNumber = startLine; lineNumber <= endLine; lineNumber++)
+        {
+            if (lineNumber > startLine)
+            {
+                builder.Append('\n');
+            }
+
+            builder.Append(lineNumber.ToString(CultureInfo.InvariantCulture));
+            builder.Append(": ");
+            builder.Append(lines[lineNumber - 1]);
+        }
+
+        return builder.ToString();
+    }
+
+    private static IEnumerable<WorkspaceSearchMatch> FindLineMatches(
+        string relativePath,
+        string content,
+        string query,
+        Regex? compiledRegex,
+        StringComparison comparison,
+        int contextLines)
+    {
+        var lines = SplitLines(content);
+        for (var i = 0; i < lines.Count; i++)
+        {
+            var line = lines[i];
+            bool isMatch;
+            if (compiledRegex is not null)
+            {
+                try
+                {
+                    isMatch = compiledRegex.IsMatch(line);
+                }
+                catch (RegexMatchTimeoutException)
+                {
+                    throw WorkspaceErrors.Invalid(
+                        "workspace.search 的正则表达式匹配超时。",
+                        ("relativePath", relativePath),
+                        ("query", query));
+                }
+            }
+            else
+            {
+                isMatch = line.Contains(query, comparison);
+            }
+
+            if (!isMatch)
+            {
+                continue;
+            }
+
+            List<string>? contextBefore = null;
+            List<string>? contextAfter = null;
+            if (contextLines > 0)
+            {
+                var beforeStart = Math.Max(0, i - contextLines);
+                contextBefore = new List<string>(i - beforeStart);
+                for (var j = beforeStart; j < i; j++)
+                {
+                    contextBefore.Add(lines[j]);
+                }
+
+                var afterEnd = Math.Min(lines.Count - 1, i + contextLines);
+                contextAfter = new List<string>(Math.Max(0, afterEnd - i));
+                for (var j = i + 1; j <= afterEnd; j++)
+                {
+                    contextAfter.Add(lines[j]);
+                }
+            }
+
+            yield return new WorkspaceSearchMatch
+            {
+                RelativePath = relativePath,
+                LineNumber = i + 1,
+                Line = line,
+                ContextBefore = contextBefore,
+                ContextAfter = contextAfter
+            };
         }
     }
 

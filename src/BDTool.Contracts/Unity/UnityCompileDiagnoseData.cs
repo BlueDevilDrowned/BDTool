@@ -1,0 +1,47 @@
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+using BDTool.Contracts.Operations;
+
+namespace BDTool.Contracts.Unity
+{
+    public sealed class UnityCompileDiagnoseRequest
+    {
+        public string ProjectPath { get; set; } = string.Empty;
+        public string Mode { get; set; } = "auto";
+        public string? EditorLogPath { get; set; }
+        public int MaxDiagnostics { get; set; } = 50;
+    }
+
+    public sealed class UnityCompileDiagnosticItem
+    {
+        public string Severity { get; set; } = string.Empty;
+        public string Code { get; set; } = string.Empty;
+        public string File { get; set; } = string.Empty;
+        public int Line { get; set; }
+        public int Column { get; set; }
+        public string Message { get; set; } = string.Empty;
+        public string Source { get; set; } = string.Empty;
+    }
+
+    public sealed class UnityCompileDiagnoseData
+    {
+        public string ProjectPath { get; set; } = string.Empty;
+        public string ModeUsed { get; set; } = string.Empty;
+        public bool HasErrors { get; set; }
+        public int ErrorCount { get; set; }
+        public int WarningCount { get; set; }
+        public string EditorLogPath { get; set; } = string.Empty;
+        public string BuildCommandRan { get; set; } = string.Empty;
+        public int? ExitCode { get; set; }
+        public List<UnityCompileDiagnosticItem> Diagnostics { get; set; } = new List<UnityCompileDiagnosticItem>();
+        public string Summary { get; set; } = string.Empty;
+    }
+
+    public interface IUnityOfflineCompileDiagnosticService
+    {
+        Task<OperationResult<UnityCompileDiagnoseData>> DiagnoseAsync(
+            UnityCompileDiagnoseRequest request,
+            CancellationToken cancellationToken = default);
+    }
+}

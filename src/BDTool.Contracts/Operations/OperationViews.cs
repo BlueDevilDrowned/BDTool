@@ -27,6 +27,8 @@ namespace BDTool.Contracts.Operations
         public string Milestone { get; set; } = string.Empty;
         public string Availability { get; set; } = OperationAvailability.Planned;
         public string Notes { get; set; } = string.Empty;
+        public string? RuntimeAvailability { get; set; }
+        public string? RuntimeReason { get; set; }
     }
 
     /// <summary>operations.describe 的数据载荷。</summary>

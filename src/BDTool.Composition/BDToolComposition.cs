@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Text.Json;
 using BDTool.Application;
 using BDTool.Application.Diagnostics;
 using BDTool.Application.Offline;
@@ -193,48 +194,24 @@ public static class BDToolComposition
         var workspaceProvider = workspace.DescribeAsync(CancellationToken.None)
             .GetAwaiter()
             .GetResult();
-        var providers = new List<ProviderDescriptor> { workspaceProvider };
 
-        IEditorKernel? editor = null;
         var editorProvider = string.IsNullOrWhiteSpace(options.EditorProvider)
             ? "akio"
             : options.EditorProvider.Trim().ToLowerInvariant();
-        if (string.Equals(editorProvider, "akio", StringComparison.Ordinal))
-        {
-            var unityCliPath = ResolveUnityCliPath(options.UnityCliPath);
-            if (!string.IsNullOrWhiteSpace(unityCliPath))
-            {
-                editor = new AkioEditorKernel(
-                    new AkioEditorOptions
-                    {
-                        UnityCliPath = unityCliPath,
-                        ProjectPath = projectPath,
-                        UnityEditorPath = ResolveUnityEditorPath(options.UnityEditorPath) ?? string.Empty,
-                        DefaultTimeoutMilliseconds = options.EditorTimeoutMilliseconds
-                    });
-            }
-        }
-        else if (string.Equals(editorProvider, "official", StringComparison.Ordinal))
-        {
-            editor = new OfficialEditorKernel(
-                new OfficialEditorOptions
-                {
-                    ProjectPath = projectPath,
-                    DefaultTimeoutMilliseconds = options.EditorTimeoutMilliseconds
-                });
-        }
-        else
-        {
-            throw new InvalidOperationException("未知 Editor Provider：" + options.EditorProvider);
-        }
-
-        if (editor is not null)
-        {
-            providers.Add(editor.DescribeAsync(CancellationToken.None).GetAwaiter().GetResult());
-        }
+        var editor = TryCreateInitialEditor(editorProvider, projectPath, options);
+        var initialEditorDescriptor = editor is null
+            ? null
+            : editor.DescribeAsync(CancellationToken.None).GetAwaiter().GetResult();
+        var editorSlot = new RuntimeEditorProviderSlot(
+            workspaceProvider,
+            options,
+            projectPath,
+            unityEnvironment,
+            editor,
+            initialEditorDescriptor);
 
         // 能力注册表只读取公开 Provider 描述；它不触发 Provider 调用，也不把底层工具数量当作 available。
-        var capabilityRegistry = CapabilityRegistryFactory.Create(providers);
+        var capabilityRegistry = new DynamicCapabilityRegistry(() => editorSlot.CurrentProviders);
 
         // 一致性校验保证目录不会谎报可用，也不会遗漏已注册 Handler。
         var handlers = new OperationHandlerRegistry();
@@ -243,8 +220,9 @@ public static class BDToolComposition
             catalog,
             options.AppVersion,
             projectPath,
-            providers,
-            editor));
+            editorSlot.CurrentProviders,
+            editor,
+            editorSlot));
         handlers.Register(new OperationsListHandler(catalog));
         handlers.Register(new OperationsDescribeHandler(catalog));
         handlers.Register(new CapabilitiesListHandler(capabilityRegistry));
@@ -281,7 +259,10 @@ public static class BDToolComposition
         handlers.Register(new WorkspaceReadHandler());
         handlers.Register(new WorkspaceSearchHandler());
         handlers.Register(new WorkspaceFingerprintHandler());
-        handlers.Register(new WorkspaceApplyHandler());
+        var leaseService = new BDTool.Core.Workspace.FileWorkspaceLeaseService();
+        var formationFactory = new FileFormationServiceFactory();
+        var editorWriteMutex = new FileEditorWriteMutex();
+        handlers.Register(new WorkspaceApplyHandler(leaseService));
         handlers.Register(new JobListHandler(jobStore));
         handlers.Register(new JobStatusHandler(jobStore));
         handlers.Register(new JobCancelHandler(jobStore));
@@ -301,14 +282,17 @@ public static class BDToolComposition
         handlers.Register(new ProfilePerformanceWorkflowHandler(traceStore));
         handlers.Register(new UnityRuntimePlayModeHandler());
         handlers.Register(new RuntimeDebugWorkflowHandler(traceStore));
-        handlers.Register(new UnityEditorDiscoverHandler(unityEnvironment));
-        handlers.Register(new UnityEditorLaunchHandler(unityEnvironment));
+        handlers.Register(new UnityEditorDiscoverHandler(unityEnvironment, editorSlot));
+        handlers.Register(new UnityEditorLaunchHandler(unityEnvironment, editorSlot));
+        handlers.Register(new UnityEditorConnectHandler(editorSlot));
+        handlers.Register(new UnityCompileDiagnoseHandler(new UnityOfflineCompileDiagnosticService()));
         handlers.Register(new UnityPackageListHandler(unityPackages));
         handlers.Register(new UnityPackageInstallHandler(unityPackages));
         handlers.Register(new UnityPackageRemoveHandler(unityPackages));
         handlers.Register(new UnityPluginSetupHandler(unityPackages));
         handlers.Register(new UnityProjectSettingsHandler(localProjectSettings));
         handlers.Register(new ProjectBootstrapHandler(bootstrapService));
+        handlers.Register(new ProjectGcHandler(new ProjectGcService()));
         handlers.Register(new UnityScriptCreateHandler());
         handlers.Register(new UnityScriptRecompileHandler());
         handlers.Register(new UnityScriptAttachHandler());
@@ -331,10 +315,13 @@ public static class BDToolComposition
         handlers.Register(new UnitySceneModifyHandler());
         handlers.Register(new UnityRuntimeInteractHandler());
         handlers.Register(new UnityEditorMenuHandler());
-        handlers.Register(new WorkspacePatchHandler());
+        handlers.Register(new WorkspacePatchHandler(leaseService));
         handlers.Register(new WorkspaceListHandler());
-        handlers.Register(new WorkspaceMoveHandler());
-        handlers.Register(new WorkspaceDeleteHandler());
+        handlers.Register(new WorkspaceMoveHandler(leaseService));
+        handlers.Register(new WorkspaceDeleteHandler(leaseService));
+        var symbolService = new BDTool.Core.Workspace.CSharpSymbolService();
+        handlers.Register(new WorkspaceSymbolsHandler(symbolService));
+        handlers.Register(new WorkspaceRenameSymbolHandler(symbolService, leaseService));
         var gitService = new BDTool.Core.Git.CoreGitService();
         handlers.Register(new BDTool.Operations.Git.GitStatusHandler(gitService));
         handlers.Register(new BDTool.Operations.Git.GitDiffHandler(gitService));
@@ -342,10 +329,12 @@ public static class BDToolComposition
         handlers.Register(new BDTool.Operations.Git.GitCommitInspectHandler(gitService));
         handlers.Register(new BDTool.Operations.Git.GitCheckpointHandler(gitService));
         handlers.Register(new BDTool.Operations.Git.GitRestoreHandler(gitService));
-        var leaseService = new BDTool.Core.Workspace.FileWorkspaceLeaseService();
-        var formationFactory = new FileFormationServiceFactory();
         handlers.Register(new WorkspaceLeaseHandler(leaseService));
         handlers.Register(new BDTool.Operations.Formation.FormationStatusHandler(formationFactory, leaseService));
+        handlers.Register(new BDTool.Operations.Formation.FormationCreateHandler(formationFactory));
+        handlers.Register(new BDTool.Operations.Formation.FormationSeatAssignHandler(formationFactory));
+        handlers.Register(new BDTool.Operations.Formation.FormationTaskCreateHandler(formationFactory));
+        handlers.Register(new BDTool.Operations.Formation.FormationCloseHandler(formationFactory, leaseService));
         handlers.Register(new BDTool.Operations.Formation.FormationTaskClaimHandler(formationFactory));
         handlers.Register(new BDTool.Operations.Formation.FormationTaskSubmitHandler(formationFactory));
         handlers.Register(new BDTool.Operations.Formation.FormationTaskReviewHandler(formationFactory));
@@ -354,12 +343,18 @@ public static class BDToolComposition
         handlers.EnsureConsistent(baseCatalog);
 
         // 专用路由同样使能力快照可分发；未绑定时传空，保持原有注册语义。
-        var capabilities = new CatalogCapabilityInspector(catalog, handlers, providers, prefabReview?.Route);
+        var capabilities = new CatalogCapabilityInspector(
+            catalog,
+            handlers,
+            editorSlot.CurrentProviders,
+            prefabReview?.Route,
+            () => editorSlot.CurrentProviders);
         var contextFactory = new OperationContextFactory(
             workspace,
             artifactStore,
             capabilities,
-            editor);
+            editor,
+            editorSlot);
         var gateway = new ApplicationGateway(
             catalog,
             handlers,
@@ -368,11 +363,13 @@ public static class BDToolComposition
             activitySink,
             projectPath: projectPath,
             appVersion: options.AppVersion,
-            providers: providers,
+            providers: editorSlot.CurrentProviders,
             artifacts: artifactStore,
             executionProviderId: workspaceProvider.Id,
             prefabRemovalRoute: prefabReview?.Route,
-            jobStore: jobStore);
+            jobStore: jobStore,
+            providerSource: () => editorSlot.CurrentProviders,
+            editorWriteMutex: editorWriteMutex);
 
         var formation = new FileFormationService(projectPath);
         // 文件态查询和受控写入是独立端口；未指定本机服务位置时不开放写入。
@@ -615,6 +612,21 @@ public static class BDToolComposition
             return File.Exists(environmentPath) ? Path.GetFullPath(environmentPath) : null;
         }
 
+        // 优先查找打包输出目录（AppContext.BaseDirectory）内随主程序发布的 unity-cli。
+        var baseCandidates = new[]
+        {
+            Path.Combine(AppContext.BaseDirectory, ".tools", "unity-cli", "win-x64", executableName),
+            Path.Combine(AppContext.BaseDirectory, ".tools", "unity-cli", executableName),
+            Path.Combine(AppContext.BaseDirectory, executableName)
+        };
+        foreach (var candidate in baseCandidates)
+        {
+            if (File.Exists(candidate))
+            {
+                return Path.GetFullPath(candidate);
+            }
+        }
+
         // 从当前目录逐级向上找仓库内默认安装位置，覆盖“从仓库根或任意子目录启动”。
         for (var directory = new DirectoryInfo(Directory.GetCurrentDirectory());
              directory is not null;
@@ -764,5 +776,546 @@ public static class BDToolComposition
         }
 
         return await reg.ApplyAsync(preview.Data.Revision, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static IEditorKernel? TryCreateInitialEditor(
+        string editorProvider,
+        string projectPath,
+        BDToolCompositionOptions options)
+    {
+        if (string.Equals(editorProvider, "akio", StringComparison.Ordinal))
+        {
+            var unityCliPath = ResolveUnityCliPath(options.UnityCliPath);
+            return string.IsNullOrWhiteSpace(unityCliPath)
+                ? null
+                : CreateAkioEditor(unityCliPath, projectPath, options);
+        }
+
+        if (string.Equals(editorProvider, "official", StringComparison.Ordinal))
+        {
+            return CreateOfficialEditor(projectPath, options);
+        }
+
+        if (string.Equals(editorProvider, "auto", StringComparison.Ordinal))
+        {
+            var unityCliPath = ResolveUnityCliPath(options.UnityCliPath);
+            var hasAkioCli = !string.IsNullOrWhiteSpace(unityCliPath);
+            var signals = ProbeProjectEditorSignals(projectPath);
+            var officialOnly = (signals.HasOfficialPort || signals.HasOfficialPackage) && !signals.HasAkioPackage;
+
+            if (hasAkioCli && (signals.HasAkioPackage || !officialOnly))
+            {
+                return CreateAkioEditor(unityCliPath!, projectPath, options);
+            }
+
+            if (signals.HasOfficialPort || signals.HasOfficialPackage)
+            {
+                return CreateOfficialEditor(projectPath, options);
+            }
+
+            if (hasAkioCli)
+            {
+                return CreateAkioEditor(unityCliPath!, projectPath, options);
+            }
+
+            return null;
+        }
+
+        throw new InvalidOperationException("未知 Editor Provider：" + options.EditorProvider);
+    }
+
+    private static AkioEditorKernel CreateAkioEditor(
+        string unityCliPath,
+        string projectPath,
+        BDToolCompositionOptions options) =>
+        new(new AkioEditorOptions
+        {
+            UnityCliPath = unityCliPath,
+            ProjectPath = projectPath,
+            UnityEditorPath = ResolveUnityEditorPath(options.UnityEditorPath) ?? string.Empty,
+            DefaultTimeoutMilliseconds = options.EditorTimeoutMilliseconds
+        });
+
+    private static OfficialEditorKernel CreateOfficialEditor(
+        string projectPath,
+        BDToolCompositionOptions options) =>
+        new(new OfficialEditorOptions
+        {
+            ProjectPath = projectPath,
+            DefaultTimeoutMilliseconds = options.EditorTimeoutMilliseconds
+        });
+
+    private static EditorProjectSignals ProbeProjectEditorSignals(string projectPath)
+    {
+        if (string.IsNullOrWhiteSpace(projectPath) || !Directory.Exists(projectPath))
+        {
+            return default;
+        }
+
+        var officialPortPath = Path.Combine(projectPath, "Library", "Pipeline", ".unity-pipeline-port");
+        var hasOfficialPort = File.Exists(officialPortPath);
+
+        var hasAkioPackage = false;
+        var hasOfficialPackage = false;
+        var manifestPath = Path.Combine(projectPath, "Packages", "manifest.json");
+        if (File.Exists(manifestPath))
+        {
+            try
+            {
+                using var stream = File.OpenRead(manifestPath);
+                using var doc = JsonDocument.Parse(stream);
+                if (doc.RootElement.TryGetProperty("dependencies", out var deps)
+                    && deps.ValueKind == JsonValueKind.Object)
+                {
+                    hasAkioPackage = deps.TryGetProperty(UnityPackageManagerService.AkioBridgePackage, out _);
+                    hasOfficialPackage = deps.TryGetProperty(UnityPackageManagerService.OfficialPipelinePackage, out _);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+            {
+                // manifest 无法解析时降级为仅看运行端口与可执行文件。
+            }
+        }
+
+        return new EditorProjectSignals(hasAkioPackage, hasOfficialPackage, hasOfficialPort);
+    }
+
+    private static bool MatchesProjectPath(string? expectedPath, string? actualPath)
+    {
+        if (string.IsNullOrWhiteSpace(expectedPath) || string.IsNullOrWhiteSpace(actualPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            var comparison = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            return string.Equals(
+                NormalizeProjectPathForMatch(expectedPath),
+                NormalizeProjectPathForMatch(actualPath),
+                comparison);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    private static string NormalizeProjectPathForMatch(string path)
+    {
+        var full = Path.GetFullPath(path.Trim());
+        var root = Path.GetPathRoot(full) ?? string.Empty;
+        return full.Length > root.Length
+            ? full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            : full;
+    }
+
+    private readonly record struct EditorProjectSignals(
+        bool HasAkioPackage,
+        bool HasOfficialPackage,
+        bool HasOfficialPort);
+
+    private sealed class RuntimeEditorProviderSlot : IRuntimeEditorProviderSlot
+    {
+        private readonly object _lock = new();
+        private readonly ProviderDescriptor _workspaceProvider;
+        private readonly BDToolCompositionOptions _options;
+        private readonly string _defaultProjectPath;
+        private readonly IUnityEnvironmentService _unityEnvironment;
+        private IEditorKernel? _editor;
+        private IReadOnlyList<ProviderDescriptor> _providers;
+        private string _activeProviderId;
+
+        public RuntimeEditorProviderSlot(
+            ProviderDescriptor workspaceProvider,
+            BDToolCompositionOptions options,
+            string defaultProjectPath,
+            IUnityEnvironmentService unityEnvironment,
+            IEditorKernel? initialEditor,
+            ProviderDescriptor? initialEditorDescriptor)
+        {
+            _workspaceProvider = workspaceProvider ?? throw new ArgumentNullException(nameof(workspaceProvider));
+            _options = options ?? throw new ArgumentNullException(nameof(options));
+            _defaultProjectPath = defaultProjectPath;
+            _unityEnvironment = unityEnvironment ?? throw new ArgumentNullException(nameof(unityEnvironment));
+            _editor = initialEditor;
+            if (initialEditor is not null && initialEditorDescriptor is not null)
+            {
+                _providers = new[] { _workspaceProvider, initialEditorDescriptor };
+                _activeProviderId = initialEditorDescriptor.Id;
+            }
+            else
+            {
+                _providers = new[] { _workspaceProvider };
+                _activeProviderId = string.Empty;
+            }
+        }
+
+        public IEditorKernel? CurrentEditor
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    return _editor;
+                }
+            }
+        }
+
+        public IReadOnlyList<ProviderDescriptor> CurrentProviders
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    return _providers;
+                }
+            }
+        }
+
+        public string ActiveProviderId
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    return _activeProviderId;
+                }
+            }
+        }
+
+        public async Task<OperationResult<UnityEditorConnectData>> ConnectAsync(
+            string? preferredProvider,
+            string? projectPath,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var mode = string.IsNullOrWhiteSpace(preferredProvider)
+                ? "auto"
+                : preferredProvider.Trim().ToLowerInvariant();
+            if (mode is not ("auto" or "akio" or "official"))
+            {
+                return FailConnect(
+                    ErrorCodes.InvalidArgument,
+                    "字段 provider 只支持 auto、akio 或 official。",
+                    new UnityEditorConnectData
+                    {
+                        PreviousProviderId = ActiveProviderId,
+                        ProjectPath = _defaultProjectPath,
+                        EditorStatus = "invalid-argument",
+                        ModeUsed = mode
+                    });
+            }
+
+            string effectiveProjectPath;
+            try
+            {
+                effectiveProjectPath = string.IsNullOrWhiteSpace(projectPath)
+                    ? _defaultProjectPath
+                    : Path.GetFullPath(projectPath);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                return FailConnect(
+                    ErrorCodes.InvalidArgument,
+                    "项目路径无效：" + ex.Message,
+                    new UnityEditorConnectData
+                    {
+                        PreviousProviderId = ActiveProviderId,
+                        ProjectPath = projectPath ?? string.Empty,
+                        EditorStatus = "invalid-argument",
+                        ModeUsed = mode
+                    });
+            }
+
+            if (!Directory.Exists(effectiveProjectPath))
+            {
+                return FailConnect(
+                    ErrorCodes.ProjectNotFound,
+                    "项目目录不存在：" + effectiveProjectPath,
+                    new UnityEditorConnectData
+                    {
+                        PreviousProviderId = ActiveProviderId,
+                        ProjectPath = effectiveProjectPath,
+                        EditorStatus = "project-not-found",
+                        ModeUsed = mode
+                    });
+            }
+
+            var previousProviderId = ActiveProviderId;
+            var signals = ProbeProjectEditorSignals(effectiveProjectPath);
+            var unityCliPath = ResolveUnityCliPath(_options.UnityCliPath);
+
+            RunningUnityEditorInfo? runningMatch = null;
+            try
+            {
+                var discoverResult = await _unityEnvironment.DiscoverAsync(
+                    effectiveProjectPath,
+                    includeHubProjects: false,
+                    cancellationToken).ConfigureAwait(false);
+                if (discoverResult.Status == OperationStatus.Completed && discoverResult.Data is not null)
+                {
+                    runningMatch = discoverResult.Data.RunningEditors.FirstOrDefault(r =>
+                        MatchesProjectPath(effectiveProjectPath, r.ProjectPath));
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                // 环境发现失败时回退到基于文件信号与 unity-cli 的探测。
+            }
+
+            var candidates = new List<string>(2);
+            if (string.Equals(mode, "akio", StringComparison.Ordinal))
+            {
+                if (string.IsNullOrWhiteSpace(unityCliPath))
+                {
+                    return FailConnect(
+                        ErrorCodes.EditorNotFound,
+                        "未找到 unity-cli 可执行文件，无法装配 Akio Editor Provider。",
+                        new UnityEditorConnectData
+                        {
+                            Connected = false,
+                            Assembled = false,
+                            ProviderId = previousProviderId,
+                            PreviousProviderId = previousProviderId,
+                            ProjectPath = effectiveProjectPath,
+                            EditorStatus = "not-assembled",
+                            Message = "未找到 unity-cli 可执行文件，无法装配 Akio Editor Provider。",
+                            ModeUsed = mode
+                        });
+                }
+
+                candidates.Add("akio");
+            }
+            else if (string.Equals(mode, "official", StringComparison.Ordinal))
+            {
+                candidates.Add("official");
+            }
+            else
+            {
+                var akioAvailable = !string.IsNullOrWhiteSpace(unityCliPath);
+                var officialSignaled = signals.HasOfficialPort
+                    || signals.HasOfficialPackage
+                    || runningMatch?.OfficialPipelineConnected == true;
+                var akioPreferred = akioAvailable
+                    && (runningMatch?.AkioBridgeConnected == true || signals.HasAkioPackage || !officialSignaled);
+
+                if (akioPreferred)
+                {
+                    candidates.Add("akio");
+                    if (officialSignaled)
+                    {
+                        candidates.Add("official");
+                    }
+                }
+                else if (officialSignaled)
+                {
+                    candidates.Add("official");
+                    if (akioAvailable)
+                    {
+                        candidates.Add("akio");
+                    }
+                }
+                else if (akioAvailable)
+                {
+                    candidates.Add("akio");
+                }
+
+                if (candidates.Count == 0)
+                {
+                    return FailConnect(
+                        ErrorCodes.EditorNotFound,
+                        "未探测到可用的 Unity Editor Provider（缺少 unity-cli 与 com.unity.pipeline）。",
+                        new UnityEditorConnectData
+                        {
+                            Connected = false,
+                            Assembled = false,
+                            ProviderId = previousProviderId,
+                            PreviousProviderId = previousProviderId,
+                            ProjectPath = effectiveProjectPath,
+                            EditorStatus = "not-assembled",
+                            Message = "未探测到可用的 Unity Editor Provider（缺少 unity-cli 与 com.unity.pipeline）。",
+                            ModeUsed = mode
+                        });
+                }
+            }
+
+            (IEditorKernel Kernel, ProviderDescriptor Descriptor, EditorStatus Status)? fallbackAttempt = null;
+            string? lastErrorCode = null;
+            string? lastErrorMessage = null;
+
+            foreach (var candidateId in candidates)
+            {
+                IEditorKernel candidateKernel = string.Equals(candidateId, "akio", StringComparison.Ordinal)
+                    ? CreateAkioEditor(unityCliPath!, effectiveProjectPath, _options)
+                    : CreateOfficialEditor(effectiveProjectPath, _options);
+
+                try
+                {
+                    var descriptor = await candidateKernel.DescribeAsync(cancellationToken).ConfigureAwait(false);
+                    var status = await candidateKernel.GetStatusAsync(
+                        new EditorStatusRequest { ProjectPath = effectiveProjectPath },
+                        cancellationToken).ConfigureAwait(false);
+
+                    var projectMatches = MatchesProjectPath(effectiveProjectPath, status.ProjectPath);
+                    var connected = string.Equals(status.State, "ready", StringComparison.Ordinal) && projectMatches;
+                    if (connected)
+                    {
+                        SwapSlot(candidateKernel, descriptor);
+                        return new OperationResult<UnityEditorConnectData>
+                        {
+                            Status = OperationStatus.Completed,
+                            Data = new UnityEditorConnectData
+                            {
+                                Connected = true,
+                                Assembled = true,
+                                ProviderId = descriptor.Id,
+                                PreviousProviderId = previousProviderId,
+                                ProjectPath = effectiveProjectPath,
+                                UnityVersion = status.UnityVersion,
+                                ProcessId = status.ProcessId,
+                                EditorStatus = status.State,
+                                Message = string.IsNullOrWhiteSpace(status.Message)
+                                    ? $"已连接 {descriptor.Id} Editor Provider。"
+                                    : status.Message,
+                                ModeUsed = mode
+                            }
+                        };
+                    }
+
+                    fallbackAttempt ??= (candidateKernel, descriptor, status);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (TimeoutException ex)
+                {
+                    lastErrorCode = ErrorCodes.Timeout;
+                    lastErrorMessage = ex.Message;
+                }
+                catch (EditorException ex)
+                {
+                    lastErrorCode = ex.Code;
+                    lastErrorMessage = ex.Message;
+                }
+            }
+
+            if (fallbackAttempt is { } assembled)
+            {
+                SwapSlot(assembled.Kernel, assembled.Descriptor);
+                var message = string.IsNullOrWhiteSpace(assembled.Status.Message)
+                    ? $"已装配 {assembled.Descriptor.Id} Editor Provider，当前 Editor 状态为 {assembled.Status.State}。"
+                    : assembled.Status.Message;
+                return new OperationResult<UnityEditorConnectData>
+                {
+                    Status = OperationStatus.Completed,
+                    Data = new UnityEditorConnectData
+                    {
+                        Connected = false,
+                        Assembled = true,
+                        ProviderId = assembled.Descriptor.Id,
+                        PreviousProviderId = previousProviderId,
+                        ProjectPath = effectiveProjectPath,
+                        UnityVersion = assembled.Status.UnityVersion,
+                        ProcessId = assembled.Status.ProcessId,
+                        EditorStatus = assembled.Status.State,
+                        Message = message,
+                        ModeUsed = mode
+                    }
+                };
+            }
+
+            var errorCode = string.IsNullOrWhiteSpace(lastErrorCode) ? ErrorCodes.EditorNotReady : lastErrorCode;
+            var errorMessage = string.IsNullOrWhiteSpace(lastErrorMessage)
+                ? "连接 Unity Editor Provider 失败。"
+                : lastErrorMessage;
+            return FailConnect(
+                errorCode,
+                errorMessage,
+                new UnityEditorConnectData
+                {
+                    Connected = false,
+                    Assembled = false,
+                    ProviderId = ActiveProviderId,
+                    PreviousProviderId = previousProviderId,
+                    ProjectPath = effectiveProjectPath,
+                    EditorStatus = "error",
+                    Message = errorMessage,
+                    ModeUsed = mode
+                });
+        }
+
+        private void SwapSlot(IEditorKernel kernel, ProviderDescriptor descriptor)
+        {
+            var nextProviders = new[] { _workspaceProvider, descriptor };
+            lock (_lock)
+            {
+                _editor = kernel;
+                _providers = nextProviders;
+                _activeProviderId = descriptor.Id;
+            }
+        }
+
+        private static OperationResult<UnityEditorConnectData> FailConnect(
+            string code,
+            string message,
+            UnityEditorConnectData data)
+        {
+            var result = new OperationResult<UnityEditorConnectData>
+            {
+                Status = OperationStatus.Failed,
+                Data = data
+            };
+            result.Errors.Add(new KernelError
+            {
+                Code = code,
+                Stage = "unity.editor.connect",
+                Message = message,
+                Retryable = false
+            });
+            return result;
+        }
+    }
+
+    private sealed class DynamicCapabilityRegistry : ICapabilityRegistry
+    {
+        private readonly Func<IReadOnlyList<ProviderDescriptor>> _providerSource;
+        private readonly object _lock = new();
+        private IReadOnlyList<ProviderDescriptor>? _cachedProviders;
+        private ICapabilityRegistry? _cachedRegistry;
+
+        public DynamicCapabilityRegistry(Func<IReadOnlyList<ProviderDescriptor>> providerSource)
+        {
+            _providerSource = providerSource;
+        }
+
+        public IReadOnlyList<CapabilityDescriptor> List(Contracts.Capabilities.CapabilityQuery query) =>
+            GetRegistry().List(query);
+
+        public Contracts.Capabilities.CapabilityDescriptor? Describe(string capabilityId) =>
+            GetRegistry().Describe(capabilityId);
+
+        private ICapabilityRegistry GetRegistry()
+        {
+            var current = _providerSource();
+            lock (_lock)
+            {
+                if (_cachedRegistry is null || !ReferenceEquals(_cachedProviders, current))
+                {
+                    _cachedProviders = current;
+                    _cachedRegistry = CapabilityRegistryFactory.Create(current);
+                }
+
+                return _cachedRegistry;
+            }
+        }
     }
 }

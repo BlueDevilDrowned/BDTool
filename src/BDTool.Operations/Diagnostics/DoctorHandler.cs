@@ -45,6 +45,7 @@ public sealed class DoctorHandler : IOperationHandler
     private readonly string _defaultProjectPath;
     private readonly IReadOnlyList<ProviderDescriptor> _providers;
     private readonly IEditorKernel? _editor;
+    private readonly IRuntimeEditorProviderSlot? _editorSlot;
 
     /// <summary>
     /// 依赖由组合根显式注入：环境探测在本机执行，目录用于确认 doctor 自身已登记，
@@ -56,7 +57,8 @@ public sealed class DoctorHandler : IOperationHandler
         string appVersion,
         string? defaultProjectPath = null,
         IReadOnlyList<ProviderDescriptor>? providers = null,
-        IEditorKernel? editor = null)
+        IEditorKernel? editor = null,
+        IRuntimeEditorProviderSlot? editorSlot = null)
     {
         _probe = probe ?? throw new ArgumentNullException(nameof(probe));
         _catalog = catalog ?? throw new ArgumentNullException(nameof(catalog));
@@ -64,6 +66,7 @@ public sealed class DoctorHandler : IOperationHandler
         _defaultProjectPath = defaultProjectPath ?? string.Empty;
         _providers = providers ?? Array.Empty<ProviderDescriptor>();
         _editor = editor;
+        _editorSlot = editorSlot;
     }
 
     /// <inheritdoc />
@@ -98,8 +101,14 @@ public sealed class DoctorHandler : IOperationHandler
             : request.ProjectPath;
 
         var snapshot = await _probe.ProbeAsync(projectPath, cancellationToken).ConfigureAwait(false);
-        var (report, providerAudit) = await BuildReportAsync(snapshot, projectPath, cancellationToken)
-            .ConfigureAwait(false);
+        var currentEditor = _editorSlot?.CurrentEditor ?? _editor;
+        var currentProviders = _editorSlot?.CurrentProviders ?? _providers;
+        var (report, providerAudit) = await BuildReportAsync(
+            snapshot,
+            projectPath,
+            currentEditor,
+            currentProviders,
+            cancellationToken).ConfigureAwait(false);
         var result = new OperationResult<DoctorReport> { Data = report };
 
         var driftCheck = report.Checks.Find(check => check.Id == "integration.drift");
@@ -109,6 +118,14 @@ public sealed class DoctorHandler : IOperationHandler
             {
                 Command = "bdtool run project.bootstrap --input-json '{\"dryRun\":false}'",
                 Description = "检测到项目接入配置或 Skills/Agents 存在漂移，建议运行 project.bootstrap 一键同步。"
+            };
+        }
+        else if (currentEditor is null && _editorSlot is not null)
+        {
+            result.Next = new NextAction
+            {
+                Command = "unity.editor.connect",
+                Description = "当前尚未装配 Editor Provider，可调用 unity.editor.connect 动态探测并连接 Unity Editor。"
             };
         }
 
@@ -141,6 +158,8 @@ public sealed class DoctorHandler : IOperationHandler
     private async Task<(DoctorReport Report, ProviderAudit ProviderAudit)> BuildReportAsync(
         DoctorEnvironmentSnapshot snapshot,
         string requestedProjectPath,
+        IEditorKernel? currentEditor,
+        IReadOnlyList<ProviderDescriptor> currentProviders,
         CancellationToken cancellationToken)
     {
         var catalogCount = _catalog.GetAll().Count;
@@ -155,7 +174,7 @@ public sealed class DoctorHandler : IOperationHandler
             ProjectPath = snapshot.ProjectPath,
             StateRoot = snapshot.StateRoot,
             ActivityRoot = snapshot.ActivityRoot,
-            Providers = new List<ProviderDescriptor>(_providers),
+            Providers = new List<ProviderDescriptor>(currentProviders),
             Unity = new UnityConnectionReport(),
             Note = "检查应用自身、项目目录、Activity 存储与真实 Provider；Editor 状态只在 Editor Provider 装配后读取。"
         };
@@ -198,11 +217,11 @@ public sealed class DoctorHandler : IOperationHandler
                 ? "已加载 " + catalogCount + " 个操作，包含 " + StableOperationId + "。"
                 : "操作目录缺少 " + StableOperationId + "。"));
 
-        var providerValidation = ValidateProviders();
+        var providerValidation = ValidateProviders(currentProviders);
         var providerAudit = providerValidation.Audit;
         report.Checks.Add(providerValidation.Check);
 
-        if (_editor is null)
+        if (currentEditor is null)
         {
             report.Unity = new UnityConnectionReport
             {
@@ -220,7 +239,7 @@ public sealed class DoctorHandler : IOperationHandler
         {
             try
             {
-                var editorStatus = await _editor.GetStatusAsync(
+                var editorStatus = await currentEditor.GetStatusAsync(
                     new EditorStatusRequest { ProjectPath = requestedProjectPath },
                     cancellationToken).ConfigureAwait(false);
                 // ready 只说明“某个 Editor 在线”；必须同时确认它挂载的是请求项目，
@@ -415,9 +434,9 @@ public sealed class DoctorHandler : IOperationHandler
     /// 展示字段，不影响能力判断，但必须让调用方看到描述不完整。
     /// 空列表保持 M1 既有的 degraded 语义：应用自身可运行，但没有可执行 Provider。
     /// </summary>
-    private ProviderValidation ValidateProviders()
+    private static ProviderValidation ValidateProviders(IReadOnlyList<ProviderDescriptor> providers)
     {
-        if (_providers.Count == 0)
+        if (providers.Count == 0)
         {
             return new ProviderValidation(
                 Check(
@@ -428,15 +447,15 @@ public sealed class DoctorHandler : IOperationHandler
                 default);
         }
 
-        var segments = new List<string>(_providers.Count);
+        var segments = new List<string>(providers.Count);
         var seenIds = new HashSet<string>(StringComparer.Ordinal);
         var anyWarning = false;
         var workspaceProviderFound = false;
         var audit = default(ProviderAudit);
 
-        for (var index = 0; index < _providers.Count; index++)
+        for (var index = 0; index < providers.Count; index++)
         {
-            var provider = _providers[index];
+            var provider = providers[index];
             if (provider is null)
             {
                 // 组合根正常不会传 null；这里仍给出稳定原因，避免空引用掩盖装配缺陷。
@@ -451,7 +470,7 @@ public sealed class DoctorHandler : IOperationHandler
                         string.Empty,
                         string.Empty,
                         string.Empty,
-                        _providers.Count);
+                        providers.Count);
                 }
 
                 continue;
@@ -536,7 +555,7 @@ public sealed class DoctorHandler : IOperationHandler
                     providerId,
                     contractVersion,
                     string.Join(",", missingCapabilities),
-                    _providers.Count);
+                    providers.Count);
             }
         }
 
@@ -549,7 +568,7 @@ public sealed class DoctorHandler : IOperationHandler
                 string.Empty,
                 string.Empty,
                 string.Empty,
-                _providers.Count);
+                providers.Count);
             segments.Add("workspaceProvider=none{status=fail; reasons=PROVIDER_WORKSPACE_MISSING}");
         }
 

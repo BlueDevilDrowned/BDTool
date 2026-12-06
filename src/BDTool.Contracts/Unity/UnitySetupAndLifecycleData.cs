@@ -178,6 +178,7 @@ namespace BDTool.Contracts.Unity
         public bool AgentsUpdated { get; set; }
         public bool CodexMcpChanged { get; set; }
         public bool McpJsonChanged { get; set; }
+        public bool GitignoreChanged { get; set; }
         public List<string> ChangedFiles { get; set; } = new List<string>();
         public List<UnityPluginSetupItem> PluginItems { get; set; } = new List<UnityPluginSetupItem>();
         public string Summary { get; set; } = string.Empty;

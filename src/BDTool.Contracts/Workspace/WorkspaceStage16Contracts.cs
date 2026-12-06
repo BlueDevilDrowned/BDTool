@@ -32,6 +32,7 @@ namespace BDTool.Contracts.Workspace
         public string ExpectedSha256 { get; set; } = string.Empty;
         public List<WorkspacePatchEdit> Edits { get; set; } = new List<WorkspacePatchEdit>();
         public bool DryRun { get; set; } = true;
+        public string? HolderId { get; set; }
     }
 
     public sealed class WorkspacePatchResult
@@ -83,6 +84,7 @@ namespace BDTool.Contracts.Workspace
         public bool Overwrite { get; set; }
         public bool IncludeMetaSidecar { get; set; } = true;
         public bool DryRun { get; set; } = true;
+        public string? HolderId { get; set; }
     }
 
     public sealed class WorkspaceMoveResult
@@ -108,6 +110,7 @@ namespace BDTool.Contracts.Workspace
         public bool CreateBackup { get; set; } = true;
         public bool IncludeMetaSidecar { get; set; } = true;
         public bool DryRun { get; set; } = true;
+        public string? HolderId { get; set; }
     }
 
     public sealed class WorkspaceDeleteResult

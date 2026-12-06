@@ -24,8 +24,10 @@ internal sealed class McpCommandLineOptions
     public McpConfigFormat Format { get; set; } = McpConfigFormat.Json;
     public string ProjectPath { get; set; } = string.Empty;
     public string? CatalogPath { get; set; }
-    /// <summary>显式指定 stdio 会话的 Editor Provider；不尝试跨 Provider 回退。</summary>
-    public string EditorProvider { get; set; } = "akio";
+    /// <summary>stdio 会话的 Editor Provider 选择（auto | akio | official）；默认 auto 按项目特征探测并支持运行时热连接。</summary>
+    public string EditorProvider { get; set; } = "auto";
+    public string Profile { get; set; } = "full";
+    public IReadOnlyList<string> Domains { get; set; } = Array.Empty<string>();
     public string Error { get; set; } = string.Empty;
 }
 
@@ -76,6 +78,8 @@ internal static class McpCommandLine
         var projectSeen = false;
         var catalogSeen = false;
         var providerSeen = false;
+        var profileSeen = false;
+        var domainsSeen = false;
         var formatSeen = false;
 
         for (; index < args.Length; index++)
@@ -107,13 +111,57 @@ internal static class McpCommandLine
                         return Fail(result, "重复选项 --editor-provider。");
                     }
 
-                    if (!TryReadValue(args, ref index, out var provider) || provider is not ("akio" or "official"))
+                    if (!TryReadValue(args, ref index, out var provider) || provider is not ("auto" or "akio" or "official"))
                     {
-                        return Fail(result, "--editor-provider 只支持 akio 或 official。");
+                        return Fail(result, "--editor-provider 只支持 auto、akio 或 official。");
                     }
 
                     providerSeen = true;
                     result.EditorProvider = provider;
+                    break;
+                case "--profile" when result.Kind == McpCommandKind.Serve:
+                    if (profileSeen)
+                    {
+                        return Fail(result, "重复选项 --profile。");
+                    }
+
+                    if (!TryReadValue(args, ref index, out var profile))
+                    {
+                        return Fail(result, "--profile 需要一个值（full、coding、readonly、unity-authoring 或 reviewer）。");
+                    }
+
+                    var normalizedProfile = profile.Trim().ToLowerInvariant();
+                    if (!McpToolCatalog.SupportedProfiles.Contains(normalizedProfile, StringComparer.Ordinal))
+                    {
+                        return Fail(result, "--profile 只支持 full、coding、readonly、unity-authoring 或 reviewer。");
+                    }
+
+                    profileSeen = true;
+                    result.Profile = normalizedProfile;
+                    break;
+                case "--domains" when result.Kind == McpCommandKind.Serve:
+                    if (domainsSeen)
+                    {
+                        return Fail(result, "重复选项 --domains。");
+                    }
+
+                    if (!TryReadValue(args, ref index, out var domainsRaw))
+                    {
+                        return Fail(result, "--domains 需要一个逗号分隔的域名列表。");
+                    }
+
+                    var parsedDomains = domainsRaw
+                        .Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+                        .Select(domain => domain.ToLowerInvariant())
+                        .Distinct(StringComparer.Ordinal)
+                        .ToArray();
+                    if (parsedDomains.Length == 0)
+                    {
+                        return Fail(result, "--domains 不能为空。");
+                    }
+
+                    domainsSeen = true;
+                    result.Domains = parsedDomains;
                     break;
                 case "--format" when result.Kind == McpCommandKind.Config:
                     if (formatSeen || !TryReadValue(args, ref index, out var format))

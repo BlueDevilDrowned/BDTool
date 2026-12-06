@@ -15,11 +15,12 @@ using BDTool.Operations.Input;
 namespace BDTool.Operations.Workspace;
 
 /// <summary>workspace.patch：基于精确上下文或行号范围的局部文件补丁替换。</summary>
-public sealed class WorkspacePatchHandler : IOperationHandler
+public sealed class WorkspacePatchHandler(IWorkspaceLeaseService? leaseService = null) : IOperationHandler
 {
     public const string StableOperationId = CapabilityIds.WorkspacePatch;
-    private static readonly string[] s_allowed = ["relativePath", "expectedSha256", "edits", "dryRun"];
+    private static readonly string[] s_allowed = ["relativePath", "expectedSha256", "edits", "dryRun", "holderId"];
     private static readonly string[] s_editAllowed = ["oldText", "newText", "startLine", "endLine", "replaceAll"];
+    private readonly IWorkspaceLeaseService? _leaseService = leaseService;
 
     public string OperationId => StableOperationId;
 
@@ -115,7 +116,8 @@ public sealed class WorkspacePatchHandler : IOperationHandler
                 RelativePath = relPath,
                 ExpectedSha256 = expectedSha,
                 Edits = edits,
-                DryRun = dryRun
+                DryRun = dryRun,
+                HolderId = WorkspaceLeaseGuard.NormalizeHolderId(OperationInputParser.GetNullableString(root, "holderId"))
             };
         }
         catch (OperationInputException ex)
@@ -125,6 +127,17 @@ public sealed class WorkspacePatchHandler : IOperationHandler
 
         try
         {
+            var conflict = await WorkspaceLeaseGuard.CheckAsync<WorkspacePatchResult>(
+                _leaseService,
+                patchRequest.ProjectPath,
+                patchRequest.RelativePath,
+                patchRequest.HolderId,
+                cancellationToken).ConfigureAwait(false);
+            if (conflict is not null)
+            {
+                return conflict;
+            }
+
             var data = await extended.PatchAsync(patchRequest, cancellationToken).ConfigureAwait(false);
             var proof = new ProofData { Algorithm = "sha256" };
             proof.Evidence["relativePath"] = data.RelativePath;
@@ -215,10 +228,11 @@ public sealed class WorkspaceListHandler : IOperationHandler
 }
 
 /// <summary>workspace.move：安全移动或重命名工作区文件或目录。</summary>
-public sealed class WorkspaceMoveHandler : IOperationHandler
+public sealed class WorkspaceMoveHandler(IWorkspaceLeaseService? leaseService = null) : IOperationHandler
 {
     public const string StableOperationId = CapabilityIds.WorkspaceMove;
-    private static readonly string[] s_allowed = ["sourcePath", "destinationPath", "expectedSha256", "overwrite", "includeMetaSidecar", "dryRun"];
+    private static readonly string[] s_allowed = ["sourcePath", "destinationPath", "expectedSha256", "overwrite", "includeMetaSidecar", "dryRun", "holderId"];
+    private readonly IWorkspaceLeaseService? _leaseService = leaseService;
 
     public string OperationId => StableOperationId;
 
@@ -245,7 +259,8 @@ public sealed class WorkspaceMoveHandler : IOperationHandler
                 ExpectedSha256 = OperationInputParser.GetNullableString(root, "expectedSha256"),
                 Overwrite = OperationInputParser.GetBoolean(root, "overwrite", false),
                 IncludeMetaSidecar = OperationInputParser.GetBoolean(root, "includeMetaSidecar", true),
-                DryRun = OperationInputParser.GetBoolean(root, "dryRun", true) || request.DryRun
+                DryRun = OperationInputParser.GetBoolean(root, "dryRun", true) || request.DryRun,
+                HolderId = WorkspaceLeaseGuard.NormalizeHolderId(OperationInputParser.GetNullableString(root, "holderId"))
             };
         }
         catch (OperationInputException ex)
@@ -255,6 +270,28 @@ public sealed class WorkspaceMoveHandler : IOperationHandler
 
         try
         {
+            var sourceConflict = await WorkspaceLeaseGuard.CheckAsync<WorkspaceMoveResult>(
+                _leaseService,
+                moveRequest.ProjectPath,
+                moveRequest.SourcePath,
+                moveRequest.HolderId,
+                cancellationToken).ConfigureAwait(false);
+            if (sourceConflict is not null)
+            {
+                return sourceConflict;
+            }
+
+            var destinationConflict = await WorkspaceLeaseGuard.CheckAsync<WorkspaceMoveResult>(
+                _leaseService,
+                moveRequest.ProjectPath,
+                moveRequest.DestinationPath,
+                moveRequest.HolderId,
+                cancellationToken).ConfigureAwait(false);
+            if (destinationConflict is not null)
+            {
+                return destinationConflict;
+            }
+
             var data = await extended.MoveAsync(moveRequest, cancellationToken).ConfigureAwait(false);
             var changed = new List<string>();
             if (!data.DryRun && data.Moved)
@@ -297,10 +334,11 @@ public sealed class WorkspaceMoveHandler : IOperationHandler
 }
 
 /// <summary>workspace.delete：安全删除工作区文件或目录（带回收备份与 .meta 联动）。</summary>
-public sealed class WorkspaceDeleteHandler : IOperationHandler
+public sealed class WorkspaceDeleteHandler(IWorkspaceLeaseService? leaseService = null) : IOperationHandler
 {
     public const string StableOperationId = CapabilityIds.WorkspaceDelete;
-    private static readonly string[] s_allowed = ["relativePath", "expectedSha256", "createBackup", "includeMetaSidecar", "dryRun"];
+    private static readonly string[] s_allowed = ["relativePath", "expectedSha256", "createBackup", "includeMetaSidecar", "dryRun", "holderId"];
+    private readonly IWorkspaceLeaseService? _leaseService = leaseService;
 
     public string OperationId => StableOperationId;
 
@@ -326,7 +364,8 @@ public sealed class WorkspaceDeleteHandler : IOperationHandler
                 ExpectedSha256 = OperationInputParser.GetNullableString(root, "expectedSha256"),
                 CreateBackup = OperationInputParser.GetBoolean(root, "createBackup", true),
                 IncludeMetaSidecar = OperationInputParser.GetBoolean(root, "includeMetaSidecar", true),
-                DryRun = OperationInputParser.GetBoolean(root, "dryRun", true) || request.DryRun
+                DryRun = OperationInputParser.GetBoolean(root, "dryRun", true) || request.DryRun,
+                HolderId = WorkspaceLeaseGuard.NormalizeHolderId(OperationInputParser.GetNullableString(root, "holderId"))
             };
         }
         catch (OperationInputException ex)
@@ -336,6 +375,17 @@ public sealed class WorkspaceDeleteHandler : IOperationHandler
 
         try
         {
+            var conflict = await WorkspaceLeaseGuard.CheckAsync<WorkspaceDeleteResult>(
+                _leaseService,
+                deleteRequest.ProjectPath,
+                deleteRequest.RelativePath,
+                deleteRequest.HolderId,
+                cancellationToken).ConfigureAwait(false);
+            if (conflict is not null)
+            {
+                return conflict;
+            }
+
             var data = await extended.DeleteAsync(deleteRequest, cancellationToken).ConfigureAwait(false);
             var changed = new List<string>();
             if (!data.DryRun && data.Deleted)
@@ -373,5 +423,72 @@ public sealed class WorkspaceDeleteHandler : IOperationHandler
         {
             return OperationResults.FromWorkspaceException<WorkspaceDeleteResult>(ex);
         }
+    }
+}
+
+/// <summary>
+/// 共享的多 Agent 写租约冲突检查辅助器：当注入了 IWorkspaceLeaseService 时，
+/// 在写入前校验目标路径是否存在由其他 holderId 持有的重叠活跃租约。
+/// </summary>
+internal static class WorkspaceLeaseGuard
+{
+    public static string? NormalizeHolderId(string? holderId) =>
+        string.IsNullOrWhiteSpace(holderId) ? null : holderId.Trim();
+
+    public static async Task<OperationResult<TResult>?> CheckAsync<TResult>(
+        IWorkspaceLeaseService? leaseService,
+        string projectPath,
+        string relativePath,
+        string? holderId,
+        CancellationToken cancellationToken)
+        where TResult : new()
+    {
+        if (leaseService is null)
+        {
+            return null;
+        }
+
+        WorkspaceLeaseData check;
+        try
+        {
+            check = await leaseService.ExecuteAsync(new WorkspaceLeaseRequest
+            {
+                ProjectPath = projectPath,
+                Action = "check",
+                RelativePath = relativePath,
+                HolderId = holderId,
+                DryRun = true
+            }, cancellationToken).ConfigureAwait(false);
+        }
+        catch (PathPolicyException ex)
+        {
+            return OperationResults.Failure<TResult>(ErrorCodes.InvalidArgument, "workspace", ex.Message);
+        }
+
+        if (!check.ConflictDetected)
+        {
+            return null;
+        }
+
+        if (check.ActiveLease is { } lease)
+        {
+            if (string.IsNullOrWhiteSpace(holderId) ||
+                !string.Equals(lease.HolderId, holderId, StringComparison.Ordinal))
+            {
+                return OperationResults.Failure<TResult>(
+                    ErrorCodes.PreconditionFailed,
+                    "lease",
+                    $"目标路径 {relativePath} 已被 {lease.HolderId} 持有写租约（到期：{lease.ExpiresAtUtc:O}）。");
+            }
+
+            return null;
+        }
+
+        return OperationResults.Failure<TResult>(
+            ErrorCodes.PreconditionFailed,
+            "lease",
+            string.IsNullOrWhiteSpace(check.Message)
+                ? $"目标路径 {relativePath} 存在写租约冲突。"
+                : check.Message);
     }
 }

@@ -56,7 +56,8 @@ internal static class McpServerHost
                     await next(message, token).ConfigureAwait(false);
                 }
             }))
-            .WithListToolsHandler((_, _) => ValueTask.FromResult(McpToolCatalog.CreateList(runtime.Catalog)))
+            .WithListToolsHandler((_, _) => ValueTask.FromResult(
+                McpToolCatalog.CreateList(runtime.Catalog, command.Profile, command.Domains)))
             .WithCallToolHandler(async (request, token) =>
             {
                 var parameters = request.Params ?? throw new ArgumentException("MCP 工具调用缺少参数。");

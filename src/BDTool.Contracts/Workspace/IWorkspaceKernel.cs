@@ -21,6 +21,9 @@ namespace BDTool.Contracts.Workspace
     {
         public string ProjectPath { get; set; } = string.Empty;
         public string RelativePath { get; set; } = string.Empty;
+        public int? StartLine { get; set; }
+        public int? EndLine { get; set; }
+        public bool IncludeLineNumbers { get; set; }
     }
 
     public sealed class WorkspaceReadResult
@@ -31,6 +34,11 @@ namespace BDTool.Contracts.Workspace
 
         /// <summary>解码后文本的 UTF-8 字节数；BOM 不计入内容。</summary>
         public long Length { get; set; }
+
+        public int? StartLine { get; set; }
+        public int? EndLine { get; set; }
+        public int TotalLines { get; set; }
+        public bool Truncated { get; set; }
     }
 
     public sealed class WorkspaceSearchRequest
@@ -39,6 +47,9 @@ namespace BDTool.Contracts.Workspace
         public string Query { get; set; } = string.Empty;
         public string Glob { get; set; } = "**/*";
         public int MaxResults { get; set; } = 200;
+        public bool Regex { get; set; }
+        public bool IgnoreCase { get; set; }
+        public int ContextLines { get; set; }
     }
 
     public sealed class WorkspaceSearchMatch
@@ -46,6 +57,8 @@ namespace BDTool.Contracts.Workspace
         public string RelativePath { get; set; } = string.Empty;
         public int LineNumber { get; set; }
         public string Line { get; set; } = string.Empty;
+        public List<string>? ContextBefore { get; set; }
+        public List<string>? ContextAfter { get; set; }
     }
 
     public sealed class WorkspaceSearchResult

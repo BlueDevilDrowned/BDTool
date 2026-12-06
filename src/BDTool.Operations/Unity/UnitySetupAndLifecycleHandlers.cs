@@ -25,10 +25,14 @@ public sealed class UnityEditorDiscoverHandler : IOperationHandler
 
     private static readonly string[] s_allowedProperties = ["includeHubProjects"];
     private readonly IUnityEnvironmentService _environmentService;
+    private readonly IRuntimeEditorProviderSlot? _editorSlot;
 
-    public UnityEditorDiscoverHandler(IUnityEnvironmentService environmentService)
+    public UnityEditorDiscoverHandler(
+        IUnityEnvironmentService environmentService,
+        IRuntimeEditorProviderSlot? editorSlot = null)
     {
         _environmentService = environmentService ?? throw new ArgumentNullException(nameof(environmentService));
+        _editorSlot = editorSlot;
     }
 
     public string OperationId => StableOperationId;
@@ -54,6 +58,28 @@ public sealed class UnityEditorDiscoverHandler : IOperationHandler
 
         var res = await _environmentService.DiscoverAsync(request.ProjectPath, includeHubProjects, cancellationToken)
             .ConfigureAwait(false);
+        if (res.Status == OperationStatus.Completed
+            && _editorSlot is not null
+            && _editorSlot.CurrentEditor is null
+            && res.Data.RunningEditors.Any(r =>
+                string.Equals(
+                    r.ProjectPath.TrimEnd('\\', '/'),
+                    request.ProjectPath.TrimEnd('\\', '/'),
+                    StringComparison.OrdinalIgnoreCase)))
+        {
+            try
+            {
+                await _editorSlot.ConnectAsync("auto", request.ProjectPath, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                // 自动热挂载失败不破坏只读 discover 结果。
+            }
+        }
         return res;
     }
 }
@@ -65,10 +91,14 @@ public sealed class UnityEditorLaunchHandler : IOperationHandler
 
     private static readonly string[] s_allowedProperties = ["targetProjectPath", "preferredEditorPath", "dryRun"];
     private readonly IUnityEnvironmentService _environmentService;
+    private readonly IRuntimeEditorProviderSlot? _editorSlot;
 
-    public UnityEditorLaunchHandler(IUnityEnvironmentService environmentService)
+    public UnityEditorLaunchHandler(
+        IUnityEnvironmentService environmentService,
+        IRuntimeEditorProviderSlot? editorSlot = null)
     {
         _environmentService = environmentService ?? throw new ArgumentNullException(nameof(environmentService));
+        _editorSlot = editorSlot;
     }
 
     public string OperationId => StableOperationId;
@@ -96,11 +126,31 @@ public sealed class UnityEditorLaunchHandler : IOperationHandler
             return OperationResults.Failure<UnityEditorLaunchData>(ErrorCodes.InvalidArgument, "input", ex.Message);
         }
 
-        return await _environmentService.LaunchOrAssociateAsync(
+        var launchResult = await _environmentService.LaunchOrAssociateAsync(
             targetProjectPath,
             preferredEditorPath,
             dryRun,
             cancellationToken).ConfigureAwait(false);
+        if (!dryRun
+            && launchResult.Status == OperationStatus.Completed
+            && _editorSlot is not null
+            && _editorSlot.CurrentEditor is null)
+        {
+            try
+            {
+                await _editorSlot.ConnectAsync("auto", targetProjectPath, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                // 启动后若尚未就绪则保留启动返回，后续可再由 unity.editor.connect 挂载。
+            }
+        }
+
+        return launchResult;
     }
 }
 
@@ -551,6 +601,7 @@ public sealed class ProjectBootstrapHandler : IOperationHandler
         "installAgents",
         "setupCodexMcp",
         "setupMcpJson",
+        "setupGitignore",
         "dryRun"
     ];
 
@@ -576,16 +627,24 @@ public sealed class ProjectBootstrapHandler : IOperationHandler
         {
             using var doc = OperationInputParser.ParseObject(request.InputJson, s_allowedProperties);
             var root = doc.RootElement;
+            var providerRaw = OperationInputParser.GetNullableString(root, "provider")?.Trim();
+            var provider = string.IsNullOrEmpty(providerRaw) ? "both" : providerRaw.ToLowerInvariant();
+            if (provider is not ("auto" or "both" or "akio" or "official"))
+            {
+                throw new OperationInputException("provider 仅支持 auto、both、akio 或 official。");
+            }
+
             bootReq = new ProjectBootstrapRequest
             {
                 ProjectPath = request.ProjectPath,
-                Provider = OperationInputParser.GetNullableString(root, "provider")?.Trim() ?? "both",
+                Provider = provider,
                 SourceMode = OperationInputParser.GetNullableString(root, "sourceMode")?.Trim() ?? "auto",
                 InstallPlugins = OperationInputParser.GetBoolean(root, "installPlugins", true),
                 InstallSkills = OperationInputParser.GetBoolean(root, "installSkills", true),
                 InstallAgents = OperationInputParser.GetBoolean(root, "installAgents", true),
                 SetupCodexMcp = OperationInputParser.GetBoolean(root, "setupCodexMcp", true),
                 SetupMcpJson = OperationInputParser.GetBoolean(root, "setupMcpJson", true),
+                SetupGitignore = OperationInputParser.GetBoolean(root, "setupGitignore", true),
                 DryRun = OperationInputParser.GetBoolean(root, "dryRun", true) || request.DryRun
             };
         }
@@ -597,18 +656,95 @@ public sealed class ProjectBootstrapHandler : IOperationHandler
         var result = await _bootstrapService.BootstrapAsync(bootReq, cancellationToken).ConfigureAwait(false);
         if (!bootReq.DryRun && context.Artifacts is not null)
         {
+            var targetFileName = await ResolveBootstrapReportFileNameAsync(context.Artifacts, cancellationToken)
+                .ConfigureAwait(false);
+            var targetRelativePath = ".bdtool/artifacts/" + targetFileName;
+            if (result.Data is not null)
+            {
+                var preRef = new ArtifactReference
+                {
+                    ArtifactId = ComputeBootstrapArtifactId(targetRelativePath),
+                    FileName = targetFileName,
+                    RelativePath = targetRelativePath,
+                    ContentType = "application/json",
+                    SizeBytes = 0,
+                    Sha256 = string.Empty
+                };
+                result.Data.ReportArtifact = preRef;
+
+                // 迭代收敛序列化后的字节数，使磁盘 JSON 内的 reportArtifact 精确自指。
+                var jsonOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true };
+                for (var i = 0; i < 3; i++)
+                {
+                    var bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(result.Data, jsonOptions));
+                    if (preRef.SizeBytes == bytes.LongLength)
+                    {
+                        break;
+                    }
+
+                    preRef.SizeBytes = bytes.LongLength;
+                }
+            }
+
             var artifact = await Stage67EditorHelpers.TryWriteJsonArtifactAsync(
                 context.Artifacts,
-                "project-bootstrap-report.json",
+                targetFileName,
                 result.Data,
                 cancellationToken).ConfigureAwait(false);
             if (artifact is not null)
             {
-                result.Data.ReportArtifact = artifact;
+                if (result.Data is not null)
+                {
+                    result.Data.ReportArtifact = artifact;
+                }
+
                 result.Artifacts.Add(artifact);
+            }
+            else if (result.Data is not null)
+            {
+                result.Data.ReportArtifact = null;
             }
         }
 
         return result;
+    }
+
+    private static async Task<string> ResolveBootstrapReportFileNameAsync(
+        IArtifactStore artifacts,
+        CancellationToken cancellationToken)
+    {
+        const string stem = "project-bootstrap-report";
+        const string extension = ".json";
+
+        for (var attempt = 0; attempt < 1000; attempt++)
+        {
+            var candidate = attempt == 0
+                ? stem + extension
+                : stem + "-" + (attempt + 1).ToString(CultureInfo.InvariantCulture) + extension;
+            var candidateRef = new ArtifactReference
+            {
+                FileName = candidate,
+                RelativePath = ".bdtool/artifacts/" + candidate
+            };
+            try
+            {
+                if (!await artifacts.ExistsAsync(candidateRef, cancellationToken).ConfigureAwait(false))
+                {
+                    return candidate;
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                return stem + extension;
+            }
+        }
+
+        return stem + extension;
+    }
+
+    private static string ComputeBootstrapArtifactId(string relativePath)
+    {
+        var hash = System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(relativePath));
+        return "art-" + Convert.ToHexString(hash)[..16].ToLowerInvariant();
     }
 }

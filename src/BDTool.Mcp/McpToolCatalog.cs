@@ -10,10 +10,65 @@ namespace BDTool.Mcp;
 /// </summary>
 internal static class McpToolCatalog
 {
-    public static ListToolsResult CreateList(IOperationCatalog catalog)
+    public static readonly IReadOnlyList<string> SupportedProfiles = new[]
     {
+        "full",
+        "coding",
+        "readonly",
+        "unity-authoring",
+        "reviewer"
+    };
+
+    private static readonly HashSet<string> ReadOnlyAllowedIds = new(StringComparer.Ordinal)
+    {
+        "system.doctor",
+        "operations.list",
+        "operations.describe",
+        "capabilities.list",
+        "capabilities.describe",
+        "project.context",
+        "unity.editor.discover",
+        "unity.compile.diagnose",
+        "formation.status",
+        "formation.review-bundle"
+    };
+
+    private static readonly HashSet<string> CodingAllowedIds = new(StringComparer.Ordinal)
+    {
+        "system.doctor",
+        "operations.list",
+        "operations.describe",
+        "capabilities.list",
+        "capabilities.describe",
+        "project.context",
+        "project.gc",
+        "unity.compile.diagnose",
+        "unity.editor.discover",
+        "unity.editor.connect",
+        "workflow.validate-build"
+    };
+
+    public static ListToolsResult CreateList(
+        IOperationCatalog catalog,
+        string? profile = "full",
+        IReadOnlyCollection<string>? domains = null)
+    {
+        var normalizedProfile = string.IsNullOrWhiteSpace(profile)
+            ? "full"
+            : profile.Trim().ToLowerInvariant();
+        if (!SupportedProfiles.Contains(normalizedProfile, StringComparer.Ordinal))
+        {
+            throw new ArgumentException($"不支持的 MCP profile：{profile}。", nameof(profile));
+        }
+
+        HashSet<string>? domainSet = domains is { Count: > 0 }
+            ? new HashSet<string>(domains, StringComparer.OrdinalIgnoreCase)
+            : null;
+
         var tools = catalog.GetAll()
             .Where(IsExposed)
+            .Where(descriptor => MatchesProfile(descriptor, normalizedProfile))
+            .Where(descriptor => domainSet is null || domainSet.Contains(GetDomainPrefix(descriptor.Id)))
             .Select(CreateTool)
             .ToList();
         return new ListToolsResult { Tools = tools };
@@ -23,6 +78,46 @@ internal static class McpToolCatalog
     {
         return descriptor.Implemented
             && string.Equals(descriptor.Availability, OperationAvailability.Available, StringComparison.Ordinal);
+    }
+
+    private static bool MatchesProfile(OperationDescriptor descriptor, string profile)
+    {
+        return profile switch
+        {
+            "full" => true,
+            "readonly" => MatchesReadOnly(descriptor),
+            "reviewer" => MatchesReadOnly(descriptor)
+                || string.Equals(descriptor.Id, "formation.task-review", StringComparison.Ordinal),
+            "coding" => MatchesCoding(descriptor),
+            "unity-authoring" => MatchesCoding(descriptor)
+                || descriptor.Id.StartsWith("unity.", StringComparison.Ordinal)
+                || descriptor.Id.StartsWith("project.", StringComparison.Ordinal)
+                || descriptor.Id.StartsWith("workflow.", StringComparison.Ordinal),
+            _ => false
+        };
+    }
+
+    private static bool MatchesReadOnly(OperationDescriptor descriptor)
+    {
+        return string.Equals(descriptor.Effect, OperationEffects.Read, StringComparison.Ordinal)
+            || ReadOnlyAllowedIds.Contains(descriptor.Id);
+    }
+
+    private static bool MatchesCoding(OperationDescriptor descriptor)
+    {
+        var id = descriptor.Id;
+        return id.StartsWith("workspace.", StringComparison.Ordinal)
+            || id.StartsWith("git.", StringComparison.Ordinal)
+            || id.StartsWith("formation.", StringComparison.Ordinal)
+            || id.StartsWith("unity.script.", StringComparison.Ordinal)
+            || id.StartsWith("unity.tests.", StringComparison.Ordinal)
+            || CodingAllowedIds.Contains(id);
+    }
+
+    private static string GetDomainPrefix(string operationId)
+    {
+        var dotIndex = operationId.IndexOf('.');
+        return dotIndex >= 0 ? operationId[..dotIndex] : operationId;
     }
 
     private static Tool CreateTool(OperationDescriptor descriptor)

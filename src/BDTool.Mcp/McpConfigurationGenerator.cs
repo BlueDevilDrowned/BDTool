@@ -11,17 +11,27 @@ public static class McpConfigurationGenerator
     public static string Generate(
         McpConfigFormat format,
         string projectPath,
-        string serverAssemblyPath)
+        string serverAssemblyPath) =>
+        Generate(format, projectPath, serverAssemblyPath, "auto");
+
+    public static string Generate(
+        McpConfigFormat format,
+        string projectPath,
+        string serverAssemblyPath,
+        string editorProvider)
     {
         var resolvedProject = Path.GetFullPath(
             string.IsNullOrWhiteSpace(projectPath) ? Directory.GetCurrentDirectory() : projectPath);
         var resolvedAssembly = Path.GetFullPath(serverAssemblyPath);
+        var normalizedProvider = string.IsNullOrWhiteSpace(editorProvider)
+            ? "auto"
+            : editorProvider.Trim().ToLowerInvariant();
         return format == McpConfigFormat.CodexToml
-            ? GenerateCodexToml(resolvedProject, resolvedAssembly)
-            : GenerateJson(resolvedProject, resolvedAssembly);
+            ? GenerateCodexToml(resolvedProject, resolvedAssembly, normalizedProvider)
+            : GenerateJson(resolvedProject, resolvedAssembly, normalizedProvider);
     }
 
-    private static string GenerateJson(string projectPath, string serverAssemblyPath)
+    private static string GenerateJson(string projectPath, string serverAssemblyPath, string editorProvider)
     {
         var document = new
         {
@@ -30,7 +40,7 @@ public static class McpConfigurationGenerator
                 ["bdtool"] = new
                 {
                     command = "dotnet",
-                    args = new[] { serverAssemblyPath, "--project", projectPath },
+                    args = new[] { serverAssemblyPath, "--project", projectPath, "--editor-provider", editorProvider },
                     cwd = projectPath
                 }
             }
@@ -39,13 +49,13 @@ public static class McpConfigurationGenerator
         return JsonSerializer.Serialize(document, new JsonSerializerOptions { WriteIndented = true });
     }
 
-    private static string GenerateCodexToml(string projectPath, string serverAssemblyPath)
+    private static string GenerateCodexToml(string projectPath, string serverAssemblyPath, string editorProvider)
     {
         return string.Join(
             "\n",
             "[mcp_servers.bdtool]",
             "command = \"dotnet\"",
-            "args = [" + Quote(serverAssemblyPath) + ", \"--project\", " + Quote(projectPath) + "]",
+            "args = [" + Quote(serverAssemblyPath) + ", \"--project\", " + Quote(projectPath) + ", \"--editor-provider\", " + Quote(editorProvider) + "]",
             "cwd = " + Quote(projectPath),
             "startup_timeout_sec = 30",
             string.Empty);
