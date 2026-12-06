@@ -321,6 +321,36 @@ function stubFetchForBdtool() {
     if (url.includes('/api/v1/bdtool/activity')) {
       return new Response(JSON.stringify({ summaries: [], detail: null }), { status: 200, headers: { 'Content-Type': 'application/json' } })
     }
+    if (url.includes('/api/v1/settings/storage/open') && init?.method === 'POST') {
+      return new Response(JSON.stringify({ opened: true, path: 'C:\\Users\\Demo\\AppData\\Local\\BDTool' }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+    if (url.includes('/api/v1/settings/storage/migrate') && init?.method === 'POST') {
+      return new Response(JSON.stringify({
+        status: {
+          activeDataDirectory: 'D:\\Tools\\BDToolStudio\\data',
+          clientRootDirectory: 'D:\\Tools\\BDToolStudio',
+          clientDataDirectory: 'D:\\Tools\\BDToolStudio\\data',
+          systemDataDirectory: 'C:\\Users\\Demo\\AppData\\Local\\BDTool',
+          isUsingClientDataDirectory: true,
+          canMigrateToClientDirectory: false,
+          clientDataDirectoryExists: true,
+        },
+        migrated: true,
+        restartRequired: true,
+        restarting: false,
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+    if (url.includes('/api/v1/settings/storage')) {
+      return new Response(JSON.stringify({
+        activeDataDirectory: 'C:\\Users\\Demo\\AppData\\Local\\BDTool',
+        clientRootDirectory: 'D:\\Tools\\BDToolStudio',
+        clientDataDirectory: 'D:\\Tools\\BDToolStudio\\data',
+        systemDataDirectory: 'C:\\Users\\Demo\\AppData\\Local\\BDTool',
+        isUsingClientDataDirectory: false,
+        canMigrateToClientDirectory: true,
+        clientDataDirectoryExists: false,
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
     if (url.includes('/api/v1/bdtool/artifacts')) {
       return new Response(JSON.stringify({ totalCount: 0, items: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
     }
@@ -895,8 +925,12 @@ describe('BDTool Studio Web Fusion', () => {
     fireEvent.click(screen.getByRole('button', { name: '设置' }))
     const dialog = within(await screen.findByRole('dialog', { name: '设置' }))
 
-    // 1. Client update check & apply in Settings -> General
+    // 1. Client update check & apply + local data directory migration in Settings -> General
     expect(dialog.getByText('BDTool Studio · v1.3.0')).toBeTruthy()
+    await waitFor(() => expect(dialog.getByText(/C:\\Users\\Demo\\AppData\\Local\\BDTool/)).toBeTruthy())
+    fireEvent.click(dialog.getByRole('button', { name: '迁移到程序目录 (data/)' }))
+    await waitFor(() => expect(dialog.getByText('程序同级目录 (data/)')).toBeTruthy())
+    expect(dialog.getByText(/D:\\Tools\\BDToolStudio\\data/)).toBeTruthy()
     fireEvent.click(dialog.getByRole('button', { name: '检查客户端更新' }))
     expect(postMessage).toHaveBeenCalledWith({ type: 'appUpdate', action: 'check' })
 

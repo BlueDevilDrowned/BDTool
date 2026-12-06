@@ -725,6 +725,23 @@ export type WorkbenchClientWsMessage =
   | { type: "terminal.detach"; terminalId: string }
   | { type: "ping"; ts: number };
 
+export interface WorkbenchStorageStatus {
+  activeDataDirectory: string;
+  clientRootDirectory: string;
+  clientDataDirectory: string;
+  systemDataDirectory: string;
+  isUsingClientDataDirectory: boolean;
+  canMigrateToClientDirectory: boolean;
+  clientDataDirectoryExists: boolean;
+}
+
+export interface WorkbenchStorageMigrateResult {
+  status: WorkbenchStorageStatus;
+  migrated: boolean;
+  restartRequired: boolean;
+  restarting: boolean;
+}
+
 export type WorkbenchServerWsMessage =
   | { type: "seat.event"; event: WorkbenchEventEnvelope }
   | ({ type: "seat.snapshot" } & WorkbenchHistoryResponse)

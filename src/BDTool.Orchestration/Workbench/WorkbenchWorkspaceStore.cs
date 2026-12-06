@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using BDTool.Contracts.Workbench;
+using BDTool.Core;
 
 namespace BDTool.Orchestration.Workbench;
 
@@ -35,9 +36,7 @@ public sealed class WorkbenchWorkspaceStore
 
     public WorkbenchWorkspaceStore(string? storageRoot = null)
     {
-        _rootDir = string.IsNullOrWhiteSpace(storageRoot)
-            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BDTool", "workbench")
-            : Path.GetFullPath(storageRoot);
+        _rootDir = BDToolDataPaths.ResolveWorkbenchDirectory(storageRoot);
         _stateFile = Path.Combine(_rootDir, "topology.json");
         _transcriptsDir = Path.Combine(_rootDir, "transcripts");
         _attachmentsDir = Path.Combine(_rootDir, "attachments");

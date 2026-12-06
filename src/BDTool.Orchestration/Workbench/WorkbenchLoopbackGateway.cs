@@ -12,6 +12,7 @@ using BDTool.Contracts.Activity;
 using BDTool.Contracts.Gateway;
 using BDTool.Contracts.Plugins;
 using BDTool.Contracts.Workbench;
+using BDTool.Core;
 using BDTool.Core.Plugins;
 using BDTool.Orchestration.Plugins;
 using BDTool.Orchestration.Plugins.BuiltIn;
@@ -40,6 +41,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
     private readonly IAgentWorkbenchService _agentWorkbench;
     private readonly Func<string, string?, WorkbenchWorkspaceServices> _resolveServices;
     private readonly WorkbenchWorkspaceStore _store;
+    private readonly string _dataDirectory;
     private readonly WorkbenchGitService _git;
     private readonly WorkbenchTerminalService _terminals;
     private readonly PluginHostService _plugins;
@@ -78,10 +80,21 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         }
 
         _requestedPort = _options.Port;
-        _store = new WorkbenchWorkspaceStore(_options.StorageRoot);
+        _dataDirectory = Path.GetFullPath(
+            !string.IsNullOrWhiteSpace(_options.DataRoot)
+                ? _options.DataRoot
+                : !string.IsNullOrWhiteSpace(_options.StorageRoot)
+                    ? _options.StorageRoot
+                    : BDToolDataPaths.ResolveDefaultDataDirectory());
+        var workbenchRoot = !string.IsNullOrWhiteSpace(_options.StorageRoot)
+            ? _options.StorageRoot
+            : !string.IsNullOrWhiteSpace(_options.DataRoot)
+                ? Path.Combine(_options.DataRoot, "workbench")
+                : null;
+        _store = new WorkbenchWorkspaceStore(workbenchRoot);
         _git = new WorkbenchGitService();
         _terminals = new WorkbenchTerminalService();
-        _plugins = new PluginHostService(_options.PluginStore ?? new FilePluginRegistryStore(_options.StorageRoot));
+        _plugins = new PluginHostService(_options.PluginStore ?? new FilePluginRegistryStore(_dataDirectory));
         _terminals.OutputReceived += OnTerminalOutput;
         _terminals.Exited += OnTerminalExit;
 
@@ -391,6 +404,61 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         if (parts is ["settings", "fonts"] && method == "GET")
         {
             await WriteJsonAsync(context.Response, 200, new { fonts = ReadSystemFontList() }, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        if (parts is ["settings", "storage"] && method == "GET")
+        {
+            await WriteJsonAsync(context.Response, 200, BDToolDataPaths.GetStorageStatus(_dataDirectory), cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        if (parts is ["settings", "storage", "open"] && method == "POST")
+        {
+            Directory.CreateDirectory(_dataDirectory);
+            _options.OpenDirectory?.Invoke(_dataDirectory);
+            await WriteJsonAsync(context.Response, 200, new { opened = true, path = _dataDirectory }, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        if (parts is ["settings", "storage", "migrate"] && method == "POST")
+        {
+            var before = BDToolDataPaths.GetStorageStatus(_dataDirectory);
+            if (!before.CanMigrateToClientDirectory && !before.IsUsingClientDataDirectory)
+            {
+                throw BadRequest("当前客户端安装目录不可写，无法迁移数据到此目录。");
+            }
+
+            if (!before.IsUsingClientDataDirectory)
+            {
+                BDToolDataPaths.MigrateUserData(_dataDirectory, before.ClientDataDirectory);
+            }
+
+            var restarted = _options.RequestRestartAsync is not null && !before.IsUsingClientDataDirectory;
+            var after = BDToolDataPaths.GetStorageStatus(before.ClientDataDirectory);
+            await WriteJsonAsync(context.Response, 200, new
+            {
+                status = after,
+                migrated = !before.IsUsingClientDataDirectory,
+                restartRequired = !before.IsUsingClientDataDirectory,
+                restarting = restarted
+            }, cancellationToken).ConfigureAwait(false);
+
+            if (restarted)
+            {
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(250).ConfigureAwait(false);
+                    try
+                    {
+                        await _options.RequestRestartAsync!.Invoke().ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        Trace.TraceWarning("Storage migration restart failed: {0}", ex.Message);
+                    }
+                });
+            }
             return;
         }
 

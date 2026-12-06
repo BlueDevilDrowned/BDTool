@@ -111,7 +111,8 @@ public static class BDToolComposition
                 UnityCliPath = baseOpts.UnityCliPath,
                 UnityEditorPath = baseOpts.UnityEditorPath,
                 McpServerAssemblyPath = baseOpts.McpServerAssemblyPath,
-                EditorTimeoutMilliseconds = baseOpts.EditorTimeoutMilliseconds
+                EditorTimeoutMilliseconds = baseOpts.EditorTimeoutMilliseconds,
+                DataRoot = options?.DataRoot ?? baseOpts.DataRoot
             }));
         }
 
@@ -382,7 +383,7 @@ public static class BDToolComposition
         var codexMcpRegistration = string.IsNullOrWhiteSpace(effectiveMcpPath)
             ? null
             : new FileCodexMcpRegistration(projectPath, effectiveMcpPath);
-        var modelProfiles = new FileModelProfileStore();
+        var modelProfiles = new FileModelProfileStore(options.DataRoot);
         var agentWorkbench = new AgentWorkbenchService(
             modelProfiles,
             catalog,

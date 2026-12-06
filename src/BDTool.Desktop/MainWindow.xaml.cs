@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
+using BDTool.Core;
 using BDTool.Orchestration.Workbench;
 using Microsoft.Web.WebView2.Core;
 
@@ -156,8 +157,7 @@ public partial class MainWindow : Window
             if (string.IsNullOrWhiteSpace(userDataDir))
             {
                 userDataDir = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "BDTool",
+                    BDToolDataPaths.ResolveDefaultDataDirectory(Environment.GetEnvironmentVariable(BDToolDataPaths.DataDirectoryEnvVar)),
                     "webview2");
             }
 

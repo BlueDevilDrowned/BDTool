@@ -12,6 +12,7 @@ import type {
   WorkbenchEcosystemResponse, WorkbenchEcosystemSection, WorkbenchEcosystemOpenDataResult, WorkbenchSkillSyncRequest, WorkbenchSkillSyncResult,
   WorkbenchEcosystemRules, WorkbenchRuleOpenRequest, WorkbenchRuleOpenResult, WorkbenchRuleSyncRequest, WorkbenchRuleSyncResult,
   WorkbenchSubagentContextResponse, WorkbenchSteerRequest, WorkbenchSteerResponse, WorkbenchSystemFontsResponse,
+  WorkbenchStorageStatus, WorkbenchStorageMigrateResult,
   WorkbenchOutputReference, WorkbenchOutputPreview,
 } from '../types/workbench'
 
@@ -118,6 +119,9 @@ export function createApi(token: string | (() => string)) {
     ecosystem: () => request<WorkbenchEcosystemResponse>('/settings/ecosystem'),
     settingsSection: <K extends WorkbenchEcosystemSection>(section: K) => request<WorkbenchEcosystemResponse[K]>(`/settings/ecosystem/${section}`),
     fonts: () => request<WorkbenchSystemFontsResponse>('/settings/fonts'),
+    storageStatus: () => request<WorkbenchStorageStatus>('/settings/storage'),
+    openStorageDirectory: () => request<{ opened: boolean; path: string }>('/settings/storage/open', 'POST'),
+    migrateStorageToClientDirectory: () => request<WorkbenchStorageMigrateResult>('/settings/storage/migrate', 'POST'),
     saveRuleSource: (content: string) => request<WorkbenchEcosystemRules>('/settings/rules/source', 'PUT', { content }),
     syncRules: (body: WorkbenchRuleSyncRequest) => request<WorkbenchRuleSyncResult>('/settings/rules/sync', 'POST', body),
     openRule: (kind: WorkbenchRuleOpenRequest['kind']) => request<WorkbenchRuleOpenResult>('/settings/rules/open', 'POST', { kind }),

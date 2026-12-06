@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { useStore } from 'zustand'
 import { useShallow } from 'zustand/react/shallow'
 import { Archive, Blocks, Bot, Cable, Download, FileText, FolderOpen, KeyRound, Keyboard, Network, RefreshCw, RotateCcw, Search, Settings2, Sparkles, Trash2 } from 'lucide-react'
-import type { WorkbenchPreferences, WorkbenchEcosystemSection, WorkbenchEcosystemResponse as EcosystemResponse, WorkbenchSkillSyncRequest as SkillSyncRequest, WorkbenchSkillSyncResult as SkillSyncResult } from '../types/workbench'
+import type { WorkbenchPreferences, WorkbenchEcosystemSection, WorkbenchEcosystemResponse as EcosystemResponse, WorkbenchSkillSyncRequest as SkillSyncRequest, WorkbenchSkillSyncResult as SkillSyncResult, WorkbenchStorageStatus } from '../types/workbench'
 import { errorText } from '../lib/api'
 import { recommendedMonoFonts, recommendedSansFonts } from '../lib/font'
 import { transitionTheme } from '../lib/theme'
@@ -59,6 +59,9 @@ function General({ workbench, theme }: { workbench: Workbench; theme: WorkbenchP
   const preferences = useStore(workbench.store, (state) => state.preferences)
   const checking = useStore(workbench.store, (state) => !!state.preferencesCheck)
   const [installedFonts, setInstalledFonts] = useState<string[]>([])
+  const [storageStatus, setStorageStatus] = useState<WorkbenchStorageStatus | null>(null)
+  const [storageBusy, setStorageBusy] = useState(false)
+  const [storageMessage, setStorageMessage] = useState('')
   const fontFamily = preferences.fontFamily ?? ''
   const monoFontFamily = preferences.monoFontFamily ?? ''
   const fontSize = preferences.fontSize ?? fontSizeLimits.initial
@@ -75,6 +78,46 @@ function General({ workbench, theme }: { workbench: Workbench; theme: WorkbenchP
     }, () => {})
     return () => { active = false }
   }, [workbench])
+
+  useEffect(() => {
+    const loadStorage = workbench.api.storageStatus
+    if (!loadStorage) return
+    let active = true
+    void loadStorage().then((result) => {
+      if (active && result?.activeDataDirectory) setStorageStatus(result)
+    }, () => {})
+    return () => { active = false }
+  }, [workbench])
+
+  async function handleOpenStorage() {
+    if (!workbench.api.openStorageDirectory) return
+    setStorageBusy(true)
+    setStorageMessage('')
+    try {
+      await workbench.api.openStorageDirectory()
+    } catch (error) {
+      setStorageMessage(errorText(error))
+    } finally {
+      setStorageBusy(false)
+    }
+  }
+
+  async function handleMigrateStorage() {
+    if (!workbench.api.migrateStorageToClientDirectory) return
+    setStorageBusy(true)
+    setStorageMessage('')
+    try {
+      const res = await workbench.api.migrateStorageToClientDirectory()
+      setStorageStatus(res.status)
+      setStorageMessage(res.restarting
+        ? '已将数据迁移到程序同级 data/ 目录，正在重启客户端以生效…'
+        : '已将数据迁移到程序同级 data/ 目录，请重启客户端以生效。')
+    } catch (error) {
+      setStorageMessage(`迁移失败：${errorText(error)}`)
+    } finally {
+      setStorageBusy(false)
+    }
+  }
 
   return <>
     <fieldset className="settings-card" disabled={checking}>
@@ -148,6 +191,42 @@ function General({ workbench, theme }: { workbench: Workbench; theme: WorkbenchP
       <div className="settings-font-preview" aria-label="字体实时预览">
         <p>实时预览：MieDeck 工作台让多 Agent 协作更顺手 0123456789</p>
         <code>const fontPreview = &#123; sans: &quot;{fontFamily || 'System Default'}&quot;, size: {fontSize} &#125;</code>
+      </div>
+    </fieldset>
+    <fieldset className="settings-card" aria-label="本地数据存储">
+      <h3>本地数据存储</h3>
+      <div className="settings-row">
+        <span>
+          <strong>
+            {storageStatus?.isUsingClientDataDirectory ? '程序同级目录 (data/)' : '系统用户数据目录'}
+          </strong>
+          <small>
+            {storageStatus
+              ? `${storageStatus.activeDataDirectory} · 保存对话、附件、外部模组插件与模型密钥配置`
+              : '保存对话、附件、外部模组插件与模型密钥配置'}
+          </small>
+          {storageMessage && <small>{storageMessage}</small>}
+        </span>
+        <div className="bdtool-actions">
+          <button
+            type="button"
+            className="secondary-button"
+            disabled={!storageStatus || storageBusy}
+            onClick={() => void handleOpenStorage()}
+          >
+            <FolderOpen size={14} />打开数据目录
+          </button>
+          {storageStatus && !storageStatus.isUsingClientDataDirectory && storageStatus.canMigrateToClientDirectory && (
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={storageBusy}
+              onClick={() => void handleMigrateStorage()}
+            >
+              <Download size={14} />迁移到程序目录 (data/)
+            </button>
+          )}
+        </div>
       </div>
     </fieldset>
     <fieldset className="settings-card" aria-label="客户端更新">

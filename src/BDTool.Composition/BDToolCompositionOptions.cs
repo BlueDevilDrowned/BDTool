@@ -51,6 +51,9 @@ public sealed class BDToolCompositionOptions
     /// <summary>可信主机预置的 Unity Editor 小写 SHA-256，启动前仍需重新核验。</summary>
     public string? PrefabReviewEditorSha256 { get; init; }
 
+    /// <summary>可选统一数据根目录（对话、插件、模型配置与密钥）；为空时由 BDToolDataPaths 自动解析。</summary>
+    public string? DataRoot { get; init; }
+
     /// <summary>
     /// Editor Provider 选择。默认 akio 保持 M2–M5 行为；official 使用
     /// Unity 官方 Pipeline HTTP 协议。未知值在组合阶段明确拒绝。

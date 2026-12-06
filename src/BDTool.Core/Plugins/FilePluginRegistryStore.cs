@@ -500,21 +500,8 @@ public sealed class FilePluginRegistryStore : IPluginRegistryStore
         }
     }
 
-    private static string ResolveDefaultStoreDirectory()
-    {
-        var localAppData = Environment.GetEnvironmentVariable("LOCALAPPDATA");
-        if (string.IsNullOrWhiteSpace(localAppData))
-        {
-            localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        }
-
-        if (string.IsNullOrWhiteSpace(localAppData))
-        {
-            localAppData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "share");
-        }
-
-        return Path.Combine(localAppData, BDToolIdentity.ProductName);
-    }
+    private static string ResolveDefaultStoreDirectory() =>
+        BDToolDataPaths.ResolveDefaultDataDirectory();
 
     private sealed class StoredPluginStateDocument
     {

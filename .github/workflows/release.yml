@@ -83,6 +83,8 @@ jobs:
             --packAuthors "BDTool" `
             --packVersion $ver `
             --runtime win-x64 `
+            --msi `
+            --instLocation Either `
             --packDir artifacts/publish `
             --mainExe BDTool.Desktop.exe `
             --icon src/BDTool.Desktop/Assets/app.ico `

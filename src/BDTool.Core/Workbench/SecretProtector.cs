@@ -310,14 +310,7 @@ public static class SecretProtector
     {
         try
         {
-            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            if (string.IsNullOrWhiteSpace(localAppData))
-            {
-                string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-                localAppData = Path.Combine(userProfile, ".local", "share");
-            }
-
-            string directory = Path.Combine(localAppData, BDToolIdentity.ProductName);
+            string directory = BDToolDataPaths.ResolveDefaultDataDirectory();
             Directory.CreateDirectory(directory);
             string keyPath = Path.Combine(directory, ".secret-master.key");
 

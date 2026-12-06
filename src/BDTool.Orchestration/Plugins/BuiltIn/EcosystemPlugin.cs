@@ -3,6 +3,7 @@ using BDTool.Contracts;
 using BDTool.Contracts.Codex;
 using BDTool.Contracts.Plugins;
 using BDTool.Contracts.Unity;
+using BDTool.Core;
 using BDTool.Orchestration.Workbench;
 
 namespace BDTool.Orchestration.Plugins.BuiltIn;
@@ -242,7 +243,7 @@ public sealed class EcosystemPlugin : IWorkbenchPlugin
         {
             AgentWorkbenchService.CodexBackendId => Path.Combine(profile, ".codex"),
             AgentWorkbenchService.ClaudeBackendId => Path.Combine(profile, ".claude"),
-            AgentWorkbenchService.DirectModelBackendId => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BDTool"),
+            AgentWorkbenchService.DirectModelBackendId => BDToolDataPaths.ResolveDefaultDataDirectory(),
             _ => null
         };
     }

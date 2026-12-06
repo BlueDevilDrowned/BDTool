@@ -64,6 +64,7 @@ public sealed class WorkbenchWorkspaceServices
 public sealed class WorkbenchGatewayOptions
 {
     public int Port { get; init; }
+    public string? DataRoot { get; init; }
     public string? StorageRoot { get; init; }
     public string? StaticWebRoot { get; init; }
     public Func<string, (byte[] Content, string ContentType)?>? StaticAssetResolver { get; init; }
@@ -71,6 +72,7 @@ public sealed class WorkbenchGatewayOptions
     public Func<CancellationToken, Task<string?>>? PickFolderAsync { get; init; }
     public Action<string>? OnThemeChanged { get; init; }
     public Action<string>? OpenDirectory { get; init; }
+    public Func<Task>? RequestRestartAsync { get; init; }
     public string? InitialProjectPath { get; init; }
     public string InitialProviderId { get; init; } = "akio";
     public IPluginRegistryStore? PluginStore { get; init; }

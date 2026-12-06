@@ -1643,21 +1643,8 @@ public sealed class FileModelProfileStore : IModelProfileStore
         }
     }
 
-    private static string ResolveDefaultStoreDirectory()
-    {
-        string? localAppData = Environment.GetEnvironmentVariable("LOCALAPPDATA");
-        if (string.IsNullOrWhiteSpace(localAppData))
-        {
-            localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        }
-
-        if (string.IsNullOrWhiteSpace(localAppData))
-        {
-            localAppData = Path.Combine(ResolveUserProfileDirectory(), ".local", "share");
-        }
-
-        return Path.Combine(localAppData, BDToolIdentity.ProductName);
-    }
+    private static string ResolveDefaultStoreDirectory() =>
+        BDToolDataPaths.ResolveDefaultDataDirectory();
 
     private static string ResolveUserProfileDirectory()
     {

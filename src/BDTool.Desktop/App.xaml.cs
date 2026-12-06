@@ -3,6 +3,7 @@ using System.Globalization;
 using System.IO;
 using System.Windows;
 using BDTool.Composition;
+using BDTool.Core;
 using BDTool.Orchestration.Workbench;
 using Microsoft.Win32;
 using Velopack;
@@ -71,11 +72,13 @@ public partial class App : System.Windows.Application
             }
         }
 
+        var dataRoot = BDToolDataPaths.ResolveDefaultDataDirectory(Environment.GetEnvironmentVariable(BDToolDataPaths.DataDirectoryEnvVar));
         _gateway = BDToolComposition.CreateWorkbenchGateway(new WorkbenchGatewayOptions
         {
             InitialProjectPath = projectPath,
             InitialProviderId = providerId,
-            StorageRoot = Environment.GetEnvironmentVariable("BDTOOL_WORKBENCH_STORAGE"),
+            DataRoot = dataRoot,
+            StorageRoot = Environment.GetEnvironmentVariable(BDToolDataPaths.WorkbenchStorageEnvVar),
             StaticWebRoot = ResolveStaticWebRoot(),
             PickFolderAsync = _ => Dispatcher.InvokeAsync(() =>
             {
@@ -90,7 +93,18 @@ public partial class App : System.Windows.Application
             OpenDirectory = path =>
             {
                 try { Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); } catch { }
-            }
+            },
+            RequestRestartAsync = () => Dispatcher.InvokeAsync(() =>
+            {
+                var exePath = Environment.ProcessPath;
+                _gateway?.Dispose();
+                _gateway = null;
+                if (!string.IsNullOrWhiteSpace(exePath) && File.Exists(exePath))
+                {
+                    Process.Start(new ProcessStartInfo(exePath) { UseShellExecute = true });
+                }
+                Shutdown(0);
+            }).Task
         });
 
         var overrideTheme = Environment.GetEnvironmentVariable("BDTOOL_CAPTURE_THEME");

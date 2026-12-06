@@ -90,7 +90,7 @@ public sealed class ExternalPluginUpdateService
         {
             var managedBase = store is FilePluginRegistryStore fileStore
                 ? fileStore.ManagedExternalPluginsDirectory
-                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), BDToolIdentity.ProductName, "plugins");
+                : Path.Combine(BDToolDataPaths.ResolveDefaultDataDirectory(), "plugins");
             Directory.CreateDirectory(managedBase);
 
             var targetDir = Path.Combine(managedBase, SanitizeFolderName(manifest.Id));

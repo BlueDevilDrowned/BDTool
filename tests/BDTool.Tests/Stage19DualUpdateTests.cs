@@ -10,6 +10,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using BDTool.Composition;
+using BDTool.Core;
 using BDTool.Core.Plugins;
 using BDTool.Orchestration.Plugins.BuiltIn;
 using BDTool.Orchestration.Workbench;
@@ -201,5 +202,82 @@ public sealed class Stage19DualUpdateTests : IDisposable
             updater.ApplyUpdateAsync(store, info, CancellationToken.None));
         Assert.Contains("不安全", ex.Message, StringComparison.Ordinal);
         Assert.False(File.Exists(Path.Combine(_tempRoot, "evil.txt")));
+    }
+
+    [Fact]
+    public void BDToolDataPaths_ResolvesVelopackInstallSiblingData_AndMigratesAllUserData()
+    {
+        var installRoot = Path.Combine(_tempRoot, "CustomInstall", "BDToolStudio");
+        var currentDir = Path.Combine(installRoot, "current");
+        Directory.CreateDirectory(currentDir);
+        File.WriteAllText(Path.Combine(installRoot, "Update.exe"), "stub");
+
+        Assert.Equal(installRoot, BDToolDataPaths.ResolveClientRootDirectory(currentDir));
+        var expectedClientData = Path.Combine(installRoot, "data");
+        Assert.Equal(expectedClientData, BDToolDataPaths.ResolveClientLocalDataDirectory(currentDir));
+
+        // Explicit data folder inside installRoot takes precedence over system LocalAppData
+        Directory.CreateDirectory(expectedClientData);
+        Assert.Equal(expectedClientData, BDToolDataPaths.ResolveDefaultDataDirectory(appBaseDirectory: currentDir));
+
+        // Prepare source system-like data directory and migrate into client data/
+        var sourceData = Path.Combine(_tempRoot, "SystemLocalData");
+        Directory.CreateDirectory(Path.Combine(sourceData, "workbench", "transcripts"));
+        Directory.CreateDirectory(Path.Combine(sourceData, "plugins", "custom.shader"));
+        File.WriteAllText(Path.Combine(sourceData, "workbench", "topology.json"), "{\"preferences\":{\"theme\":\"light\"}}");
+        File.WriteAllText(Path.Combine(sourceData, "workbench", "transcripts", "seat-1.json"), "[]");
+        File.WriteAllText(Path.Combine(sourceData, "model-profiles.json"), "{\"profiles\":[]}");
+        File.WriteAllText(Path.Combine(sourceData, "model-keys.json"), "{\"keys\":{}}");
+        File.WriteAllText(Path.Combine(sourceData, "plugins", "custom.shader", "bdtool-plugin.json"), "{\"id\":\"custom.shader\"}");
+        var managedPluginSourcePath = Path.Combine(sourceData, "plugins", "custom.shader");
+        File.WriteAllText(Path.Combine(sourceData, "plugin-state.json"), JsonSerializer.Serialize(new
+        {
+            entries = new { },
+            externalPluginDirs = new Dictionary<string, string>
+            {
+                ["custom.shader"] = managedPluginSourcePath
+            }
+        }));
+
+        BDToolDataPaths.MigrateUserData(sourceData, expectedClientData);
+
+        Assert.True(File.Exists(Path.Combine(expectedClientData, "workbench", "topology.json")));
+        Assert.True(File.Exists(Path.Combine(expectedClientData, "workbench", "transcripts", "seat-1.json")));
+        Assert.True(File.Exists(Path.Combine(expectedClientData, "model-profiles.json")));
+        Assert.True(File.Exists(Path.Combine(expectedClientData, "model-keys.json")));
+        Assert.True(File.Exists(Path.Combine(expectedClientData, "plugins", "custom.shader", "bdtool-plugin.json")));
+
+        using var migratedState = JsonDocument.Parse(File.ReadAllText(Path.Combine(expectedClientData, "plugin-state.json")));
+        var migratedPluginDir = migratedState.RootElement
+            .GetProperty("externalPluginDirs")
+            .GetProperty("custom.shader")
+            .GetString();
+        Assert.Equal(Path.Combine(expectedClientData, "plugins", "custom.shader"), migratedPluginDir);
+    }
+
+    [Fact]
+    public async Task GatewaySettingsStorageEndpoints_ReportAndOpenDataDirectory()
+    {
+        var dataRoot = Path.Combine(_tempRoot, "UnifiedDataRoot");
+        string? openedPath = null;
+        using var gateway = BDToolComposition.CreateWorkbenchGateway(new WorkbenchGatewayOptions
+        {
+            InitialProjectPath = _projectDir,
+            DataRoot = dataRoot,
+            StaticWebRoot = _webDir,
+            OpenDirectory = path => openedPath = path
+        });
+        await gateway.StartAsync();
+
+        using var http = new HttpClient { BaseAddress = gateway.BaseUri };
+        http.DefaultRequestHeaders.Add(WorkbenchJson.TokenHeader, gateway.SessionToken);
+
+        var statusJson = await http.GetStringAsync("/api/v1/settings/storage");
+        using var statusDoc = JsonDocument.Parse(statusJson);
+        Assert.Equal(Path.GetFullPath(dataRoot), statusDoc.RootElement.GetProperty("activeDataDirectory").GetString());
+
+        var openRes = await http.PostAsync("/api/v1/settings/storage/open", new StringContent("{}", Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.OK, openRes.StatusCode);
+        Assert.Equal(Path.GetFullPath(dataRoot), openedPath);
     }
 }
