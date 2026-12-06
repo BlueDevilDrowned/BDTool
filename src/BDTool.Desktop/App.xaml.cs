@@ -14,10 +14,33 @@ public partial class App : System.Windows.Application
 {
     private WorkbenchLoopbackGateway? _gateway;
 
-    protected override async void OnStartup(StartupEventArgs e)
+    protected override void OnStartup(StartupEventArgs e)
     {
         VelopackApp.Build().SetArgs(e.Args).Run();
         base.OnStartup(e);
+        _ = StartWorkbenchAsync(e);
+    }
+
+    private async Task StartWorkbenchAsync(StartupEventArgs e)
+    {
+        try
+        {
+            await StartWorkbenchCoreAsync(e);
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceError("Desktop startup failed: {0}", ex);
+            System.Windows.MessageBox.Show(
+                $"BDTool Studio 启动失败：{ex.Message}",
+                "BDTool Studio",
+                MessageBoxButton.OK,
+                MessageBoxImage.Error);
+            Shutdown(1);
+        }
+    }
+
+    private async Task StartWorkbenchCoreAsync(StartupEventArgs e)
+    {
 
         var projectPath = ResolveProjectPath(e.Args, out var explicitlyBound);
         var providerId = ResolveProviderId(e.Args);

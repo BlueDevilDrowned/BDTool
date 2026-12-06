@@ -56,18 +56,33 @@ jobs:
           dotnet publish src/BDTool.Desktop/BDTool.Desktop.csproj -c Release -r win-x64 --self-contained -p:Version=$ver -o artifacts/publish
           dotnet publish src/BDTool.Mcp/BDTool.Mcp.csproj -c Release -r win-x64 --self-contained -p:Version=$ver -o artifacts/publish-mcp
           dotnet publish src/BDTool.Cli/BDTool.Cli.csproj -c Release -r win-x64 --self-contained -p:Version=$ver -o artifacts/publish-cli
-          Copy-Item -Path artifacts/publish-mcp/bdtool-mcp.* -Destination artifacts/publish/ -Force
-          Copy-Item -Path artifacts/publish-cli/bdtool.* -Destination artifacts/publish/ -Force
+          foreach ($srcDir in @("artifacts/publish-mcp", "artifacts/publish-cli")) {
+            $fullSrc = (Resolve-Path $srcDir).Path
+            Get-ChildItem -Path $fullSrc -Recurse -File | ForEach-Object {
+              $relPath = $_.FullName.Substring($fullSrc.Length).TrimStart('\', '/')
+              if ($relPath -like '*.pdb') { return }
+              $dest = Join-Path "artifacts/publish" $relPath
+              if (-not (Test-Path $dest)) {
+                $destParent = Split-Path $dest -Parent
+                if (-not (Test-Path $destParent)) { New-Item -ItemType Directory -Path $destParent -Force | Out-Null }
+                Copy-Item -Path $_.FullName -Destination $dest -Force
+              }
+            }
+          }
+          & .\artifacts\publish\bdtool-mcp.exe --version
+          & .\artifacts\publish\bdtool.exe --version
 
       - name: Pack Velopack installer & delta packages
         shell: pwsh
         run: |
-          dotnet tool install -g vpk
+          dotnet tool install vpk --tool-path artifacts/vpk-tool
           $ver = "${{ steps.meta.outputs.version }}"
-          vpk pack `
+          & .\artifacts\vpk-tool\vpk.exe pack `
             --packId BDToolStudio `
             --packTitle "BDTool Studio" `
+            --packAuthors "BDTool" `
             --packVersion $ver `
+            --runtime win-x64 `
             --packDir artifacts/publish `
             --mainExe BDTool.Desktop.exe `
             --icon src/BDTool.Desktop/Assets/app.ico `
