@@ -78,6 +78,22 @@ internal sealed class FormationScopeValidator
         return actorId;
     }
 
+    public string NormalizeOptionalHostIdentity(string? value, string field)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return string.Empty;
+        }
+
+        var trimmed = value.Trim();
+        if (trimmed.Length > 128 || trimmed.IndexOfAny(new[] { '\r', '\n', '\0' }) >= 0)
+        {
+            throw Invalid(field + " 必须是 1..128 位安全标识符。", field);
+        }
+
+        return trimmed;
+    }
+
     public string ValidateSha256(string? value, string field)
     {
         var sha256 = RequireText(value, field);

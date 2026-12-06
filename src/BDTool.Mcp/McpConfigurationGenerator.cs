@@ -18,7 +18,16 @@ public static class McpConfigurationGenerator
         McpConfigFormat format,
         string projectPath,
         string serverAssemblyPath,
-        string editorProvider)
+        string editorProvider) =>
+        Generate(format, projectPath, serverAssemblyPath, editorProvider, profile: null, domains: null);
+
+    public static string Generate(
+        McpConfigFormat format,
+        string projectPath,
+        string serverAssemblyPath,
+        string editorProvider,
+        string? profile,
+        IReadOnlyCollection<string>? domains = null)
     {
         var resolvedProject = Path.GetFullPath(
             string.IsNullOrWhiteSpace(projectPath) ? Directory.GetCurrentDirectory() : projectPath);
@@ -26,12 +35,47 @@ public static class McpConfigurationGenerator
         var normalizedProvider = string.IsNullOrWhiteSpace(editorProvider)
             ? "auto"
             : editorProvider.Trim().ToLowerInvariant();
+        var args = BuildArgs(resolvedProject, resolvedAssembly, normalizedProvider, profile, domains);
         return format == McpConfigFormat.CodexToml
-            ? GenerateCodexToml(resolvedProject, resolvedAssembly, normalizedProvider)
-            : GenerateJson(resolvedProject, resolvedAssembly, normalizedProvider);
+            ? GenerateCodexToml(resolvedProject, args)
+            : GenerateJson(resolvedProject, args);
     }
 
-    private static string GenerateJson(string projectPath, string serverAssemblyPath, string editorProvider)
+    private static string[] BuildArgs(
+        string projectPath,
+        string serverAssemblyPath,
+        string editorProvider,
+        string? profile,
+        IReadOnlyCollection<string>? domains)
+    {
+        var args = new List<string>
+        {
+            serverAssemblyPath,
+            "--project",
+            projectPath,
+            "--editor-provider",
+            editorProvider
+        };
+
+        var normalizedProfile = string.IsNullOrWhiteSpace(profile)
+            ? "full"
+            : profile.Trim().ToLowerInvariant();
+        if (!string.Equals(normalizedProfile, "full", StringComparison.Ordinal))
+        {
+            args.Add("--profile");
+            args.Add(normalizedProfile);
+        }
+
+        if (domains is { Count: > 0 })
+        {
+            args.Add("--domains");
+            args.Add(string.Join(",", domains));
+        }
+
+        return args.ToArray();
+    }
+
+    private static string GenerateJson(string projectPath, string[] args)
     {
         var document = new
         {
@@ -40,7 +84,7 @@ public static class McpConfigurationGenerator
                 ["bdtool"] = new
                 {
                     command = "dotnet",
-                    args = new[] { serverAssemblyPath, "--project", projectPath, "--editor-provider", editorProvider },
+                    args,
                     cwd = projectPath
                 }
             }
@@ -49,13 +93,13 @@ public static class McpConfigurationGenerator
         return JsonSerializer.Serialize(document, new JsonSerializerOptions { WriteIndented = true });
     }
 
-    private static string GenerateCodexToml(string projectPath, string serverAssemblyPath, string editorProvider)
+    private static string GenerateCodexToml(string projectPath, string[] args)
     {
         return string.Join(
             "\n",
             "[mcp_servers.bdtool]",
             "command = \"dotnet\"",
-            "args = [" + Quote(serverAssemblyPath) + ", \"--project\", " + Quote(projectPath) + ", \"--editor-provider\", " + Quote(editorProvider) + "]",
+            "args = [" + string.Join(", ", args.Select(Quote)) + "]",
             "cwd = " + Quote(projectPath),
             "startup_timeout_sec = 30",
             string.Empty);

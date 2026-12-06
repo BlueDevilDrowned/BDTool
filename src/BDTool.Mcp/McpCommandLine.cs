@@ -28,6 +28,7 @@ internal sealed class McpCommandLineOptions
     public string EditorProvider { get; set; } = "auto";
     public string Profile { get; set; } = "full";
     public IReadOnlyList<string> Domains { get; set; } = Array.Empty<string>();
+    public string? HolderId { get; set; }
     public string Error { get; set; } = string.Empty;
 }
 
@@ -80,6 +81,7 @@ internal static class McpCommandLine
         var providerSeen = false;
         var profileSeen = false;
         var domainsSeen = false;
+        var holderSeen = false;
         var formatSeen = false;
 
         for (; index < args.Length; index++)
@@ -105,7 +107,7 @@ internal static class McpCommandLine
                     catalogSeen = true;
                     result.CatalogPath = catalog;
                     break;
-                case "--editor-provider" when result.Kind == McpCommandKind.Serve:
+                case "--editor-provider" when result.Kind is McpCommandKind.Serve or McpCommandKind.Config:
                     if (providerSeen)
                     {
                         return Fail(result, "重复选项 --editor-provider。");
@@ -119,27 +121,28 @@ internal static class McpCommandLine
                     providerSeen = true;
                     result.EditorProvider = provider;
                     break;
-                case "--profile" when result.Kind == McpCommandKind.Serve:
+                case "--profile" when result.Kind is McpCommandKind.Serve or McpCommandKind.Config:
                     if (profileSeen)
                     {
                         return Fail(result, "重复选项 --profile。");
                     }
 
+                    var supportedList = string.Join("、", McpToolCatalog.SupportedProfiles);
                     if (!TryReadValue(args, ref index, out var profile))
                     {
-                        return Fail(result, "--profile 需要一个值（full、coding、readonly、unity-authoring 或 reviewer）。");
+                        return Fail(result, $"--profile 需要一个值（{supportedList}）。");
                     }
 
                     var normalizedProfile = profile.Trim().ToLowerInvariant();
                     if (!McpToolCatalog.SupportedProfiles.Contains(normalizedProfile, StringComparer.Ordinal))
                     {
-                        return Fail(result, "--profile 只支持 full、coding、readonly、unity-authoring 或 reviewer。");
+                        return Fail(result, $"--profile 只支持 {supportedList}。");
                     }
 
                     profileSeen = true;
                     result.Profile = normalizedProfile;
                     break;
-                case "--domains" when result.Kind == McpCommandKind.Serve:
+                case "--domains" when result.Kind is McpCommandKind.Serve or McpCommandKind.Config:
                     if (domainsSeen)
                     {
                         return Fail(result, "重复选项 --domains。");
@@ -162,6 +165,15 @@ internal static class McpCommandLine
 
                     domainsSeen = true;
                     result.Domains = parsedDomains;
+                    break;
+                case "--holder-id" when result.Kind == McpCommandKind.Serve:
+                    if (holderSeen || !TryReadValue(args, ref index, out var holderId) || string.IsNullOrWhiteSpace(holderId))
+                    {
+                        return Fail(result, holderSeen ? "重复选项 --holder-id。" : "--holder-id 需要一个非空标识符。");
+                    }
+
+                    holderSeen = true;
+                    result.HolderId = holderId.Trim();
                     break;
                 case "--format" when result.Kind == McpCommandKind.Config:
                     if (formatSeen || !TryReadValue(args, ref index, out var format))

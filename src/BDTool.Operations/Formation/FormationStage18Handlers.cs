@@ -24,7 +24,7 @@ public sealed class FormationStatusHandler(
     IWorkspaceLeaseService leaseService) : IOperationHandler
 {
     public const string StableOperationId = CapabilityIds.FormationStatus;
-    private static readonly string[] s_allowed = ["formationId", "includeTraces"];
+    private static readonly string[] s_allowed = ["formationId", "includeTraces", "autoConvergeTimeouts"];
     private readonly IFormationServiceFactory _factory = formationFactory ?? throw new ArgumentNullException(nameof(formationFactory));
     private readonly IWorkspaceLeaseService _leases = leaseService ?? throw new ArgumentNullException(nameof(leaseService));
 
@@ -37,11 +37,13 @@ public sealed class FormationStatusHandler(
 
         string? formationId;
         bool includeTraces;
+        bool autoConvergeTimeouts;
         try
         {
             using var doc = OperationInputParser.ParseObject(request.InputJson, s_allowed);
             formationId = OperationInputParser.GetNullableString(doc.RootElement, "formationId")?.Trim();
             includeTraces = OperationInputParser.GetBoolean(doc.RootElement, "includeTraces", true);
+            autoConvergeTimeouts = OperationInputParser.GetBoolean(doc.RootElement, "autoConvergeTimeouts", true);
         }
         catch (OperationInputException ex)
         {
@@ -49,6 +51,22 @@ public sealed class FormationStatusHandler(
         }
 
         var service = _factory.Create(request.ProjectPath);
+        var warnings = new List<KernelWarning>();
+        var timedOutFormationIds = new List<string>();
+        if (autoConvergeTimeouts)
+        {
+            var convergence = await service.ConvergeTimedOutFormationsAsync(formationId, cancellationToken).ConfigureAwait(false);
+            warnings.AddRange(convergence.Warnings);
+            timedOutFormationIds.AddRange(convergence.Data.TimedOutFormationIds);
+            if (convergence.Data.HolderIdsToRelease.Count > 0)
+            {
+                await ReleaseTimedOutLeasesAsync(
+                    request.ProjectPath,
+                    convergence.Data.HolderIdsToRelease,
+                    warnings,
+                    cancellationToken).ConfigureAwait(false);
+            }
+        }
         var formations = new List<FormationData>();
         if (!string.IsNullOrWhiteSpace(formationId))
         {
@@ -103,6 +121,7 @@ public sealed class FormationStatusHandler(
         return new OperationResult<FormationStatusOperationData>
         {
             Status = OperationStatus.Completed,
+            Warnings = warnings,
             Data = new FormationStatusOperationData
             {
                 FormationId = formationId,
@@ -110,9 +129,50 @@ public sealed class FormationStatusHandler(
                 Formations = formations,
                 ActiveLeases = leasesRes.Leases,
                 CollaborationTrace = traces,
-                Message = $"共查询到 {formations.Count} 个编队，{leasesRes.Leases.Count} 条活跃写租约。"
+                TimedOutFormationIds = timedOutFormationIds,
+                Message = timedOutFormationIds.Count > 0
+                    ? $"共查询到 {formations.Count} 个编队（已自动超时收敛 {timedOutFormationIds.Count} 个），{leasesRes.Leases.Count} 条活跃写租约。"
+                    : $"共查询到 {formations.Count} 个编队，{leasesRes.Leases.Count} 条活跃写租约。"
             }
         };
+    }
+
+    private async Task ReleaseTimedOutLeasesAsync(
+        string projectPath,
+        IReadOnlyList<string> holderIds,
+        List<KernelWarning> warnings,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var holderSet = new HashSet<string>(holderIds, StringComparer.OrdinalIgnoreCase);
+            var leasesRes = await _leases.ExecuteAsync(new WorkspaceLeaseRequest
+            {
+                ProjectPath = projectPath,
+                Action = "list",
+                DryRun = true
+            }, cancellationToken).ConfigureAwait(false);
+
+            foreach (var lease in leasesRes.Leases.Where(l => !string.IsNullOrWhiteSpace(l.HolderId) && holderSet.Contains(l.HolderId)))
+            {
+                await _leases.ExecuteAsync(new WorkspaceLeaseRequest
+                {
+                    ProjectPath = projectPath,
+                    Action = "release",
+                    RelativePath = lease.RelativePath,
+                    HolderId = lease.HolderId,
+                    DryRun = false
+                }, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            warnings.Add(new KernelWarning
+            {
+                Code = "FORMATION_TIMEOUT_LEASE_RELEASE_FAILED",
+                Message = "超时编队写租约清理失败：" + ex.Message
+            });
+        }
     }
 }
 
@@ -120,7 +180,7 @@ public sealed class FormationStatusHandler(
 public sealed class FormationTaskClaimHandler(IFormationServiceFactory formationFactory) : IOperationHandler
 {
     public const string StableOperationId = CapabilityIds.FormationTaskClaim;
-    private static readonly string[] s_allowed = ["formationId", "taskId", "seatId", "requestId", "dryRun"];
+    private static readonly string[] s_allowed = ["formationId", "taskId", "seatId", "agentId", "sessionId", "requestId", "dryRun"];
     private readonly IFormationServiceFactory _factory = formationFactory ?? throw new ArgumentNullException(nameof(formationFactory));
 
     public string OperationId => StableOperationId;
@@ -133,6 +193,8 @@ public sealed class FormationTaskClaimHandler(IFormationServiceFactory formation
         string formationId;
         string taskId;
         string seatId;
+        string agentId;
+        string sessionId;
         string reqId;
         bool dryRun;
         try
@@ -142,6 +204,8 @@ public sealed class FormationTaskClaimHandler(IFormationServiceFactory formation
             formationId = OperationInputParser.RequireString(root, "formationId").Trim();
             taskId = OperationInputParser.RequireString(root, "taskId").Trim();
             seatId = OperationInputParser.RequireString(root, "seatId").Trim();
+            agentId = OperationInputParser.GetNullableString(root, "agentId")?.Trim() ?? string.Empty;
+            sessionId = OperationInputParser.GetNullableString(root, "sessionId")?.Trim() ?? string.Empty;
             reqId = OperationInputParser.GetNullableString(root, "requestId")?.Trim() ?? ("claim-" + Guid.NewGuid().ToString("N")[..10]);
             dryRun = OperationInputParser.GetBoolean(root, "dryRun", true) || request.DryRun;
         }
@@ -184,6 +248,7 @@ public sealed class FormationTaskClaimHandler(IFormationServiceFactory formation
 
         if (dryRun)
         {
+            var seatPreview = current.Data.Seats.FirstOrDefault(s => string.Equals(s.Id, seatId, StringComparison.Ordinal));
             return new OperationResult<FormationTaskOperationData>
             {
                 Status = OperationStatus.Completed,
@@ -197,6 +262,11 @@ public sealed class FormationTaskClaimHandler(IFormationServiceFactory formation
                     FormationStatus = current.Data.Status,
                     DryRun = true,
                     Executed = false,
+                    RecommendedHolderId = seatId,
+                    Access = task.Workspace.Access,
+                    WritePaths = new List<string>(task.Workspace.WritePaths),
+                    AgentId = !string.IsNullOrWhiteSpace(agentId) ? agentId : (seatPreview?.AgentId ?? string.Empty),
+                    SessionId = !string.IsNullOrWhiteSpace(sessionId) ? sessionId : (seatPreview?.SessionId ?? string.Empty),
                     Message = $"dry-run：席位 {seatId} 可认领任务 {taskId}。"
                 }
             };
@@ -236,14 +306,18 @@ public sealed class FormationTaskClaimHandler(IFormationServiceFactory formation
             FormationId = formationId,
             TaskId = taskId,
             RequestId = reqId + "-start",
-            ActorId = seatId
+            ActorId = seatId,
+            AgentId = agentId,
+            SessionId = sessionId
         }, cancellationToken).ConfigureAwait(false);
         if (started.Status != OperationStatus.Completed)
         {
             return ForwardFailure(started, "claim", formationId, taskId, seatId);
         }
 
-        var updatedTaskState = started.Data.Formation.Tasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.Ordinal))?.State ?? FormationTaskStates.ManualInProgress;
+        var updatedTask = started.Data.Formation.Tasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.Ordinal));
+        var updatedSeat = started.Data.Formation.Seats.FirstOrDefault(s => string.Equals(s.Id, seatId, StringComparison.Ordinal));
+        var updatedTaskState = updatedTask?.State ?? FormationTaskStates.ManualInProgress;
         return new OperationResult<FormationTaskOperationData>
         {
             Status = OperationStatus.Completed,
@@ -257,6 +331,11 @@ public sealed class FormationTaskClaimHandler(IFormationServiceFactory formation
                 FormationStatus = started.Data.Formation.Status,
                 DryRun = false,
                 Executed = true,
+                RecommendedHolderId = seatId,
+                Access = updatedTask?.Workspace.Access ?? task.Workspace.Access,
+                WritePaths = new List<string>(updatedTask?.Workspace.WritePaths ?? task.Workspace.WritePaths),
+                AgentId = updatedSeat?.AgentId ?? agentId,
+                SessionId = updatedSeat?.SessionId ?? sessionId,
                 Message = $"席位 {seatId} 已认领任务 {taskId}（状态：{updatedTaskState}）。"
             }
         };
@@ -286,7 +365,12 @@ public sealed class FormationTaskClaimHandler(IFormationServiceFactory formation
 public sealed class FormationTaskSubmitHandler(IFormationServiceFactory formationFactory) : IOperationHandler
 {
     public const string StableOperationId = CapabilityIds.FormationTaskSubmit;
-    private static readonly string[] s_allowed = ["formationId", "taskId", "seatId", "summary", "changedPaths", "unverified", "requestId", "dryRun"];
+    private static readonly string[] s_allowed =
+    [
+        "formationId", "taskId", "seatId", "summary", "changedPaths",
+        "activityIds", "testJobIds", "artifactPaths", "unverified",
+        "requestId", "dryRun"
+    ];
     private readonly IFormationServiceFactory _factory = formationFactory ?? throw new ArgumentNullException(nameof(formationFactory));
 
     public string OperationId => StableOperationId;
@@ -298,6 +382,9 @@ public sealed class FormationTaskSubmitHandler(IFormationServiceFactory formatio
 
         string formationId, taskId, seatId, summary, reqId;
         var changedPaths = new List<string>();
+        var activityIds = new List<string>();
+        var testJobIds = new List<string>();
+        var artifactPaths = new List<string>();
         var unverified = new List<string>();
         bool dryRun;
         try
@@ -309,6 +396,9 @@ public sealed class FormationTaskSubmitHandler(IFormationServiceFactory formatio
             seatId = OperationInputParser.RequireString(root, "seatId").Trim();
             summary = OperationInputParser.RequireString(root, "summary").Trim();
             changedPaths = ReadStringArray(root, "changedPaths");
+            activityIds = ReadStringArray(root, "activityIds");
+            testJobIds = ReadStringArray(root, "testJobIds");
+            artifactPaths = ReadStringArray(root, "artifactPaths");
             unverified = ReadStringArray(root, "unverified");
             reqId = OperationInputParser.GetNullableString(root, "requestId")?.Trim() ?? ("submit-" + Guid.NewGuid().ToString("N")[..10]);
             dryRun = OperationInputParser.GetBoolean(root, "dryRun", true) || request.DryRun;
@@ -334,11 +424,22 @@ public sealed class FormationTaskSubmitHandler(IFormationServiceFactory formatio
             return OperationResults.Failure<FormationTaskOperationData>(ErrorCodes.NotFound, "formation", "未找到任务：" + taskId);
         }
 
+        var (evidenceVerification, resolvedArtifacts) = await FormationEvidenceVerifier.VerifySubmissionEvidenceAsync(
+            request.ProjectPath,
+            activityIds,
+            testJobIds,
+            artifactPaths,
+            unverified,
+            cancellationToken).ConfigureAwait(false);
+
+        var warnings = BuildEvidenceWarnings(evidenceVerification);
+
         if (dryRun)
         {
             return new OperationResult<FormationTaskOperationData>
             {
                 Status = OperationStatus.Completed,
+                Warnings = warnings,
                 Data = new FormationTaskOperationData
                 {
                     Action = "submit",
@@ -349,6 +450,7 @@ public sealed class FormationTaskSubmitHandler(IFormationServiceFactory formatio
                     FormationStatus = current.Data.Status,
                     DryRun = true,
                     Executed = false,
+                    EvidenceVerification = evidenceVerification,
                     Message = $"dry-run：将由 {seatId} 提交任务 {taskId}。"
                 }
             };
@@ -362,6 +464,10 @@ public sealed class FormationTaskSubmitHandler(IFormationServiceFactory formatio
             ActorId = seatId,
             Summary = summary,
             ChangedPaths = changedPaths,
+            ActivityIds = activityIds,
+            TestJobIds = testJobIds,
+            ArtifactPaths = artifactPaths,
+            Artifacts = resolvedArtifacts,
             Unverified = unverified
         }, cancellationToken).ConfigureAwait(false);
 
@@ -375,6 +481,7 @@ public sealed class FormationTaskSubmitHandler(IFormationServiceFactory formatio
         {
             Status = OperationStatus.Completed,
             ChangedAssets = changedPaths,
+            Warnings = warnings,
             Data = new FormationTaskOperationData
             {
                 Action = "submit",
@@ -385,12 +492,54 @@ public sealed class FormationTaskSubmitHandler(IFormationServiceFactory formatio
                 FormationStatus = submitted.Data.Formation.Status,
                 DryRun = false,
                 Executed = true,
+                EvidenceVerification = evidenceVerification,
                 Message = $"任务 {taskId} 已提交待审（状态：{updatedTaskState}）。"
             }
         };
     }
 
-    private static List<string> ReadStringArray(JsonElement root, string propName)
+    internal static List<KernelWarning> BuildEvidenceWarnings(FormationEvidenceVerificationData verification)
+    {
+        var warnings = new List<KernelWarning>();
+        var issues = new List<string>();
+        if (verification.MissingActivityIds.Count > 0)
+        {
+            issues.Add("缺失 ActivityId: " + string.Join(", ", verification.MissingActivityIds));
+        }
+
+        if (verification.FailedActivityIds.Count > 0)
+        {
+            issues.Add("未成功 ActivityId: " + string.Join(", ", verification.FailedActivityIds));
+        }
+
+        if (verification.FailedOrMissingJobIds.Count > 0)
+        {
+            issues.Add("缺失或未完成 JobId: " + string.Join(", ", verification.FailedOrMissingJobIds));
+        }
+
+        if (verification.MissingArtifactPaths.Count > 0)
+        {
+            issues.Add("缺失产物路径: " + string.Join(", ", verification.MissingArtifactPaths));
+        }
+
+        if (verification.UnverifiedItems.Count > 0)
+        {
+            issues.Add("未验证项: " + string.Join(", ", verification.UnverifiedItems));
+        }
+
+        if (issues.Count > 0)
+        {
+            warnings.Add(new KernelWarning
+            {
+                Code = "FORMATION_EVIDENCE_UNVERIFIED",
+                Message = string.Join("；", issues)
+            });
+        }
+
+        return warnings;
+    }
+
+    internal static List<string> ReadStringArray(JsonElement root, string propName)
     {
         var list = new List<string>();
         if (!root.TryGetProperty(propName, out var el) || el.ValueKind == JsonValueKind.Null)
@@ -417,7 +566,12 @@ public sealed class FormationTaskSubmitHandler(IFormationServiceFactory formatio
 public sealed class FormationTaskReviewHandler(IFormationServiceFactory formationFactory) : IOperationHandler
 {
     public const string StableOperationId = CapabilityIds.FormationTaskReview;
-    private static readonly string[] s_allowed = ["formationId", "taskId", "reviewerSeatId", "passed", "comment", "issues", "requestId", "dryRun"];
+    private static readonly string[] s_allowed =
+    [
+        "formationId", "taskId", "reviewerSeatId", "passed", "comment",
+        "issues", "missingEvidence", "requireVerifiedEvidence",
+        "requestId", "dryRun"
+    ];
     private readonly IFormationServiceFactory _factory = formationFactory ?? throw new ArgumentNullException(nameof(formationFactory));
 
     public string OperationId => StableOperationId;
@@ -428,8 +582,9 @@ public sealed class FormationTaskReviewHandler(IFormationServiceFactory formatio
         ArgumentNullException.ThrowIfNull(context);
 
         string formationId, taskId, reviewerSeatId, comment, reqId;
-        bool passed, dryRun;
+        bool passed, dryRun, requireVerifiedEvidence;
         var issues = new List<FormationReviewIssueData>();
+        var missingEvidence = new List<string>();
         try
         {
             using var doc = OperationInputParser.ParseObject(request.InputJson, s_allowed);
@@ -458,6 +613,8 @@ public sealed class FormationTaskReviewHandler(IFormationServiceFactory formatio
                     issues.Add(new FormationReviewIssueData { Severity = sev, Message = sum, Evidence = path ?? string.Empty });
                 }
             }
+            missingEvidence = FormationTaskSubmitHandler.ReadStringArray(root, "missingEvidence");
+            requireVerifiedEvidence = OperationInputParser.GetBoolean(root, "requireVerifiedEvidence", false);
             reqId = OperationInputParser.GetNullableString(root, "requestId")?.Trim() ?? ("review-" + Guid.NewGuid().ToString("N")[..10]);
             dryRun = OperationInputParser.GetBoolean(root, "dryRun", true) || request.DryRun;
         }
@@ -488,11 +645,55 @@ public sealed class FormationTaskReviewHandler(IFormationServiceFactory formatio
             return OperationResults.Failure<FormationTaskOperationData>(ErrorCodes.PreconditionFailed, "formation", "任务尚未提交，无法审核。");
         }
 
+        var (evidenceVerification, _) = await FormationEvidenceVerifier.VerifySubmissionEvidenceAsync(
+            request.ProjectPath,
+            latestSubmission.ActivityIds,
+            latestSubmission.TestJobIds,
+            latestSubmission.ArtifactPaths,
+            latestSubmission.Unverified,
+            cancellationToken).ConfigureAwait(false);
+
+        if (passed && requireVerifiedEvidence && !evidenceVerification.AllVerified)
+        {
+            var errSummary = string.Join("；", FormationTaskSubmitHandler.BuildEvidenceWarnings(evidenceVerification).Select(w => w.Message));
+            return new OperationResult<FormationTaskOperationData>
+            {
+                Status = OperationStatus.Failed,
+                Errors =
+                {
+                    new KernelError
+                    {
+                        Code = ErrorCodes.PreconditionFailed,
+                        Stage = "formation",
+                        Message = string.IsNullOrWhiteSpace(errSummary)
+                            ? "requireVerifiedEvidence=true 时，存在未核验通过的提交证据，禁止审核通过。"
+                            : "requireVerifiedEvidence=true 时禁止通过审核：" + errSummary,
+                        Retryable = false
+                    }
+                },
+                Data = new FormationTaskOperationData
+                {
+                    Action = "review",
+                    FormationId = formationId,
+                    TaskId = taskId,
+                    SeatId = reviewerSeatId,
+                    TaskState = task.State,
+                    FormationStatus = current.Data.Status,
+                    DryRun = dryRun,
+                    Executed = false,
+                    EvidenceVerification = evidenceVerification
+                }
+            };
+        }
+
+        var warnings = passed ? FormationTaskSubmitHandler.BuildEvidenceWarnings(evidenceVerification) : new List<KernelWarning>();
+
         if (dryRun)
         {
             return new OperationResult<FormationTaskOperationData>
             {
                 Status = OperationStatus.Completed,
+                Warnings = warnings,
                 Data = new FormationTaskOperationData
                 {
                     Action = "review",
@@ -503,6 +704,7 @@ public sealed class FormationTaskReviewHandler(IFormationServiceFactory formatio
                     FormationStatus = current.Data.Status,
                     DryRun = true,
                     Executed = false,
+                    EvidenceVerification = evidenceVerification,
                     Message = $"dry-run：Reviewer {reviewerSeatId} 将对任务 {taskId} 给出 passed={passed} 审核。"
                 }
             };
@@ -518,8 +720,10 @@ public sealed class FormationTaskReviewHandler(IFormationServiceFactory formatio
             SubmissionId = latestSubmission.Id,
             Passed = passed,
             Issues = issues,
+            MissingEvidence = missingEvidence,
             Feedback = comment,
-            ReworkInstruction = passed ? string.Empty : (string.IsNullOrWhiteSpace(comment) ? "请按审核问题修复后重新提交。" : comment)
+            ReworkInstruction = passed ? string.Empty : (string.IsNullOrWhiteSpace(comment) ? "请按审核问题修复后重新提交。" : comment),
+            RequireVerifiedEvidence = requireVerifiedEvidence
         }, cancellationToken).ConfigureAwait(false);
 
         if (reviewed.Status != OperationStatus.Completed)
@@ -532,6 +736,7 @@ public sealed class FormationTaskReviewHandler(IFormationServiceFactory formatio
         return new OperationResult<FormationTaskOperationData>
         {
             Status = OperationStatus.Completed,
+            Warnings = warnings,
             Data = new FormationTaskOperationData
             {
                 Action = "review",
@@ -542,6 +747,7 @@ public sealed class FormationTaskReviewHandler(IFormationServiceFactory formatio
                 FormationStatus = reviewed.Data.Formation.Status,
                 DryRun = false,
                 Executed = true,
+                EvidenceVerification = evidenceVerification,
                 Message = passed ? $"审核通过：任务 {taskId} 状态={updatedTaskState}。" : $"已退回返工：任务 {taskId} 状态={updatedTaskState}。"
             }
         };
@@ -666,6 +872,20 @@ public sealed class FormationReviewBundleHandler(
                         if (!string.IsNullOrWhiteSpace(a.Path) && !activityEvidence.ArtifactPaths.Contains(a.Path, StringComparer.OrdinalIgnoreCase))
                         {
                             activityEvidence.ArtifactPaths.Add(a.Path);
+                        }
+                    }
+                    foreach (var aid in sub.ActivityIds)
+                    {
+                        if (!string.IsNullOrWhiteSpace(aid) && !activityEvidence.ActivityIds.Contains(aid, StringComparer.Ordinal))
+                        {
+                            activityEvidence.ActivityIds.Add(aid);
+                        }
+                    }
+                    foreach (var ap in sub.ArtifactPaths)
+                    {
+                        if (!string.IsNullOrWhiteSpace(ap) && !activityEvidence.ArtifactPaths.Contains(ap, StringComparer.OrdinalIgnoreCase))
+                        {
+                            activityEvidence.ArtifactPaths.Add(ap);
                         }
                     }
                 }

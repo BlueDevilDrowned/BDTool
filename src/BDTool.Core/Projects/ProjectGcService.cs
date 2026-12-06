@@ -289,14 +289,16 @@ public sealed class ProjectGcService : IProjectGcService
                 }
 
                 var status = node["status"]?.GetValue<string>() ?? string.Empty;
-                if (!string.Equals(status, FormationStatuses.InProgress, StringComparison.OrdinalIgnoreCase))
+                var isTimedOut = string.Equals(status, FormationStatuses.TimedOut, StringComparison.OrdinalIgnoreCase);
+                var isInProgress = string.Equals(status, FormationStatuses.InProgress, StringComparison.OrdinalIgnoreCase);
+                if (!isTimedOut && !isInProgress)
                 {
                     continue;
                 }
 
                 var tasksCount = (node["tasks"] as JsonArray)?.Count ?? 0;
                 var seatsCount = (node["seats"] as JsonArray)?.Count ?? 0;
-                if (tasksCount > 0 || seatsCount > 0)
+                if (isInProgress && (tasksCount > 0 || seatsCount > 0))
                 {
                     continue;
                 }

@@ -21,6 +21,20 @@ namespace BDTool.Contracts.Projects
         public CapabilitySnapshot Capabilities { get; set; } = new CapabilitySnapshot();
         public ProjectActivityLimits ActivityLimits { get; set; } = new ProjectActivityLimits();
         public ProjectWorkflowGuidance? WorkflowGuidance { get; set; }
+        public ProjectCollaborationContext? Collaboration { get; set; }
+    }
+
+    /// <summary>Stage 25 宿主多智能体派发能力与项目实时协作/并发锁态势。</summary>
+    public sealed class ProjectCollaborationContext
+    {
+        public bool HostSubagentDispatchSupported { get; set; }
+        public string FallbackMode { get; set; } = "single-coordinator-sequential";
+        public int ActiveFormationCount { get; set; }
+        public List<string> ActiveFormationIds { get; set; } = new List<string>();
+        public int ActiveLeaseCount { get; set; }
+        public bool EditorWriteLockActive { get; set; }
+        public List<string> AvailableMcpProfiles { get; set; } = new List<string>();
+        public string Guidance { get; set; } = string.Empty;
     }
 
     /// <summary>Stage 17 标准 4 阶段 AI 协作工作流指引。</summary>

@@ -4,6 +4,7 @@ using BDTool.Application.Serialization;
 using BDTool.Composition;
 using BDTool.Contracts;
 using BDTool.Contracts.Activity;
+using BDTool.Contracts.Errors;
 using BDTool.Contracts.Gateway;
 using BDTool.Contracts.Operations;
 using ModelContextProtocol.Protocol;
@@ -21,14 +22,26 @@ internal sealed class McpOperationInvoker
     private readonly string _projectPath;
     private readonly McpActivityCapture? _capture;
     private readonly IOperationCatalog? _catalog;
+    private readonly string _profile;
+    private readonly IReadOnlyCollection<string>? _domains;
+    private readonly string _holderId;
 
-    public McpOperationInvoker(IApplicationGateway gateway, string projectPath,
-        McpActivityCapture? capture = null, IOperationCatalog? catalog = null)
+    public McpOperationInvoker(
+        IApplicationGateway gateway,
+        string projectPath,
+        McpActivityCapture? capture = null,
+        IOperationCatalog? catalog = null,
+        string? profile = "full",
+        IReadOnlyCollection<string>? domains = null,
+        string? holderId = null)
     {
         _gateway = gateway ?? throw new ArgumentNullException(nameof(gateway));
         _projectPath = projectPath ?? throw new ArgumentNullException(nameof(projectPath));
         _capture = capture;
         _catalog = catalog;
+        _profile = OperationProfilePolicy.NormalizeProfile(profile);
+        _domains = domains;
+        _holderId = string.IsNullOrWhiteSpace(holderId) ? string.Empty : holderId.Trim();
     }
 
     /// <summary>只在工具响应元数据中回传服务端关联 ID；双回读候选票仅随服务端请求上下文流转。</summary>
@@ -39,11 +52,36 @@ internal sealed class McpOperationInvoker
         if (string.IsNullOrWhiteSpace(parameters.Name)) throw new ArgumentException("MCP 工具名不能为空。", nameof(parameters));
         var inputJson = parameters.Arguments is null ? "{}" : JsonSerializer.Serialize(parameters.Arguments, s_inputOptions);
         var invocationId = Guid.NewGuid().ToString("N");
+        var descriptor = _catalog?.Find(parameters.Name);
+        if (descriptor is not null && !McpToolCatalog.IsExposed(descriptor, _profile, _domains))
+        {
+            var denied = new OperationResult
+            {
+                Status = OperationStatus.Unsupported,
+                Errors =
+                {
+                    new KernelError
+                    {
+                        Code = ErrorCodes.CapabilityUnsupported,
+                        Stage = "mcp-profile",
+                        Message = $"当前 MCP profile '{_profile}' 未开放工具：{parameters.Name}。",
+                        Retryable = false
+                    }
+                }
+            };
+            return new CallToolResult
+            {
+                Content = new List<ContentBlock> { new TextContentBlock { Text = OperationResultJsonSerializer.Serialize(denied) } },
+                StructuredContent = OperationResultJsonSerializer.SerializeToElement(denied),
+                IsError = true,
+                Meta = new JsonObject { ["bdtool/invocationId"] = invocationId }
+            };
+        }
+
         Task<OperationResult> Dispatch() => ExecuteWithActivityAsync(invocationId, parameters.Name, inputJson, cancellationToken);
 
         OperationResult result;
         McpActivityCapture.ReceiptReaders? readers = null;
-        var descriptor = _catalog?.Find(parameters.Name);
         var canIssueReadback = _capture is not null && onCandidate is not null &&
             parameters.Name is not ("unity.component.remove" or "project.context") &&
             descriptor is not null && descriptor.Id == parameters.Name && McpToolCatalog.IsExposed(descriptor);
@@ -86,7 +124,7 @@ internal sealed class McpOperationInvoker
             ActivityId = activityId,
             TraceId = activityId,
             Source = ActivitySources.Mcp,
-            Actor = new ActivityActor { Type = ActorTypes.Ai, AgentId = string.Empty, SessionId = string.Empty }
+            Actor = new ActivityActor { Type = ActorTypes.Ai, AgentId = _holderId, SessionId = string.Empty }
         };
         return await _gateway.ExecuteAsync(request, activity, cancellationToken).ConfigureAwait(false);
     }

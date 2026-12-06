@@ -70,17 +70,22 @@ public sealed class GatewayToolBridge
     private readonly IApplicationGateway _gateway;
     private readonly int _maxTools;
     private readonly int _maxResultChars;
+    private readonly string _profile;
 
     public GatewayToolBridge(
         IOperationCatalog catalog,
         IApplicationGateway gateway,
         int maxTools = DefaultMaxTools,
-        int maxResultChars = DefaultMaxResultChars)
+        int maxResultChars = DefaultMaxResultChars,
+        string? profile = null)
     {
         _catalog = catalog ?? throw new ArgumentNullException(nameof(catalog));
         _gateway = gateway ?? throw new ArgumentNullException(nameof(gateway));
         _maxTools = Math.Clamp(maxTools, 1, 256);
         _maxResultChars = Math.Clamp(maxResultChars, 512, 128_000);
+        _profile = OperationProfilePolicy.IsSupportedProfile(profile)
+            ? OperationProfilePolicy.NormalizeProfile(profile)
+            : "full";
     }
 
     /// <summary>将操作 ID 映射为满足 LLM 函数名约束的安全名称（例如 unity.scene.open -> unity__scene__open）。</summary>
@@ -134,11 +139,14 @@ public sealed class GatewayToolBridge
         return !string.Equals(effect.Trim(), OperationEffects.Read, StringComparison.OrdinalIgnoreCase);
     }
 
-    /// <summary>获取已投影的工具定义列表（仅包含 Implemented == true 且优先高价值 Unity/工作区操作）。</summary>
+    /// <summary>获取已投影的工具定义列表（仅包含 Implemented == true 且符合 Profile 策略的操作）。</summary>
     public IReadOnlyList<GatewayToolDefinition> GetToolDefinitions()
     {
         var candidates = _catalog.GetAll()
-            .Where(d => d is not null && d.Implemented && !string.IsNullOrWhiteSpace(d.Id))
+            .Where(d => d is not null
+                && d.Implemented
+                && !string.IsNullOrWhiteSpace(d.Id)
+                && OperationProfilePolicy.MatchesProfile(d, _profile))
             .OrderBy(GetPriorityScore)
             .ThenBy(d => d.Id, StringComparer.Ordinal)
             .Take(_maxTools);
@@ -284,6 +292,19 @@ public sealed class GatewayToolBridge
                 ToolCall = record,
                 IsError = true,
                 ResultJson = SerializeToolError("failed", string.Empty, "NOT_FOUND", record.ResultSummary)
+            };
+        }
+
+        if (!OperationProfilePolicy.MatchesProfile(descriptor, _profile))
+        {
+            record.Status = "rejected";
+            record.ErrorCode = "PERMISSION_DENIED";
+            record.ResultSummary = $"Operation '{operationId}' is not permitted under profile '{_profile}'.";
+            return new GatewayToolExecutionResult
+            {
+                ToolCall = record,
+                IsError = true,
+                ResultJson = SerializeToolError("rejected", string.Empty, "PERMISSION_DENIED", record.ResultSummary)
             };
         }
 

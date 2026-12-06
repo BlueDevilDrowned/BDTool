@@ -303,6 +303,8 @@ public sealed class FormationCreateHandler(IFormationServiceFactory formationFac
                 Role = s.Role,
                 DisplayName = s.DisplayName,
                 DispatchMode = s.DispatchMode,
+                AgentId = s.AgentId,
+                SessionId = s.SessionId,
                 AgentProfile = s.AgentProfile,
                 Model = s.Model,
                 Effort = s.Effort,
@@ -346,7 +348,7 @@ public sealed class FormationSeatAssignHandler(IFormationServiceFactory formatio
     [
         "formationId", "seatId", "role", "displayName", "agentProfile",
         "model", "effort", "dispatchMode", "access", "writePaths",
-        "subagentMax", "requestId"
+        "subagentMax", "agentId", "sessionId", "requestId"
     ];
     private readonly IFormationServiceFactory _factory = formationFactory ?? throw new ArgumentNullException(nameof(formationFactory));
 
@@ -617,7 +619,7 @@ public sealed class FormationCloseHandler(
                 }
             }
 
-            if (formation.Status is FormationStatuses.Completed or FormationStatuses.Cancelled)
+            if (formation.Status is FormationStatuses.Completed or FormationStatuses.Cancelled or FormationStatuses.TimedOut)
             {
                 var archived = await service.ArchiveFormationAsync(new TaskCommandRequest
                 {
@@ -759,7 +761,8 @@ internal static class FormationStage21Input
     private static readonly string[] s_seatFields =
     [
         "seatId", "role", "displayName", "agentProfile", "model",
-        "effort", "dispatchMode", "access", "writePaths", "subagentMax"
+        "effort", "dispatchMode", "access", "writePaths", "subagentMax",
+        "agentId", "sessionId"
     ];
 
     private static readonly string[] s_taskFields =
@@ -840,6 +843,8 @@ internal static class FormationStage21Input
         var writePaths = ReadOptionalStringArray(element, "writePaths");
         var access = NormalizeAccess(OperationInputParser.GetNullableString(element, "access"), writePaths);
         var subagentMax = OperationInputParser.GetInt32(element, "subagentMax", 0);
+        var agentId = OperationInputParser.GetNullableString(element, "agentId")?.Trim() ?? string.Empty;
+        var sessionId = OperationInputParser.GetNullableString(element, "sessionId")?.Trim() ?? string.Empty;
 
         if (subagentMax < 0)
         {
@@ -859,6 +864,8 @@ internal static class FormationStage21Input
             Access = access,
             WritePaths = writePaths,
             SubagentMax = subagentMax,
+            AgentId = agentId,
+            SessionId = sessionId,
             RequestId = requestId
         };
     }

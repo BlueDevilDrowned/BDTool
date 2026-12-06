@@ -10,11 +10,12 @@ namespace BDTool.Contracts.Formation
         public const string Blocked = "Blocked";
         public const string Completed = "Completed";
         public const string Cancelled = "Cancelled";
+        public const string TimedOut = "TimedOut";
         public const string Archived = "Archived";
 
         public static readonly IReadOnlyList<string> All = new[]
         {
-            InProgress, CancelRequested, Blocked, Completed, Cancelled, Archived
+            InProgress, CancelRequested, Blocked, Completed, Cancelled, TimedOut, Archived
         };
     }
 
@@ -118,6 +119,7 @@ namespace BDTool.Contracts.Formation
         public const string CancelTask = "formation.task.cancel";
         public const string ConfirmTaskCancellation = "formation.task.cancel-confirm";
         public const string CancelFormation = "formation.cancel";
+        public const string TimeoutFormation = "formation.timeout";
         public const string ArchiveFormation = "formation.archive";
     }
 }

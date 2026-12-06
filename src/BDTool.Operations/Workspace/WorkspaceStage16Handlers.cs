@@ -443,6 +443,18 @@ internal static class WorkspaceLeaseGuard
         CancellationToken cancellationToken)
         where TResult : new()
     {
+        var scopeValidation = FormationWorkspaceScopeGuard.ValidateWorkspaceWrite(
+            projectPath,
+            relativePath,
+            holderId);
+        if (!scopeValidation.Allowed)
+        {
+            return OperationResults.Failure<TResult>(
+                scopeValidation.ErrorCode ?? ErrorCodes.PreconditionFailed,
+                scopeValidation.Stage ?? "formation-scope",
+                scopeValidation.Message ?? $"目标路径 {relativePath} 违反 Formation 写入范围约束。");
+        }
+
         if (leaseService is null)
         {
             return null;

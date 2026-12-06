@@ -158,7 +158,7 @@ public sealed class ApplicationGateway : IApplicationGateway
         var inputSummary = ActivityContentPolicy.Summarize(request.InputJson, "input", request.OperationId);
         var record = ActivityRecordFactory.CreateStarted(activity, request, DateTimeOffset.UtcNow, inputSummary);
 
-        var dispatch = await DispatchAsync(request, cancellationToken).ConfigureAwait(false);
+        var dispatch = await DispatchAsync(request, activity, cancellationToken).ConfigureAwait(false);
 
         await TryRecordActivityAsync(record, dispatch.Result, dispatch.ProviderId, inputSummary).ConfigureAwait(false);
         await TryRecordJobAsync(record, dispatch.Result, dispatch.ProviderId).ConfigureAwait(false);
@@ -169,6 +169,7 @@ public sealed class ApplicationGateway : IApplicationGateway
     /// <summary>按目录、Handler、运行上下文顺序分发；所有分支都返回结构化结果。</summary>
     private async Task<(OperationResult Result, string ProviderId)> DispatchAsync(
         OperationRequest request,
+        ActivityContext activity,
         CancellationToken cancellationToken)
     {
         var descriptor = _catalog.Find(request.OperationId);
@@ -271,33 +272,54 @@ public sealed class ApplicationGateway : IApplicationGateway
         IEditorWriteLockLease? editorWriteLease = null;
         try
         {
-            if (_editorWriteMutex is not null
-                && string.Equals(descriptor.Effect, OperationEffects.EditorWrite, StringComparison.Ordinal)
+            if (RequiresEditorWriteLock(descriptor, request)
                 && !IsEffectiveDryRun(request)
                 && _projectPath.Length > 0
                 && Directory.Exists(_projectPath))
             {
-                editorWriteLease = await _editorWriteMutex.TryAcquireAsync(
+                var scopeCheck = FormationWorkspaceScopeGuard.ValidateEditorAccess(
                     _projectPath,
                     request.OperationId,
-                    holderId: null,
-                    executionCts.Token).ConfigureAwait(false);
-                if (editorWriteLease is null)
+                    request.InputJson,
+                    activity.Actor.AgentId,
+                    activity.Actor.SessionId,
+                    out var resolvedHolderId);
+                if (!scopeCheck.Allowed)
                 {
-                    var busy = Failure(
-                        ErrorCodes.PreconditionFailed,
-                        "editor-lock",
-                        $"当前有其他 Unity Editor 写操作正在执行，已拒绝并发写入（{request.OperationId}）。",
+                    return (Failure(
+                        scopeCheck.ErrorCode ?? ErrorCodes.PreconditionFailed,
+                        scopeCheck.Stage ?? "formation-scope",
+                        scopeCheck.Message ?? $"席位权限不允许执行 {request.OperationId}。",
                         new Dictionary<string, string>(StringComparer.Ordinal)
                         {
                             ["operationId"] = request.OperationId
-                        });
-                    busy.Next = new NextAction
+                        }), providerId);
+                }
+
+                if (_editorWriteMutex is not null)
+                {
+                    editorWriteLease = await _editorWriteMutex.TryAcquireAsync(
+                        _projectPath,
+                        request.OperationId,
+                        holderId: resolvedHolderId,
+                        executionCts.Token).ConfigureAwait(false);
+                    if (editorWriteLease is null)
                     {
-                        Command = request.OperationId,
-                        Description = "等待当前 Editor 写操作完成后重试；若怀疑存在遗留锁，可先调用 project.context 检查 Editor 状态。"
-                    };
-                    return (busy, providerId);
+                        var busy = Failure(
+                            ErrorCodes.PreconditionFailed,
+                            "editor-lock",
+                            $"当前有其他 Unity Editor 写操作或运行态操作正在执行，已拒绝并发调用（{request.OperationId}）。",
+                            new Dictionary<string, string>(StringComparer.Ordinal)
+                            {
+                                ["operationId"] = request.OperationId
+                            });
+                        busy.Next = new NextAction
+                        {
+                            Command = request.OperationId,
+                            Description = "等待当前 Editor 操作完成后重试；若怀疑存在遗留锁，可先调用 project.context 检查 Editor 状态。"
+                        };
+                        return (busy, providerId);
+                    }
                 }
             }
 
@@ -371,6 +393,40 @@ public sealed class ApplicationGateway : IApplicationGateway
                 await editorWriteLease.DisposeAsync().ConfigureAwait(false);
             }
         }
+    }
+
+    private static bool RequiresEditorWriteLock(OperationDescriptor descriptor, OperationRequest request)
+    {
+        if (string.Equals(descriptor.Effect, OperationEffects.EditorWrite, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        if (!string.Equals(descriptor.Effect, OperationEffects.Runtime, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (string.Equals(descriptor.Id, "unity.runtime.playmode", StringComparison.Ordinal)
+            && !string.IsNullOrWhiteSpace(request.InputJson))
+        {
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(request.InputJson);
+                if (doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object
+                    && doc.RootElement.TryGetProperty("action", out var actionProp)
+                    && actionProp.ValueKind == System.Text.Json.JsonValueKind.String
+                    && string.Equals(actionProp.GetString(), "status", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        return true;
     }
 
     private static bool IsEffectiveDryRun(OperationRequest request)

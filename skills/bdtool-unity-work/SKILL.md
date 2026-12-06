@@ -15,10 +15,10 @@ description: 用于用户明确要求通过 BDTool 检查或修改 Unity 项目�
 
 ## 4 阶段标准协作节奏
 
-1. **探查对齐**：`system.doctor` → `project.context` → `workspace.list` / `workspace.search` / `workspace.read` + `git.status`
-2. **局部实现**：代码修改优先 `workspace.patch`（必要时 `workspace.apply`）；Unity 场景/组件/资产编辑使用对应 `unity.*` / `workflow.*`（写前先做 `dryRun: true` 与 `git.checkpoint`）
+1. **探查对齐**：`system.doctor` → `project.context` → `workspace.list` / `workspace.search` / `workspace.read` + `git.status`（依据 `data.collaboration` 判断走多代理派发还是单协调者顺序推进）
+2. **局部实现**：代码修改优先 `workspace.patch`（必要时 `workspace.apply`；存在活跃编队时必须携带 `holderId` 并限定在 `writePaths` 内）；Unity 场景/组件/资产编辑由协调者或单一验证席位串行使用对应 `unity.*` / `workflow.*`（写前先做 `dryRun: true` 与 `git.checkpoint`）
 3. **编译与真实验证**：`project.console-status` / `project.console-get` → `unity.tests.run` / `unity.screenshot.capture` / `unity.runtime.interact` → `workflow.validate-build`
-4. **审查交付**：`git.diff` + `Activity` / `Proof` 证据汇总 → 人工审批或 Reviewer 验收
+4. **审查交付**：`git.diff` + `Activity` / `Proof` / `activityIds` / `testJobIds` / `artifactPaths` 证据汇总 → 人工审批或 Reviewer 验收
 
 ## 工作流
 

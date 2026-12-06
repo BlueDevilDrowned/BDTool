@@ -74,7 +74,9 @@ public sealed class FileFormationService : IFormationService
             formation =>
             {
                 _validator.ValidateIdentifier(request.TaskId, "taskId");
-                FormationStateMachine.StartManual(formation, request.TaskId);
+                var agentId = _validator.NormalizeOptionalHostIdentity(request.AgentId, "agentId");
+                var sessionId = _validator.NormalizeOptionalHostIdentity(request.SessionId, "sessionId");
+                FormationStateMachine.StartManual(formation, request.TaskId, agentId, sessionId);
             },
             cancellationToken);
 
@@ -282,6 +284,101 @@ public sealed class FileFormationService : IFormationService
             request,
             FormationStateMachine.Archive,
             cancellationToken);
+
+    public Task<OperationResult<FormationCommandData>> TimeoutFormationAsync(
+        TaskCommandRequest request,
+        CancellationToken cancellationToken) =>
+        MutateAsync(
+            request.FormationId,
+            request.RequestId,
+            FormationRequestCommands.TimeoutFormation,
+            request.FormationId,
+            request,
+            formation => FormationStateMachine.TimeoutFormation(formation),
+            cancellationToken);
+
+    public async Task<OperationResult<FormationTimeoutConvergenceData>> ConvergeTimedOutFormationsAsync(
+        string? formationId,
+        CancellationToken cancellationToken)
+    {
+        var data = new FormationTimeoutConvergenceData();
+        var result = Success(data);
+        var now = DateTimeOffset.UtcNow;
+
+        IEnumerable<string> candidateIds;
+        if (!string.IsNullOrWhiteSpace(formationId))
+        {
+            _validator.ValidateIdentifier(formationId, "formationId");
+            candidateIds = new[] { formationId.Trim() };
+        }
+        else
+        {
+            candidateIds = _repository.ListFiles()
+                .Select(Path.GetFileNameWithoutExtension)
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Select(id => id!);
+        }
+
+        foreach (var candidateId in candidateIds)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                var snapshot = await _repository.ReadAsync(candidateId, cancellationToken).ConfigureAwait(false);
+                if (!IsTimedOutCandidate(snapshot, now))
+                {
+                    continue;
+                }
+
+                using var formationLock = await _repository.AcquireLockAsync(candidateId, cancellationToken)
+                    .ConfigureAwait(false);
+                var locked = await _repository.ReadAsync(candidateId, cancellationToken).ConfigureAwait(false);
+                if (!IsTimedOutCandidate(locked, now) || locked is null)
+                {
+                    continue;
+                }
+
+                FormationStateMachine.TimeoutFormation(locked);
+                locked.UpdatedAt = now;
+                var reqId = "auto-timeout-" + Guid.NewGuid().ToString("N")[..12];
+                FormationRequestLedger.AddReceipt(
+                    locked,
+                    reqId,
+                    FormationRequestCommands.TimeoutFormation,
+                    locked.Id,
+                    FormationRequestLedger.ComputePayloadSha256(reqId),
+                    now);
+                await _repository.WriteAsync(locked, cancellationToken).ConfigureAwait(false);
+
+                data.TimedOutFormationIds.Add(locked.Id);
+                AddHolderIfNonEmpty(data.HolderIdsToRelease, locked.Id);
+                foreach (var seat in locked.Seats)
+                {
+                    AddHolderIfNonEmpty(data.HolderIdsToRelease, seat.Id);
+                    AddHolderIfNonEmpty(data.HolderIdsToRelease, seat.AgentId);
+                    AddHolderIfNonEmpty(data.HolderIdsToRelease, seat.SessionId);
+                }
+            }
+            catch (FormationServiceException exception)
+            {
+                result.Warnings.Add(new KernelWarning
+                {
+                    Code = "FORMATION_TIMEOUT_CONVERGE_FAILED",
+                    Message = exception.Message
+                });
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException)
+            {
+                result.Warnings.Add(new KernelWarning
+                {
+                    Code = "FORMATION_TIMEOUT_CONVERGE_FAILED",
+                    Message = exception.Message
+                });
+            }
+        }
+
+        return result;
+    }
 
     public async Task<OperationResult<FormationData>> GetFormationAsync(
         string formationId,
@@ -565,6 +662,8 @@ public sealed class FileFormationService : IFormationService
             request.Access,
             request.WritePaths,
             "seat workspace");
+        var agentId = _validator.NormalizeOptionalHostIdentity(request.AgentId, "agentId");
+        var sessionId = _validator.NormalizeOptionalHostIdentity(request.SessionId, "sessionId");
         _validator.EnsureNoSeatWriteOverlap(formation, request.SeatId, writePaths);
         formation.Seats.Add(new FormationSeatData
         {
@@ -572,8 +671,8 @@ public sealed class FileFormationService : IFormationService
             Role = request.Role,
             DisplayName = displayName,
             DispatchMode = request.DispatchMode,
-            AgentId = string.Empty,
-            SessionId = string.Empty,
+            AgentId = agentId,
+            SessionId = sessionId,
             AgentProfile = request.AgentProfile ?? string.Empty,
             Model = request.Model ?? string.Empty,
             Effort = request.Effort ?? string.Empty,
@@ -673,6 +772,11 @@ public sealed class FileFormationService : IFormationService
             AttemptStates.ManualInProgress);
 
         var now = DateTimeOffset.UtcNow;
+        var activityIds = _validator.CleanStrings(request.ActivityIds);
+        var testJobIds = _validator.CleanStrings(request.TestJobIds);
+        var artifactPaths = NormalizeOptionalArtifactPaths(request.ArtifactPaths);
+        var artifacts = _validator.ValidateArtifacts(request.Artifacts);
+
         var submission = new FormationSubmissionData
         {
             Id = FormationRepository.NextId("submission"),
@@ -682,7 +786,10 @@ public sealed class FileFormationService : IFormationService
             ActorId = actorId,
             Summary = _validator.RequireText(request.Summary, "summary"),
             ChangedPaths = _validator.NormalizeChangedPaths(task, request.ChangedPaths),
-            Artifacts = _validator.ValidateArtifacts(request.Artifacts),
+            ActivityIds = activityIds,
+            TestJobIds = testJobIds,
+            ArtifactPaths = artifactPaths,
+            Artifacts = artifacts,
             Unverified = _validator.CleanStrings(request.Unverified),
             CreatedAt = now
         };
@@ -995,6 +1102,65 @@ public sealed class FileFormationService : IFormationService
             CreatedAt = now
         };
         FormationStateMachine.Review(formation, task, review);
+    }
+
+    private static bool IsTimedOutCandidate(FormationData? formation, DateTimeOffset now)
+    {
+        if (formation is null
+            || !string.Equals(formation.Status, FormationStatuses.InProgress, StringComparison.Ordinal)
+            || formation.Budget.TimeoutMinutes <= 0)
+        {
+            return false;
+        }
+
+        if (formation.Tasks.Any(t => string.Equals(t.State, FormationTaskStates.Running, StringComparison.Ordinal)))
+        {
+            return false;
+        }
+
+        var referenceTime = formation.UpdatedAt != default ? formation.UpdatedAt : formation.CreatedAt;
+        if (referenceTime == default)
+        {
+            return false;
+        }
+
+        return referenceTime.AddMinutes(formation.Budget.TimeoutMinutes) <= now;
+    }
+
+    private static void AddHolderIfNonEmpty(List<string> holders, string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return;
+        }
+
+        var trimmed = value.Trim();
+        if (!holders.Contains(trimmed, StringComparer.OrdinalIgnoreCase))
+        {
+            holders.Add(trimmed);
+        }
+    }
+
+    private List<string> NormalizeOptionalArtifactPaths(List<string>? paths)
+    {
+        var result = new List<string>();
+        foreach (var raw in _validator.CleanStrings(paths))
+        {
+            try
+            {
+                var normalized = BDTool.Core.Workspace.PathPolicy.NormalizeRelativePath(raw);
+                if (!result.Contains(normalized, StringComparer.OrdinalIgnoreCase))
+                {
+                    result.Add(normalized);
+                }
+            }
+            catch (BDTool.Core.Workspace.PathPolicyException)
+            {
+                throw Invalid("artifactPaths 包含非法路径：" + raw, "artifactPaths");
+            }
+        }
+
+        return result;
     }
 
     private static string BuildEntityId(

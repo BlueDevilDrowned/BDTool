@@ -26,7 +26,17 @@ internal static class McpServerHost
         var supported = FileActivityStore.SupportsReceiptReadback(command.ProjectPath);
         var runtime = supported ? BDToolComposition.CreateForMcp(options, out capture) : BDToolComposition.Create(options);
         var session = new McpSessionActivities();
-        var invoker = new McpOperationInvoker(runtime.Gateway, runtime.ProjectPath, capture, runtime.Catalog);
+        var holderId = string.IsNullOrWhiteSpace(command.HolderId)
+            ? Environment.GetEnvironmentVariable("BDTOOL_HOLDER_ID")
+            : command.HolderId;
+        var invoker = new McpOperationInvoker(
+            runtime.Gateway,
+            runtime.ProjectPath,
+            capture,
+            runtime.Catalog,
+            command.Profile,
+            command.Domains,
+            holderId);
         var resources = new McpResources(runtime.Catalog, invoker, session);
 
         var builder = Host.CreateApplicationBuilder(Array.Empty<string>());

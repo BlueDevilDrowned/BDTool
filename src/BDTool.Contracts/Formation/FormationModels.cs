@@ -122,6 +122,9 @@ namespace BDTool.Contracts.Formation
         public FormationHostResultReferenceData? HostResult { get; set; }
         public string Summary { get; set; } = string.Empty;
         public List<string> ChangedPaths { get; set; } = new List<string>();
+        public List<string> ActivityIds { get; set; } = new List<string>();
+        public List<string> TestJobIds { get; set; } = new List<string>();
+        public List<string> ArtifactPaths { get; set; } = new List<string>();
         public List<FormationArtifactData> Artifacts { get; set; } = new List<FormationArtifactData>();
         public List<string> Unverified { get; set; } = new List<string>();
         public DateTimeOffset CreatedAt { get; set; }

@@ -266,7 +266,8 @@
               "providers": { "type": "array" },
               "capabilities": { "type": "object" },
               "activityLimits": { "type": "object" },
-              "workflowGuidance": { "type": "object" }
+              "workflowGuidance": { "type": "object" },
+              "collaboration": { "type": "object" }
             }
           },
           "changedAssets": { "type": "array" },
@@ -5741,7 +5742,8 @@
         "additionalProperties": false,
         "properties": {
           "formationId": { "type": "string" },
-          "includeTraces": { "type": "boolean", "default": true }
+          "includeTraces": { "type": "boolean", "default": true },
+          "autoConvergeTimeouts": { "type": "boolean", "default": true }
         }
       },
       "resultSchema": {
@@ -5758,6 +5760,7 @@
               "formations": { "type": "array" },
               "activeLeases": { "type": "array" },
               "collaborationTrace": { "type": "array" },
+              "timedOutFormationIds": { "type": "array", "items": { "type": "string" } },
               "message": { "type": "string" }
             }
           },
@@ -5789,6 +5792,8 @@
           "formationId": { "type": "string", "minLength": 1 },
           "taskId": { "type": "string", "minLength": 1 },
           "seatId": { "type": "string", "minLength": 1 },
+          "agentId": { "type": "string" },
+          "sessionId": { "type": "string" },
           "requestId": { "type": "string" },
           "dryRun": { "type": "boolean", "default": true }
         }
@@ -5810,6 +5815,11 @@
               "formationStatus": { "type": "string" },
               "dryRun": { "type": "boolean" },
               "executed": { "type": "boolean" },
+              "recommendedHolderId": { "type": "string" },
+              "access": { "type": "string" },
+              "writePaths": { "type": "array", "items": { "type": "string" } },
+              "agentId": { "type": "string" },
+              "sessionId": { "type": "string" },
               "message": { "type": "string" }
             }
           },
@@ -5843,6 +5853,9 @@
           "seatId": { "type": "string", "minLength": 1 },
           "summary": { "type": "string", "minLength": 1 },
           "changedPaths": { "type": "array", "items": { "type": "string" } },
+          "activityIds": { "type": "array", "items": { "type": "string" } },
+          "testJobIds": { "type": "array", "items": { "type": "string" } },
+          "artifactPaths": { "type": "array", "items": { "type": "string" } },
           "unverified": { "type": "array", "items": { "type": "string" } },
           "requestId": { "type": "string" },
           "dryRun": { "type": "boolean", "default": true }
@@ -5865,6 +5878,7 @@
               "formationStatus": { "type": "string" },
               "dryRun": { "type": "boolean" },
               "executed": { "type": "boolean" },
+              "evidenceVerification": { "type": ["object", "null"] },
               "message": { "type": "string" }
             }
           },
@@ -5911,6 +5925,8 @@
               }
             }
           },
+          "missingEvidence": { "type": "array", "items": { "type": "string" } },
+          "requireVerifiedEvidence": { "type": "boolean", "default": false },
           "requestId": { "type": "string" },
           "dryRun": { "type": "boolean", "default": true }
         }
@@ -5932,6 +5948,7 @@
               "formationStatus": { "type": "string" },
               "dryRun": { "type": "boolean" },
               "executed": { "type": "boolean" },
+              "evidenceVerification": { "type": ["object", "null"] },
               "message": { "type": "string" }
             }
           },
@@ -6044,7 +6061,9 @@
                 "dispatchMode": { "type": "string" },
                 "access": { "type": "string", "enum": ["read", "write"] },
                 "writePaths": { "type": "array", "items": { "type": "string" } },
-                "subagentMax": { "type": "integer", "minimum": 0 }
+                "subagentMax": { "type": "integer", "minimum": 0 },
+                "agentId": { "type": "string" },
+                "sessionId": { "type": "string" }
               }
             }
           },
@@ -6125,6 +6144,8 @@
           "access": { "type": "string", "enum": ["read", "write"] },
           "writePaths": { "type": "array", "items": { "type": "string" } },
           "subagentMax": { "type": "integer", "minimum": 0 },
+          "agentId": { "type": "string" },
+          "sessionId": { "type": "string" },
           "requestId": { "type": "string" }
         }
       },

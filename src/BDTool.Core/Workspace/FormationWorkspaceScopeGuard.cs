@@ -1,0 +1,354 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
+using BDTool.Contracts.Errors;
+using BDTool.Contracts.Formation;
+using BDTool.Core.Projects;
+
+namespace BDTool.Core.Workspace;
+
+public sealed record FormationScopeValidationResult(
+    bool Allowed,
+    string? ErrorCode = null,
+    string? Stage = null,
+    string? Message = null);
+
+/// <summary>
+/// Stage 25 多智能体 Formation 写入与 Unity Editor 并发硬边界守卫：
+/// 当项目存在活跃 Formation 任务时，强制校验 holderId、只读席位拦截与 writePaths 范围。
+/// </summary>
+public static class FormationWorkspaceScopeGuard
+{
+    private static readonly JsonSerializerOptions s_jsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true
+    };
+
+    public static FormationScopeValidationResult ValidateWorkspaceWrite(
+        string projectPath,
+        string relativePath,
+        string? holderId)
+    {
+        if (string.IsNullOrWhiteSpace(projectPath) || !Directory.Exists(projectPath))
+        {
+            return new FormationScopeValidationResult(true);
+        }
+
+        string normalizedPath;
+        try
+        {
+            normalizedPath = PathPolicy.NormalizeRelativePath(relativePath);
+        }
+        catch (PathPolicyException ex)
+        {
+            return new FormationScopeValidationResult(false, ErrorCodes.InvalidArgument, "workspace", ex.Message);
+        }
+
+        var inProgressFormations = LoadInProgressFormations(projectPath);
+        if (inProgressFormations.Count == 0)
+        {
+            return new FormationScopeValidationResult(true);
+        }
+
+        var trimmedHolder = string.IsNullOrWhiteSpace(holderId) ? null : holderId.Trim();
+        var matchingSeats = FindMatchingSeats(inProgressFormations, trimmedHolder);
+
+        foreach (var (formation, seat) in matchingSeats)
+        {
+            if (!string.Equals(seat.Role, SeatRoles.Executor, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(seat.Workspace.Access, WorkspaceAccesses.Write, StringComparison.OrdinalIgnoreCase))
+            {
+                return new FormationScopeValidationResult(
+                    false,
+                    ErrorCodes.PreconditionFailed,
+                    "formation-scope",
+                    $"席位 {seat.Id}（formation={formation.Id}, role={seat.Role}, access={seat.Workspace.Access}）为只读席位，禁止执行工作区写入。");
+            }
+        }
+
+        var activeTasks = inProgressFormations
+            .SelectMany(f => f.Tasks.Select(t => (Formation: f, Task: t)))
+            .Where(item => IsTaskActivelyExecuting(item.Task))
+            .ToList();
+
+        if (activeTasks.Count == 0)
+        {
+            return new FormationScopeValidationResult(true);
+        }
+
+        if (string.IsNullOrWhiteSpace(trimmedHolder))
+        {
+            return new FormationScopeValidationResult(
+                false,
+                ErrorCodes.PreconditionFailed,
+                "formation-scope",
+                "当前项目存在活跃 Formation 任务，workspace 写入必须传入 holderId（如 seatId / agentId）以校验权限与 writePaths 范围。");
+        }
+
+        if (matchingSeats.Count == 0)
+        {
+            return new FormationScopeValidationResult(
+                false,
+                ErrorCodes.PreconditionFailed,
+                "formation-scope",
+                $"holderId '{trimmedHolder}' 未绑定到活跃 Formation 的可执行写席位，已拦截未授权写入。");
+        }
+
+        var seatActiveTasks = activeTasks
+            .Where(item => matchingSeats.Any(ms =>
+                string.Equals(ms.Formation.Id, item.Formation.Id, StringComparison.Ordinal)
+                && string.Equals(ms.Seat.Id, item.Task.ExecutorSeatId, StringComparison.Ordinal)))
+            .ToList();
+
+        if (seatActiveTasks.Count > 0)
+        {
+            var writableScopes = seatActiveTasks
+                .Where(item => string.Equals(item.Task.Workspace.Access, WorkspaceAccesses.Write, StringComparison.OrdinalIgnoreCase))
+                .SelectMany(item => item.Task.Workspace.WritePaths)
+                .Distinct(StringComparer.FromComparison(PathPolicy.PathComparison))
+                .ToList();
+
+            if (writableScopes.Count == 0
+                || !writableScopes.Any(scope => IsWithinScope(normalizedPath, scope)))
+            {
+                var scopeSummary = writableScopes.Count == 0 ? "(只读)" : string.Join(", ", writableScopes);
+                return new FormationScopeValidationResult(
+                    false,
+                    ErrorCodes.PreconditionFailed,
+                    "formation-scope",
+                    $"目标路径 {normalizedPath} 超出席位 {trimmedHolder} 活跃任务的允许写入范围（writePaths: {scopeSummary}）。");
+            }
+
+            return new FormationScopeValidationResult(true);
+        }
+
+        // Executor 席位当前无直接认领任务，但编队中存在其他正在执行的任务：
+        // 要求目标路径在自身 seat.writePaths 内且不与其他活跃任务重叠。
+        var seatScopes = matchingSeats
+            .SelectMany(ms => ms.Seat.Workspace.WritePaths)
+            .Distinct(StringComparer.FromComparison(PathPolicy.PathComparison))
+            .ToList();
+
+        if (seatScopes.Count == 0 || !seatScopes.Any(scope => IsWithinScope(normalizedPath, scope)))
+        {
+            var scopeSummary = seatScopes.Count == 0 ? "(未声明)" : string.Join(", ", seatScopes);
+            return new FormationScopeValidationResult(
+                false,
+                ErrorCodes.PreconditionFailed,
+                "formation-scope",
+                $"目标路径 {normalizedPath} 超出席位 {trimmedHolder} 的声明写范围（writePaths: {scopeSummary}）。");
+        }
+
+        var overlappingOtherTask = activeTasks.FirstOrDefault(item =>
+            string.Equals(item.Task.Workspace.Access, WorkspaceAccesses.Write, StringComparison.OrdinalIgnoreCase)
+            && item.Task.Workspace.WritePaths.Any(scope => PathsOverlap(normalizedPath, scope)));
+        if (overlappingOtherTask.Task is not null)
+        {
+            return new FormationScopeValidationResult(
+                false,
+                ErrorCodes.PreconditionFailed,
+                "formation-scope",
+                $"目标路径 {normalizedPath} 已被活跃任务 {overlappingOtherTask.Task.Id}（executor={overlappingOtherTask.Task.ExecutorSeatId}）占用。");
+        }
+
+        return new FormationScopeValidationResult(true);
+    }
+
+    public static FormationScopeValidationResult ValidateEditorAccess(
+        string projectPath,
+        string operationId,
+        string? inputJson,
+        string? actorAgentId,
+        string? actorSessionId,
+        out string? resolvedHolderId)
+    {
+        var inputHolder = TryReadJsonString(inputJson, "holderId");
+        resolvedHolderId = !string.IsNullOrWhiteSpace(inputHolder)
+            ? inputHolder.Trim()
+            : !string.IsNullOrWhiteSpace(actorAgentId)
+                ? actorAgentId.Trim()
+                : !string.IsNullOrWhiteSpace(actorSessionId)
+                    ? actorSessionId.Trim()
+                    : null;
+
+        if (string.IsNullOrWhiteSpace(projectPath) || !Directory.Exists(projectPath) || string.IsNullOrWhiteSpace(resolvedHolderId))
+        {
+            return new FormationScopeValidationResult(true);
+        }
+
+        var inProgressFormations = LoadInProgressFormations(projectPath);
+        if (inProgressFormations.Count == 0)
+        {
+            return new FormationScopeValidationResult(true);
+        }
+
+        var matchingSeats = FindMatchingSeats(inProgressFormations, resolvedHolderId);
+        foreach (var (formation, seat) in matchingSeats)
+        {
+            // Coordinator 允许在单协调者或验证阶段驱动 Unity Editor（compile/tests/scene）；
+            // Reviewer、Outsider、Learner 以及 access=read 的非 Coordinator 席位一律禁止修改 Editor 状态。
+            if (!string.Equals(seat.Role, SeatRoles.Coordinator, StringComparison.OrdinalIgnoreCase)
+                && (!string.Equals(seat.Role, SeatRoles.Executor, StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(seat.Workspace.Access, WorkspaceAccesses.Write, StringComparison.OrdinalIgnoreCase)))
+            {
+                return new FormationScopeValidationResult(
+                    false,
+                    ErrorCodes.PreconditionFailed,
+                    "formation-scope",
+                    $"席位 {seat.Id}（formation={formation.Id}, role={seat.Role}, access={seat.Workspace.Access}）禁止执行 Unity Editor 写入或运行态变更操作（{operationId}）。");
+            }
+        }
+
+        var targetAssetPath = TryReadJsonString(inputJson, "assetPath")
+            ?? TryReadJsonString(inputJson, "scenePath")
+            ?? TryReadJsonString(inputJson, "prefabPath")
+            ?? TryReadJsonString(inputJson, "relativePath");
+
+        if (!string.IsNullOrWhiteSpace(targetAssetPath)
+            && matchingSeats.Any(ms => string.Equals(ms.Seat.Role, SeatRoles.Executor, StringComparison.OrdinalIgnoreCase)))
+        {
+            var writeCheck = ValidateWorkspaceWrite(projectPath, targetAssetPath, resolvedHolderId);
+            if (!writeCheck.Allowed)
+            {
+                return writeCheck;
+            }
+        }
+
+        return new FormationScopeValidationResult(true);
+    }
+
+    public static List<FormationData> LoadInProgressFormations(string projectPath)
+    {
+        var result = new List<FormationData>();
+        string formationsRoot;
+        try
+        {
+            formationsRoot = ProjectLayout.GetFormationsRoot(projectPath);
+        }
+        catch
+        {
+            return result;
+        }
+
+        if (!Directory.Exists(formationsRoot) || PathPolicy.IsReparsePoint(formationsRoot))
+        {
+            return result;
+        }
+
+        string[] files;
+        try
+        {
+            files = Directory.GetFiles(formationsRoot, "*.json", SearchOption.TopDirectoryOnly);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return result;
+        }
+
+        foreach (var file in files)
+        {
+            try
+            {
+                PathPolicy.EnsureNoReparsePoint(projectPath, file);
+                using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                var data = JsonSerializer.Deserialize<FormationData>(stream, s_jsonOptions);
+                if (data is not null && string.Equals(data.Status, FormationStatuses.InProgress, StringComparison.OrdinalIgnoreCase))
+                {
+                    result.Add(data);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or PathPolicyException)
+            {
+                // 跳过不可读或损坏的单个文件，不影响其余检查。
+            }
+        }
+
+        return result;
+    }
+
+    private static List<(FormationData Formation, FormationSeatData Seat)> FindMatchingSeats(
+        List<FormationData> formations,
+        string? holderId)
+    {
+        var matches = new List<(FormationData, FormationSeatData)>();
+        if (string.IsNullOrWhiteSpace(holderId))
+        {
+            return matches;
+        }
+
+        foreach (var formation in formations)
+        {
+            foreach (var seat in formation.Seats)
+            {
+                if (string.Equals(seat.Id, holderId, StringComparison.OrdinalIgnoreCase)
+                    || (!string.IsNullOrWhiteSpace(seat.AgentId)
+                        && string.Equals(seat.AgentId, holderId, StringComparison.OrdinalIgnoreCase))
+                    || (!string.IsNullOrWhiteSpace(seat.SessionId)
+                        && string.Equals(seat.SessionId, holderId, StringComparison.OrdinalIgnoreCase)))
+                {
+                    matches.Add((formation, seat));
+                }
+            }
+        }
+
+        return matches;
+    }
+
+    private static bool IsTaskActivelyExecuting(FormationTaskData task) =>
+        task.State is FormationTaskStates.ManualInProgress
+            or FormationTaskStates.Running
+            or FormationTaskStates.Reviewing;
+
+    private static bool IsWithinScope(string path, string scope)
+    {
+        try
+        {
+            var normalizedScope = PathPolicy.NormalizeRelativePath(scope);
+            return string.Equals(path, normalizedScope, PathPolicy.PathComparison)
+                || path.StartsWith(normalizedScope + "/", PathPolicy.PathComparison);
+        }
+        catch (PathPolicyException)
+        {
+            return false;
+        }
+    }
+
+    private static bool PathsOverlap(string left, string right)
+    {
+        try
+        {
+            var normalizedRight = PathPolicy.NormalizeRelativePath(right);
+            return IsWithinScope(left, normalizedRight) || IsWithinScope(normalizedRight, left);
+        }
+        catch (PathPolicyException)
+        {
+            return false;
+        }
+    }
+
+    private static string? TryReadJsonString(string? json, string propertyName)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return null;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty(propertyName, out var prop)
+                && prop.ValueKind == JsonValueKind.String)
+            {
+                return prop.GetString();
+            }
+        }
+        catch (JsonException)
+        {
+        }
+
+        return null;
+    }
+}

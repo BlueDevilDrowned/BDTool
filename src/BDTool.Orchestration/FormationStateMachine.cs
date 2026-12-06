@@ -94,7 +94,11 @@ internal static class FormationStateMachine
         task.UpdatedAt = now;
     }
 
-    public static void StartManual(FormationData formation, string taskId)
+    public static void StartManual(
+        FormationData formation,
+        string taskId,
+        string? agentId = null,
+        string? sessionId = null)
     {
         EnsureFormationStatus(formation, FormationStatuses.InProgress, "Formation 当前状态不允许开始任务。");
         var task = RequireTask(formation, taskId);
@@ -104,6 +108,25 @@ internal static class FormationStateMachine
         }
 
         var attempt = RequireActiveAttempt(task, AttemptStates.Dispatching);
+        var seat = RequireSeat(formation, task.ExecutorSeatId, SeatRoles.Executor);
+        seat.ActiveTaskId = task.Id;
+
+        var trimmedAgent = string.IsNullOrWhiteSpace(agentId) ? string.Empty : agentId.Trim();
+        var trimmedSession = string.IsNullOrWhiteSpace(sessionId) ? string.Empty : sessionId.Trim();
+        if (!string.IsNullOrWhiteSpace(trimmedAgent) || !string.IsNullOrWhiteSpace(trimmedSession))
+        {
+            attempt.AgentId = trimmedAgent;
+            attempt.SessionId = trimmedSession;
+            attempt.ActorKind = FormationActorKinds.Agent;
+            seat.AgentId = trimmedAgent;
+            seat.SessionId = trimmedSession;
+        }
+        else if (!string.IsNullOrWhiteSpace(seat.AgentId) || !string.IsNullOrWhiteSpace(seat.SessionId))
+        {
+            attempt.AgentId = seat.AgentId;
+            attempt.SessionId = seat.SessionId;
+        }
+
         attempt.State = AttemptStates.ManualInProgress;
         task.State = FormationTaskStates.ManualInProgress;
         task.UpdatedAt = DateTimeOffset.UtcNow;
@@ -638,13 +661,49 @@ internal static class FormationStateMachine
             : FormationCancelled;
     }
 
+    public static void TimeoutFormation(
+        FormationData formation,
+        string reason = "FORMATION_TIMEOUT_EXPIRED")
+    {
+        if (!string.Equals(formation.Status, FormationStatuses.InProgress, StringComparison.Ordinal))
+        {
+            throw Conflict("只有 InProgress Formation 可以收敛为超时。", formation.Status, "status");
+        }
+
+        if (formation.Tasks.Any(item =>
+                string.Equals(item.State, FormationTaskStates.Running, StringComparison.Ordinal)))
+        {
+            throw Conflict(
+                "存在 Running 状态的宿主运行任务，禁止自动收敛为 TimedOut。",
+                FormationTaskStates.Running,
+                "state");
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        foreach (var task in formation.Tasks.Where(task =>
+                     task.State is not FormationTaskStates.Passed
+                         and not FormationTaskStates.Cancelled
+                         and not FormationTaskStates.Unsupported
+                         and not FormationTaskStates.DeliveryUnknown))
+        {
+            CancelAttempts(task, reason);
+            task.State = FormationTaskStates.Cancelled;
+            task.UpdatedAt = now;
+            ClearActiveSeat(formation, task.ExecutorSeatId);
+        }
+
+        formation.Status = FormationStatuses.TimedOut;
+        formation.BlockedReason = reason;
+    }
+
     public static void Archive(FormationData formation)
     {
         if (formation.Status is not FormationStatuses.Completed
-            and not FormationStatuses.Cancelled)
+            and not FormationStatuses.Cancelled
+            and not FormationStatuses.TimedOut)
         {
             throw Conflict(
-                "只有 Completed 或 Cancelled Formation 可以归档。",
+                "只有 Completed、Cancelled 或 TimedOut Formation 可以归档。",
                 formation.Status,
                 "status");
         }

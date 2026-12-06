@@ -100,6 +100,18 @@ public static class FormationCollaborationTraceBuilder
             }
         }
 
+        if (string.Equals(formation.Status, FormationStatuses.TimedOut, StringComparison.Ordinal))
+        {
+            events.Add(new FormationCollaborationEvent
+            {
+                Timestamp = formation.UpdatedAt,
+                Kind = "formation.timed-out",
+                FromSeatId = coordinatorId,
+                ActorId = coordinatorId,
+                Summary = $"编队已超时收敛：{formation.BlockedReason}"
+            });
+        }
+
         events.Sort((a, b) => a.Timestamp.CompareTo(b.Timestamp));
         return events;
     }

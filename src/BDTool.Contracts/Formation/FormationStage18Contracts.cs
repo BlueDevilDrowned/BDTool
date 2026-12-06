@@ -32,7 +32,14 @@ namespace BDTool.Contracts.Formation
         public List<FormationData> Formations { get; set; } = new List<FormationData>();
         public List<WorkspaceLeaseEntry> ActiveLeases { get; set; } = new List<WorkspaceLeaseEntry>();
         public List<FormationCollaborationEvent> CollaborationTrace { get; set; } = new List<FormationCollaborationEvent>();
+        public List<string> TimedOutFormationIds { get; set; } = new List<string>();
         public string Message { get; set; } = string.Empty;
+    }
+
+    public sealed class FormationTimeoutConvergenceData
+    {
+        public List<string> TimedOutFormationIds { get; set; } = new List<string>();
+        public List<string> HolderIdsToRelease { get; set; } = new List<string>();
     }
 
     public sealed class FormationTaskOperationData
@@ -46,6 +53,25 @@ namespace BDTool.Contracts.Formation
         public bool DryRun { get; set; }
         public bool Executed { get; set; }
         public string Message { get; set; } = string.Empty;
+        public string RecommendedHolderId { get; set; } = string.Empty;
+        public string Access { get; set; } = string.Empty;
+        public List<string> WritePaths { get; set; } = new List<string>();
+        public string AgentId { get; set; } = string.Empty;
+        public string SessionId { get; set; } = string.Empty;
+        public FormationEvidenceVerificationData? EvidenceVerification { get; set; }
+    }
+
+    public sealed class FormationEvidenceVerificationData
+    {
+        public List<string> VerifiedActivityIds { get; set; } = new List<string>();
+        public List<string> FailedActivityIds { get; set; } = new List<string>();
+        public List<string> MissingActivityIds { get; set; } = new List<string>();
+        public List<string> VerifiedJobIds { get; set; } = new List<string>();
+        public List<string> FailedOrMissingJobIds { get; set; } = new List<string>();
+        public List<string> VerifiedArtifactPaths { get; set; } = new List<string>();
+        public List<string> MissingArtifactPaths { get; set; } = new List<string>();
+        public List<string> UnverifiedItems { get; set; } = new List<string>();
+        public bool AllVerified { get; set; }
     }
 
     public sealed class FormationReviewBundleData

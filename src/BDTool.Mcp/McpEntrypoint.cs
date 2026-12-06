@@ -49,7 +49,10 @@ public static class McpEntrypoint
                 stdout.WriteLine(McpConfigurationGenerator.Generate(
                     command.Format,
                     projectPath,
-                    typeof(McpEntrypoint).Assembly.Location));
+                    typeof(McpEntrypoint).Assembly.Location,
+                    command.EditorProvider,
+                    command.Profile,
+                    command.Domains));
                 return 0;
             }
             catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
@@ -81,9 +84,9 @@ public static class McpEntrypoint
         writer.WriteLine("bdtool-mcp " + new BDToolCompositionOptions().AppVersion);
         writer.WriteLine();
         writer.WriteLine("用法:");
-        writer.WriteLine("  bdtool-mcp [--project <path>] [--catalog <file>] [--editor-provider akio|official] [--profile full|coding|readonly|unity-authoring|reviewer] [--domains <list>]");
-        writer.WriteLine("  bdtool-mcp serve [--project <path>] [--catalog <file>] [--editor-provider akio|official] [--profile full|coding|readonly|unity-authoring|reviewer] [--domains <list>]");
-        writer.WriteLine("  bdtool-mcp config [--project <path>] [--format json|codex]");
+        writer.WriteLine("  bdtool-mcp [--project <path>] [--catalog <file>] [--editor-provider akio|official|both] [--profile full|coding|readonly|unity-authoring|reviewer|implementer|coordinator] [--domains <list>] [--holder-id <id>]");
+        writer.WriteLine("  bdtool-mcp serve [--project <path>] [--catalog <file>] [--editor-provider akio|official|both] [--profile full|coding|readonly|unity-authoring|reviewer|implementer|coordinator] [--domains <list>] [--holder-id <id>]");
+        writer.WriteLine("  bdtool-mcp config [--project <path>] [--format json|codex] [--editor-provider akio|official|both] [--profile <profile>] [--domains <list>]");
         writer.WriteLine("  bdtool-mcp --version | --help");
     }
 }

@@ -23,6 +23,8 @@ namespace BDTool.Contracts.Formation
         public string Access { get; set; } = WorkspaceAccesses.Read;
         public List<string> WritePaths { get; set; } = new List<string>();
         public int SubagentMax { get; set; }
+        public string AgentId { get; set; } = string.Empty;
+        public string SessionId { get; set; } = string.Empty;
         public string RequestId { get; set; } = string.Empty;
     }
 
@@ -48,6 +50,8 @@ namespace BDTool.Contracts.Formation
         public string TaskId { get; set; } = string.Empty;
         public string RequestId { get; set; } = string.Empty;
         public string ActorId { get; set; } = "manual-user";
+        public string AgentId { get; set; } = string.Empty;
+        public string SessionId { get; set; } = string.Empty;
 
         /// <summary>仅用于返工：在锁内校验用户确认的失败审核。null 保留旧客户端语义。</summary>
         public string? ExpectedReviewId { get; set; }
@@ -61,6 +65,9 @@ namespace BDTool.Contracts.Formation
         public string ActorId { get; set; } = "manual-user";
         public string Summary { get; set; } = string.Empty;
         public List<string> ChangedPaths { get; set; } = new List<string>();
+        public List<string> ActivityIds { get; set; } = new List<string>();
+        public List<string> TestJobIds { get; set; } = new List<string>();
+        public List<string> ArtifactPaths { get; set; } = new List<string>();
         public List<FormationArtifactData> Artifacts { get; set; } =
             new List<FormationArtifactData>();
         public List<string> Unverified { get; set; } = new List<string>();
@@ -80,6 +87,7 @@ namespace BDTool.Contracts.Formation
         public List<string> MissingEvidence { get; set; } = new List<string>();
         public string Feedback { get; set; } = string.Empty;
         public string ReworkInstruction { get; set; } = string.Empty;
+        public bool RequireVerifiedEvidence { get; set; }
     }
 
     /// <summary>

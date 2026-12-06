@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using BDTool.Contracts;
@@ -9,6 +11,7 @@ using BDTool.Contracts.Errors;
 using BDTool.Contracts.Operations;
 using BDTool.Contracts.Projects;
 using BDTool.Contracts.Providers;
+using BDTool.Contracts.Workspace;
 using BDTool.Core.Activity;
 using BDTool.Core.Workspace;
 using BDTool.Operations.Diagnostics;
@@ -81,7 +84,8 @@ public sealed class ProjectContextHandler : IOperationHandler
                 LargeContentThresholdBytes = ActivityPolicy.LargeContentThresholdBytes,
                 RetentionDays = ActivityPolicy.DefaultRetentionDays
             },
-            WorkflowGuidance = CreateStandardWorkflowGuidance()
+            WorkflowGuidance = CreateStandardWorkflowGuidance(),
+            Collaboration = await BuildCollaborationContextAsync(projectPath, cancellationToken).ConfigureAwait(false)
         };
 
         try
@@ -325,8 +329,90 @@ public sealed class ProjectContextHandler : IOperationHandler
         SafetyRules = new List<string>
         {
             "写入前优先 dryRun=true 预检并持有最新 SHA-256（CAS）。",
+            "存在活跃 Formation 任务时，workspace 写入必须携带 holderId（如 seatId）并遵守 writePaths 与写租约规则。",
+            "宿主不支持子智能体派发时立即降级为单协调者顺序推进（single-coordinator-sequential），禁止阻塞或伪造 agentId/sessionId。",
             "未通过真实编译/测试/回读验证的结果不得报告为成功。",
             "发现 integration.drift 告警时调用 project.bootstrap 同步接入配置与 Skills/Agents。"
         }
     };
+
+    private static async Task<ProjectCollaborationContext> BuildCollaborationContextAsync(
+        string projectPath,
+        CancellationToken cancellationToken)
+    {
+        var hostSubagentsEnv = Environment.GetEnvironmentVariable("BDTOOL_HOST_SUBAGENTS");
+        var hostSubagentSupported = string.Equals(hostSubagentsEnv, "true", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(hostSubagentsEnv, "1", StringComparison.Ordinal)
+            || string.Equals(hostSubagentsEnv, "yes", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(hostSubagentsEnv, "enabled", StringComparison.OrdinalIgnoreCase);
+
+        var activeFormations = FormationWorkspaceScopeGuard.LoadInProgressFormations(projectPath);
+        var activeFormationIds = activeFormations
+            .Select(f => f.Id)
+            .Where(id => !string.IsNullOrWhiteSpace(id))
+            .OrderBy(id => id, StringComparer.Ordinal)
+            .ToList();
+
+        var activeLeaseCount = await CountActiveLeasesAsync(projectPath, cancellationToken).ConfigureAwait(false);
+        var editorWriteLockActive = IsEditorWriteLockActive(projectPath);
+
+        var guidance = hostSubagentSupported
+            ? "宿主支持子智能体派发：可使用 formation.* 拆解任务并派发叶子席位，回填真实 agentId/sessionId；叶子写入需携带 holderId，Unity Editor 状态操作由协调者或单一验证席位串行执行。"
+            : "当前宿主未启用子智能体派发（fallbackMode=single-coordinator-sequential）：请直接由单协调者按 4 阶段顺序推进，或使用 dispatchMode=\"Manual\" + formation.task-claim 逐项认领验证，禁止阻塞等待或伪造 agentId/sessionId。";
+
+        return new ProjectCollaborationContext
+        {
+            HostSubagentDispatchSupported = hostSubagentSupported,
+            FallbackMode = "single-coordinator-sequential",
+            ActiveFormationCount = activeFormationIds.Count,
+            ActiveFormationIds = activeFormationIds,
+            ActiveLeaseCount = activeLeaseCount,
+            EditorWriteLockActive = editorWriteLockActive,
+            AvailableMcpProfiles = OperationProfilePolicy.SupportedProfiles.ToList(),
+            Guidance = guidance
+        };
+    }
+
+    private static async Task<int> CountActiveLeasesAsync(string projectPath, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var leaseService = new FileWorkspaceLeaseService();
+            var list = await leaseService.ExecuteAsync(new WorkspaceLeaseRequest
+            {
+                ProjectPath = projectPath,
+                Action = "list",
+                DryRun = true
+            }, cancellationToken).ConfigureAwait(false);
+            return list.Leases.Count;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return 0;
+        }
+    }
+
+    private static bool IsEditorWriteLockActive(string projectPath)
+    {
+        try
+        {
+            var normalizedRoot = PathPolicy.NormalizeProjectRoot(projectPath);
+            var lockPath = Path.Combine(normalizedRoot, ".bdtool", "locks", "editor-write.lock");
+            if (!File.Exists(lockPath))
+            {
+                return false;
+            }
+
+            using var stream = new FileStream(lockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            return false;
+        }
+        catch (IOException)
+        {
+            return true;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
 }
