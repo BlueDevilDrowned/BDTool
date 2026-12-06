@@ -1167,7 +1167,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             var services = ResolveWorkspaceServices(
                 _store.FindSeat(seatId)?.WorkspaceId);
             var workbench = services.AgentWorkbench ?? _agentWorkbench;
-            await workbench.RunTurnAsync(
+            var sessionResult = await workbench.RunTurnAsync(
                 turnRequest,
                 streamEvent =>
                 {
@@ -1281,6 +1281,36 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 },
                 (toolCall, ct) => RequestApprovalAsync(seatId, turn.TurnId, toolCall, ct),
                 turn.Token).ConfigureAwait(false);
+
+            if (assistantBuffer.Length == 0)
+            {
+                var lastAssistant = sessionResult?.Messages.LastOrDefault(m =>
+                    string.Equals(m.Role, "assistant", StringComparison.OrdinalIgnoreCase));
+                if (!string.IsNullOrWhiteSpace(lastAssistant?.Content))
+                {
+                    lock (_seatGate)
+                    {
+                        var events = new List<WorkbenchEventEnvelopeDto>();
+                        AppendItemLocked(new WorkbenchTranscriptItemDto(
+                            assistantItemId,
+                            seatId,
+                            turn.TurnId,
+                            "assistantMessage",
+                            "completed",
+                            lastAssistant.Content,
+                            null,
+                            null,
+                            0,
+                            DateTimeOffset.UtcNow), "item.upsert", events);
+                        PublishEvents(events);
+                    }
+                }
+                else
+                {
+                    CompleteTurn(seatId, turn, "failed", "本轮对话未收到模型最终回复（可能由于流式响应提前中断、安全过滤或工具调用轮次超限）。");
+                    return;
+                }
+            }
 
             CompleteTurn(seatId, turn, "completed", string.Empty);
         }

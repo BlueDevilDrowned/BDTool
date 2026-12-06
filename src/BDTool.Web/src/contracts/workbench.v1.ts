@@ -73,6 +73,7 @@ export type WorkbenchEventType =
   | "snapshot"
   | "text.delta"
   | "reasoning.delta"
+  | "item.delta"
   | "item.upsert"
   | "tool.update"
   | "plan.updated"

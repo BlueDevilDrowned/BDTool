@@ -518,6 +518,110 @@ public sealed class Stage9WorkbenchAndModelSwitchTests : IDisposable
         Assert.Equal("sk-de...ey", modelsVm.Profiles[0].MaskedApiKey);
     }
 
+    [Fact]
+    public async Task DirectLlm_ToolLimitTriggersFinalSummaryPass_And_EmptyOrInterruptedStreamFailsExplicitly()
+    {
+        var runtime = BDToolComposition.Create(new BDToolCompositionOptions
+        {
+            ProjectPath = _projectDir,
+            EditorProvider = "akio"
+        });
+
+        var store = new FileModelProfileStore(_storeDir);
+        var openAiProfile = store.SaveProfile(new ModelProfileSaveRequest
+        {
+            DisplayName = "Mock OpenAI",
+            ProviderKind = ModelProviderKind.OpenAiCompatible,
+            BaseUrl = "https://mock.local/v1",
+            ModelId = "gpt-5.2",
+            ApiKey = "sk-mock-secret"
+        });
+        var geminiProfile = store.SaveProfile(new ModelProfileSaveRequest
+        {
+            DisplayName = "Mock Gemini",
+            ProviderKind = ModelProviderKind.Gemini,
+            BaseUrl = "https://mock.gemini.local",
+            ModelId = "gemini-2.5-pro",
+            ApiKey = "gem-mock-secret"
+        });
+
+        // 1. OpenAI reaches maxToolRounds=2 -> 3rd request omits tools and produces final summary
+        var openAiCalls = 0;
+        var summaryHandler = new StubHttpMessageHandler(req =>
+        {
+            openAiCalls++;
+            var body = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+            if (openAiCalls <= 2)
+            {
+                Assert.Contains("\"tools\"", body, StringComparison.Ordinal);
+                return SseResponse(
+                    $"data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_{openAiCalls}\",\"function\":{{\"name\":\"workspace__read\",\"arguments\":\"{{\\\"relativePath\\\":\\\"Assets/Stage9Note.txt\\\"}}\"}}}}]}}}}]}}\n\n" +
+                    "data: [DONE]\n\n");
+            }
+
+            Assert.DoesNotContain("\"tools\"", body, StringComparison.Ordinal);
+            return SseResponse(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"已完成读取并总结。\"}}]}\n\n" +
+                "data: [DONE]\n\n");
+        });
+
+        var runner = new DirectLlmAgentRunner(
+            store,
+            new GatewayToolBridge(runtime.Catalog, runtime.Gateway),
+            httpMessageHandler: summaryHandler,
+            maxToolRounds: 2);
+        var session = new AgentSessionRecord { SessionId = "ses-max-rounds", ProjectPath = _projectDir, ProfileId = openAiProfile.Id };
+        var assistantMsg = new AgentMessageRecord { MessageId = "msg-1", Role = "assistant" };
+        await runner.RunTurnAsync(
+            session,
+            new AgentTurnRequest { SessionId = session.SessionId, ProjectPath = _projectDir, Prompt = "检查文件" },
+            openAiProfile,
+            assistantMsg,
+            "turn-max",
+            _ => { },
+            null,
+            CancellationToken.None);
+
+        Assert.Equal(3, openAiCalls);
+        Assert.Equal("已完成读取并总结。", assistantMsg.Content);
+        Assert.Equal(2, assistantMsg.ToolCalls.Count);
+
+        // 2. OpenAI stream truncated before [DONE] with no text -> must throw instead of silently completing
+        var truncatedRunner = new DirectLlmAgentRunner(
+            store,
+            new GatewayToolBridge(runtime.Catalog, runtime.Gateway),
+            httpMessageHandler: new StubHttpMessageHandler(_ => SseResponse("data: {\"choices\":[{\"delta\":{}}]}\n\n")),
+            maxToolRounds: 2);
+        var ex1 = await Assert.ThrowsAsync<InvalidOperationException>(() => truncatedRunner.RunTurnAsync(
+            session,
+            new AgentTurnRequest { SessionId = session.SessionId, ProjectPath = _projectDir, Prompt = "hi" },
+            openAiProfile,
+            new AgentMessageRecord { MessageId = "msg-2", Role = "assistant" },
+            "turn-trunc",
+            _ => { },
+            null,
+            CancellationToken.None));
+        Assert.Contains("流式响应提前中断", ex1.Message, StringComparison.Ordinal);
+
+        // 3. Gemini finishReason=MALFORMED_FUNCTION_CALL with no reply -> must throw with reason
+        var geminiErrRunner = new DirectLlmAgentRunner(
+            store,
+            new GatewayToolBridge(runtime.Catalog, runtime.Gateway),
+            httpMessageHandler: new StubHttpMessageHandler(_ => SseResponse(
+                "data: {\"candidates\":[{\"finishReason\":\"MALFORMED_FUNCTION_CALL\",\"content\":{\"parts\":[]}}]}\n\n")),
+            maxToolRounds: 2);
+        var ex2 = await Assert.ThrowsAsync<InvalidOperationException>(() => geminiErrRunner.RunTurnAsync(
+            session,
+            new AgentTurnRequest { SessionId = session.SessionId, ProjectPath = _projectDir, Prompt = "hi" },
+            geminiProfile,
+            new AgentMessageRecord { MessageId = "msg-3", Role = "assistant" },
+            "turn-gem-err",
+            _ => { },
+            null,
+            CancellationToken.None));
+        Assert.Contains("MALFORMED_FUNCTION_CALL", ex2.Message, StringComparison.Ordinal);
+    }
+
     private static HttpResponseMessage JsonResponse(string json) =>
         new(HttpStatusCode.OK)
         {

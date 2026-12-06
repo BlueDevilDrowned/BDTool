@@ -78,6 +78,14 @@ function applyEvent(transcript: Transcript, event: WorkbenchEventEnvelope): Tran
       }
       break
     }
+    case 'item.delta': {
+      const delta = payload.delta ?? payload.text
+      if (itemId && typeof delta === 'string') {
+        const kind = current?.kind ?? (itemId.endsWith(':reasoning') ? 'reasoning' : 'assistantMessage')
+        replaceItem(kind, 'streaming', { status: 'streaming', text: (current?.text ?? '') + delta })
+      }
+      break
+    }
     case 'item.upsert': {
       const item = itemPayload ?? payload as unknown as WorkbenchTranscriptItem
       if (itemId && item.kind) replaceItem(item.kind, item.status, item)

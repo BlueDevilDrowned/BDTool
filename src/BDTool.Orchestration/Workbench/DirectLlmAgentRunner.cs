@@ -12,7 +12,9 @@ namespace BDTool.Orchestration.Workbench;
 /// </summary>
 public sealed class DirectLlmAgentRunner
 {
-    private const int DefaultMaxToolRounds = 12;
+    private const int DefaultMaxToolRounds = 24;
+    private const string ToolLimitSummaryInstruction =
+        "Tool call round limit reached. Without calling any more tools, provide a concise, accurate final summary of what you observed, completed, and any remaining work.";
 
     private readonly IModelProfileStore _profileStore;
     private readonly GatewayToolBridge _toolBridge;
@@ -27,7 +29,7 @@ public sealed class DirectLlmAgentRunner
     {
         _profileStore = profileStore ?? throw new ArgumentNullException(nameof(profileStore));
         _toolBridge = toolBridge ?? throw new ArgumentNullException(nameof(toolBridge));
-        _maxToolRounds = Math.Clamp(maxToolRounds, 1, 32);
+        _maxToolRounds = Math.Clamp(maxToolRounds, 1, 64);
 
         _httpClient = httpMessageHandler is not null
             ? new HttpClient(httpMessageHandler, disposeHandler: false) { Timeout = TimeSpan.FromMinutes(10) }
@@ -99,6 +101,11 @@ public sealed class DirectLlmAgentRunner
                     throw new NotSupportedException(
                         $"ProviderKind '{profile.ProviderKind}' is not a direct LLM API provider.");
             }
+
+            if (string.IsNullOrWhiteSpace(assistantMessage.Content))
+            {
+                throw new InvalidOperationException("模型未返回有效的文本回复（可能由于流式响应提前中断、安全过滤或工具轮次超限）。");
+            }
         }
         catch (OperationCanceledException)
         {
@@ -131,21 +138,33 @@ public sealed class DirectLlmAgentRunner
         var tools = _toolBridge.BuildOpenAiChatTools();
         var messages = BuildOpenAiMessages(session, request.Prompt, systemPrompt);
 
-        for (var round = 0; round < _maxToolRounds; round++)
+        for (var round = 0; round <= _maxToolRounds; round++)
         {
+            var allowTools = round < _maxToolRounds;
+            if (!allowTools)
+            {
+                messages.Add(new JsonObject
+                {
+                    ["role"] = "user",
+                    ["content"] = ToolLimitSummaryInstruction
+                });
+            }
+
             var payload = new JsonObject
             {
                 ["model"] = modelId,
                 ["messages"] = messages.DeepClone(),
                 ["stream"] = true
             };
-            if (tools.Count > 0)
+            if (allowTools && tools.Count > 0)
             {
                 payload["tools"] = tools.DeepClone();
             }
 
             var roundText = new StringBuilder();
             var pendingCalls = new SortedDictionary<int, PendingToolCall>();
+            var sawDone = false;
+            string? finishReason = null;
 
             using var httpRequest = CreateJsonPostRequest(endpoint, payload, profile.ExtraHeadersJson);
             if (!string.IsNullOrWhiteSpace(apiKey))
@@ -160,6 +179,7 @@ public sealed class DirectLlmAgentRunner
                 {
                     if (string.Equals(data, "[DONE]", StringComparison.Ordinal))
                     {
+                        sawDone = true;
                         return;
                     }
 
@@ -176,6 +196,11 @@ public sealed class DirectLlmAgentRunner
                     }
 
                     var choice = choices[0];
+                    if (TryGetString(choice, "finish_reason", out var fr))
+                    {
+                        finishReason = fr;
+                    }
+
                     if (!choice.TryGetProperty("delta", out var delta))
                     {
                         return;
@@ -230,9 +255,20 @@ public sealed class DirectLlmAgentRunner
                 },
                 cancellationToken).ConfigureAwait(false);
 
-            if (pendingCalls.Count == 0)
+            if (!allowTools || pendingCalls.Count == 0)
             {
+                ValidateRoundOutcome(
+                    roundText.Length > 0,
+                    hasToolCalls: false,
+                    sawStreamEnd: sawDone,
+                    stopReason: finishReason,
+                    providerLabel: "OpenAI");
                 break;
+            }
+
+            if (string.Equals(finishReason, "length", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("模型输出在工具调用中途因长度上限被截断（finish_reason=length）。");
             }
 
             var assistantToolCallsJson = new JsonArray();
@@ -304,8 +340,18 @@ public sealed class DirectLlmAgentRunner
         var tools = _toolBridge.BuildOpenAiResponsesTools();
         var inputItems = BuildOpenAiResponsesInput(session, request.Prompt);
 
-        for (var round = 0; round < _maxToolRounds; round++)
+        for (var round = 0; round <= _maxToolRounds; round++)
         {
+            var allowTools = round < _maxToolRounds;
+            if (!allowTools)
+            {
+                inputItems.Add(new JsonObject
+                {
+                    ["role"] = "user",
+                    ["content"] = ToolLimitSummaryInstruction
+                });
+            }
+
             var payload = new JsonObject
             {
                 ["model"] = modelId,
@@ -313,13 +359,16 @@ public sealed class DirectLlmAgentRunner
                 ["input"] = inputItems.DeepClone(),
                 ["stream"] = true
             };
-            if (tools.Count > 0)
+            if (allowTools && tools.Count > 0)
             {
                 payload["tools"] = tools.DeepClone();
             }
 
             var pendingByKey = new Dictionary<string, PendingToolCall>(StringComparer.Ordinal);
             var orderedPending = new List<PendingToolCall>();
+            var roundText = new StringBuilder();
+            var sawCompleted = false;
+            string? stopReason = null;
 
             using var httpRequest = CreateJsonPostRequest(endpoint, payload, profile.ExtraHeadersJson);
             if (!string.IsNullOrWhiteSpace(apiKey))
@@ -334,6 +383,7 @@ public sealed class DirectLlmAgentRunner
                 {
                     if (string.Equals(data, "[DONE]", StringComparison.Ordinal))
                     {
+                        sawCompleted = true;
                         return;
                     }
 
@@ -346,6 +396,7 @@ public sealed class DirectLlmAgentRunner
                         case "response.output_text.delta":
                             if (TryGetString(root, "delta", out var textDelta))
                             {
+                                roundText.Append(textDelta);
                                 assistantMessage.Content += textDelta;
                                 EmitDelta(onEvent, session.SessionId, turnId, AgentStreamEventKind.TextDelta, textDelta);
                             }
@@ -442,6 +493,28 @@ public sealed class DirectLlmAgentRunner
 
                             break;
 
+                        case "response.completed":
+                            sawCompleted = true;
+                            if (root.TryGetProperty("response", out var completedResp)
+                                && TryGetString(completedResp, "status", out var respStatus)
+                                && !string.Equals(respStatus, "completed", StringComparison.OrdinalIgnoreCase))
+                            {
+                                stopReason = respStatus;
+                            }
+
+                            break;
+
+                        case "response.incomplete":
+                            stopReason = "incomplete";
+                            if (root.TryGetProperty("response", out var incResp)
+                                && incResp.TryGetProperty("incomplete_details", out var incDetails)
+                                && TryGetString(incDetails, "reason", out var incReason))
+                            {
+                                stopReason = incReason;
+                            }
+
+                            break;
+
                         case "response.failed":
                         case "error":
                             if (root.TryGetProperty("error", out var err))
@@ -456,13 +529,19 @@ public sealed class DirectLlmAgentRunner
                                 throw new InvalidOperationException(ExtractErrorMessage(respErr));
                             }
 
-                            break;
+                            throw new InvalidOperationException("OpenAI Responses streaming error.");
                     }
                 },
                 cancellationToken).ConfigureAwait(false);
 
-            if (orderedPending.Count == 0)
+            if (!allowTools || orderedPending.Count == 0)
             {
+                ValidateRoundOutcome(
+                    roundText.Length > 0,
+                    hasToolCalls: false,
+                    sawStreamEnd: sawCompleted,
+                    stopReason: stopReason,
+                    providerLabel: "OpenAI Responses");
                 break;
             }
 
@@ -516,8 +595,18 @@ public sealed class DirectLlmAgentRunner
         var tools = _toolBridge.BuildAnthropicTools();
         var messages = BuildAnthropicMessages(session, request.Prompt);
 
-        for (var round = 0; round < _maxToolRounds; round++)
+        for (var round = 0; round <= _maxToolRounds; round++)
         {
+            var allowTools = round < _maxToolRounds;
+            if (!allowTools)
+            {
+                messages.Add(new JsonObject
+                {
+                    ["role"] = "user",
+                    ["content"] = ToolLimitSummaryInstruction
+                });
+            }
+
             var payload = new JsonObject
             {
                 ["model"] = modelId,
@@ -526,13 +615,15 @@ public sealed class DirectLlmAgentRunner
                 ["messages"] = messages.DeepClone(),
                 ["stream"] = true
             };
-            if (tools.Count > 0)
+            if (allowTools && tools.Count > 0)
             {
                 payload["tools"] = tools.DeepClone();
             }
 
             var roundText = new StringBuilder();
             var pendingCalls = new SortedDictionary<int, PendingToolCall>();
+            var sawMessageStop = false;
+            string? stopReason = null;
 
             using var httpRequest = CreateJsonPostRequest(endpoint, payload, profile.ExtraHeadersJson);
             if (!string.IsNullOrWhiteSpace(apiKey))
@@ -623,6 +714,19 @@ public sealed class DirectLlmAgentRunner
 
                             break;
 
+                        case "message_delta":
+                            if (root.TryGetProperty("delta", out var msgDelta)
+                                && TryGetString(msgDelta, "stop_reason", out var sr))
+                            {
+                                stopReason = sr;
+                            }
+
+                            break;
+
+                        case "message_stop":
+                            sawMessageStop = true;
+                            break;
+
                         case "error":
                             if (root.TryGetProperty("error", out var err))
                             {
@@ -634,8 +738,14 @@ public sealed class DirectLlmAgentRunner
                 },
                 cancellationToken).ConfigureAwait(false);
 
-            if (pendingCalls.Count == 0)
+            if (!allowTools || pendingCalls.Count == 0)
             {
+                ValidateRoundOutcome(
+                    roundText.Length > 0,
+                    hasToolCalls: false,
+                    sawStreamEnd: sawMessageStop,
+                    stopReason: stopReason,
+                    providerLabel: "Anthropic");
                 break;
             }
 
@@ -713,8 +823,21 @@ public sealed class DirectLlmAgentRunner
         var declarations = _toolBridge.BuildGeminiFunctionDeclarations();
         var contents = BuildGeminiContents(session, request.Prompt);
 
-        for (var round = 0; round < _maxToolRounds; round++)
+        for (var round = 0; round <= _maxToolRounds; round++)
         {
+            var allowTools = round < _maxToolRounds;
+            if (!allowTools)
+            {
+                contents.Add(new JsonObject
+                {
+                    ["role"] = "user",
+                    ["parts"] = new JsonArray
+                    {
+                        new JsonObject { ["text"] = ToolLimitSummaryInstruction }
+                    }
+                });
+            }
+
             var payload = new JsonObject
             {
                 ["systemInstruction"] = new JsonObject
@@ -727,7 +850,7 @@ public sealed class DirectLlmAgentRunner
                 ["contents"] = contents.DeepClone()
             };
 
-            if (declarations.Count > 0)
+            if (allowTools && declarations.Count > 0)
             {
                 payload["tools"] = new JsonArray
                 {
@@ -740,6 +863,9 @@ public sealed class DirectLlmAgentRunner
 
             var modelTurnParts = new JsonArray();
             var functionCalls = new List<(string CallId, string Name, string ArgsJson)>();
+            var roundText = new StringBuilder();
+            var sawDone = false;
+            string? finishReason = null;
 
             using var httpRequest = CreateJsonPostRequest(endpoint, payload, profile.ExtraHeadersJson);
             if (!string.IsNullOrWhiteSpace(apiKey))
@@ -754,6 +880,7 @@ public sealed class DirectLlmAgentRunner
                 {
                     if (string.Equals(data, "[DONE]", StringComparison.Ordinal))
                     {
+                        sawDone = true;
                         return;
                     }
 
@@ -764,12 +891,23 @@ public sealed class DirectLlmAgentRunner
                         throw new InvalidOperationException(ExtractErrorMessage(err));
                     }
 
+                    if (root.TryGetProperty("promptFeedback", out var feedback)
+                        && TryGetString(feedback, "blockReason", out var blockReason))
+                    {
+                        throw new InvalidOperationException($"Gemini 请求被拦截（blockReason={blockReason}）。");
+                    }
+
                     if (!root.TryGetProperty("candidates", out var candidates) || candidates.GetArrayLength() == 0)
                     {
                         return;
                     }
 
                     var candidate = candidates[0];
+                    if (TryGetString(candidate, "finishReason", out var fr))
+                    {
+                        finishReason = fr;
+                    }
+
                     if (!candidate.TryGetProperty("content", out var content)
                         || !content.TryGetProperty("parts", out var parts)
                         || parts.ValueKind != JsonValueKind.Array)
@@ -791,6 +929,7 @@ public sealed class DirectLlmAgentRunner
                             }
                             else
                             {
+                                roundText.Append(text);
                                 assistantMessage.Content += text;
                                 EmitDelta(onEvent, session.SessionId, turnId, AgentStreamEventKind.TextDelta, text);
                             }
@@ -815,8 +954,14 @@ public sealed class DirectLlmAgentRunner
                 },
                 cancellationToken).ConfigureAwait(false);
 
-            if (functionCalls.Count == 0)
+            if (!allowTools || functionCalls.Count == 0)
             {
+                ValidateRoundOutcome(
+                    roundText.Length > 0,
+                    hasToolCalls: false,
+                    sawStreamEnd: sawDone || string.Equals(finishReason, "STOP", StringComparison.OrdinalIgnoreCase),
+                    stopReason: finishReason,
+                    providerLabel: "Gemini");
                 break;
             }
 
@@ -1305,6 +1450,34 @@ public sealed class DirectLlmAgentRunner
             Kind = kind,
             Text = text
         });
+    }
+
+    private static void ValidateRoundOutcome(
+        bool hasText,
+        bool hasToolCalls,
+        bool sawStreamEnd,
+        string? stopReason,
+        string providerLabel)
+    {
+        if (hasText || hasToolCalls)
+        {
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(stopReason))
+        {
+            throw new InvalidOperationException(
+                $"{providerLabel} 未返回有效回复，响应因 {stopReason} 中止。");
+        }
+
+        if (!sawStreamEnd)
+        {
+            throw new InvalidOperationException(
+                $"{providerLabel} 流式响应提前中断（未收到结束标记且未返回内容）。");
+        }
+
+        throw new InvalidOperationException(
+            $"{providerLabel} 返回了空响应（未包含正文或工具调用）。");
     }
 
     private static PendingToolCall GetOrCreatePending(

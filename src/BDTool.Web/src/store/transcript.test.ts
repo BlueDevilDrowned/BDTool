@@ -73,4 +73,20 @@ describe('Workbench seat events', () => {
     const next = mergeEvent(initial, event(2, 'tool.update', { outputDelta: 'END' }, 'tool'))
     expect(next.items[0].tool).toEqual({ callId: 'tool', name: '', inputJson: '', isError: false, outputText: `${'X'.repeat(limit - 3)}END` })
   })
+
+  it('merges item.delta streaming chunks into assistantMessage and reasoning items', () => {
+    const state = [
+      event(1, 'turn.started', {}, ''),
+      event(2, 'item.upsert', { ...item('你', { itemId: 'turn-1:assistant', kind: 'assistantMessage', status: 'streaming' }) }, 'turn-1:assistant'),
+      event(3, 'item.delta', { delta: '好，世界' }, 'turn-1:assistant'),
+      event(4, 'item.upsert', { ...item('思考中', { itemId: 'turn-1:reasoning', kind: 'reasoning', status: 'streaming' }) }, 'turn-1:reasoning'),
+      event(5, 'item.delta', { delta: '…完成' }, 'turn-1:reasoning'),
+      event(6, 'turn.completed', { clientRequestId: 'req-1', state: 'completed' }, ''),
+    ].reduce(mergeEvent, emptyTranscript)
+
+    expect(state.items.map(({ itemId, kind, text, status }) => [itemId, kind, text, status])).toEqual([
+      ['turn-1:assistant', 'assistantMessage', '你好，世界', 'completed'],
+      ['turn-1:reasoning', 'reasoning', '思考中…完成', 'completed'],
+    ])
+  })
 })
