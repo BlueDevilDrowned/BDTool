@@ -5,6 +5,7 @@ using System.Windows;
 using BDTool.Composition;
 using BDTool.Orchestration.Workbench;
 using Microsoft.Win32;
+using Velopack;
 
 namespace BDTool.Desktop;
 
@@ -15,6 +16,7 @@ public partial class App : System.Windows.Application
 
     protected override async void OnStartup(StartupEventArgs e)
     {
+        VelopackApp.Build().SetArgs(e.Args).Run();
         base.OnStartup(e);
 
         var projectPath = ResolveProjectPath(e.Args, out var explicitlyBound);
@@ -71,7 +73,7 @@ public partial class App : System.Windows.Application
         var overrideTheme = Environment.GetEnvironmentVariable("BDTOOL_CAPTURE_THEME");
         ApplyTheme(!string.IsNullOrWhiteSpace(overrideTheme) ? overrideTheme : _gateway.ReadTheme());
 
-        var window = new MainWindow(_gateway, ApplyTheme);
+        var window = new MainWindow(_gateway, ApplyTheme, PrepareForUpdateRestartAsync);
         MainWindow = window;
 
         var capturePath = Environment.GetEnvironmentVariable("BDTOOL_CAPTURE_PATH");
@@ -106,6 +108,13 @@ public partial class App : System.Windows.Application
         _gateway = null;
         base.OnExit(e);
     }
+
+    private Task PrepareForUpdateRestartAsync() =>
+        Dispatcher.InvokeAsync(() =>
+        {
+            _gateway?.Dispose();
+            _gateway = null;
+        }).Task;
 
     private void ApplyTheme(string theme)
     {

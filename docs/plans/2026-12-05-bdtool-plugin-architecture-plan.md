@@ -228,3 +228,5 @@ src/
    - 例如 `bdtool.formation` 在配置席位模型时，不直接 import `bdtool.model-hub` 的内部实现，而是通过内核 `IPluginHostContext.GetModelGroups()` / `workbench.api.targets()` 消费统一模型契约。
 4. **插件启停不重启生效（Hot Toggle）**：
    - 前端 `PluginHostProvider` 监听 WebSocket `plugins.updated` 事件，用户切换插件开关后，顶栏胶囊、侧栏入口、Inspector Tabs 与右键菜单即时响应增减，无需重启软件。
+
+> 后续演进：参见 [`2026-12-06-bdtool-dual-update-plan.md`](2026-12-06-bdtool-dual-update-plan.md)（Stage 19 双层可持续更新规划：客户端 Velopack 更新 + 插件专区外部插件独立热更新）。

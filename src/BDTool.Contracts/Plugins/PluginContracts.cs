@@ -38,6 +38,10 @@ namespace BDTool.Contracts.Plugins
         public string? SettingsPageId { get; set; }
         public string SourceKind { get; set; } = PluginSourceKinds.BuiltIn;
         public string? RootPath { get; set; }
+        public string? UpdateUrl { get; set; }
+        public string? DownloadUrl { get; set; }
+        public string? PackageSha256 { get; set; }
+        public string? ReleaseNotes { get; set; }
     }
 
     /// <summary>外部声明式插件的 MCP 服务配置项。</summary>
@@ -95,7 +99,33 @@ namespace BDTool.Contracts.Plugins
         public string Category { get; set; } = PluginCategories.External;
         public string Icon { get; set; } = "puzzle";
         public List<string> Permissions { get; set; } = new List<string>();
+        public string? UpdateUrl { get; set; }
+        public string? DownloadUrl { get; set; }
+        public string? Sha256 { get; set; }
+        public string? ReleaseNotes { get; set; }
         public ExternalPluginContributions Contributes { get; set; } = new ExternalPluginContributions();
+    }
+
+    /// <summary>单个插件的更新检测结果。</summary>
+    public sealed class PluginUpdateInfo
+    {
+        public string PluginId { get; set; } = string.Empty;
+        public string SourceKind { get; set; } = PluginSourceKinds.External;
+        public string CurrentVersion { get; set; } = string.Empty;
+        public string? LatestVersion { get; set; }
+        public bool HasUpdate { get; set; }
+        public string Status { get; set; } = "upToDate";
+        public string? DownloadUrl { get; set; }
+        public string? PackageSha256 { get; set; }
+        public string? ReleaseNotes { get; set; }
+        public string? Error { get; set; }
+    }
+
+    /// <summary>插件更新检查聚合快照。</summary>
+    public sealed class PluginUpdateCheckSnapshot
+    {
+        public List<PluginUpdateInfo> Updates { get; set; } = new List<PluginUpdateInfo>();
+        public DateTimeOffset CheckedAtUtc { get; set; } = DateTimeOffset.UtcNow;
     }
 
     /// <summary>插件运行健康检查结果。</summary>
@@ -135,6 +165,7 @@ namespace BDTool.Contracts.Plugins
         PluginRuntimeInfo ClearWorkspaceOverride(string pluginId, string workspaceId);
         PluginRuntimeInfo UpdatePluginSettings(string pluginId, IDictionary<string, string> settings);
         PluginRuntimeInfo ImportExternalPlugin(string directoryPath);
+        PluginRuntimeInfo ApplyExternalPluginUpdate(string pluginId, string directoryPath);
         bool RemoveExternalPlugin(string pluginId);
     }
 }

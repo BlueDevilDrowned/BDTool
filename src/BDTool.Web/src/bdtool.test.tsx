@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { App } from './App'
 import { buildGitGraphLayout } from './components/GitGraphView'
 import { createApi } from './lib/api'
@@ -122,6 +122,32 @@ function stubFetchForBdtool() {
       }
       pluginState.push(ext)
       return new Response(JSON.stringify({ plugin: ext, snapshot: snapshotBody() }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+    if (url.includes('/api/v1/plugins/updates/check') && init?.method === 'POST') {
+      const updates = pluginState
+        .filter((p) => (p.manifest as { sourceKind: string }).sourceKind === 'external')
+        .map((p) => ({
+          pluginId: (p.manifest as { id: string }).id,
+          sourceKind: 'external',
+          currentVersion: (p.manifest as { version: string }).version,
+          latestVersion: '2.0.0',
+          hasUpdate: (p.manifest as { version: string }).version !== '2.0.0',
+          status: (p.manifest as { version: string }).version !== '2.0.0' ? 'updateAvailable' : 'upToDate',
+        }))
+      return new Response(JSON.stringify({ updates, checkedAtUtc: '2026-12-06T00:00:00Z' }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+    const pluginUpdateMatch = url.match(/\/api\/v1\/plugins\/([^/]+)\/update/)
+    if (pluginUpdateMatch && init?.method === 'POST') {
+      const id = decodeURIComponent(pluginUpdateMatch[1]!)
+      const entry = pluginState.find((p) => (p.manifest as { id: string }).id === id)
+      if (entry) {
+        (entry.manifest as { version: string }).version = '2.0.0'
+      }
+      return new Response(JSON.stringify({
+        plugin: entry,
+        updateResult: { pluginId: id, sourceKind: 'external', currentVersion: '2.0.0', latestVersion: '2.0.0', hasUpdate: false, status: 'updated' },
+        snapshot: snapshotBody(),
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } })
     }
     if (url.includes('/api/v1/plugins/external/') && init?.method === 'DELETE') {
       const id = decodeURIComponent(url.split('/api/v1/plugins/external/')[1]?.split('?')[0] ?? '')
@@ -834,5 +860,72 @@ describe('BDTool Studio Web Fusion', () => {
     const drawer = await screen.findByRole('dialog')
     await waitFor(() => expect(within(drawer).getByText('调整跳跃重力')).toBeTruthy())
     expect(within(drawer).getAllByText('Assets/Scripts/PlayerJump.cs').length).toBeGreaterThanOrEqual(1)
+  })
+
+  it('supports manual client update checks in General Settings and independent external plugin updates in Plugin Hub', async () => {
+    stubFetchForBdtool()
+    const host = new EventTarget()
+    const postMessage = vi.fn()
+    window.__WORKBENCH_CONFIG__ = { titleBar: 'custom', token: 'test', appVersion: '1.3.0' }
+    Object.defineProperty(window, 'chrome', {
+      configurable: true,
+      value: {
+        webview: {
+          postMessage,
+          addEventListener: host.addEventListener.bind(host),
+          removeEventListener: host.removeEventListener.bind(host),
+        },
+      },
+    })
+
+    const api = { ...createApi('test'), bootstrap: async () => ({ ...bootstrap, seats: [], targets: [bootstrap.targets[0]] }) }
+    const workbench = createWorkbench(api as unknown as ReturnType<typeof createApi>, () => 'ws://127.0.0.1')
+    vi.spyOn(workbench, 'start').mockImplementation(() => {})
+    workbench.store.setState({
+      ...bootstrap,
+      seats: [],
+      targets: [bootstrap.targets[0]],
+      workspaceId: bootstrap.workspaces[0].id,
+      seatId: '',
+      bootstrapReady: true,
+      connection: 'online',
+    })
+
+    render(<App workbench={workbench} />)
+    fireEvent.click(screen.getByRole('button', { name: '设置' }))
+    const dialog = within(await screen.findByRole('dialog', { name: '设置' }))
+
+    // 1. Client update check & apply in Settings -> General
+    expect(dialog.getByText('BDTool Studio · v1.3.0')).toBeTruthy()
+    fireEvent.click(dialog.getByRole('button', { name: '检查客户端更新' }))
+    expect(postMessage).toHaveBeenCalledWith({ type: 'appUpdate', action: 'check' })
+
+    act(() => {
+      host.dispatchEvent(new MessageEvent('message', {
+        data: { type: 'appUpdateStatus', currentVersion: '1.3.0', status: 'available', latestVersion: '1.4.0' },
+      }))
+    })
+    expect(dialog.getByText(/发现新版 v1\.4\.0/)).toBeTruthy()
+    fireEvent.click(dialog.getByRole('button', { name: /更新至 v1\.4\.0/ }))
+    expect(postMessage).toHaveBeenCalledWith({ type: 'appUpdate', action: 'apply' })
+
+    // 2. Plugin Hub separates builtin ("随客户端更新") from external plugin independent hot updates
+    fireEvent.click(dialog.getByRole('button', { name: '插件专区' }))
+    await waitFor(() => expect(dialog.getByText(/插件专区（Plugin Hub）/)).toBeTruthy())
+    expect(dialog.getAllByText('随客户端更新').length).toBeGreaterThanOrEqual(1)
+
+    fireEvent.change(dialog.getByLabelText('外部插件目录路径'), { target: { value: 'E:/Plugins/shader-inspector' } })
+    fireEvent.click(dialog.getByRole('button', { name: '导入插件' }))
+    await waitFor(() => expect(dialog.getByText('Shader 辅助检查器')).toBeTruthy())
+
+    fireEvent.click(dialog.getByRole('button', { name: '检查插件更新' }))
+    await waitFor(() => expect(dialog.getByText('可更新 v2.0.0')).toBeTruthy())
+
+    fireEvent.click(dialog.getByRole('button', { name: '更新至 v2.0.0' }))
+    await waitFor(() => expect(dialog.getByText('Shader 辅助检查器 已热更新至 v2.0.0')).toBeTruthy())
+    expect(dialog.getByText(/custom\.shader-inspector · v2\.0\.0/)).toBeTruthy()
+
+    delete window.__WORKBENCH_CONFIG__
+    delete (window as { chrome?: unknown }).chrome
   })
 })

@@ -17,7 +17,7 @@ import type {
 
 declare global {
   interface Window {
-    __WORKBENCH_CONFIG__?: { token?: string; theme?: WorkbenchBootstrapResponse['theme']; titleBar?: 'custom'; appAvatarUrl?: string }
+    __WORKBENCH_CONFIG__?: { token?: string; theme?: WorkbenchBootstrapResponse['theme']; titleBar?: 'custom'; appAvatarUrl?: string; appVersion?: string }
   }
 }
 

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using BDTool.Contracts.Plugins;
+using BDTool.Core.Plugins;
 using BDTool.Orchestration.Plugins.BuiltIn;
 
 namespace BDTool.Orchestration.Plugins;
@@ -11,6 +12,7 @@ namespace BDTool.Orchestration.Plugins;
 public sealed class PluginHostService
 {
     private readonly IPluginRegistryStore _store;
+    private readonly ExternalPluginUpdateService _pluginUpdater = new();
     private readonly IReadOnlyList<IWorkbenchPlugin> _builtInPlugins;
     private readonly Dictionary<string, IWorkbenchPlugin> _pluginMap;
 
@@ -119,6 +121,49 @@ public sealed class PluginHostService
                     removed,
                     snapshot = await GetEnrichedSnapshotAsync(host, null, cancellationToken).ConfigureAwait(false)
                 });
+
+            case ["plugins", "updates", "check"] when method == "POST":
+                string? checkPluginId = null;
+                var checkWsId = ctx.Query["workspaceId"];
+                if (ctx.Http.Request.HasEntityBody)
+                {
+                    var checkBody = await ctx.ReadJsonAsync(cancellationToken).ConfigureAwait(false);
+                    checkPluginId = PluginHttpContext.OptionalText(checkBody, "pluginId");
+                    checkWsId ??= PluginHttpContext.OptionalText(checkBody, "workspaceId");
+                }
+                var currentSnap = await GetEnrichedSnapshotAsync(host, checkWsId, cancellationToken).ConfigureAwait(false);
+                var updateSnapshot = await _pluginUpdater.CheckUpdatesAsync(currentSnap, checkPluginId, cancellationToken).ConfigureAwait(false);
+                return new PluginRouteResult(200, updateSnapshot);
+
+            case ["plugins", var updatePluginId, "update"] when method == "POST":
+                var updateWsId = ctx.Query["workspaceId"];
+                if (ctx.Http.Request.HasEntityBody)
+                {
+                    var updBody = await ctx.ReadJsonAsync(cancellationToken).ConfigureAwait(false);
+                    updateWsId ??= PluginHttpContext.OptionalText(updBody, "workspaceId");
+                }
+                var snapBefore = await GetEnrichedSnapshotAsync(host, updateWsId, cancellationToken).ConfigureAwait(false);
+                var targetInfo = snapBefore.Plugins.FirstOrDefault(p => string.Equals(p.Manifest.Id, updatePluginId, StringComparison.Ordinal))
+                    ?? throw ctx.NotFound("插件不存在：" + updatePluginId);
+                try
+                {
+                    var (updatedPlugin, updateResult) = await _pluginUpdater.ApplyUpdateAsync(_store, targetInfo, cancellationToken).ConfigureAwait(false);
+                    BroadcastPluginsUpdated(host, updateWsId);
+                    return new PluginRouteResult(200, new
+                    {
+                        plugin = updatedPlugin,
+                        updateResult,
+                        snapshot = await GetEnrichedSnapshotAsync(host, updateWsId, cancellationToken).ConfigureAwait(false)
+                    });
+                }
+                catch (InvalidOperationException ex)
+                {
+                    throw ctx.BadRequest(ex.Message);
+                }
+                catch (InvalidDataException ex)
+                {
+                    throw ctx.BadRequest(ex.Message);
+                }
 
             case ["plugins", var pluginId, "enabled"] when method == "PUT":
                 var toggleBody = await ctx.ReadJsonAsync(cancellationToken).ConfigureAwait(false);

@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import {
-  Blocks, CheckCircle2, Cpu, FolderPlus, GitBranch, KeyRound, Network,
+  Blocks, CheckCircle2, Cpu, Download, FolderPlus, GitBranch, KeyRound, Network,
   Puzzle, RefreshCw, Shield, Sparkles, TerminalSquare, Trash2, Wrench,
 } from 'lucide-react'
 import { errorText } from '../lib/api'
@@ -40,7 +40,7 @@ export function PluginHubView({
   workspaceName?: string
   onOpenSettingsPage?: (page: string) => void
 }) {
-  const { plugins, loading, error, refresh, setEnabled, clearWorkspaceOverride, updateSettings, importExternal, removeExternal } = usePluginHost()
+  const { plugins, loading, error, pluginUpdates, checkingUpdates, refresh, setEnabled, clearWorkspaceOverride, updateSettings, importExternal, removeExternal, checkUpdates, updateExternalPlugin } = usePluginHost()
   const [category, setCategory] = useState<'all' | PluginCategory>('all')
   const [busyId, setBusyId] = useState('')
   const [localError, setLocalError] = useState('')
@@ -54,6 +54,7 @@ export function PluginHubView({
     [plugins, category],
   )
   const enabledCount = plugins.filter((p) => p.enabled).length
+  const externalCount = plugins.filter((p) => p.manifest.sourceKind === 'external').length
 
   async function runOp(key: string, fn: () => Promise<void>, successMessage?: string) {
     setBusyId(key)
@@ -88,9 +89,23 @@ export function PluginHubView({
             <h3><Blocks size={15} /> 插件专区（Plugin Hub） <small>{enabledCount}/{plugins.length} 已启用</small></h3>
             <p className="muted">工作台基于微内核插件架构构建。所有核心能力与外部扩展均可按全局或当前项目灵活启用、停用与配置。</p>
           </div>
-          <button type="button" className="secondary-button" onClick={() => void refresh()} disabled={loading}>
-            <RefreshCw size={14} className={loading ? 'spin' : undefined} />刷新
-          </button>
+          <div className="bdtool-actions">
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={checkingUpdates || externalCount === 0}
+              onClick={() => void runOp('check-updates', async () => {
+                const updates = await checkUpdates()
+                const available = updates.filter((u) => u.hasUpdate).length
+                setNotice(available > 0 ? `发现 ${available} 个外部插件有新版可更新` : '所有外部插件均为最新版本')
+              })}
+            >
+              <Download size={14} />{checkingUpdates ? '检查中…' : '检查插件更新'}
+            </button>
+            <button type="button" className="secondary-button" onClick={() => void refresh()} disabled={loading}>
+              <RefreshCw size={14} className={loading ? 'spin' : undefined} />刷新
+            </button>
+          </div>
         </div>
         <div className="bdtool-presets" role="tablist" aria-label="插件分类">
           {Object.entries(categoryLabels).map(([key, label]) => (
@@ -117,6 +132,7 @@ export function PluginHubView({
             const hasOverride = !!workspaceId && Object.prototype.hasOwnProperty.call(plugin.workspaceOverrides, workspaceId)
             const isExpanded = expandedId === manifest.id
             const busy = busyId === manifest.id
+            const updateInfo = pluginUpdates[manifest.id]
             return (
               <article key={manifest.id} className={`bdtool-plugin-card ${plugin.enabled ? 'enabled' : 'disabled'}`}>
                 <div className="bdtool-row-between">
@@ -129,15 +145,35 @@ export function PluginHubView({
                         <span className={`bdtool-badge ${plugin.enabled ? 'ready' : ''}`}>
                           {plugin.enabled ? '已启用' : '已停用'}
                         </span>
+                        {manifest.sourceKind === 'builtin' && <span className="bdtool-badge">随客户端更新</span>}
+                        {updateInfo?.hasUpdate && <span className="bdtool-badge is-brand">可更新 v{updateInfo.latestVersion}</span>}
+                        {!updateInfo?.hasUpdate && (updateInfo?.status === 'upToDate' || updateInfo?.status === 'updated') &&
+                          <span className="bdtool-badge ready">已是最新</span>}
                         {hasOverride && <span className="bdtool-badge is-brand">本项目覆盖</span>}
                       </strong>
                       <small className="bdtool-profile-meta">{manifest.description}</small>
                       <small className="bdtool-profile-meta mono">
                         {manifest.id} · v{manifest.version} · {plugin.health.message || '就绪'}
+                        {updateInfo?.error ? ` · 更新检查失败：${updateInfo.error}` : ''}
                       </small>
                     </div>
                   </div>
                   <div className="bdtool-actions">
+                    {manifest.sourceKind === 'external' && (
+                      <button
+                        type="button"
+                        className={updateInfo?.hasUpdate ? 'primary-button' : 'secondary-button'}
+                        disabled={busy}
+                        onClick={() => void runOp(manifest.id, async () => {
+                          const res = await updateExternalPlugin(manifest.id)
+                          setNotice(res.status === 'updated'
+                            ? `${manifest.name} 已热更新至 v${res.currentVersion}`
+                            : `${manifest.name} 已重载（v${res.currentVersion}）`)
+                        })}
+                      >
+                        <Download size={13} />{updateInfo?.hasUpdate ? `更新至 v${updateInfo.latestVersion}` : (manifest.updateUrl ? '更新插件' : '重载插件')}
+                      </button>
+                    )}
                     {manifest.settingsPageId && onOpenSettingsPage && plugin.enabled && (
                       <button
                         type="button"

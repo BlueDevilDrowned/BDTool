@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState } 
 import type { ReactNode } from 'react'
 import { pluginApi } from '../lib/pluginApi'
 import { PLUGIN_IDS } from './types'
-import type { ExternalPluginInspectorTab, ExternalPluginQuickPrompt, PluginRegistrySnapshot, PluginRuntimeInfo } from './types'
+import type { ExternalPluginInspectorTab, ExternalPluginQuickPrompt, PluginRegistrySnapshot, PluginRuntimeInfo, PluginUpdateInfo } from './types'
 
 const defaultBuiltInFallback: PluginRuntimeInfo[] = [
   {
@@ -80,6 +80,8 @@ interface PluginHostValue {
   plugins: PluginRuntimeInfo[]
   loading: boolean
   error: string
+  pluginUpdates: Record<string, PluginUpdateInfo>
+  checkingUpdates: boolean
   isEnabled: (pluginId: string) => boolean
   refresh: () => Promise<void>
   setEnabled: (pluginId: string, enabled: boolean, workspaceId?: string) => Promise<void>
@@ -87,6 +89,8 @@ interface PluginHostValue {
   updateSettings: (pluginId: string, settings: Record<string, string>) => Promise<void>
   importExternal: (directoryPath: string) => Promise<void>
   removeExternal: (pluginId: string) => Promise<void>
+  checkUpdates: (pluginId?: string) => Promise<PluginUpdateInfo[]>
+  updateExternalPlugin: (pluginId: string) => Promise<PluginUpdateInfo>
   externalInspectorTabs: ExternalInspectorTabSlot[]
   externalQuickPrompts: ExternalQuickPromptSlot[]
 }
@@ -95,6 +99,8 @@ const PluginHostContext = createContext<PluginHostValue>({
   plugins: defaultBuiltInFallback,
   loading: false,
   error: '',
+  pluginUpdates: {},
+  checkingUpdates: false,
   isEnabled: () => true,
   refresh: async () => {},
   setEnabled: async () => {},
@@ -102,6 +108,8 @@ const PluginHostContext = createContext<PluginHostValue>({
   updateSettings: async () => {},
   importExternal: async () => {},
   removeExternal: async () => {},
+  checkUpdates: async () => [],
+  updateExternalPlugin: async () => ({ pluginId: '', sourceKind: 'external', currentVersion: '', hasUpdate: false, status: 'upToDate' }),
   externalInspectorTabs: [],
   externalQuickPrompts: [],
 })
@@ -122,6 +130,8 @@ export function PluginHostProvider({
   const [plugins, setPlugins] = useState<PluginRuntimeInfo[]>(defaultBuiltInFallback)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+  const [pluginUpdates, setPluginUpdates] = useState<Record<string, PluginUpdateInfo>>({})
+  const [checkingUpdates, setCheckingUpdates] = useState(false)
 
   const applySnapshot = useCallback((snapshot?: PluginRegistrySnapshot) => {
     if (snapshot && Array.isArray(snapshot.plugins) && snapshot.plugins.length > 0) {
@@ -193,6 +203,30 @@ export function PluginHostProvider({
     applySnapshot(res.snapshot)
   }, [applySnapshot])
 
+  const checkUpdates = useCallback(async (pluginId?: string) => {
+    setCheckingUpdates(true)
+    try {
+      const res = await pluginApi.checkUpdates(pluginId, workspaceId)
+      setPluginUpdates((prev) => {
+        const next = { ...prev }
+        for (const item of res.updates ?? []) {
+          next[item.pluginId] = item
+        }
+        return next
+      })
+      return res.updates ?? []
+    } finally {
+      setCheckingUpdates(false)
+    }
+  }, [workspaceId])
+
+  const updateExternalPlugin = useCallback(async (pluginId: string) => {
+    const res = await pluginApi.updatePlugin(pluginId, workspaceId)
+    applySnapshot(res.snapshot)
+    setPluginUpdates((prev) => ({ ...prev, [pluginId]: res.updateResult }))
+    return res.updateResult
+  }, [applySnapshot, workspaceId])
+
   const externalInspectorTabs = useMemo<ExternalInspectorTabSlot[]>(() => {
     const list: ExternalInspectorTabSlot[] = []
     for (const p of plugins) {
@@ -221,6 +255,8 @@ export function PluginHostProvider({
         plugins,
         loading,
         error,
+        pluginUpdates,
+        checkingUpdates,
         isEnabled,
         refresh,
         setEnabled,
@@ -228,6 +264,8 @@ export function PluginHostProvider({
         updateSettings,
         importExternal,
         removeExternal,
+        checkUpdates,
+        updateExternalPlugin,
         externalInspectorTabs,
         externalQuickPrompts,
       }}

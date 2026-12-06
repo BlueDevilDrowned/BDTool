@@ -25,6 +25,28 @@ export interface PluginManifest {
   settingsPageId?: string | null
   sourceKind: PluginSourceKind | string
   rootPath?: string | null
+  updateUrl?: string | null
+  downloadUrl?: string | null
+  packageSha256?: string | null
+  releaseNotes?: string | null
+}
+
+export interface PluginUpdateInfo {
+  pluginId: string
+  sourceKind: PluginSourceKind | string
+  currentVersion: string
+  latestVersion?: string | null
+  hasUpdate: boolean
+  status: 'upToDate' | 'updateAvailable' | 'local' | 'updated' | 'reloaded' | 'error' | string
+  downloadUrl?: string | null
+  packageSha256?: string | null
+  releaseNotes?: string | null
+  error?: string | null
+}
+
+export interface PluginUpdateCheckSnapshot {
+  updates: PluginUpdateInfo[]
+  checkedAtUtc: string
 }
 
 export interface ExternalPluginMcpServer {

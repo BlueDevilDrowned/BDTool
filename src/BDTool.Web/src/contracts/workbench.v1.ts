@@ -8,6 +8,16 @@ export type WorkbenchUpdateState = { type: "appUpdate" } & (
   | { phase: "downloading"; version: string; progress: number }
   | { phase: "restarting"; version: string }
 );
+export type WorkbenchUpdateStatusMessage = {
+  type: "appUpdateStatus";
+  currentVersion: string;
+  status: "idle" | "checking" | "upToDate" | "available" | "downloading" | "restarting" | "uninstalled" | "error";
+  latestVersion?: string;
+  progress?: number;
+  releaseNotes?: string;
+  message?: string;
+  error?: string;
+};
 
 export type WorkbenchProviderKind =
   | "codex"

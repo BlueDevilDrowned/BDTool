@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import type { WorkbenchUpdateRequest, WorkbenchUpdateState } from '../types/workbench'
+import type { WorkbenchUpdateRequest, WorkbenchUpdateState, WorkbenchUpdateStatusMessage } from '../types/workbench'
 
 export type HostWindowAction = 'drag' | 'minimize' | 'maximize' | 'close'
 export type HostResizeEdge = 'left' | 'right' | 'top' | 'bottom' | 'topLeft' | 'topRight' | 'bottomLeft' | 'bottomRight'
@@ -109,6 +109,30 @@ export function useHostUpdate() {
 
 export function applyHostUpdate() {
   hostWebView()?.postMessage({ type: 'appUpdate', action: 'apply' })
+}
+
+export function checkHostUpdate() {
+  hostWebView()?.postMessage({ type: 'appUpdate', action: 'check' })
+}
+
+export function useHostUpdateStatus() {
+  const [status, setStatus] = useState<WorkbenchUpdateStatusMessage>(() => ({
+    type: 'appUpdateStatus',
+    currentVersion: window.__WORKBENCH_CONFIG__?.appVersion ?? '1.3.0',
+    status: hostWebView() ? 'idle' : 'uninstalled',
+    message: hostWebView() ? undefined : '当前通过浏览器访问，请在桌面客户端中检查软件更新。',
+  }))
+  useEffect(() => {
+    const webview = hostWebView()
+    if (!webview) return
+    function receive(event: { data: unknown }) {
+      const message = event.data as WorkbenchUpdateStatusMessage | null
+      if (message?.type === 'appUpdateStatus') setStatus(message)
+    }
+    webview.addEventListener('message', receive)
+    return () => webview.removeEventListener('message', receive)
+  }, [])
+  return status
 }
 
 export function useHostAppAvatar() {

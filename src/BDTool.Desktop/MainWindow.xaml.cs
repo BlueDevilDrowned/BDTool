@@ -15,6 +15,7 @@ public partial class MainWindow : Window
 {
     private readonly WorkbenchLoopbackGateway _gateway;
     private readonly Action<string> _onThemeChanged;
+    private readonly AppUpdaterService _updater;
     private bool _initialized;
     private Task? _initTask;
     private string? _initError;
@@ -24,15 +25,22 @@ public partial class MainWindow : Window
 
     private string _currentTheme = "dark";
 
-    public MainWindow(WorkbenchLoopbackGateway gateway, Action<string> onThemeChanged)
+    public MainWindow(
+        WorkbenchLoopbackGateway gateway,
+        Action<string> onThemeChanged,
+        Func<Task>? prepareForUpdateRestartAsync = null)
     {
         _gateway = gateway ?? throw new ArgumentNullException(nameof(gateway));
         _onThemeChanged = onThemeChanged ?? throw new ArgumentNullException(nameof(onThemeChanged));
+        _updater = new AppUpdaterService(
+            PostWebMessageJsonFromAnyThread,
+            prepareForUpdateRestartAsync ?? (() => Task.CompletedTask));
         InitializeComponent();
         ApplyResolution(_gateway.ReadDefaultResolution());
 
         SourceInitialized += (_, _) => ApplyTitleBarTheme(_gateway.ReadTheme());
         Loaded += async (_, _) => await EnsureInitializedAsync();
+        Closed += (_, _) => _updater.Dispose();
         StateChanged += (_, _) =>
         {
             Browser.Margin = WindowState == WindowState.Maximized ? new Thickness(0) : new Thickness(4);
@@ -171,7 +179,8 @@ public partial class MainWindow : Window
                 protocolVersion = WorkbenchJson.ProtocolVersion,
                 theme,
                 titleBar = "custom",
-                appAvatarUrl = "/avatars/app.png"
+                appAvatarUrl = "/avatars/app.png",
+                appVersion = _updater.CurrentVersion
             });
             var originLiteral = JsonSerializer.Serialize(exactOrigin);
             await core.AddScriptToExecuteOnDocumentCreatedAsync(
@@ -253,6 +262,13 @@ public partial class MainWindow : Window
                             ? resProp.GetString()
                             : null;
                         HandleWindowAction(actionProp.GetString(), edge, resolution);
+                    }
+                    break;
+
+                case "appUpdate":
+                    if (root.TryGetProperty("action", out var updateAction) && updateAction.ValueKind == JsonValueKind.String)
+                    {
+                        _ = _updater.HandleActionAsync(updateAction.GetString());
                     }
                     break;
             }
@@ -342,6 +358,20 @@ public partial class MainWindow : Window
         }
 
         try { DragMove(); } catch { }
+    }
+
+    private void PostWebMessageJsonFromAnyThread(string json)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            try
+            {
+                Browser.CoreWebView2?.PostWebMessageAsJson(json);
+            }
+            catch
+            {
+            }
+        });
     }
 
     private void PostWindowState()

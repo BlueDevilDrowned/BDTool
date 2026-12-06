@@ -49,6 +49,8 @@ public sealed class FilePluginRegistryStore : IPluginRegistryStore
         _defaultExternalPluginsDir = Path.Combine(_storeDirectory, "plugins");
     }
 
+    public string ManagedExternalPluginsDirectory => _defaultExternalPluginsDir;
+
     public void RegisterBuiltInManifests(IEnumerable<PluginManifest> manifests)
     {
         if (manifests is null) throw new ArgumentNullException(nameof(manifests));
@@ -228,6 +230,46 @@ public sealed class FilePluginRegistryStore : IPluginRegistryStore
         }
     }
 
+    public PluginRuntimeInfo ApplyExternalPluginUpdate(string pluginId, string directoryPath)
+    {
+        if (string.IsNullOrWhiteSpace(pluginId))
+        {
+            throw new ArgumentException("插件 ID 不能为空。", nameof(pluginId));
+        }
+
+        if (string.IsNullOrWhiteSpace(directoryPath))
+        {
+            throw new ArgumentException("更新后插件目录不能为空。", nameof(directoryPath));
+        }
+
+        var fullDir = Path.GetFullPath(directoryPath.Trim());
+        var parsed = LoadExternalManifestFromDirectory(fullDir)
+            ?? throw new InvalidDataException($"目录中未找到有效的 {ExternalManifestFileName}：{fullDir}");
+
+        if (!string.Equals(parsed.Manifest.Id, pluginId.Trim(), StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException($"更新包插件 ID（{parsed.Manifest.Id}）与目标插件（{pluginId}）不一致。");
+        }
+
+        lock (_syncRoot)
+        {
+            if (_builtInManifests.Any(m => string.Equals(m.Id, pluginId, StringComparison.Ordinal)))
+            {
+                throw new InvalidOperationException("内置插件随客户端同步更新，不能通过外部插件目录更新。");
+            }
+
+            var doc = LoadStateDocument();
+            doc.ExternalPluginDirs[parsed.Manifest.Id] = fullDir;
+            if (!doc.Entries.ContainsKey(parsed.Manifest.Id))
+            {
+                doc.Entries[parsed.Manifest.Id] = new StoredPluginEntry { GlobalEnabled = true };
+            }
+
+            SaveStateDocument(doc);
+            return BuildRuntimeInfo(parsed.Manifest, doc, null, parsed.Contributions);
+        }
+    }
+
     public bool RemoveExternalPlugin(string pluginId)
     {
         if (string.IsNullOrWhiteSpace(pluginId)) return false;
@@ -344,7 +386,11 @@ public sealed class FilePluginRegistryStore : IPluginRegistryStore
                 Permissions = raw.Permissions.Where(p => !string.IsNullOrWhiteSpace(p)).Select(p => p.Trim()).Distinct(StringComparer.Ordinal).ToList(),
                 Slots = slots,
                 SourceKind = PluginSourceKinds.External,
-                RootPath = Path.GetFullPath(directoryPath)
+                RootPath = Path.GetFullPath(directoryPath),
+                UpdateUrl = string.IsNullOrWhiteSpace(raw.UpdateUrl) ? null : raw.UpdateUrl.Trim(),
+                DownloadUrl = string.IsNullOrWhiteSpace(raw.DownloadUrl) ? null : raw.DownloadUrl.Trim(),
+                PackageSha256 = string.IsNullOrWhiteSpace(raw.Sha256) ? null : raw.Sha256.Trim().ToLowerInvariant(),
+                ReleaseNotes = string.IsNullOrWhiteSpace(raw.ReleaseNotes) ? null : raw.ReleaseNotes.Trim()
             };
 
             return (manifest, raw.Contributes);

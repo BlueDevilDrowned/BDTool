@@ -1,13 +1,13 @@
 import { useEffect, useState } from 'react'
 import { useStore } from 'zustand'
 import { useShallow } from 'zustand/react/shallow'
-import { Archive, Blocks, Bot, Cable, FileText, FolderOpen, KeyRound, Keyboard, Network, RotateCcw, Search, Settings2, Sparkles, Trash2 } from 'lucide-react'
+import { Archive, Blocks, Bot, Cable, Download, FileText, FolderOpen, KeyRound, Keyboard, Network, RefreshCw, RotateCcw, Search, Settings2, Sparkles, Trash2 } from 'lucide-react'
 import type { WorkbenchPreferences, WorkbenchEcosystemSection, WorkbenchEcosystemResponse as EcosystemResponse, WorkbenchSkillSyncRequest as SkillSyncRequest, WorkbenchSkillSyncResult as SkillSyncResult } from '../types/workbench'
 import { errorText } from '../lib/api'
 import { recommendedMonoFonts, recommendedSansFonts } from '../lib/font'
 import { transitionTheme } from '../lib/theme'
 import { fontSizeLimits, paneLimits, defaultWindowResolution, windowResolutionPresets } from '../lib/preferences'
-import { sendWindowResolution } from '../lib/hostWindow'
+import { applyHostUpdate, checkHostUpdate, sendWindowResolution, useHostUpdateStatus } from '../lib/hostWindow'
 import { relativeTime } from '../lib/time'
 import type { Workbench } from '../store/workbenchStore'
 import { AgentMark, Dialog, ErrorLine } from './ui'
@@ -64,6 +64,7 @@ function General({ workbench, theme }: { workbench: Workbench; theme: WorkbenchP
   const fontSize = preferences.fontSize ?? fontSizeLimits.initial
   const windowResolution = preferences.windowResolution || defaultWindowResolution
   const isDefaultFont = !fontFamily && !monoFontFamily && fontSize === fontSizeLimits.initial
+  const updateStatus = useHostUpdateStatus()
 
   useEffect(() => {
     const loadFonts = workbench.api.fonts
@@ -147,6 +148,41 @@ function General({ workbench, theme }: { workbench: Workbench; theme: WorkbenchP
       <div className="settings-font-preview" aria-label="字体实时预览">
         <p>实时预览：MieDeck 工作台让多 Agent 协作更顺手 0123456789</p>
         <code>const fontPreview = &#123; sans: &quot;{fontFamily || 'System Default'}&quot;, size: {fontSize} &#125;</code>
+      </div>
+    </fieldset>
+    <fieldset className="settings-card" aria-label="客户端更新">
+      <h3>客户端软件更新</h3>
+      <div className="settings-row">
+        <span>
+          <strong>BDTool Studio · v{updateStatus.currentVersion}</strong>
+          <small>
+            {updateStatus.status === 'checking' && '正在检查 GitHub Releases 新版本…'}
+            {updateStatus.status === 'available' && `发现新版 v${updateStatus.latestVersion}（内置插件与 MCP 服务将同步升级）`}
+            {updateStatus.status === 'downloading' && `正在下载 v${updateStatus.latestVersion}（${updateStatus.progress ?? 0}%）…`}
+            {updateStatus.status === 'restarting' && '下载完成，正在重启并应用更新…'}
+            {updateStatus.status === 'upToDate' && (updateStatus.message || `当前已是最新版本 v${updateStatus.currentVersion}`)}
+            {updateStatus.status === 'error' && `检查更新失败：${updateStatus.error || '未知错误'}`}
+            {(updateStatus.status === 'idle' || updateStatus.status === 'uninstalled') &&
+              (updateStatus.message || '包含客户端本体与 6 个内置插件；外部扩展请在「插件专区」独立更新')}
+          </small>
+        </span>
+        <div className="bdtool-actions">
+          {updateStatus.status === 'available' ? (
+            <button type="button" className="primary-button" onClick={applyHostUpdate}>
+              <Download size={14} />更新至 v{updateStatus.latestVersion}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={updateStatus.status === 'checking' || updateStatus.status === 'downloading' || updateStatus.status === 'restarting'}
+              onClick={checkHostUpdate}
+            >
+              <RefreshCw size={14} className={updateStatus.status === 'checking' ? 'spin' : undefined} />
+              {updateStatus.status === 'checking' ? '检查中…' : '检查客户端更新'}
+            </button>
+          )}
+        </div>
       </div>
     </fieldset>
   </>
