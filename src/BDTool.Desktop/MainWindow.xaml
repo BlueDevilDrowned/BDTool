@@ -9,7 +9,7 @@
     Height="900"
     MinWidth="640"
     MinHeight="480"
-    WindowStartupLocation="CenterScreen"
+    WindowStartupLocation="Manual"
     Background="{DynamicResource brush.background.canvas}"
     FontFamily="{StaticResource font.ui}"
     Foreground="{DynamicResource brush.text.primary}"

@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Xml.Linq;
 using BDTool.Contracts;
 using BDTool.Contracts.Errors;
 using BDTool.Contracts.Operations;
@@ -19,7 +20,7 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
 {
     private const int DefaultMaxDiagnostics = 50;
     private const int MaxDiagnosticsLimit = 500;
-    private const int MaxTailLines = 4000;
+    private const int MaxTailLines = 8000;
     private const long MaxTailReadBytes = 2 * 1024 * 1024;
     private static readonly TimeSpan BuildTimeout = TimeSpan.FromSeconds(30);
 
@@ -200,7 +201,7 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
             return Fail(ErrorCodes.ExecutionFailed, "读取 Unity Editor.log 失败：" + ex.Message, projectRoot, logPath);
         }
 
-        var blockStart = FindLatestCompilationBlockStart(lines);
+        var blockStart = FindLatestCompilationBlockStart(lines, projectRoot);
         var diagnostics = ParseDiagnostics(lines.Skip(blockStart), projectRoot, "editor-log", maxDiagnostics, out var errorCount, out var warningCount);
 
         var summary = errorCount > 0
@@ -233,6 +234,91 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
         var targetFileName = Path.GetFileName(targetPath);
         var commandDisplay = $"dotnet build \"{targetFileName}\" --no-restore --nologo -v q";
 
+        var firstRun = await RunDotnetCommandAsync(
+            projectRoot,
+            ["build", targetPath, "--no-restore", "--nologo", "-v", "q"],
+            cancellationToken).ConfigureAwait(false);
+        if (firstRun.ErrorResult is not null)
+        {
+            if (firstRun.ErrorResult.Data is not null)
+            {
+                firstRun.ErrorResult.Data.BuildCommandRan = commandDisplay;
+            }
+
+            return firstRun.ErrorResult;
+        }
+
+        var combinedText = firstRun.Stdout + "\n" + firstRun.Stderr;
+        var combinedLines = SplitLines(firstRun.Stdout).Concat(SplitLines(firstRun.Stderr)).ToList();
+        var diagnostics = ParseDiagnostics(combinedLines, projectRoot, "dotnet", maxDiagnostics, out var errorCount, out var warningCount);
+        var exitCode = firstRun.ExitCode;
+
+        // Unity 生成的 .csproj 默认缺少 Temp/obj/*/project.assets.json；遇到 NETSDK1004 时先尝试离线/快速 restore，再回退 csc 直检。
+        if (exitCode != 0 && errorCount == 0 && combinedText.Contains("NETSDK1004", StringComparison.OrdinalIgnoreCase))
+        {
+            var restoreRun = await RunDotnetCommandAsync(
+                projectRoot,
+                ["restore", targetPath, "--nologo", "-v", "q", "--ignore-failed-sources"],
+                cancellationToken).ConfigureAwait(false);
+
+            if (restoreRun.ExitCode == 0)
+            {
+                var retryRun = await RunDotnetCommandAsync(
+                    projectRoot,
+                    ["build", targetPath, "--no-restore", "--nologo", "-v", "q"],
+                    cancellationToken).ConfigureAwait(false);
+                if (retryRun.ErrorResult is null)
+                {
+                    commandDisplay = $"dotnet restore --ignore-failed-sources && dotnet build \"{targetFileName}\" --no-restore --nologo -v q";
+                    exitCode = retryRun.ExitCode;
+                    combinedLines = SplitLines(retryRun.Stdout).Concat(SplitLines(retryRun.Stderr)).ToList();
+                    diagnostics = ParseDiagnostics(combinedLines, projectRoot, "dotnet", maxDiagnostics, out errorCount, out warningCount);
+                }
+            }
+
+            if (errorCount == 0 && exitCode != 0)
+            {
+                var cscFallback = await TryDiagnoseViaDirectCscAsync(projectRoot, targetPath, maxDiagnostics, cancellationToken)
+                    .ConfigureAwait(false);
+                if (cscFallback is not null)
+                {
+                    return cscFallback;
+                }
+            }
+        }
+
+        var hasErrors = errorCount > 0 || exitCode != 0;
+        var summary = errorCount > 0
+            ? $"离线 dotnet build 检测到 {errorCount} 个编译错误、{warningCount} 个警告（退出码={exitCode}，返回 {diagnostics.Count} 条明细）。"
+            : exitCode == 0
+                ? $"离线 dotnet build 编译通过（警告={warningCount}）。"
+                : $"离线 dotnet build 退出码={exitCode}，未解析到标准 CS 诊断（警告={warningCount}）。";
+
+        return new OperationResult<UnityCompileDiagnoseData>
+        {
+            Status = OperationStatus.Completed,
+            Data = new UnityCompileDiagnoseData
+            {
+                ProjectPath = projectRoot,
+                ModeUsed = "dotnet",
+                HasErrors = hasErrors,
+                ErrorCount = errorCount,
+                WarningCount = warningCount,
+                BuildCommandRan = commandDisplay,
+                ExitCode = exitCode,
+                Diagnostics = diagnostics,
+                Summary = summary
+            }
+        };
+    }
+
+    private sealed record DotnetRunOutcome(int ExitCode, string Stdout, string Stderr, OperationResult<UnityCompileDiagnoseData>? ErrorResult);
+
+    private async Task<DotnetRunOutcome> RunDotnetCommandAsync(
+        string projectRoot,
+        IReadOnlyList<string> arguments,
+        CancellationToken cancellationToken)
+    {
         var startInfo = new ProcessStartInfo
         {
             FileName = _dotnetExecutable,
@@ -244,12 +330,11 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
             UseShellExecute = false,
             CreateNoWindow = true
         };
-        startInfo.ArgumentList.Add("build");
-        startInfo.ArgumentList.Add(targetPath);
-        startInfo.ArgumentList.Add("--no-restore");
-        startInfo.ArgumentList.Add("--nologo");
-        startInfo.ArgumentList.Add("-v");
-        startInfo.ArgumentList.Add("q");
+        foreach (var arg in arguments)
+        {
+            startInfo.ArgumentList.Add(arg);
+        }
+
         startInfo.Environment["DOTNET_CLI_UI_LANGUAGE"] = "en-US";
         startInfo.Environment["VSLANG"] = "1033";
 
@@ -260,12 +345,14 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
         }
         catch (Exception ex) when (ex is Win32Exception or FileNotFoundException or InvalidOperationException)
         {
-            return Fail(ErrorCodes.PreconditionFailed, "无法启动 dotnet CLI：" + ex.Message, projectRoot, buildCommandRan: commandDisplay);
+            return new DotnetRunOutcome(-1, string.Empty, string.Empty,
+                Fail(ErrorCodes.PreconditionFailed, "无法启动 dotnet CLI：" + ex.Message, projectRoot));
         }
 
         if (process is null)
         {
-            return Fail(ErrorCodes.ExecutionFailed, "启动 dotnet build 进程失败。", projectRoot, buildCommandRan: commandDisplay);
+            return new DotnetRunOutcome(-1, string.Empty, string.Empty,
+                Fail(ErrorCodes.ExecutionFailed, "启动 dotnet CLI 进程失败。", projectRoot));
         }
 
         using (process)
@@ -277,51 +364,256 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
                 var stdoutTask = process.StandardOutput.ReadToEndAsync(timeoutCts.Token);
                 var stderrTask = process.StandardError.ReadToEndAsync(timeoutCts.Token);
                 var waitTask = process.WaitForExitAsync(timeoutCts.Token);
-
                 await Task.WhenAll(stdoutTask, stderrTask, waitTask).ConfigureAwait(false);
-
-                var combinedLines = SplitLines(await stdoutTask.ConfigureAwait(false))
-                    .Concat(SplitLines(await stderrTask.ConfigureAwait(false)));
-                var diagnostics = ParseDiagnostics(combinedLines, projectRoot, "dotnet", maxDiagnostics, out var errorCount, out var warningCount);
-                var exitCode = process.ExitCode;
-                var hasErrors = errorCount > 0 || exitCode != 0;
-
-                var summary = errorCount > 0
-                    ? $"离线 dotnet build 检测到 {errorCount} 个编译错误、{warningCount} 个警告（退出码={exitCode}，返回 {diagnostics.Count} 条明细）。"
-                    : exitCode == 0
-                        ? $"离线 dotnet build 编译通过（警告={warningCount}）。"
-                        : $"离线 dotnet build 退出码={exitCode}，未解析到标准 CS 诊断（警告={warningCount}）。";
-
-                return new OperationResult<UnityCompileDiagnoseData>
-                {
-                    Status = OperationStatus.Completed,
-                    Data = new UnityCompileDiagnoseData
-                    {
-                        ProjectPath = projectRoot,
-                        ModeUsed = "dotnet",
-                        HasErrors = hasErrors,
-                        ErrorCount = errorCount,
-                        WarningCount = warningCount,
-                        BuildCommandRan = commandDisplay,
-                        ExitCode = exitCode,
-                        Diagnostics = diagnostics,
-                        Summary = summary
-                    }
-                };
+                return new DotnetRunOutcome(
+                    process.ExitCode,
+                    await stdoutTask.ConfigureAwait(false),
+                    await stderrTask.ConfigureAwait(false),
+                    null);
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
                 TryKillProcess(process);
-                return Fail(
-                    ErrorCodes.Timeout,
-                    $"离线 dotnet build 执行超时（超过 {(int)BuildTimeout.TotalSeconds}s）。",
-                    projectRoot,
-                    buildCommandRan: commandDisplay);
+                return new DotnetRunOutcome(-1, string.Empty, string.Empty,
+                    Fail(ErrorCodes.Timeout, $"离线 dotnet build 执行超时（超过 {(int)BuildTimeout.TotalSeconds}s）。", projectRoot));
             }
             catch (OperationCanceledException)
             {
                 TryKillProcess(process);
                 throw;
+            }
+        }
+    }
+
+    private async Task<OperationResult<UnityCompileDiagnoseData>?> TryDiagnoseViaDirectCscAsync(
+        string projectRoot,
+        string targetPath,
+        int maxDiagnostics,
+        CancellationToken cancellationToken)
+    {
+        var csprojPath = ResolvePrimaryCsproj(projectRoot, targetPath);
+        if (csprojPath is null || !File.Exists(csprojPath))
+        {
+            return null;
+        }
+
+        var cscDllPath = FindDotnetSdkCscDll();
+        if (cscDllPath is null)
+        {
+            return null;
+        }
+
+        XDocument csproj;
+        try
+        {
+            csproj = XDocument.Parse(await File.ReadAllTextAsync(csprojPath, cancellationToken).ConfigureAwait(false));
+        }
+        catch
+        {
+            return null;
+        }
+
+        var compileFiles = csproj.Descendants()
+            .Where(e => e.Name.LocalName == "Compile")
+            .Select(e => e.Attribute("Include")?.Value)
+            .Where(v => !string.IsNullOrWhiteSpace(v))
+            .Select(v => Path.GetFullPath(Path.Combine(projectRoot, v!)))
+            .Where(File.Exists)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (compileFiles.Count == 0)
+        {
+            return null;
+        }
+
+        var references = csproj.Descendants()
+            .Where(e => e.Name.LocalName == "Reference")
+            .Select(e => e.Elements().FirstOrDefault(c => c.Name.LocalName == "HintPath")?.Value)
+            .Where(v => !string.IsNullOrWhiteSpace(v) && File.Exists(v))
+            .Select(v => v!)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var defineConstants = csproj.Descendants()
+            .Where(e => e.Name.LocalName == "DefineConstants")
+            .Select(e => e.Value)
+            .FirstOrDefault() ?? string.Empty;
+
+        var allowUnsafe = csproj.Descendants()
+            .Where(e => e.Name.LocalName == "AllowUnsafeBlocks")
+            .Any(e => string.Equals(e.Value.Trim(), "true", StringComparison.OrdinalIgnoreCase));
+
+        var tempDir = Path.Combine(Path.GetTempPath(), "bdtool-csc-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var rspPath = Path.Combine(tempDir, "compile.rsp");
+            var outDll = Path.Combine(tempDir, "probe.dll");
+            var rspLines = new List<string>
+            {
+                "-nologo",
+                "-noconfig",
+                "-nostdlib+",
+                "-t:library",
+                $"-out:\"{outDll}\""
+            };
+            if (allowUnsafe)
+            {
+                rspLines.Add("-unsafe+");
+            }
+
+            foreach (var def in defineConstants.Split([';', ',', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (!def.StartsWith('$'))
+                {
+                    rspLines.Add($"-define:{def}");
+                }
+            }
+
+            // 尝试附带 Unity 或 .NET SDK 的 netstandard.dll / mscorlib 基础引用。
+            foreach (var baseRef in FindNetStandardFallbackRefs(references))
+            {
+                rspLines.Add($"-r:\"{baseRef}\"");
+            }
+
+            foreach (var r in references)
+            {
+                rspLines.Add($"-r:\"{r}\"");
+            }
+
+            foreach (var f in compileFiles)
+            {
+                rspLines.Add($"\"{f}\"");
+            }
+
+            await File.WriteAllLinesAsync(rspPath, rspLines, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+            var cscRun = await RunDotnetCommandAsync(
+                projectRoot,
+                [cscDllPath, $"@{rspPath}"],
+                cancellationToken).ConfigureAwait(false);
+            if (cscRun.ErrorResult is not null)
+            {
+                return null;
+            }
+
+            var cscLines = SplitLines(cscRun.Stdout).Concat(SplitLines(cscRun.Stderr));
+            var diagnostics = ParseDiagnostics(cscLines, projectRoot, "csc-fallback", maxDiagnostics, out var errorCount, out var warningCount);
+            if (errorCount == 0 && cscRun.ExitCode != 0)
+            {
+                return null;
+            }
+
+            return new OperationResult<UnityCompileDiagnoseData>
+            {
+                Status = OperationStatus.Completed,
+                Data = new UnityCompileDiagnoseData
+                {
+                    ProjectPath = projectRoot,
+                    ModeUsed = "dotnet-csc",
+                    HasErrors = errorCount > 0 || cscRun.ExitCode != 0,
+                    ErrorCount = errorCount,
+                    WarningCount = warningCount,
+                    BuildCommandRan = $"dotnet \"{Path.GetFileName(cscDllPath)}\" @{Path.GetFileName(rspPath)}",
+                    ExitCode = cscRun.ExitCode,
+                    Diagnostics = diagnostics,
+                    Summary = errorCount > 0
+                        ? $"离线 csc 兜底检测到 {errorCount} 个编译错误、{warningCount} 个警告（返回 {diagnostics.Count} 条明细）。"
+                        : $"离线 csc 兜底编译通过（警告={warningCount}）。"
+                }
+            };
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    private static string? ResolvePrimaryCsproj(string projectRoot, string targetPath)
+    {
+        if (targetPath.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
+        {
+            return targetPath;
+        }
+
+        var direct = Path.Combine(projectRoot, "Assembly-CSharp.csproj");
+        if (File.Exists(direct))
+        {
+            return direct;
+        }
+
+        return Directory.EnumerateFiles(projectRoot, "Assembly-CSharp*.csproj", SearchOption.TopDirectoryOnly)
+            .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+            .FirstOrDefault();
+    }
+
+    private static string? FindDotnetSdkCscDll()
+    {
+        try
+        {
+            var dotnetRoot = Path.GetDirectoryName(typeof(object).Assembly.Location);
+            // typeof(object) is under shared/Microsoft.NETCore.App/<ver>; walk up to dotnet root.
+            var dir = dotnetRoot is null ? null : new DirectoryInfo(dotnetRoot);
+            while (dir is not null && !Directory.Exists(Path.Combine(dir.FullName, "sdk")))
+            {
+                dir = dir.Parent;
+            }
+
+            if (dir is null)
+            {
+                return null;
+            }
+
+            var sdkRoot = Path.Combine(dir.FullName, "sdk");
+            return Directory.EnumerateDirectories(sdkRoot)
+                .OrderByDescending(d => d, StringComparer.OrdinalIgnoreCase)
+                .Select(d => Path.Combine(d, "Roslyn", "bincore", "csc.dll"))
+                .FirstOrDefault(File.Exists);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static IEnumerable<string> FindNetStandardFallbackRefs(IReadOnlyList<string> existingRefs)
+    {
+        if (existingRefs.Any(r => string.Equals(Path.GetFileName(r), "netstandard.dll", StringComparison.OrdinalIgnoreCase)))
+        {
+            yield break;
+        }
+
+        var managedSample = existingRefs.FirstOrDefault(r =>
+            string.Equals(Path.GetFileName(r), "UnityEngine.CoreModule.dll", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(Path.GetFileName(r), "UnityEngine.dll", StringComparison.OrdinalIgnoreCase));
+        if (!string.IsNullOrWhiteSpace(managedSample))
+        {
+            var managedRoot = Path.GetDirectoryName(managedSample);
+            var dataDir = managedRoot is null ? null : Path.GetDirectoryName(managedRoot);
+            if (!string.IsNullOrWhiteSpace(dataDir))
+            {
+                var netStdDir = Path.Combine(dataDir, "NetStandard", "ref", "2.1.0");
+                if (Directory.Exists(netStdDir))
+                {
+                    foreach (var dll in Directory.EnumerateFiles(netStdDir, "*.dll", SearchOption.TopDirectoryOnly))
+                    {
+                        yield return dll;
+                    }
+
+                    yield break;
+                }
+            }
+        }
+
+        var runtimeDir = Path.GetDirectoryName(typeof(object).Assembly.Location);
+        if (!string.IsNullOrWhiteSpace(runtimeDir))
+        {
+            foreach (var name in new[] { "System.Private.CoreLib.dll", "System.Runtime.dll", "netstandard.dll", "mscorlib.dll" })
+            {
+                var candidate = Path.Combine(runtimeDir, name);
+                if (File.Exists(candidate))
+                {
+                    yield return candidate;
+                }
             }
         }
     }
@@ -407,22 +699,69 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
         return new List<string>(queue);
     }
 
-    private static int FindLatestCompilationBlockStart(IReadOnlyList<string> lines)
+    private static int FindLatestCompilationBlockStart(IReadOnlyList<string> lines, string projectRoot)
     {
-        var blockStart = 0;
+        var engineStart = 0;
+        var blockBoundaries = new List<int> { 0 };
         for (var i = 0; i < lines.Count; i++)
         {
             var line = lines[i];
-            if (line.Contains("Initialize engine version", StringComparison.Ordinal)
-                || line.Contains("Refresh: detecting if any assets", StringComparison.Ordinal)
-                || line.Contains("Begin MonoManager ReloadAssembly", StringComparison.Ordinal)
-                || line.Contains("Recompiling all scripts", StringComparison.OrdinalIgnoreCase))
+            if (line.Contains("Initialize engine version", StringComparison.Ordinal))
             {
-                blockStart = i;
+                engineStart = i;
+                blockBoundaries.Clear();
+                blockBoundaries.Add(i);
+            }
+            else if (line.Contains("Refresh: detecting if any assets", StringComparison.Ordinal)
+                || line.Contains("Begin MonoManager ReloadAssembly", StringComparison.Ordinal)
+                || line.Contains("Recompiling all scripts", StringComparison.OrdinalIgnoreCase)
+                || line.Contains("[ScriptCompilation]", StringComparison.OrdinalIgnoreCase)
+                || line.Contains("Finished script compilation", StringComparison.OrdinalIgnoreCase))
+            {
+                if (blockBoundaries[^1] != i)
+                {
+                    blockBoundaries.Add(i);
+                }
             }
         }
 
-        return blockStart;
+        // 从最近区块向前回溯：若最新区块包含诊断则直接返回；
+        // 若最新区块是成功完成编译/域重载且无报错则停止并返回（不误报历史错误）；
+        // 若只是编译失败后的普通 Refresh 无报错，则继续回溯到刚才报错的编译块。
+        for (var b = blockBoundaries.Count - 1; b >= 0; b--)
+        {
+            var start = blockBoundaries[b];
+            var end = b + 1 < blockBoundaries.Count ? blockBoundaries[b + 1] : lines.Count;
+            if (start < engineStart)
+            {
+                break;
+            }
+
+            var slice = lines.Skip(start).Take(end - start);
+            var parsed = ParseDiagnostics(slice, projectRoot, "editor-log", 1, out var errCount, out var warnCount);
+            if (errCount > 0 || warnCount > 0 || parsed.Count > 0)
+            {
+                return start;
+            }
+
+            var hasSuccessfulCompileMarker = false;
+            for (var i = start; i < end; i++)
+            {
+                if (lines[i].Contains("Begin MonoManager ReloadAssembly", StringComparison.Ordinal)
+                    || lines[i].Contains("Finished script compilation", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasSuccessfulCompileMarker = true;
+                    break;
+                }
+            }
+
+            if (hasSuccessfulCompileMarker)
+            {
+                return start;
+            }
+        }
+
+        return blockBoundaries[^1];
     }
 
     private static List<UnityCompileDiagnosticItem> ParseDiagnostics(

@@ -97,6 +97,41 @@ public sealed class OfficialConsoleSampleTests
         Assert.True(result.RootElement.GetProperty("CompilationFailed").GetBoolean());
     }
 
+    /// <summary>Official Console 日志应保留报错消息与文件/行号/错误码，交由 ActivityContentPolicy 脱敏落盘。</summary>
+    [Fact]
+    public void NormalizeLogs_PreservesMessageAndParsesCompilerDetails()
+    {
+        using var payload = JsonDocument.Parse("""
+            {
+              "counts":{"error":1,"warn":0,"log":0},
+              "entries":[
+                {
+                  "seq": 101,
+                  "timestampUtc": "2026-12-06T12:00:00Z",
+                  "level": "error",
+                  "logType": "Error",
+                  "message": "Assets/Scripts/Broken.cs(14,9): error CS0103: The name 'badSymbol' does not exist in the current context",
+                  "stackTrace": "",
+                  "seeded": true
+                }
+              ],
+              "groundTruth":{"compilationFailed":true,"compiling":false,"ageMs":5}
+            }
+            """);
+
+        var data = JsonSerializer.Deserialize<ProjectConsoleLogData>(
+            ProjectConsoleProjection.NormalizeLogs(payload.RootElement));
+
+        Assert.NotNull(data);
+        var entry = Assert.Single(data.Entries);
+        Assert.Contains("badSymbol", entry.Message, StringComparison.Ordinal);
+        Assert.Equal("Assets/Scripts/Broken.cs", entry.File);
+        Assert.Equal(14, entry.Line);
+        Assert.Equal(9, entry.Column);
+        Assert.Equal("CS0103", entry.ErrorCode);
+        Assert.True(entry.Seeded);
+    }
+
     /// <summary>只暴露 handler 实际使用的 Editor Job 端口。</summary>
     private sealed class ConsoleStatusContext(IEditorKernel editor) : IOperationContext
     {

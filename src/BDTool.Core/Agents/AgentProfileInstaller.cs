@@ -108,8 +108,8 @@ public sealed class AgentProfileInstaller
             var existed = File.Exists(destination);
             var updated = !existed
                 || !string.Equals(
-                    File.ReadAllText(destination),
-                    source.Content,
+                    File.ReadAllText(destination).Replace("\r\n", "\n"),
+                    source.Content.Replace("\r\n", "\n"),
                     StringComparison.Ordinal);
             if (updated)
             {

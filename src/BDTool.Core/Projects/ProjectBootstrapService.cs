@@ -132,18 +132,19 @@ public sealed class ProjectBootstrapService : IProjectBootstrapService
         // 2. Skills 安装
         if (request.InstallSkills && Directory.Exists(_skillsSourceRoot))
         {
+            var (skillCount, skillsNeedUpdate) = InspectSkillsState(projectRoot);
             if (request.DryRun)
             {
-                data.SkillsInstalledCount = 2;
-                data.SkillsUpdated = true;
+                data.SkillsInstalledCount = skillCount;
+                data.SkillsUpdated = skillsNeedUpdate;
             }
-            else
+            else if (skillsNeedUpdate)
             {
                 try
                 {
                     var skillRes = new SkillInstaller(_skillsSourceRoot).Install(projectRoot);
                     data.SkillsInstalledCount = skillRes.Skills.Count;
-                    data.SkillsUpdated = skillRes.Skills.Any(s => s.Updated);
+                    data.SkillsUpdated = skillRes.Skills.Any(s => s.Updated) || skillsNeedUpdate;
                     if (skillRes.Conflicts.Count > 0)
                     {
                         errors.Add(new KernelError
@@ -170,17 +171,23 @@ public sealed class ProjectBootstrapService : IProjectBootstrapService
                     });
                 }
             }
+            else
+            {
+                data.SkillsInstalledCount = skillCount;
+                data.SkillsUpdated = false;
+            }
         }
 
         // 3. Agent Profiles 安装
         if (request.InstallAgents && Directory.Exists(_agentsSourceRoot))
         {
+            var (agentCount, agentsNeedUpdate) = InspectAgentsState(projectRoot);
             if (request.DryRun)
             {
-                data.AgentsInstalledCount = Directory.GetFiles(_agentsSourceRoot, "*.toml").Length;
-                data.AgentsUpdated = true;
+                data.AgentsInstalledCount = agentCount;
+                data.AgentsUpdated = agentsNeedUpdate;
             }
-            else
+            else if (agentsNeedUpdate)
             {
                 try
                 {
@@ -197,7 +204,7 @@ public sealed class ProjectBootstrapService : IProjectBootstrapService
                             Retryable = false
                         });
                     }
-                    else
+                    else if (data.AgentsUpdated)
                     {
                         data.ChangedFiles.Add(".codex/agents");
                     }
@@ -212,6 +219,11 @@ public sealed class ProjectBootstrapService : IProjectBootstrapService
                         Retryable = false
                     });
                 }
+            }
+            else
+            {
+                data.AgentsInstalledCount = agentCount;
+                data.AgentsUpdated = false;
             }
         }
 
@@ -288,6 +300,12 @@ public sealed class ProjectBootstrapService : IProjectBootstrapService
         {
             await ApplyGitignoreAsync(projectRoot, request.DryRun, data, errors, cancellationToken)
                 .ConfigureAwait(false);
+        }
+
+        // 7. 整理历史散落备份（.codex/config.toml.bak.* 与 .mcp.json.bak.* -> .bdtool/backups/）
+        if (!request.DryRun)
+        {
+            MigrateLegacyBackups(projectRoot);
         }
 
         var summaryBuilder = new StringBuilder();
@@ -409,11 +427,125 @@ public sealed class ProjectBootstrapService : IProjectBootstrapService
             [
                 GitignoreManagedStart,
                 ".bdtool/",
-                ".codex/config.toml.bak.*",
-                ".codex/config.toml",
+                ".codex/",
+                ".agents/",
                 ".mcp.json",
                 GitignoreManagedEnd
             ]) + newline;
+    }
+
+    private (int Count, bool NeedsUpdate) InspectSkillsState(string projectRoot)
+    {
+        var requiredSkills = new[] { "bdtool-overview", "bdtool-unity-work" };
+        var skillsDir = Path.Combine(projectRoot, ".agents", "skills");
+        var needsUpdate = false;
+
+        foreach (var skillName in requiredSkills)
+        {
+            var targetDir = Path.Combine(skillsDir, skillName);
+            var markerFile = Path.Combine(targetDir, ManagedSkillMarker.FileName);
+            var skillMd = Path.Combine(targetDir, "SKILL.md");
+            if (!Directory.Exists(targetDir) || !File.Exists(skillMd) || !File.Exists(markerFile))
+            {
+                needsUpdate = true;
+                continue;
+            }
+
+            var markerContent = File.ReadAllText(markerFile);
+            if (!ManagedSkillMarker.TryParse(markerContent, skillName, out var installedChecksum))
+            {
+                needsUpdate = true;
+                continue;
+            }
+
+            try
+            {
+                var pkg = SkillSourcePackage.Load(_skillsSourceRoot, skillName);
+                if (!string.Equals(pkg.Checksum, installedChecksum, StringComparison.OrdinalIgnoreCase))
+                {
+                    needsUpdate = true;
+                }
+            }
+            catch (SkillInstallerException)
+            {
+                needsUpdate = true;
+            }
+        }
+
+        return (requiredSkills.Length, needsUpdate);
+    }
+
+    private (int Count, bool NeedsUpdate) InspectAgentsState(string projectRoot)
+    {
+        var sourceFiles = Directory.GetFiles(_agentsSourceRoot, "*.toml", SearchOption.TopDirectoryOnly);
+        var agentsDir = Path.Combine(projectRoot, ".codex", "agents");
+        var needsUpdate = false;
+
+        foreach (var sourcePath in sourceFiles)
+        {
+            var fileName = Path.GetFileName(sourcePath);
+            var destPath = Path.Combine(agentsDir, fileName);
+            if (!File.Exists(destPath))
+            {
+                needsUpdate = true;
+                break;
+            }
+
+            var srcText = File.ReadAllText(sourcePath).Replace("\r\n", "\n");
+            var dstText = File.ReadAllText(destPath).Replace("\r\n", "\n");
+            if (!dstText.StartsWith(AgentProfileInstaller.ManagedMarker, StringComparison.Ordinal)
+                || !string.Equals(srcText, dstText, StringComparison.Ordinal))
+            {
+                needsUpdate = true;
+                break;
+            }
+        }
+
+        return (sourceFiles.Length, needsUpdate);
+    }
+
+    private static void MigrateLegacyBackups(string projectRoot)
+    {
+        try
+        {
+            var codexDir = Path.Combine(projectRoot, ".codex");
+            if (Directory.Exists(codexDir))
+            {
+                var codexBackupDir = PathPolicy.ResolveRelativePath(projectRoot, ".bdtool/backups/codex");
+                foreach (var legacy in Directory.EnumerateFiles(codexDir, "config.toml.bak.*", SearchOption.TopDirectoryOnly))
+                {
+                    Directory.CreateDirectory(codexBackupDir);
+                    var dest = Path.Combine(codexBackupDir, Path.GetFileName(legacy));
+                    if (!File.Exists(dest))
+                    {
+                        File.Move(legacy, dest);
+                    }
+                    else
+                    {
+                        File.Delete(legacy);
+                    }
+                }
+            }
+
+            var mcpBackupDir = PathPolicy.ResolveRelativePath(projectRoot, ".bdtool/backups/mcp");
+            foreach (var legacy in Directory.EnumerateFiles(projectRoot, ".mcp.json.bak.*", SearchOption.TopDirectoryOnly))
+            {
+                Directory.CreateDirectory(mcpBackupDir);
+                var dest = Path.Combine(mcpBackupDir, Path.GetFileName(legacy));
+                if (!File.Exists(dest))
+                {
+                    File.Move(legacy, dest);
+                }
+                else
+                {
+                    File.Delete(legacy);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PathPolicyException)
+        {
+            // 历史备份整理失败不阻断 bootstrap 主流程。
+        }
     }
 
     private static bool TryFindManagedBlockRange(string text, out int startOffset, out int endOffset)

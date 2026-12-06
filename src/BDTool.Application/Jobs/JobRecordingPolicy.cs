@@ -12,23 +12,33 @@ namespace BDTool.Application.Jobs;
 /// </summary>
 public static class JobRecordingPolicy
 {
-    private static readonly string[] s_jobBearingPrefixes =
-    [
-        "unity.tests.",
-        "unity.build.",
-        "unity.trace.",
-        "unity.screenshot.",
-        "workflow.",
-        "unity.addressables."
-    ];
+    private static readonly HashSet<string> s_jobBearingOperationIds = new(StringComparer.Ordinal)
+    {
+        "unity.tests.run",
+        "unity.build.validate",
+        "unity.screenshot.capture",
+        "unity.trace.session",
+        "unity.addressables.build",
+        "workflow.validate-build",
+        "workflow.author-script",
+        "workflow.verify-animator",
+        "workflow.profile-performance",
+        "workflow.runtime-debug",
+        "workflow.safe-edit-prefab",
+        "workflow.modify-component"
+    };
 
-    public static bool ShouldRecordJob(ActivityRecord activity, OperationResult result)
+    public static bool ShouldRecordJob(
+        ActivityRecord activity,
+        OperationResult result,
+        OperationDescriptor? descriptor = null)
     {
         ArgumentNullException.ThrowIfNull(activity);
         ArgumentNullException.ThrowIfNull(result);
 
         var operationId = activity.OperationId ?? string.Empty;
-        if (operationId.StartsWith("job.", StringComparison.Ordinal))
+        if (operationId.StartsWith("job.", StringComparison.Ordinal)
+            || operationId.EndsWith(".status", StringComparison.Ordinal))
         {
             return false;
         }
@@ -44,14 +54,6 @@ public static class JobRecordingPolicy
             return true;
         }
 
-        foreach (var prefix in s_jobBearingPrefixes)
-        {
-            if (operationId.StartsWith(prefix, StringComparison.Ordinal))
-            {
-                return true;
-            }
-        }
-
-        return false;
+        return s_jobBearingOperationIds.Contains(operationId);
     }
 }

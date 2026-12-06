@@ -111,9 +111,9 @@ internal static class McpCommandLine
                         return Fail(result, "重复选项 --editor-provider。");
                     }
 
-                    if (!TryReadValue(args, ref index, out var provider) || provider is not ("auto" or "akio" or "official"))
+                    if (!TryReadValue(args, ref index, out var provider) || provider is not ("auto" or "akio" or "official" or "both"))
                     {
-                        return Fail(result, "--editor-provider 只支持 auto、akio 或 official。");
+                        return Fail(result, "--editor-provider 只支持 auto、akio、official 或 both。");
                     }
 
                     providerSeen = true;

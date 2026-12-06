@@ -25,6 +25,7 @@ public partial class MainWindow : Window
     private Point _lastDragPoint;
 
     private string _currentTheme = "dark";
+    private readonly string _startupResolution;
 
     public MainWindow(
         WorkbenchLoopbackGateway gateway,
@@ -36,10 +37,16 @@ public partial class MainWindow : Window
         _updater = new AppUpdaterService(
             PostWebMessageJsonFromAnyThread,
             prepareForUpdateRestartAsync ?? (() => Task.CompletedTask));
+        _startupResolution = _gateway.ReadDefaultResolution();
         InitializeComponent();
-        ApplyResolution(_gateway.ReadDefaultResolution());
+        WindowStartupLocation = WindowStartupLocation.Manual;
+        ApplyResolutionBeforeHwnd(_startupResolution);
 
-        SourceInitialized += (_, _) => ApplyTitleBarTheme(_gateway.ReadTheme());
+        SourceInitialized += (_, _) =>
+        {
+            ApplyTitleBarTheme(_gateway.ReadTheme());
+            ApplyResolution(_startupResolution);
+        };
         Loaded += async (_, _) => await EnsureInitializedAsync();
         Closed += (_, _) => _updater.Dispose();
         StateChanged += (_, _) =>
@@ -50,6 +57,53 @@ public partial class MainWindow : Window
         };
     }
 
+    private void ApplyResolutionBeforeHwnd(string? resolution)
+    {
+        if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("BDTOOL_CAPTURE_PATH")))
+        {
+            return;
+        }
+
+        WorkbenchWorkspaceStore.TryParseWindowResolution(resolution, out var targetWidth, out var targetHeight, out _);
+        var monitor = GetCursorPos(out var cursor)
+            ? MonitorFromPoint(cursor, MonitorDefaultToNearest)
+            : MonitorFromPoint(default, MonitorDefaultToPrimary);
+        if (TryGetMonitorMetrics(monitor, out var workArea, out var scaleX, out var scaleY))
+        {
+            var workW = Math.Max(1, workArea.Right - workArea.Left);
+            var workH = Math.Max(1, workArea.Bottom - workArea.Top);
+            var minPhysW = (int)Math.Ceiling(MinWidth * scaleX);
+            var minPhysH = (int)Math.Ceiling(MinHeight * scaleY);
+            var physW = Math.Clamp(targetWidth, Math.Min(minPhysW, workW), workW);
+            var physH = Math.Clamp(targetHeight, Math.Min(minPhysH, workH), workH);
+            var physX = workArea.Left + (workW - physW) / 2;
+            var physY = workArea.Top + (workH - physH) / 2;
+
+            // Window 尚未创建 HWND 前先按主显示器 DPI 计算逻辑坐标作为初始值，SourceInitialized 后会用 SetWindowPos 精确落位。
+            var primaryScale = GetPrimaryDpiScale();
+            Width = physW / primaryScale.X;
+            Height = physH / primaryScale.Y;
+            Left = physX / primaryScale.X;
+            Top = physY / primaryScale.Y;
+        }
+        else
+        {
+            var area = SystemParameters.WorkArea;
+            if (area.Width > 0 && area.Height > 0)
+            {
+                Width = Math.Min(targetWidth, Math.Max(MinWidth, area.Width));
+                Height = Math.Min(targetHeight, Math.Max(MinHeight, area.Height));
+                Left = area.Left + (area.Width - Width) / 2;
+                Top = area.Top + (area.Height - Height) / 2;
+            }
+            else
+            {
+                Width = Math.Max(MinWidth, targetWidth);
+                Height = Math.Max(MinHeight, targetHeight);
+            }
+        }
+    }
+
     private void ApplyResolution(string? resolution)
     {
         if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("BDTOOL_CAPTURE_PATH")))
@@ -57,22 +111,118 @@ public partial class MainWindow : Window
             return;
         }
 
-        WorkbenchWorkspaceStore.TryParseWindowResolution(resolution, out var targetWidth, out var targetHeight, out var maximized);
-        var area = SystemParameters.WorkArea;
-        if (area.Width > 0 && area.Height > 0)
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd == IntPtr.Zero)
         {
-            Width = Math.Min(targetWidth, Math.Max(MinWidth, area.Width));
-            Height = Math.Min(targetHeight, Math.Max(MinHeight, area.Height));
-            Left = area.Left + (area.Width - Width) / 2;
-            Top = area.Top + (area.Height - Height) / 2;
-        }
-        else
-        {
-            Width = Math.Max(MinWidth, targetWidth);
-            Height = Math.Max(MinHeight, targetHeight);
+            ApplyResolutionBeforeHwnd(resolution);
+            return;
         }
 
-        WindowState = maximized ? WindowState.Maximized : WindowState.Normal;
+        WorkbenchWorkspaceStore.TryParseWindowResolution(resolution, out var targetWidth, out var targetHeight, out var maximized);
+        var monitor = MonitorFromWindow(hwnd, MonitorDefaultToNearest);
+        if (!TryGetMonitorMetrics(monitor, out var workArea, out var scaleX, out var scaleY))
+        {
+            var area = SystemParameters.WorkArea;
+            if (WindowState != WindowState.Normal)
+            {
+                WindowState = WindowState.Normal;
+            }
+
+            if (area.Width > 0 && area.Height > 0)
+            {
+                Width = Math.Min(targetWidth, Math.Max(MinWidth, area.Width));
+                Height = Math.Min(targetHeight, Math.Max(MinHeight, area.Height));
+                Left = area.Left + (area.Width - Width) / 2;
+                Top = area.Top + (area.Height - Height) / 2;
+            }
+            else
+            {
+                Width = Math.Max(MinWidth, targetWidth);
+                Height = Math.Max(MinHeight, targetHeight);
+            }
+
+            WindowState = maximized ? WindowState.Maximized : WindowState.Normal;
+            Browser.Margin = WindowState == WindowState.Maximized ? new Thickness(0) : new Thickness(4);
+            ApplyWindowChromeRounding(_currentTheme);
+            return;
+        }
+
+        var workW = Math.Max(1, workArea.Right - workArea.Left);
+        var workH = Math.Max(1, workArea.Bottom - workArea.Top);
+        var minPhysW = (int)Math.Ceiling(MinWidth * scaleX);
+        var minPhysH = (int)Math.Ceiling(MinHeight * scaleY);
+        var physW = Math.Clamp(targetWidth, Math.Min(minPhysW, workW), workW);
+        var physH = Math.Clamp(targetHeight, Math.Min(minPhysH, workH), workH);
+        var physX = workArea.Left + (workW - physW) / 2;
+        var physY = workArea.Top + (workH - physH) / 2;
+
+        if (WindowState != WindowState.Normal)
+        {
+            WindowState = WindowState.Normal;
+        }
+
+        // 先用 Win32 SetWindowPos 按真实物理像素落位到目标显示器；窗口尚未 Loaded 时同步写入逻辑坐标以免 Show() 阶段被旧尺寸覆盖。
+        SetWindowPos(hwnd, IntPtr.Zero, physX, physY, physW, physH, SwpNoZOrder | SwpNoActivate);
+        if (!IsLoaded)
+        {
+            if (TryGetMonitorMetrics(MonitorFromWindow(hwnd, MonitorDefaultToNearest), out _, out var activeScaleX, out var activeScaleY))
+            {
+                scaleX = activeScaleX;
+                scaleY = activeScaleY;
+            }
+
+            Width = physW / scaleX;
+            Height = physH / scaleY;
+            Left = physX / scaleX;
+            Top = physY / scaleY;
+        }
+
+        if (maximized)
+        {
+            WindowState = WindowState.Maximized;
+        }
+
+        Browser.Margin = WindowState == WindowState.Maximized ? new Thickness(0) : new Thickness(4);
+        ApplyWindowChromeRounding(_currentTheme);
+    }
+
+    private static (double X, double Y) GetPrimaryDpiScale()
+    {
+        var primary = MonitorFromPoint(default, MonitorDefaultToPrimary);
+        return TryGetMonitorMetrics(primary, out _, out var sx, out var sy) ? (sx, sy) : (1.0, 1.0);
+    }
+
+    private static bool TryGetMonitorMetrics(IntPtr hMonitor, out NativeRect workArea, out double scaleX, out double scaleY)
+    {
+        workArea = default;
+        scaleX = 1.0;
+        scaleY = 1.0;
+        if (hMonitor == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        var info = new MonitorInfo { cbSize = Marshal.SizeOf<MonitorInfo>() };
+        if (!GetMonitorInfo(hMonitor, ref info))
+        {
+            return false;
+        }
+
+        workArea = info.rcWork;
+        try
+        {
+            if (GetDpiForMonitor(hMonitor, MdtEffectiveDpi, out var dpiX, out var dpiY) == 0 && dpiX > 0 && dpiY > 0)
+            {
+                scaleX = dpiX / 96.0;
+                scaleY = dpiY / 96.0;
+            }
+        }
+        catch
+        {
+            // 非 Windows 8.1+ 或缺少 shcore 时回退 96 DPI。
+        }
+
+        return true;
     }
 
     public async Task InitializeAndCaptureAsync(string capturePath, string? themeOverride, string? script)
@@ -480,12 +630,44 @@ public partial class MainWindow : Window
     private const int DwmwaBorderColor = 34;
     private const int DwmwcpDoNotRound = 1;
     private const int DwmwcpRound = 2;
+    private const uint MonitorDefaultToPrimary = 1;
+    private const uint MonitorDefaultToNearest = 2;
+    private const int MdtEffectiveDpi = 0;
+    private const uint SwpNoZOrder = 0x0004;
+    private const uint SwpNoActivate = 0x0010;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct NativePoint { public int X; public int Y; }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect { public int Left; public int Top; public int Right; public int Bottom; }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+    private struct MonitorInfo
+    {
+        public int cbSize;
+        public NativeRect rcMonitor;
+        public NativeRect rcWork;
+        public uint dwFlags;
+    }
+
     [DllImport("user32.dll")]
     private static extern bool GetCursorPos(out NativePoint pt);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromPoint(NativePoint pt, uint dwFlags);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto)]
+    private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MonitorInfo lpmi);
+
+    [DllImport("shcore.dll")]
+    private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
     [DllImport("user32.dll")]
     private static extern short GetAsyncKeyState(int vKey);

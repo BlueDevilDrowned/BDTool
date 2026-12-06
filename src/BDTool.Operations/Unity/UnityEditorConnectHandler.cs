@@ -45,12 +45,12 @@ public sealed class UnityEditorConnectHandler : IOperationHandler
             if (!string.IsNullOrEmpty(provider))
             {
                 provider = provider.ToLowerInvariant();
-                if (provider is not ("auto" or "akio" or "official"))
+                if (provider is not ("auto" or "akio" or "official" or "both"))
                 {
                     return OperationResults.Failure<UnityEditorConnectData>(
                         ErrorCodes.InvalidArgument,
                         "input",
-                        "字段 provider 只支持 auto、akio 或 official。");
+                        "字段 provider 只支持 auto、akio、official 或 both。");
                 }
             }
             else

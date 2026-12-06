@@ -565,8 +565,9 @@ public sealed class ApplicationGateway : IApplicationGateway
         OperationResult result,
         string providerId)
     {
+        var descriptor = _catalog.Find(activity.OperationId);
         if (_jobStore is null
-            || !JobRecordingPolicy.ShouldRecordJob(activity, result)
+            || !JobRecordingPolicy.ShouldRecordJob(activity, result, descriptor)
             || _projectPath.Length == 0
             || !Directory.Exists(_projectPath))
         {

@@ -49,6 +49,23 @@ jobs:
           npm test
           npm run build
 
+      - name: Bundle unity-cli (win-x64 v0.19.1)
+        shell: pwsh
+        run: |
+          $cliDir = ".tools/unity-cli/win-x64"
+          New-Item -ItemType Directory -Force -Path $cliDir | Out-Null
+          $baseUrl = "https://github.com/akiojin/unity-cli/releases/download/v0.19.1"
+          $exePath = Join-Path $cliDir "unity-cli.exe"
+          $sumsPath = Join-Path $cliDir "SHA256SUMS"
+          Invoke-WebRequest -Uri "$baseUrl/unity-cli-win-x64.exe" -OutFile $exePath -UseBasicParsing
+          Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS" -OutFile $sumsPath -UseBasicParsing
+          $expected = (Get-Content $sumsPath | Where-Object { $_ -match '\bunity-cli-win-x64\.exe$' } | ForEach-Object { ($_ -split '\s+')[0].Trim().ToLowerInvariant() }) | Select-Object -First 1
+          if (-not $expected) { throw "Failed to resolve unity-cli-win-x64.exe SHA256 from SHA256SUMS" }
+          $actual = (Get-FileHash -Path $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "unity-cli-win-x64.exe SHA256 mismatch: expected=$expected actual=$actual" }
+          Remove-Item $sumsPath -Force
+          Set-Content -Path (Join-Path $cliDir "VERSION") -Value "0.19.1" -NoNewline
+
       - name: Publish Desktop, MCP, and CLI
         shell: pwsh
         run: |

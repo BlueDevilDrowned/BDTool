@@ -796,19 +796,40 @@ public static class BDToolComposition
             return CreateOfficialEditor(projectPath, options);
         }
 
+        if (string.Equals(editorProvider, "both", StringComparison.Ordinal))
+        {
+            var unityCliPath = ResolveUnityCliPath(options.UnityCliPath);
+            var official = CreateOfficialEditor(projectPath, options);
+            if (string.IsNullOrWhiteSpace(unityCliPath))
+            {
+                return official;
+            }
+
+            var akio = CreateAkioEditor(unityCliPath, projectPath, options);
+            return CreateCompositeEditor(official, akio);
+        }
+
         if (string.Equals(editorProvider, "auto", StringComparison.Ordinal))
         {
             var unityCliPath = ResolveUnityCliPath(options.UnityCliPath);
             var hasAkioCli = !string.IsNullOrWhiteSpace(unityCliPath);
             var signals = ProbeProjectEditorSignals(projectPath);
-            var officialOnly = (signals.HasOfficialPort || signals.HasOfficialPackage) && !signals.HasAkioPackage;
+            var hasOfficialSignal = signals.HasOfficialPort || signals.HasOfficialPackage;
+            if (hasOfficialSignal && hasAkioCli && signals.HasAkioPackage)
+            {
+                return CreateCompositeEditor(
+                    CreateOfficialEditor(projectPath, options),
+                    CreateAkioEditor(unityCliPath!, projectPath, options));
+            }
+
+            var officialOnly = hasOfficialSignal && !signals.HasAkioPackage;
 
             if (hasAkioCli && (signals.HasAkioPackage || !officialOnly))
             {
                 return CreateAkioEditor(unityCliPath!, projectPath, options);
             }
 
-            if (signals.HasOfficialPort || signals.HasOfficialPackage)
+            if (hasOfficialSignal)
             {
                 return CreateOfficialEditor(projectPath, options);
             }
@@ -822,6 +843,15 @@ public static class BDToolComposition
         }
 
         throw new InvalidOperationException("未知 Editor Provider：" + options.EditorProvider);
+    }
+
+    private static CompositeEditorKernel CreateCompositeEditor(
+        IEditorKernel primary,
+        IEditorKernel secondary)
+    {
+        var primaryDesc = primary.DescribeAsync(CancellationToken.None).GetAwaiter().GetResult();
+        var secondaryDesc = secondary.DescribeAsync(CancellationToken.None).GetAwaiter().GetResult();
+        return new CompositeEditorKernel(primary, primaryDesc, secondary, secondaryDesc);
     }
 
     private static AkioEditorKernel CreateAkioEditor(
@@ -996,11 +1026,11 @@ public static class BDToolComposition
             var mode = string.IsNullOrWhiteSpace(preferredProvider)
                 ? "auto"
                 : preferredProvider.Trim().ToLowerInvariant();
-            if (mode is not ("auto" or "akio" or "official"))
+            if (mode is not ("auto" or "akio" or "official" or "both"))
             {
                 return FailConnect(
                     ErrorCodes.InvalidArgument,
-                    "字段 provider 只支持 auto、akio 或 official。",
+                    "字段 provider 只支持 auto、akio、official 或 both。",
                     new UnityEditorConnectData
                     {
                         PreviousProviderId = ActiveProviderId,
@@ -1098,6 +1128,14 @@ public static class BDToolComposition
             {
                 candidates.Add("official");
             }
+            else if (string.Equals(mode, "both", StringComparison.Ordinal))
+            {
+                candidates.Add("official");
+                if (!string.IsNullOrWhiteSpace(unityCliPath))
+                {
+                    candidates.Add("akio");
+                }
+            }
             else
             {
                 var akioAvailable = !string.IsNullOrWhiteSpace(unityCliPath);
@@ -1147,7 +1185,8 @@ public static class BDToolComposition
                 }
             }
 
-            (IEditorKernel Kernel, ProviderDescriptor Descriptor, EditorStatus Status)? fallbackAttempt = null;
+            var connectedResults = new List<(string Id, IEditorKernel Kernel, ProviderDescriptor Descriptor, EditorStatus Status)>();
+            var assembledResults = new List<(string Id, IEditorKernel Kernel, ProviderDescriptor Descriptor, EditorStatus Status)>();
             string? lastErrorCode = null;
             string? lastErrorMessage = null;
 
@@ -1166,31 +1205,11 @@ public static class BDToolComposition
 
                     var projectMatches = MatchesProjectPath(effectiveProjectPath, status.ProjectPath);
                     var connected = string.Equals(status.State, "ready", StringComparison.Ordinal) && projectMatches;
+                    assembledResults.Add((candidateId, candidateKernel, descriptor, status));
                     if (connected)
                     {
-                        SwapSlot(candidateKernel, descriptor);
-                        return new OperationResult<UnityEditorConnectData>
-                        {
-                            Status = OperationStatus.Completed,
-                            Data = new UnityEditorConnectData
-                            {
-                                Connected = true,
-                                Assembled = true,
-                                ProviderId = descriptor.Id,
-                                PreviousProviderId = previousProviderId,
-                                ProjectPath = effectiveProjectPath,
-                                UnityVersion = status.UnityVersion,
-                                ProcessId = status.ProcessId,
-                                EditorStatus = status.State,
-                                Message = string.IsNullOrWhiteSpace(status.Message)
-                                    ? $"已连接 {descriptor.Id} Editor Provider。"
-                                    : status.Message,
-                                ModeUsed = mode
-                            }
-                        };
+                        connectedResults.Add((candidateId, candidateKernel, descriptor, status));
                     }
-
-                    fallbackAttempt ??= (candidateKernel, descriptor, status);
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
@@ -1208,8 +1227,75 @@ public static class BDToolComposition
                 }
             }
 
-            if (fallbackAttempt is { } assembled)
+            // 当 official 与 akio 同时就绪（或显式 mode=both 且双端均已装配）时，装配复合路由器合并全部能力。
+            var shouldComposeConnected = connectedResults.Count >= 2;
+            var shouldComposeBoth = string.Equals(mode, "both", StringComparison.Ordinal) && assembledResults.Count >= 2;
+            if (shouldComposeConnected || shouldComposeBoth)
             {
+                var pool = shouldComposeConnected ? connectedResults : assembledResults;
+                var officialEntry = pool.FirstOrDefault(x => string.Equals(x.Id, "official", StringComparison.Ordinal));
+                var akioEntry = pool.FirstOrDefault(x => string.Equals(x.Id, "akio", StringComparison.Ordinal));
+                if (officialEntry.Kernel is not null && akioEntry.Kernel is not null)
+                {
+                    var composite = new CompositeEditorKernel(
+                        officialEntry.Kernel,
+                        officialEntry.Descriptor,
+                        akioEntry.Kernel,
+                        akioEntry.Descriptor);
+                    var compositeDesc = await composite.DescribeAsync(cancellationToken).ConfigureAwait(false);
+                    var compositeStatus = await composite.GetStatusAsync(
+                        new EditorStatusRequest { ProjectPath = effectiveProjectPath },
+                        cancellationToken).ConfigureAwait(false);
+                    var isConnected = connectedResults.Count > 0;
+                    SwapSlot(composite, compositeDesc);
+                    return new OperationResult<UnityEditorConnectData>
+                    {
+                        Status = OperationStatus.Completed,
+                        Data = new UnityEditorConnectData
+                        {
+                            Connected = isConnected,
+                            Assembled = true,
+                            ProviderId = compositeDesc.Id,
+                            PreviousProviderId = previousProviderId,
+                            ProjectPath = effectiveProjectPath,
+                            UnityVersion = compositeStatus.UnityVersion,
+                            ProcessId = compositeStatus.ProcessId,
+                            EditorStatus = compositeStatus.State,
+                            Message = compositeStatus.Message,
+                            ModeUsed = mode
+                        }
+                    };
+                }
+            }
+
+            if (connectedResults.Count > 0)
+            {
+                var primary = connectedResults[0];
+                SwapSlot(primary.Kernel, primary.Descriptor);
+                return new OperationResult<UnityEditorConnectData>
+                {
+                    Status = OperationStatus.Completed,
+                    Data = new UnityEditorConnectData
+                    {
+                        Connected = true,
+                        Assembled = true,
+                        ProviderId = primary.Descriptor.Id,
+                        PreviousProviderId = previousProviderId,
+                        ProjectPath = effectiveProjectPath,
+                        UnityVersion = primary.Status.UnityVersion,
+                        ProcessId = primary.Status.ProcessId,
+                        EditorStatus = primary.Status.State,
+                        Message = string.IsNullOrWhiteSpace(primary.Status.Message)
+                            ? $"已连接 {primary.Descriptor.Id} Editor Provider。"
+                            : primary.Status.Message,
+                        ModeUsed = mode
+                    }
+                };
+            }
+
+            if (assembledResults.Count > 0)
+            {
+                var assembled = assembledResults[0];
                 SwapSlot(assembled.Kernel, assembled.Descriptor);
                 var message = string.IsNullOrWhiteSpace(assembled.Status.Message)
                     ? $"已装配 {assembled.Descriptor.Id} Editor Provider，当前 Editor 状态为 {assembled.Status.State}。"

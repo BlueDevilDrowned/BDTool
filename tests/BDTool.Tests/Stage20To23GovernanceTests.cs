@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using BDTool.Activity;
 using BDTool.Application;
+using BDTool.Application.Jobs;
 using BDTool.Composition;
 using BDTool.Contracts;
 using BDTool.Contracts.Activity;
@@ -1438,6 +1439,193 @@ public sealed class Stage20To23GovernanceTests : IDisposable
 
         var invalid = McpCommandLine.Parse(new[] { "serve", "--profile", "unknown-role" });
         Assert.Equal(McpCommandKind.Invalid, invalid.Kind);
+    }
+
+    [Fact]
+    public async Task S24_1_CompositeEditorKernel_MergesCapabilitiesAndRoutesAcrossProviders()
+    {
+        var primary = new StubCapableEditorKernel(
+            "official",
+            new[] { CapabilityIds.EditorStatus, CapabilityIds.EditorConsoleGet, CapabilityIds.UnitySceneInspect });
+        var secondary = new StubCapableEditorKernel(
+            "akio",
+            new[] { CapabilityIds.EditorStatus, CapabilityIds.UnitySceneInspect, CapabilityIds.UnitySerializedWrite, CapabilityIds.UnityMaterialManage });
+
+        var pDesc = await primary.DescribeAsync(CancellationToken.None);
+        var sDesc = await secondary.DescribeAsync(CancellationToken.None);
+        using var composite = new CompositeEditorKernel(primary, pDesc, secondary, sDesc);
+
+        var merged = await composite.DescribeAsync(CancellationToken.None);
+        Assert.Equal("composite", merged.Id);
+        Assert.True(merged.Capabilities[CapabilityIds.EditorConsoleGet]);
+        Assert.True(merged.Capabilities[CapabilityIds.UnitySerializedWrite]);
+        Assert.True(merged.Capabilities[CapabilityIds.UnityMaterialManage]);
+
+        // official-only -> routes to primary
+        var consoleHandle = await composite.SubmitAsync(
+            new OperationRequestAdapter("project.console-get", _project.ProjectPath).ToEditorRequest(),
+            CancellationToken.None);
+        var consoleRes = await composite.GetResultAsync(consoleHandle, CancellationToken.None);
+        Assert.Equal("official", consoleRes.OutputJson);
+
+        // akio-only -> routes to secondary
+        var serializedHandle = await composite.SubmitAsync(
+            new OperationRequestAdapter(CapabilityIds.UnitySerializedWrite, _project.ProjectPath).ToEditorRequest(),
+            CancellationToken.None);
+        var serializedRes = await composite.GetResultAsync(serializedHandle, CancellationToken.None);
+        Assert.Equal("akio", serializedRes.OutputJson);
+
+        // McpCommandLine accepts --editor-provider both
+        var parsed = McpCommandLine.Parse(new[] { "serve", "--editor-provider", "both" });
+        Assert.Equal(McpCommandKind.Serve, parsed.Kind);
+        Assert.Equal("both", parsed.EditorProvider);
+    }
+
+    [Fact]
+    public async Task S24_2_EditorLog_TrailingRefreshDoesNotMaskCompileErrors()
+    {
+        var logPath = Path.Combine(_project.ProjectPath, "Editor.log");
+        File.WriteAllText(logPath, """
+            Initialize engine version: 7000.0.0a8
+            Recompiling all scripts
+            Assets/Scripts/Broken.cs(12,5): error CS0103: The name 'missingVar' does not exist in the current context
+            Scripts have compiler errors.
+            Refresh: detecting if any assets need to be imported or removed ...
+            Refresh completed in 0.012 seconds.
+            """);
+
+        var svc = new UnityOfflineCompileDiagnosticService();
+        var res = await svc.DiagnoseAsync(
+            new UnityCompileDiagnoseRequest
+            {
+                ProjectPath = _project.ProjectPath,
+                Mode = "editor-log",
+                EditorLogPath = logPath
+            },
+            CancellationToken.None);
+
+        Assert.Equal(OperationStatus.Completed, res.Status);
+        Assert.True(res.Data.HasErrors);
+        Assert.Equal(1, res.Data.ErrorCount);
+        var item = Assert.Single(res.Data.Diagnostics);
+        Assert.Equal("CS0103", item.Code);
+        Assert.Equal("Assets/Scripts/Broken.cs", item.File);
+    }
+
+    [Fact]
+    public async Task S24_4_JobPolicyExcludesStatusPolls_AndBootstrapConvergesIdempotently()
+    {
+        // 1. JobRecordingPolicy must exclude .status & read-only ops unless queued/running
+        var statusActivity = ActivityRecordFactory.CreateStarted(
+            NewActivity("s24-status-poll"),
+            new OperationRequest { OperationId = "unity.tests.status", ProjectPath = _project.ProjectPath },
+            DateTimeOffset.UtcNow,
+            ActivityContentPolicy.Summarize("{}", "input", "unity.tests.status"));
+        var statusResult = new OperationResult<UnityTestsStatusData>
+        {
+            Status = OperationStatus.Completed,
+            Data = new UnityTestsStatusData { JobId = "test-job-1" }
+        };
+        var catalog = OperationCatalogLoader.Load(RepoPaths.CatalogFile);
+        Assert.False(JobRecordingPolicy.ShouldRecordJob(statusActivity, statusResult, catalog.Find("unity.tests.status")));
+
+        // 2. ProjectBootstrapService idempotency & legacy backup migration
+        var codexDir = Path.Combine(_project.ProjectPath, ".codex");
+        Directory.CreateDirectory(codexDir);
+        File.WriteAllText(Path.Combine(codexDir, "config.toml.bak.20261206"), "old backup");
+
+        var runtime = BDToolComposition.Create(new BDToolCompositionOptions
+        {
+            ProjectPath = _project.ProjectPath,
+            CatalogPath = RepoPaths.CatalogFile
+        });
+
+        var applyRes = Assert.IsType<OperationResult<ProjectBootstrapData>>(
+            await runtime.Gateway.ExecuteAsync(
+                new OperationRequest
+                {
+                    OperationId = "project.bootstrap",
+                    ProjectPath = _project.ProjectPath,
+                    InputJson = """{"installPlugins":false,"setupGitignore":true,"dryRun":false}"""
+                },
+                NewActivity("s24-boot-apply"),
+                CancellationToken.None));
+        Assert.Equal(OperationStatus.Completed, applyRes.Status);
+        Assert.False(File.Exists(Path.Combine(codexDir, "config.toml.bak.20261206")));
+        Assert.True(File.Exists(Path.Combine(_project.ProjectPath, ".bdtool", "backups", "codex", "config.toml.bak.20261206")));
+        var gitignoreText = File.ReadAllText(Path.Combine(_project.ProjectPath, ".gitignore"));
+        Assert.Contains(".codex/", gitignoreText, StringComparison.Ordinal);
+        Assert.Contains(".agents/", gitignoreText, StringComparison.Ordinal);
+
+        // Second dryRun right after apply must report zero pending updates
+        var dryRes = Assert.IsType<OperationResult<ProjectBootstrapData>>(
+            await runtime.Gateway.ExecuteAsync(
+                new OperationRequest
+                {
+                    OperationId = "project.bootstrap",
+                    ProjectPath = _project.ProjectPath,
+                    InputJson = """{"installPlugins":false,"setupGitignore":true,"dryRun":true}"""
+                },
+                NewActivity("s24-boot-dry"),
+                CancellationToken.None));
+        Assert.Equal(OperationStatus.Completed, dryRes.Status);
+        Assert.False(dryRes.Data.SkillsUpdated);
+        Assert.False(dryRes.Data.AgentsUpdated);
+        Assert.False(dryRes.Data.CodexMcpChanged);
+        Assert.False(dryRes.Data.McpJsonChanged);
+        Assert.False(dryRes.Data.GitignoreChanged);
+    }
+
+    private sealed record OperationRequestAdapter(string OperationId, string ProjectPath)
+    {
+        public EditorOperationRequest ToEditorRequest() => new()
+        {
+            OperationId = OperationId,
+            ProjectPath = ProjectPath,
+            InputJson = "{}"
+        };
+    }
+
+    private sealed class StubCapableEditorKernel(string id, IEnumerable<string> capabilities) : IEditorKernel
+    {
+        private readonly Dictionary<string, bool> _caps = capabilities.ToDictionary(c => c, _ => true, StringComparer.Ordinal);
+
+        public Task<ProviderDescriptor> DescribeAsync(CancellationToken cancellationToken) =>
+            Task.FromResult(new ProviderDescriptor
+            {
+                Id = id,
+                DisplayName = id,
+                Kind = ProviderKinds.Editor,
+                ContractVersion = BDToolContract.Version,
+                ImplementationVersion = "1.0.0",
+                Capabilities = new Dictionary<string, bool>(_caps, StringComparer.Ordinal)
+            });
+
+        public Task<EditorStatus> GetStatusAsync(EditorStatusRequest request, CancellationToken cancellationToken) =>
+            Task.FromResult(new EditorStatus
+            {
+                State = "ready",
+                ProjectPath = request.ProjectPath,
+                UnityVersion = "6000.6.0f1"
+            });
+
+        public Task<OperationHandle> SubmitAsync(EditorOperationRequest request, CancellationToken cancellationToken) =>
+            Task.FromResult(new OperationHandle
+            {
+                JobId = $"{id}-{Guid.NewGuid():N}",
+                OperationId = request.OperationId,
+                Status = OperationStatus.Completed
+            });
+
+        public Task<EditorOperationResult> GetResultAsync(OperationHandle handle, CancellationToken cancellationToken) =>
+            Task.FromResult(new EditorOperationResult
+            {
+                Handle = handle,
+                Status = OperationStatus.Completed,
+                OutputJson = id
+            });
+
+        public Task CancelAsync(OperationHandle handle, CancellationToken cancellationToken) => Task.CompletedTask;
     }
 
     private static ActivityContext NewActivity(string suffix) => new()

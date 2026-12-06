@@ -700,12 +700,8 @@ public sealed class UnityEnvironmentService : IUnityEnvironmentService
                     }
 
                     var port = root.TryGetProperty("port", out var portEl) && portEl.TryGetInt32(out var p) ? p : 0;
-                    var proj = root.TryGetProperty("project_path", out var projEl) && projEl.ValueKind == JsonValueKind.String
-                        ? projEl.GetString() ?? string.Empty
-                        : string.Empty;
-                    var ver = root.TryGetProperty("unity_version", out var verEl) && verEl.ValueKind == JsonValueKind.String
-                        ? verEl.GetString() ?? string.Empty
-                        : string.Empty;
+                    var proj = TryGetLockString(root, "projectPath", "project_path");
+                    var ver = TryGetLockString(root, "unityVersion", "unity_version");
                     map[pid] = new AkioLockInfo(pid, port, proj, ver);
                 }
                 catch
@@ -720,6 +716,21 @@ public sealed class UnityEnvironmentService : IUnityEnvironmentService
         }
 
         return map;
+    }
+
+    private static string TryGetLockString(JsonElement root, string primaryKey, string fallbackKey)
+    {
+        if (root.TryGetProperty(primaryKey, out var el) && el.ValueKind == JsonValueKind.String)
+        {
+            return el.GetString() ?? string.Empty;
+        }
+
+        if (root.TryGetProperty(fallbackKey, out var fb) && fb.ValueKind == JsonValueKind.String)
+        {
+            return fb.GetString() ?? string.Empty;
+        }
+
+        return string.Empty;
     }
 
     private static int TryReadOfficialPipelinePort(string projectPath)
