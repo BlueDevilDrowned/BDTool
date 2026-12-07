@@ -131,11 +131,12 @@ public sealed class ProjectBootstrapService : IProjectBootstrapService
                     errors.AddRange(pluginRes.Errors);
                 }
 
-                if (!request.DryRun && request.VerifyAfterInstall)
+                if (request.VerifyAfterInstall)
                 {
                     await VerifyInstalledCorePackageAsync(
                         projectRoot,
                         request,
+                        request.DryRun,
                         pluginRes.Data.BackupPath,
                         data,
                         warnings,
@@ -619,6 +620,7 @@ public sealed class ProjectBootstrapService : IProjectBootstrapService
     private async Task VerifyInstalledCorePackageAsync(
         string projectRoot,
         ProjectBootstrapRequest request,
+        bool dryRun,
         string? manifestBackupRelativePath,
         ProjectBootstrapData data,
         List<KernelWarning> warnings,
@@ -626,7 +628,37 @@ public sealed class ProjectBootstrapService : IProjectBootstrapService
     {
         var coreItem = data.PluginItems.FirstOrDefault(i =>
             string.Equals(i.PackageName, UnityPackageManagerService.BdtoolCorePackage, StringComparison.Ordinal));
-        if (coreItem is null || coreItem.Status is not ("installed" or "up-to-date" or "already-installed"))
+        if (coreItem is null)
+        {
+            return;
+        }
+
+        if (dryRun)
+        {
+            if (string.Equals(coreItem.Status, "unavailable", StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            string corePkgDir;
+            try
+            {
+                corePkgDir = PathPolicy.ResolveRelativePath(
+                    projectRoot,
+                    Path.Combine("Packages", UnityPackageManagerService.BdtoolCorePackage));
+                PathPolicy.EnsureNoReparsePoint(projectRoot, corePkgDir);
+            }
+            catch (PathPolicyException)
+            {
+                return;
+            }
+
+            if (!Directory.Exists(corePkgDir) && coreItem.Status is not ("up-to-date" or "already-installed"))
+            {
+                return;
+            }
+        }
+        else if (coreItem.Status is not ("installed" or "up-to-date" or "already-installed"))
         {
             return;
         }
@@ -672,8 +704,9 @@ public sealed class ProjectBootstrapService : IProjectBootstrapService
         {
             data.CompileSelfCheckPassed = true;
             data.CompileSelfCheckStatus = "passed";
-            data.CompileSelfCheckMessage =
-                $"托管包 {UnityPackageManagerService.BdtoolCorePackage} 编译自检通过（mode={diagRes.Data.ModeUsed}, warnings={diagRes.Data.WarningCount}）。";
+            data.CompileSelfCheckMessage = dryRun
+                ? $"[Dry-Run] 当前托管包 {UnityPackageManagerService.BdtoolCorePackage} 编译自检通过（mode={diagRes.Data.ModeUsed}, warnings={diagRes.Data.WarningCount}）。"
+                : $"托管包 {UnityPackageManagerService.BdtoolCorePackage} 编译自检通过（mode={diagRes.Data.ModeUsed}, warnings={diagRes.Data.WarningCount}）。";
             return;
         }
 
@@ -698,7 +731,18 @@ public sealed class ProjectBootstrapService : IProjectBootstrapService
             backupParts.Add(resolvedManifestBackupRel!);
         }
 
-        if (request.RollbackBackup && backupParts.Count > 0)
+        if (dryRun)
+        {
+            data.CompileSelfCheckMessage = coreItem.Changed
+                ? $"[Dry-Run] 托管包 {UnityPackageManagerService.BdtoolCorePackage} 编译自检发现 {packageErrors.Count} 个错误，且当前目录与源包不同步；执行 project.bootstrap(dryRun=false) 将覆盖更新该包。"
+                : $"[Dry-Run] 托管包 {UnityPackageManagerService.BdtoolCorePackage} 编译自检发现 {packageErrors.Count} 个错误。";
+            data.RollbackGuidance = coreItem.Changed
+                ? $"执行 project.bootstrap(dryRun=false) 将覆盖更新 {UnityPackageManagerService.BdtoolCorePackage} 并重新执行编译自检。"
+                : (backupParts.Count > 0
+                    ? $"检测到安装前备份（{string.Join("；", backupParts)}）。可携带 rollbackBackup=true 执行恢复，或手动还原备份目录与 Packages/manifest.json。"
+                    : $"当前无历史备份可供回退；可调用 unity.package.remove 移除 {UnityPackageManagerService.BdtoolCorePackage} 或修复包内编译错误后重新导入。");
+        }
+        else if (request.RollbackBackup && backupParts.Count > 0)
         {
             var restored = await TryRestorePluginBackupsAsync(
                 projectRoot,

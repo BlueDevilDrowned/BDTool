@@ -40,5 +40,6 @@ public sealed class DoctorIntegrationDriftSnapshot
     public bool CodexConfigUpToDate { get; set; }
     public bool SkillsAligned { get; set; }
     public bool AgentsAligned { get; set; }
+    public bool PluginsAligned { get; set; } = true;
     public List<string> DriftItems { get; set; } = new List<string>();
 }

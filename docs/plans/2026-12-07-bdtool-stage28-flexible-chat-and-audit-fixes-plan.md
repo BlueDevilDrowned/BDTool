@@ -68,3 +68,44 @@
 2. **Subagent B（Track A1 + A2）**：修复 `unity/com.bdtool.ai-core`、`ProjectBootstrapService`、`compile.diagnose(mode: "auto")` 与 `system.doctor`/`project.context` 编译态健康联动。
 3. **Subagent C（Track A3 + A4）**：修复 `JobRecordingPolicy`、`FormationWorkspaceScopeGuard` 只读粒度、`project.probe` / `project.inspect` / `unity.build.status` / `unity.screenshot.capture` / `unity.profiler.snapshot` 契约缺陷。
 4. **Subagent D（Track B 调研）**：定位 Track B 涉及的 `catalog/operations.json`、Handler 与协议入口，产出精确改造清单后立即由主控/子智能体落地实施。
+
+---
+
+## Stage 28.2：客户端复核实测新问题专项修复与单 IPC 批量升级（v1.3.9）
+
+> 基于对 `1.3.0 / v1.3.8` 的实测复核反馈，针对仍存在的 5 项核心问题制定并行收口方案：
+
+### 1. 插件包内容同步更新与 `project.bootstrap` 自检补全
+- **根因**：`Packages/manifest.json` 中 `file:./com.bdtool.ai-core` 引用字符串未变且包版本仍为 `0.3.0`，导致 `UnityPackageManagerService.SetupPluginsAsync` 仅比对引用字符串而误判 `up-to-date`（`changed: false`），未覆盖项目内旧版源码；同时 `ProjectBootstrapData.CompileSelfCheckPassed` 默认 `true` 且 `dryRun: true` 跳过编译自检，造成存在 7 个 `CS0117` 时仍汇报 `compileSelfCheckStatus: "not-run", compileSelfCheckPassed: true`。
+- **修复**：
+  - 将 `unity/com.bdtool.ai-core/package.json` 与 `unity/com.bdtool.ai-adapter-akio/package.json` 版本递增至 `0.3.1`。
+  - 在 `UnityPackageManagerService.SetupPluginsAsync` 中增加本地包目录内容哈希/字节差异比对（忽略 `.meta`）：目录缺失或任意文件不一致时强制标记 `changed: true`，`dryRun: true` 报 `planned`，`dryRun: false` 执行备份并覆盖更新。
+  - 修复 `ProjectBootstrapData.CompileSelfCheckPassed` 默认值为 `false`；`project.bootstrap(dryRun: true)` 同样执行只读编译自检（不回滚），在预览阶段即如实暴露现有插件包编译错误。
+  - 复查 `unity/com.bdtool.ai-core/Editor/Services/` 下潜在 Unity 7000 告警写法并清理。
+
+### 2. 编译诊断 `auto` 模式与健康感知稳健性
+- **根因**：`EditorConsoleStatusProbe.ProbeTimeout` 仅 5s，易在真实 Unity IPC 高负载下超时返回 `null`；当 `liveFailed` 为 `null`（离线或探测超时）且 `Editor.log` 未匹配报错时，`UnityOfflineCompileDiagnosticService` 未回退到 `dotnet` 诊断；复合路由器对只读探测超时未做回退。
+- **修复**：
+  - 提升 `EditorConsoleStatusProbe` 超时至 15s（`MaxPollIterations = 150`），`CompositeEditorKernel` 对只读查询在主核超时/失败时允许回退次核。
+  - `UnityCompileDiagnoseHandler` 兼容 `ready` / `degraded` 状态；`UnityOfflineCompileDiagnosticService` 在 `auto` 模式下，只要 `liveFailed != false`（含 `true` 与 `null`）且 `Editor.log` 错误数为 0 并存在 `.sln`/`.csproj`，即自动回退 `dotnet` 诊断，彻底消除漏报。
+
+### 3. `unity.component.inspect` 单次 IPC 批量抓取与超时治理
+- **根因**：`paths[] × componentTypes[]` 在 Handler 侧串行循环触发 N×M 次 `unity-cli` 子进程调用，易突破 30s 默认超时。
+- **修复**：
+  - 在 `unity/com.bdtool.ai-core`（`ComponentSerializationInspectionService.InspectBatch`）、`unity/com.bdtool.ai-adapter-akio`（`bdtool_core_component_inspect_batch`）、`BDTool.Provider.Akio` 与 `BDTool.Provider.Official` 实现**单次 IPC 批量组件检视**（1 次 Editor 通信完成全部目标/组件读取），旧版编辑器插件自动透明降级回退。
+  - 在 `catalog/operations.json` 将 `unity.component.inspect` `timeoutSeconds` 提升至 `90`，并在文档/描述中明确引导跨对象查不同组件时使用 `targets[]` 一对一配对。
+
+### 4. `unity.tests.parse-performance` 与 `unity.profiler.analyze` 严格化
+- **修复**：
+  - `ParseJsonPerformanceResults` 支持 `tests[].sampleGroups[]` / `suites[].sampleGroups[]` / `benchmarks[].sampleGroups[]` 结构（兼容 `worldgen-benchmark-v1`）。
+  - `ParseMarkdownBenchmarkResults` 排除元信息键值对（`Generated`、`Unity`、`GPU`、`CPU`、`OS`、`Platform`、`Date`、`Time`、`UTC`、`Scene`、`Version` 等）以及日期/版本号/硬件型号文本，防止误解析为性能指标。
+  - 空样本门禁严格化：`profiler.analyze(mode: "file")` 在 `sampleCount == 0 && topMarkers.Count == 0` 时、`tests.parse-performance` 在 `sampleGroupCount == 0` 时，统一置 `thresholdPassed: false` 并附带显式告警与违规说明。
+
+### 5. 前端拖拽遮罩残留修复（已于本轮先行完成）
+- 已修复 `Chat.tsx` / `HomeComposer.tsx` / `App.tsx` 中因 `Composer.onDrop` `stopPropagation()` 导致 `.chat-drop-overlay` 残留遮挡问题，并补充全局 `drop`/`dragend`/`blur`/`Escape`/`dragleave` 清理与 Vitest 回归测试（150/150 通过）。
+
+### 并行分工（Stage 28.2）
+1. **Subagent 1（Unity Core & Bootstrap 同步）**：`package.json` 升级 `0.3.1`、Unity 7000 告警复查、`UnityPackageManagerService` 目录差异检测、`ProjectBootstrapService` / `ProjectBootstrapData` 自检修复、更新 `Stage28AuditFixesPartATests.cs`。
+2. **Subagent 2（编译诊断 + 健康联动 + Benchmark/Profiler 解析）**：`DoctorHandler.cs`、`UnityCompileDiagnoseHandler.cs`、`UnityOfflineCompileDiagnosticService.cs`、`CompositeEditorKernel.cs`、`UnityPerformanceAnalysisService.cs`、新增 `Stage28ReAuditFixesTests.cs`。
+3. **Subagent 3（单 IPC 批量组件检视）**：`ComponentInspectionModels.cs`、`ComponentSerializationInspectionService.cs`、`CoreComponentInspectTool.cs`、`AkioComponentInspectProtocol.cs`、`AkioEditorKernel.cs`、`OfficialComponentInspectProtocol.cs`、`UnityComponentInspectHandler.cs`、新增 `Stage28BatchComponentInspectTests.cs`。
+4. **主控（Catalog、集成构建、全量验证与提交发版 `v1.3.9`）**。

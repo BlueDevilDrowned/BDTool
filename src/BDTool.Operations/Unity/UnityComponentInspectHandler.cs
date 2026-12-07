@@ -133,9 +133,18 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
             return singleResult;
         }
 
+        var singleIpcBatchResult = await TryExecuteBatchSingleIpcAsync(
+            parsed,
+            request,
+            context,
+            cancellationToken).ConfigureAwait(false);
+        if (singleIpcBatchResult is not null)
+        {
+            return singleIpcBatchResult;
+        }
+
         var batchItems = new List<UnityComponentInspectBatchItem>(parsed.Queries.Count);
-        var warnings = new List<KernelWarning>();
-        UnityComponentInspectData? firstSuccess = null;
+        string? firstSuccessAssetPath = null;
         KernelError? firstError = null;
         var succeeded = 0;
         var failed = 0;
@@ -156,7 +165,10 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
             if (itemResult.Status == OperationStatus.Completed)
             {
                 succeeded++;
-                firstSuccess ??= itemResult.Data;
+                if (string.IsNullOrEmpty(firstSuccessAssetPath) && !string.IsNullOrEmpty(itemResult.Data.AssetOrScenePath))
+                {
+                    firstSuccessAssetPath = itemResult.Data.AssetOrScenePath;
+                }
                 totalProps += itemResult.Data.Properties.Count;
                 batchItems.Add(new UnityComponentInspectBatchItem
                 {
@@ -208,6 +220,137 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
             }
         }
 
+        return BuildBatchOperationResult(
+            batchItems,
+            succeeded,
+            failed,
+            totalProps,
+            firstSuccessAssetPath,
+            firstError);
+    }
+
+    private static async Task<OperationResult<UnityComponentInspectData>?> TryExecuteBatchSingleIpcAsync(
+        ParsedInspectRequest parsed,
+        OperationRequest request,
+        IOperationContext context,
+        CancellationToken cancellationToken)
+    {
+        var batchPayload = JsonSerializer.Serialize(new
+        {
+            queries = parsed.Queries,
+            continueOnError = parsed.ContinueOnError
+        }, s_jsonOptions);
+
+        var (editorResult, failure) = await SubmitAndWaitEditorAsync(
+            batchPayload,
+            request,
+            context,
+            cancellationToken).ConfigureAwait(false);
+
+        if (failure is not null)
+        {
+            var errCode = failure.Errors.Count > 0 ? failure.Errors[0].Code : null;
+            if (errCode is ErrorCodes.CapabilityUnsupported or ErrorCodes.NotFound or ErrorCodes.InvalidArgument)
+            {
+                return null;
+            }
+
+            return failure;
+        }
+
+        if (editorResult!.Status != OperationStatus.Completed)
+        {
+            if (editorResult.Status == OperationStatus.Failed
+                && editorResult.Errors.Exists(e => e.Code is ErrorCodes.CapabilityUnsupported or ErrorCodes.NotFound or ErrorCodes.InvalidArgument))
+            {
+                return null;
+            }
+
+            return new OperationResult<UnityComponentInspectData>
+            {
+                Status = editorResult.Status,
+                Errors = editorResult.Errors,
+                Data = new UnityComponentInspectData()
+            };
+        }
+
+        UnityComponentInspectData? data;
+        try
+        {
+            data = JsonSerializer.Deserialize<UnityComponentInspectData>(editorResult.OutputJson, s_jsonOptions);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+
+        if (data is null
+            || !string.Equals(data.TargetKind, "batch", StringComparison.Ordinal)
+            || data.BatchItems is null)
+        {
+            return null;
+        }
+
+        string? firstSuccessAssetPath = null;
+        KernelError? firstError = null;
+        var succeeded = 0;
+        var failed = 0;
+        var totalProps = 0;
+
+        foreach (var item in data.BatchItems)
+        {
+            item.Properties ??= new List<UnitySerializedPropertyEntry>();
+            if (item.Ok)
+            {
+                var (filtered, truncated) = FilterPropertyEntries(
+                    item.Properties,
+                    parsed.PropertyFilters,
+                    parsed.NonDefaultOnly,
+                    parsed.RequestedMaxProperties);
+                item.Properties = filtered;
+                item.PropertyCount = filtered.Count;
+                if (truncated)
+                {
+                    item.Truncated = true;
+                }
+
+                succeeded++;
+                totalProps += filtered.Count;
+                if (string.IsNullOrEmpty(firstSuccessAssetPath) && !string.IsNullOrEmpty(item.AssetOrScenePath))
+                {
+                    firstSuccessAssetPath = item.AssetOrScenePath;
+                }
+            }
+            else
+            {
+                failed++;
+                firstError ??= new KernelError
+                {
+                    Code = string.IsNullOrWhiteSpace(item.ErrorCode) ? ErrorCodes.ExecutionFailed : item.ErrorCode,
+                    Stage = "editor",
+                    Message = string.IsNullOrWhiteSpace(item.ErrorMessage) ? "组件检查失败。" : item.ErrorMessage
+                };
+            }
+        }
+
+        return BuildBatchOperationResult(
+            data.BatchItems,
+            succeeded,
+            failed,
+            totalProps,
+            firstSuccessAssetPath ?? data.AssetOrScenePath,
+            firstError);
+    }
+
+    private static OperationResult<UnityComponentInspectData> BuildBatchOperationResult(
+        List<UnityComponentInspectBatchItem> batchItems,
+        int succeeded,
+        int failed,
+        int totalProps,
+        string? firstSuccessAssetPath,
+        KernelError? firstError)
+    {
+        var warnings = new List<KernelWarning>();
         if (failed > 0 && succeeded > 0)
         {
             warnings.Add(new KernelWarning
@@ -220,7 +363,7 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
         var batchData = new UnityComponentInspectData
         {
             TargetKind = "batch",
-            AssetOrScenePath = firstSuccess?.AssetOrScenePath ?? string.Empty,
+            AssetOrScenePath = firstSuccessAssetPath ?? string.Empty,
             ObjectPath = "batch",
             ObjectName = "batch",
             ComponentType = "batch",
@@ -265,6 +408,58 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
         CancellationToken cancellationToken)
     {
         var inputJson = JsonSerializer.Serialize(query, s_jsonOptions);
+        var (result, failure) = await SubmitAndWaitEditorAsync(
+            inputJson,
+            request,
+            context,
+            cancellationToken).ConfigureAwait(false);
+        if (failure is not null)
+        {
+            return failure;
+        }
+
+        if (result!.Status != OperationStatus.Completed)
+        {
+            return new OperationResult<UnityComponentInspectData>
+            {
+                Status = result.Status,
+                Errors = result.Errors,
+                Data = new UnityComponentInspectData()
+            };
+        }
+
+        try
+        {
+            var data = JsonSerializer.Deserialize<UnityComponentInspectData>(result.OutputJson, s_jsonOptions)
+                ?? throw new JsonException("Editor 返回的组件检查结果为空。");
+            if (string.IsNullOrWhiteSpace(data.ComponentType) || data.Properties is null)
+            {
+                throw new JsonException("Editor 返回的组件检查结果缺少必要字段。");
+            }
+
+            ApplyPropertyFilters(data, propertyFilters, nonDefaultOnly, requestedMaxProperties);
+
+            return new OperationResult<UnityComponentInspectData>
+            {
+                Status = OperationStatus.Completed,
+                Data = data
+            };
+        }
+        catch (JsonException)
+        {
+            return OperationResults.Failure<UnityComponentInspectData>(
+                ErrorCodes.ExecutionFailed,
+                "editor",
+                "Editor 返回的组件检查结果格式无效。");
+        }
+    }
+
+    private static async Task<(EditorOperationResult? Result, OperationResult<UnityComponentInspectData>? Failure)> SubmitAndWaitEditorAsync(
+        string inputJson,
+        OperationRequest request,
+        IOperationContext context,
+        CancellationToken cancellationToken)
+    {
         var timeoutSeconds = request.TimeoutSeconds > 0 ? request.TimeoutSeconds : 30;
         OperationHandle? handle = null;
         try
@@ -293,30 +488,7 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
                     continue;
                 }
 
-                if (result.Status != OperationStatus.Completed)
-                {
-                    return new OperationResult<UnityComponentInspectData>
-                    {
-                        Status = result.Status,
-                        Errors = result.Errors,
-                        Data = new UnityComponentInspectData()
-                    };
-                }
-
-                var data = JsonSerializer.Deserialize<UnityComponentInspectData>(result.OutputJson, s_jsonOptions)
-                    ?? throw new JsonException("Editor 返回的组件检查结果为空。");
-                if (string.IsNullOrWhiteSpace(data.ComponentType) || data.Properties is null)
-                {
-                    throw new JsonException("Editor 返回的组件检查结果缺少必要字段。");
-                }
-
-                ApplyPropertyFilters(data, propertyFilters, nonDefaultOnly, requestedMaxProperties);
-
-                return new OperationResult<UnityComponentInspectData>
-                {
-                    Status = OperationStatus.Completed,
-                    Data = data
-                };
+                return (result, null);
             }
         }
         catch (OperationCanceledException) when (handle is not null)
@@ -337,26 +509,19 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
             var status = string.Equals(exception.Code, ErrorCodes.Cancelled, StringComparison.Ordinal)
                 ? OperationStatus.Cancelled
                 : OperationStatus.Failed;
-            return OperationResults.Failure<UnityComponentInspectData>(
+            return (null, OperationResults.Failure<UnityComponentInspectData>(
                 exception.Code,
                 "editor",
                 exception.Message,
                 status,
-                exception.Details);
+                exception.Details));
         }
         catch (NotSupportedException)
         {
-            return OperationResults.Failure<UnityComponentInspectData>(
+            return (null, OperationResults.Failure<UnityComponentInspectData>(
                 ErrorCodes.CapabilityUnsupported,
                 "capability",
-                "当前运行环境未装配 Editor Provider。");
-        }
-        catch (JsonException)
-        {
-            return OperationResults.Failure<UnityComponentInspectData>(
-                ErrorCodes.ExecutionFailed,
-                "editor",
-                "Editor 返回的组件检查结果格式无效。");
+                "当前运行环境未装配 Editor Provider。"));
         }
     }
 
@@ -824,13 +989,29 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
         bool nonDefaultOnly,
         int maxProperties)
     {
-        if (filters.Count == 0 && !nonDefaultOnly && data.Properties.Count <= maxProperties)
+        var (filtered, truncated) = FilterPropertyEntries(data.Properties, filters, nonDefaultOnly, maxProperties);
+        data.Properties = filtered;
+        data.PropertyCount = filtered.Count;
+        if (truncated)
         {
-            return;
+            data.Truncated = true;
+        }
+    }
+
+    private static (List<UnitySerializedPropertyEntry> Properties, bool Truncated) FilterPropertyEntries(
+        List<UnitySerializedPropertyEntry> source,
+        IReadOnlyList<string> filters,
+        bool nonDefaultOnly,
+        int maxProperties)
+    {
+        if (filters.Count == 0 && !nonDefaultOnly && source.Count <= maxProperties)
+        {
+            return (source, false);
         }
 
-        var filtered = new List<UnitySerializedPropertyEntry>(data.Properties.Count);
-        foreach (var entry in data.Properties)
+        var filtered = new List<UnitySerializedPropertyEntry>(source.Count);
+        var truncated = false;
+        foreach (var entry in source)
         {
             if (filters.Count > 0 && !MatchesAnyFilter(entry, filters))
             {
@@ -844,15 +1025,14 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
 
             if (filtered.Count >= maxProperties)
             {
-                data.Truncated = true;
+                truncated = true;
                 break;
             }
 
             filtered.Add(entry);
         }
 
-        data.Properties = filtered;
-        data.PropertyCount = filtered.Count;
+        return (filtered, truncated);
     }
 
     private static bool MatchesAnyFilter(UnitySerializedPropertyEntry entry, IReadOnlyList<string> filters)

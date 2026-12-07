@@ -117,10 +117,15 @@ public sealed class DoctorHandler : IOperationHandler
         var driftCheck = report.Checks.Find(check => check.Id == "integration.drift");
         if (driftCheck is not null && driftCheck.Status == DoctorCheckStatuses.Warn)
         {
+            var needsPluginSync = snapshot.IntegrationDrift?.PluginsAligned == false;
             result.Next = new NextAction
             {
-                Command = "bdtool run project.bootstrap --input-json '{\"installPlugins\":false,\"dryRun\":false}'",
-                Description = "检测到项目接入配置或 Skills/Agents 存在漂移，建议仅同步接入配置与 Skills/Agents（不改动 UPM 插件依赖）。"
+                Command = needsPluginSync
+                    ? "bdtool run project.bootstrap --input-json '{\"installPlugins\":true,\"dryRun\":false}'"
+                    : "bdtool run project.bootstrap --input-json '{\"installPlugins\":false,\"dryRun\":false}'",
+                Description = needsPluginSync
+                    ? "检测到项目 Unity 插件包或接入配置存在漂移，建议运行 project.bootstrap（installPlugins=true, dryRun=false）一键备份并同步更新。"
+                    : "检测到项目接入配置或 Skills/Agents 存在漂移，建议仅同步接入配置与 Skills/Agents（不改动 UPM 插件依赖）。"
             };
         }
         else if (string.Equals(report.Unity.Integration, "degraded", StringComparison.Ordinal))
@@ -258,25 +263,35 @@ public sealed class DoctorHandler : IOperationHandler
                 var projectMatches = EditorProjectMatch.Matches(
                     requestedProjectPath,
                     editorStatus.ProjectPath);
+                var canProbeConsole = projectMatches
+                    && (string.Equals(editorStatus.State, "ready", StringComparison.Ordinal)
+                        || string.Equals(editorStatus.State, "degraded", StringComparison.Ordinal));
                 var connected = string.Equals(editorStatus.State, "ready", StringComparison.Ordinal)
                     && projectMatches;
-                var consoleStatus = connected
+                var consoleStatus = canProbeConsole
                     ? await EditorConsoleStatusProbe.TryReadConsoleStatusAsync(
                         currentEditor, requestedProjectPath, cancellationToken).ConfigureAwait(false)
                     : null;
                 var compilationFailed = consoleStatus?.CompilationFailed == true;
+                var hasConsoleErrors = !compilationFailed
+                    && consoleStatus is not null
+                    && consoleStatus.Errors > 0
+                    && consoleStatus.CompilationFailed != false;
+                var isDegraded = compilationFailed || hasConsoleErrors;
                 report.Unity = new UnityConnectionReport
                 {
                     Connected = connected,
-                    Integration = compilationFailed ? "degraded" : editorStatus.State,
+                    Integration = isDegraded ? "degraded" : editorStatus.State,
                     Detail = compilationFailed
                         ? BuildDegradedEditorDetail(editorStatus, requestedProjectPath, consoleStatus!)
-                        : BuildEditorDetail(editorStatus, requestedProjectPath, projectMatches)
+                        : hasConsoleErrors
+                            ? BuildConsoleErrorsEditorDetail(editorStatus, requestedProjectPath, consoleStatus!)
+                            : BuildEditorDetail(editorStatus, requestedProjectPath, projectMatches)
                 };
                 report.Checks.Add(Check(
                     "unity.connection",
                     "Unity 连接",
-                    connected && !compilationFailed ? DoctorCheckStatuses.Pass : DoctorCheckStatuses.Warn,
+                    connected && !isDegraded ? DoctorCheckStatuses.Pass : DoctorCheckStatuses.Warn,
                     report.Unity.Detail));
             }
             catch (OperationCanceledException)
@@ -421,6 +436,21 @@ public sealed class DoctorHandler : IOperationHandler
 
         return baseDetail
             + $"; compilationFailed=true（旧域内存运行中，代码未重新加载，errors={consoleStatus.Errors}, warnings={consoleStatus.Warnings}）";
+    }
+
+    private static string BuildConsoleErrorsEditorDetail(
+        EditorStatus status,
+        string requestedProjectPath,
+        ProjectConsoleStatusData consoleStatus)
+    {
+        var baseDetail = BuildEditorDetail(status, requestedProjectPath, projectMatches: true);
+        if (baseDetail.StartsWith("state=" + status.State, StringComparison.Ordinal))
+        {
+            baseDetail = "state=degraded" + baseDetail[("state=" + status.State).Length..];
+        }
+
+        return baseDetail
+            + $"; compilationFailed=<unknown>（Console 存在未清除错误，errors={consoleStatus.Errors}, warnings={consoleStatus.Warnings}）";
     }
 
     /// <summary>
@@ -756,8 +786,8 @@ public sealed class DoctorHandler : IOperationHandler
 
 internal static class EditorConsoleStatusProbe
 {
-    private const int MaxPollIterations = 50;
-    private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(5);
+    private const int MaxPollIterations = 150;
+    private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(15);
     private static readonly JsonSerializerOptions s_caseInsensitiveJson = new() { PropertyNameCaseInsensitive = true };
 
     public static async Task<ProjectConsoleStatusData?> TryReadConsoleStatusAsync(
@@ -845,7 +875,7 @@ internal static class EditorConsoleStatusProbe
                     ProjectPath = projectPath,
                     OperationId = operationId,
                     InputJson = inputJson,
-                    TimeoutSeconds = 10
+                    TimeoutSeconds = 15
                 },
                 timeoutCts.Token).ConfigureAwait(false);
 

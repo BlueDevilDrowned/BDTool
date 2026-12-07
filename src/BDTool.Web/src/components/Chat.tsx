@@ -1,4 +1,4 @@
-import { memo, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useStore } from 'zustand'
 import { ArrowDown, ArrowUp, Brain, Check, ChevronDown, CircleAlert, CircleCheck, ClipboardPaste, Copy, Eraser, FilePlus2, FolderPlus, Inbox, KeyRound, LoaderCircle, Monitor, Paperclip, Pencil, Quote, Sparkles, Square, TerminalSquare, Wrench, X } from 'lucide-react'
 import type { WorkbenchAgentTarget, WorkbenchApprovalDecision, WorkbenchCommandReceipt, WorkbenchPermissionMode, WorkbenchSeatSession, WorkbenchSendMessageRequest, WorkbenchTranscriptItem } from '../types/workbench'
@@ -10,6 +10,7 @@ import { bdtoolApi, extractImageArtifactsFromToolOutput, formatModelSelectionLab
 import type { BdtoolAggregatedModelGroup } from '../lib/bdtoolApi'
 import { allowedThinking, baseModelSelection, defaultThinkingForModel } from '../lib/modelThinking'
 import { groupDirectoryInputFiles, imageMimeTypes, isImageFile } from '../lib/attachment'
+import { isFileDrag, useGlobalDragReset } from '../lib/useGlobalDragReset'
 import { ArtifactImagePreview } from './ArtifactImagePreview'
 import { DraftImages, MessageImages } from './ChatImages'
 import { DraftContextChips, MessageContextChips, SeatLinkedContextBar } from './ContextAttachments'
@@ -553,6 +554,9 @@ export const Chat = memo(function Chat({ workbench, seat, title, target, transcr
   }
 
   const [chatDragging, setChatDragging] = useState(false)
+  const clearChatDrag = useCallback(() => setChatDragging(false), [])
+  useEffect(() => { setChatDragging(false) }, [seat.id])
+  useGlobalDragReset(clearChatDrag)
 
   function handleChatDrop(dataTransfer: DataTransfer) {
     if (seat.archived || !online) return
@@ -574,7 +578,7 @@ export const Chat = memo(function Chat({ workbench, seat, title, target, transcr
 
   return <div className={`chat-main ${chatDragging ? 'chat-main-dragging' : ''}`}
     onDragOver={(event) => {
-      if (!Array.from(event.dataTransfer.types ?? []).includes('Files')) return
+      if (!isFileDrag(event.dataTransfer)) return
       event.preventDefault()
       if (online && !seat.archived) setChatDragging(true)
     }}
@@ -583,7 +587,7 @@ export const Chat = memo(function Chat({ workbench, seat, title, target, transcr
     }}
     onDrop={(event) => {
       setChatDragging(false)
-      if (!Array.from(event.dataTransfer.types ?? []).includes('Files') && !event.dataTransfer.files?.length) return
+      if (!isFileDrag(event.dataTransfer)) return
       event.preventDefault()
       handleChatDrop(event.dataTransfer)
     }}>
@@ -636,14 +640,14 @@ export const Chat = memo(function Chat({ workbench, seat, title, target, transcr
       </div></ChatOutputContext.Provider>}
     </div>
     {away && hasContent && <div className="timeline-return"><button type="button" onClick={returnToBottom}>回到底部<ArrowDown size={14} /></button></div>}
-    <Composer workbench={workbench} seat={seat} target={target} transcript={transcript} online={online} defaultPermissionMode={defaultPermissionMode} />
+    <Composer workbench={workbench} seat={seat} target={target} transcript={transcript} online={online} defaultPermissionMode={defaultPermissionMode} onDropDone={clearChatDrag} />
   </div>
 })
 
 const emptyDraft: ComposerDraft = { prompt: '' }
 
-const Composer = memo(function Composer({ workbench, seat, target, transcript, online, defaultPermissionMode }: {
-  workbench: Workbench; seat: WorkbenchSeatSession; target?: WorkbenchAgentTarget; transcript: Transcript; online: boolean; defaultPermissionMode: WorkbenchPermissionMode
+const Composer = memo(function Composer({ workbench, seat, target, transcript, online, defaultPermissionMode, onDropDone }: {
+  workbench: Workbench; seat: WorkbenchSeatSession; target?: WorkbenchAgentTarget; transcript: Transcript; online: boolean; defaultPermissionMode: WorkbenchPermissionMode; onDropDone: () => void
 }) {
   const draft = useStore(workbench.store, (state) => state.drafts[seat.id] ?? emptyDraft)
   const outgoing = useStore(workbench.store, (state) => state.outgoing[seat.id] ?? emptyOutgoing)
@@ -657,6 +661,12 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
   const contextFilePicker = useRef<HTMLInputElement>(null)
   const contextFolderPicker = useRef<HTMLInputElement>(null)
   const [dragging, setDragging] = useState(false)
+  const clearComposerDrag = useCallback(() => {
+    setDragging(false)
+    onDropDone()
+  }, [onDropDone])
+  useEffect(() => { setDragging(false) }, [seat.id])
+  useGlobalDragReset(clearComposerDrag)
   const [dirInputOpen, setDirInputOpen] = useState(false)
   const [dirInputValue, setDirInputValue] = useState('')
   const [dirBusy, setDirBusy] = useState(false)
@@ -882,13 +892,13 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
     )}
     <form className={`composer ${dragging ? 'composer-dragging' : ''} ${active ? 'composer-active' : ''}`} onSubmit={(event) => { event.preventDefault(); submit() }}
       onDragOver={(event) => {
-        if (!Array.from(event.dataTransfer.types ?? []).includes('Files')) return
+        if (!isFileDrag(event.dataTransfer)) return
         event.preventDefault()
         if (canAddContexts) setDragging(true)
       }} onDragLeave={(event) => {
         if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDragging(false)
       }} onDrop={(event) => {
-        setDragging(false)
+        clearComposerDrag()
         if (!canAddContexts) return
         const items = Array.from(event.dataTransfer.items ?? [])
         const hasEntryApi = items.some((item) => typeof (item as DataTransferItem & { webkitGetAsEntry?: unknown }).webkitGetAsEntry === 'function')

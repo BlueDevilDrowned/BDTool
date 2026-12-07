@@ -487,7 +487,15 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         else if (operationId == CapabilityIds.UnityComponentInspect)
         {
             ValidateNonMutatingPublicRequest(request);
-            inputJson = AkioComponentInspectProtocol.NormalizeInput(inputJson);
+            if (AkioComponentInspectProtocol.IsBatchRequest(inputJson))
+            {
+                operation = new OperationTool(AkioComponentInspectProtocol.BatchToolName, false);
+                inputJson = AkioComponentInspectProtocol.NormalizeBatchInput(inputJson);
+            }
+            else
+            {
+                inputJson = AkioComponentInspectProtocol.NormalizeInput(inputJson);
+            }
             inputDryRun = false;
         }
         else
@@ -3650,6 +3658,8 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 AkioSceneInspectionProtocol.Unwrap(document.RootElement, ToolCallStage),
             AkioComponentInspectProtocol.ToolName =>
                 AkioComponentInspectProtocol.Unwrap(document.RootElement, ToolCallStage),
+            AkioComponentInspectProtocol.BatchToolName =>
+                AkioComponentInspectProtocol.UnwrapBatch(document.RootElement, ToolCallStage),
             var name when AkioStage13Protocol.IsCoreStage13Tool(name) =>
                 AkioStage13Protocol.Unwrap(name, document.RootElement, ToolCallStage),
             var name when AkioStage14Protocol.IsCoreStage14Tool(name) =>
@@ -3897,6 +3907,14 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             throw new EditorException(
                 ErrorCodes.CapabilityUnsupported,
                 "目标 Unity Editor 未注册组件添加工具。");
+        }
+
+        if (toolName == AkioComponentInspectProtocol.BatchToolName
+            && AkioComponentInspectProtocol.IsUnknownBatchTool(processResult))
+        {
+            throw new EditorException(
+                ErrorCodes.CapabilityUnsupported,
+                $"目标 Unity Editor 未注册 BDTool Core 工具 {toolName}，请升级或安装最新 com.bdtool.ai-adapter-akio。");
         }
 
         if ((toolName == AkioConsoleProtocol.StatusToolName

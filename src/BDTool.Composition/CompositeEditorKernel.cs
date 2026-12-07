@@ -175,7 +175,12 @@ internal sealed class CompositeEditorKernel : IEditorKernel, IDisposable
                 return handle;
             }
             catch (EditorException ex) when (i + 1 < candidates.Count
-                && ex.Code is ErrorCodes.CapabilityUnsupported or ErrorCodes.EditorNotFound or ErrorCodes.EditorNotReady)
+                && (!request.Mutating
+                    || ex.Code is ErrorCodes.CapabilityUnsupported or ErrorCodes.EditorNotFound or ErrorCodes.EditorNotReady))
+            {
+                lastFailure = ex;
+            }
+            catch (TimeoutException ex) when (i + 1 < candidates.Count && !request.Mutating)
             {
                 lastFailure = ex;
             }

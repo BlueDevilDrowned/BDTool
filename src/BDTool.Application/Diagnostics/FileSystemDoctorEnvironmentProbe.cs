@@ -4,6 +4,7 @@ using System.Security;
 using System.Threading;
 using System.Threading.Tasks;
 using BDTool.Core.Projects;
+using BDTool.Core.Unity;
 using BDTool.Operations.Diagnostics;
 
 namespace BDTool.Application.Diagnostics;
@@ -20,12 +21,14 @@ public sealed class FileSystemDoctorEnvironmentProbe : IDoctorEnvironmentProbe
     public FileSystemDoctorEnvironmentProbe(
         string? skillsSourceRoot = null,
         string? agentsSourceRoot = null,
-        string? mcpServerAssemblyPath = null)
+        string? mcpServerAssemblyPath = null,
+        UnityPackageManagerService? packageManager = null)
     {
         _driftInspector = new ProjectIntegrationDriftInspector(
             skillsSourceRoot,
             agentsSourceRoot,
-            mcpServerAssemblyPath);
+            mcpServerAssemblyPath,
+            packageManager);
     }
 
     /// <inheritdoc />
@@ -91,6 +94,7 @@ public sealed class FileSystemDoctorEnvironmentProbe : IDoctorEnvironmentProbe
                 CodexConfigUpToDate = drift.CodexConfigUpToDate,
                 SkillsAligned = drift.SkillsAligned,
                 AgentsAligned = drift.AgentsAligned,
+                PluginsAligned = drift.PluginsAligned,
                 DriftItems = new System.Collections.Generic.List<string>(drift.DriftItems)
             };
         }

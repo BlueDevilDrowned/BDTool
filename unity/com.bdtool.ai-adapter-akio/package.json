@@ -1,7 +1,7 @@
 {
   "name": "com.bdtool.ai-adapter-akio",
   "displayName": "BDTool AI Adapter for Akio Unity CLI",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "unity": "2022.3",
   "description": "Exposes the full BDTool Unity Core toolset as unity-cli bridge custom tools, including scenes, hierarchy/GameObjects, Prefabs, serialized component inspection and writing, materials, ScriptableObjects, UGUI, Animator, Timeline, VFX, Addressables, InputSystem, Console diagnostics, Tests, Screenshots, Build validation, and PlayMode runtime interaction.",
   "keywords": [
@@ -31,7 +31,7 @@
     "name": "BDTool"
   },
   "dependencies": {
-    "com.bdtool.ai-core": "0.3.0",
+    "com.bdtool.ai-core": "0.3.1",
     "com.akiojin.unity-cli-bridge": "0.19.1"
   }
 }

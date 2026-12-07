@@ -565,4 +565,86 @@ describe('Stage 28 Flexible Workspace, Drag-Drop Contexts & Multimodal Attachmen
     expect(pickFolder).toHaveBeenCalledTimes(2)
     workbench.stop()
   })
+
+  it('clears chat-drop-overlay immediately when dropping onto composer or cancelling drag via Escape/blur', async () => {
+    vi.stubGlobal('WebSocket', TestSocket)
+    stubAggregatedModelsFetch()
+
+    const fileCtx: WorkbenchContextAttachment = {
+      contextId: 'ctx-drop-comp-1',
+      kind: 'file',
+      name: 'notes.txt',
+      source: 'upload',
+      path: 'C:\\BDTool\\Contexts\\notes.txt',
+      mimeType: 'text/plain',
+      sizeBytes: 12,
+      fileCount: 1,
+      lineCount: 1,
+      isText: true,
+      truncated: false,
+      previewText: 'hello world',
+      url: `/api/v1/seats/${seat.id}/contexts/ctx-drop-comp-1/content`,
+    }
+    const uploadContextFile = vi.fn(async () => fileCtx)
+    const api = {
+      ...createApi('test-tok'),
+      bootstrap: vi.fn(async () => ({ ...bootstrap, workspaces: [workspace], groups: [group], seats: [seat] })),
+      uploadContextFile,
+      history: vi.fn(async (): Promise<WorkbenchHistoryResponse> => ({
+        seat, items: [], receipts: [], watermarkSeq: 0, deliveryUnknownPending: false,
+      })),
+    }
+    const workbench = createWorkbench(api, () => 'ws://127.0.0.1/ws/v1?token=test')
+    workbench.start()
+    TestSocket.connections[0].open()
+    await waitFor(() => expect(workbench.store.getState().bootstrapReady).toBe(true))
+
+    const { container } = render(
+      <ContextMenuProvider>
+        <Chat
+          workbench={workbench}
+          seat={seat}
+          title={seat.title}
+          target={target}
+          transcript={{ ...emptyTranscript, ready: true, items: [] }}
+          online={true}
+          collapseSteps={false}
+          typewriter={false}
+          defaultPermissionMode="auto"
+        />
+      </ContextMenuProvider>,
+    )
+
+    const composer = screen.getByRole('textbox', { name: '消息内容' }).closest('form')!
+    const chatMain = container.querySelector('.chat-main')!
+
+    // 1. Drag over composer bubbles up to chat-main and renders .chat-drop-overlay
+    fireEvent.dragOver(composer, { dataTransfer: { types: ['Files'] } })
+    expect(container.querySelector('.chat-drop-overlay')).toBeTruthy()
+    expect(chatMain.classList.contains('chat-main-dragging')).toBe(true)
+    expect(composer.classList.contains('composer-dragging')).toBe(true)
+
+    // 2. Drop onto composer (even with stopPropagation) clears BOTH overlays immediately
+    const droppedFile = new File(['hello world'], 'notes.txt', { type: 'text/plain' })
+    fireEvent.drop(composer, {
+      dataTransfer: { types: ['Files'], files: [droppedFile] },
+    })
+    expect(container.querySelector('.chat-drop-overlay')).toBeNull()
+    expect(chatMain.classList.contains('chat-main-dragging')).toBe(false)
+    expect(composer.classList.contains('composer-dragging')).toBe(false)
+    await waitFor(() => expect(uploadContextFile).toHaveBeenCalledTimes(1))
+
+    // 3. Drag over chat-main then cancel via Escape / window dragend / blur clears overlay
+    fireEvent.dragOver(chatMain, { dataTransfer: { types: ['Files'] } })
+    expect(container.querySelector('.chat-drop-overlay')).toBeTruthy()
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(container.querySelector('.chat-drop-overlay')).toBeNull()
+
+    fireEvent.dragOver(chatMain, { dataTransfer: { types: ['Files'] } })
+    expect(container.querySelector('.chat-drop-overlay')).toBeTruthy()
+    fireEvent(document, new Event('dragleave', { bubbles: false }))
+    expect(container.querySelector('.chat-drop-overlay')).toBeNull()
+
+    workbench.stop()
+  })
 })

@@ -122,7 +122,7 @@ public sealed class UnityCompileDiagnoseHandler : IOperationHandler
         }
 
         if (status is null
-            || !string.Equals(status.State, "ready", StringComparison.Ordinal)
+            || status.State is not ("ready" or "degraded")
             || !EditorProjectMatch.Matches(diagnoseReq.ProjectPath, status.ProjectPath))
         {
             return;
@@ -137,8 +137,9 @@ public sealed class UnityCompileDiagnoseHandler : IOperationHandler
             return;
         }
 
-        diagnoseReq.LiveCompilationFailed = consoleStatus.CompilationFailed;
-        if (consoleStatus.CompilationFailed == true || consoleStatus.Errors > 0)
+        diagnoseReq.LiveCompilationFailed = consoleStatus.CompilationFailed
+            ?? (consoleStatus.Errors > 0 ? true : null);
+        if (diagnoseReq.LiveCompilationFailed == true || consoleStatus.Errors > 0)
         {
             var consoleLogs = await EditorConsoleStatusProbe.TryReadConsoleErrorsAsync(
                 editor,

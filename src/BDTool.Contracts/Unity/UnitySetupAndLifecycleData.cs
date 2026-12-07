@@ -182,7 +182,7 @@ namespace BDTool.Contracts.Unity
         public List<string> ChangedFiles { get; set; } = new List<string>();
         public List<UnityPluginSetupItem> PluginItems { get; set; } = new List<UnityPluginSetupItem>();
         public bool CompileSelfCheckExecuted { get; set; }
-        public bool CompileSelfCheckPassed { get; set; } = true;
+        public bool CompileSelfCheckPassed { get; set; }
         public string CompileSelfCheckStatus { get; set; } = "not-run";
         public string CompileSelfCheckMessage { get; set; } = string.Empty;
         public List<string> PackageCompileErrors { get; set; } = new List<string>();

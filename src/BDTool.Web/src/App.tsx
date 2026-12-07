@@ -18,6 +18,7 @@ import { useWorkbenchFonts } from './lib/font'
 import { initNotificationAudioUnlock } from './lib/notifications'
 import { transitionTheme, useWorkbenchTheme } from './lib/theme'
 import { shortcutActions, shortcutFromEvent, shortcutTitle } from './lib/shortcuts'
+import { isFileDrag } from './lib/useGlobalDragReset'
 import { SeatActions } from './components/SeatActions'
 import { desktopWidth, PaneResize, paneStyle, paneWidths, threePaneWidth } from './components/PaneResize'
 import { PreferencesCheck } from './components/PreferencesCheck'
@@ -266,6 +267,20 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
     window.addEventListener('keydown', onShortcut)
     return () => window.removeEventListener('keydown', onShortcut)
   }, [shortcuts, showPane, workspace, targets.length, modal, seat, renameSeat])
+
+  useEffect(() => {
+    function preventUnhandledFileNavigation(event: DragEvent) {
+      if (!event.defaultPrevented && isFileDrag(event.dataTransfer)) {
+        event.preventDefault()
+      }
+    }
+    window.addEventListener('dragover', preventUnhandledFileNavigation)
+    window.addEventListener('drop', preventUnhandledFileNavigation)
+    return () => {
+      window.removeEventListener('dragover', preventUnhandledFileNavigation)
+      window.removeEventListener('drop', preventUnhandledFileNavigation)
+    }
+  }, [])
 
   async function addWorkspace() {
     if (folderLock.current) return

@@ -151,35 +151,21 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
             return cleanRes;
         }
 
+        OperationResult<UnityCompileDiagnoseData>? logRes = null;
         var hasLogFile = !string.IsNullOrWhiteSpace(resolvedLogPath) && File.Exists(resolvedLogPath);
         if (hasLogFile)
         {
-            var logRes = await DiagnoseFromEditorLogAsync(projectRoot, resolvedLogPath, maxDiagnostics, cancellationToken)
+            logRes = await DiagnoseFromEditorLogAsync(projectRoot, resolvedLogPath, maxDiagnostics, cancellationToken)
                 .ConfigureAwait(false);
-            if (logRes.Status == OperationStatus.Completed && logRes.Data is not null)
-            {
-                if (logRes.Data.ErrorCount > 0)
-                {
-                    FinalizeResult(logRes, liveFailed);
-                    return logRes;
-                }
-
-                var shouldFallbackToDotnet = liveFailed == true
-                    || await EditorLogLatestBlockIndicatesFailureAsync(resolvedLogPath, projectRoot, cancellationToken)
-                        .ConfigureAwait(false);
-                if (!shouldFallbackToDotnet)
-                {
-                    FinalizeResult(logRes, liveFailed);
-                    return logRes;
-                }
-            }
-            else if (liveFailed != true)
+            if (logRes.Status == OperationStatus.Completed && logRes.Data is not null && logRes.Data.ErrorCount > 0)
             {
                 FinalizeResult(logRes, liveFailed);
                 return logRes;
             }
         }
 
+        // 当 liveFailed != false（true 或未知 null）且 Editor.log 未匹配到错误时，
+        // 只要存在 .sln/.csproj 构建目标就总是回退到 dotnet 诊断，避免陈旧或跨项目 Editor.log 掩盖编译错误。
         var fallbackTarget = FindDotnetBuildTarget(projectRoot);
         if (fallbackTarget is not null)
         {
@@ -193,6 +179,12 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
                     {
                         dotnetFallbackRes.Data.Summary =
                             "Editor 报告 compilationFailed=true 且 Editor.log 未匹配到错误，已自动回退 dotnet 诊断："
+                            + dotnetFallbackRes.Data.Summary;
+                    }
+                    else
+                    {
+                        dotnetFallbackRes.Data.Summary =
+                            "Editor.log 未匹配到错误且无法确认实时编译正常，已自动回退 dotnet 诊断："
                             + dotnetFallbackRes.Data.Summary;
                     }
 
@@ -220,9 +212,20 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
 
             if (liveFailed != true)
             {
+                if (logRes is { Status: OperationStatus.Completed, Data: not null })
+                {
+                    FinalizeResult(logRes, liveFailed);
+                    return logRes;
+                }
+
                 FinalizeResult(dotnetFallbackRes, liveFailed);
                 return dotnetFallbackRes;
             }
+        }
+        else if (logRes is not null && liveFailed != true)
+        {
+            FinalizeResult(logRes, liveFailed);
+            return logRes;
         }
 
         if (liveFailed == true)
@@ -1371,33 +1374,6 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
         }
 
         return "Other";
-    }
-
-    private static async Task<bool> EditorLogLatestBlockIndicatesFailureAsync(
-        string logPath,
-        string projectRoot,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            var lines = await ReadTailLinesAsync(logPath, MaxTailLines, cancellationToken).ConfigureAwait(false);
-            var blockStart = FindLatestCompilationBlockStart(lines, projectRoot);
-            for (var i = blockStart; i < lines.Count; i++)
-            {
-                var line = lines[i];
-                if (line.Contains("Compilation failed", StringComparison.OrdinalIgnoreCase)
-                    || line.Contains("Scripts have compiler errors", StringComparison.OrdinalIgnoreCase)
-                    || line.Contains("Error building Player because scripts have compile errors", StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-        }
-        catch
-        {
-        }
-
-        return false;
     }
 
     private static OperationResult<UnityCompileDiagnoseData> BuildConsoleDiagnosticsResult(

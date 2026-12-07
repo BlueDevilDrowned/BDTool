@@ -10,13 +10,14 @@ using BDTool.Contracts.Operations;
 using BDTool.Core.Agents;
 using BDTool.Core.Codex;
 using BDTool.Core.Skills;
+using BDTool.Core.Unity;
 using BDTool.Core.Workspace;
 
 namespace BDTool.Core.Projects;
 
 /// <summary>
-/// Stage 17 项目接入配置与资产漂移检测器。
-/// 只读检查 .mcp.json、.codex/config.toml、.agents/skills 与 .codex/agents 是否存在及版本/校验和是否一致。
+/// Stage 17/28 项目接入配置与资产漂移检测器。
+/// 只读检查 .mcp.json、.codex/config.toml、.agents/skills、.codex/agents 以及受管 Unity 插件包是否一致。
 /// </summary>
 public sealed class ProjectIntegrationDriftInspector
 {
@@ -25,15 +26,18 @@ public sealed class ProjectIntegrationDriftInspector
     private readonly string _skillsSourceRoot;
     private readonly string _agentsSourceRoot;
     private readonly string _mcpServerAssemblyPath;
+    private readonly UnityPackageManagerService _packageManager;
 
     public ProjectIntegrationDriftInspector(
         string? skillsSourceRoot = null,
         string? agentsSourceRoot = null,
-        string? mcpServerAssemblyPath = null)
+        string? mcpServerAssemblyPath = null,
+        UnityPackageManagerService? packageManager = null)
     {
         _skillsSourceRoot = skillsSourceRoot ?? string.Empty;
         _agentsSourceRoot = agentsSourceRoot ?? string.Empty;
         _mcpServerAssemblyPath = mcpServerAssemblyPath ?? string.Empty;
+        _packageManager = packageManager ?? new UnityPackageManagerService();
     }
 
     public async Task<ProjectIntegrationDriftReport> InspectAsync(
@@ -57,9 +61,21 @@ public sealed class ProjectIntegrationDriftInspector
         report.HasCodexConfig = File.Exists(codexPath);
         var hasSkillsDir = Directory.Exists(skillsDir);
         var hasAgentsDir = Directory.Exists(agentsDir);
-        report.HasAnyIntegrationArtifact = report.HasMcpJson || report.HasCodexConfig || hasSkillsDir || hasAgentsDir;
+        var pluginDrifts = _packageManager.InspectBundledPackageDrift(root);
+        report.PluginsAligned = pluginDrifts.Count == 0;
+        report.HasAnyIntegrationArtifact = report.HasMcpJson || report.HasCodexConfig || hasSkillsDir || hasAgentsDir || pluginDrifts.Count > 0;
 
         if (!report.HasAnyIntegrationArtifact)
+        {
+            return report;
+        }
+
+        foreach (var pluginDrift in pluginDrifts)
+        {
+            report.DriftItems.Add(pluginDrift);
+        }
+
+        if (!report.HasMcpJson && !report.HasCodexConfig && !hasSkillsDir && !hasAgentsDir)
         {
             return report;
         }
@@ -238,5 +254,6 @@ public sealed class ProjectIntegrationDriftReport
     public bool CodexConfigUpToDate { get; set; }
     public bool SkillsAligned { get; set; }
     public bool AgentsAligned { get; set; }
+    public bool PluginsAligned { get; set; } = true;
     public List<string> DriftItems { get; } = new();
 }

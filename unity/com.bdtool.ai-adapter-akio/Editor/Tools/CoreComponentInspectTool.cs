@@ -1,5 +1,8 @@
+using System;
 using System.Collections.Generic;
 using BDTool.UnityCore;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using UnityCliBridge.Tools;
 
 namespace BDTool.UnityAdapter.Akio
@@ -48,36 +51,7 @@ namespace BDTool.UnityAdapter.Akio
                 };
 
                 ComponentInspectionResult result = new ComponentSerializationInspectionService().Inspect(request);
-                var properties = new List<object>(result.Properties.Count);
-                for (int i = 0; i < result.Properties.Count; i++)
-                {
-                    SerializedPropertyEntryModel prop = result.Properties[i];
-                    properties.Add(new
-                    {
-                        propertyPath = prop.PropertyPath,
-                        name = prop.Name,
-                        displayName = prop.DisplayName,
-                        propertyType = prop.PropertyType,
-                        depth = prop.Depth,
-                        isArray = prop.IsArray,
-                        arraySize = prop.ArraySize,
-                        valueText = prop.ValueText,
-                        enumName = prop.EnumName,
-                        enumIndex = prop.EnumIndex,
-                        objectReference = prop.ObjectReference == null ? null : new
-                        {
-                            name = prop.ObjectReference.Name,
-                            typeName = prop.ObjectReference.TypeName,
-                            assetPath = prop.ObjectReference.AssetPath,
-                            guid = prop.ObjectReference.Guid,
-                            localFileId = prop.ObjectReference.LocalFileId,
-                            instanceId = prop.ObjectReference.InstanceId,
-                            globalObjectId = prop.ObjectReference.GlobalObjectId,
-                            isMissingReference = prop.ObjectReference.IsMissingReference
-                        },
-                        childrenTruncated = prop.ChildrenTruncated
-                    });
-                }
+                List<object> properties = ProjectProperties(result.Properties);
 
                 return new
                 {
@@ -103,6 +77,191 @@ namespace BDTool.UnityAdapter.Akio
             {
                 return CoreErrorMapper.ToEnvelope(exception);
             }
+        }
+
+        [UnityCliTool(
+            "bdtool_core_component_inspect_batch",
+            Description = "Batch inspect serialized properties of multiple components/targets in a single Editor IPC call (read-only).",
+            Mutating = false)]
+        public static object InspectBatch(
+            [UnityCliArg("JSON array of component inspect queries or JSON object {queries:[...], continueOnError:true}.")] string queriesJson,
+            [UnityCliArg("Whether to continue on per-item error.")] bool continueOnError = true)
+        {
+            try
+            {
+                ComponentBatchInspectionRequest batchRequest = ParseBatchRequest(queriesJson, continueOnError);
+                ComponentBatchInspectionResult result = new ComponentSerializationInspectionService().InspectBatch(batchRequest);
+
+                var batchItems = new List<object>(result.Items.Count);
+                string firstAssetOrScenePath = string.Empty;
+                int totalProps = 0;
+
+                for (int i = 0; i < result.Items.Count; i++)
+                {
+                    ComponentBatchInspectionItemResult item = result.Items[i];
+                    if (item.Ok)
+                    {
+                        if (string.IsNullOrEmpty(firstAssetOrScenePath) && !string.IsNullOrEmpty(item.AssetOrScenePath))
+                        {
+                            firstAssetOrScenePath = item.AssetOrScenePath;
+                        }
+
+                        totalProps += item.PropertyCount;
+                    }
+
+                    batchItems.Add(new
+                    {
+                        ok = item.Ok,
+                        targetKind = item.TargetKind,
+                        assetOrScenePath = item.AssetOrScenePath,
+                        objectPath = item.ObjectPath,
+                        objectName = item.ObjectName,
+                        componentType = item.ComponentType,
+                        componentShortName = item.ComponentShortName,
+                        componentIndex = item.ComponentIndex,
+                        globalObjectId = item.GlobalObjectId,
+                        instanceId = item.InstanceId,
+                        propertyCount = item.PropertyCount,
+                        truncated = item.Truncated,
+                        properties = ProjectProperties(item.Properties),
+                        errorCode = item.ErrorCode,
+                        errorMessage = item.ErrorMessage
+                    });
+                }
+
+                return new
+                {
+                    ok = true,
+                    data = new
+                    {
+                        targetKind = "batch",
+                        assetOrScenePath = firstAssetOrScenePath,
+                        objectPath = "batch",
+                        objectName = "batch",
+                        componentType = "batch",
+                        componentShortName = "batch",
+                        componentIndex = 0,
+                        propertyCount = totalProps,
+                        truncated = false,
+                        properties = new List<object>(),
+                        batchCount = result.BatchCount,
+                        succeededCount = result.SucceededCount,
+                        failedCount = result.FailedCount,
+                        batchItems = batchItems
+                    }
+                };
+            }
+            catch (UnityCoreException exception)
+            {
+                return CoreErrorMapper.ToEnvelope(exception);
+            }
+        }
+
+        private static ComponentBatchInspectionRequest ParseBatchRequest(string queriesJson, bool defaultContinueOnError)
+        {
+            if (string.IsNullOrWhiteSpace(queriesJson))
+            {
+                throw new UnityCoreException(UnityCoreErrorCode.InvalidArgument, "queriesJson 不能为空。");
+            }
+
+            JToken token;
+            try
+            {
+                token = JToken.Parse(queriesJson);
+            }
+            catch (JsonException ex)
+            {
+                throw new UnityCoreException(UnityCoreErrorCode.InvalidArgument, "queriesJson 解析失败：" + ex.Message, ex);
+            }
+
+            JArray queriesArray;
+            bool continueOnError = defaultContinueOnError;
+
+            if (token is JArray directArray)
+            {
+                queriesArray = directArray;
+            }
+            else if (token is JObject obj)
+            {
+                JToken queriesToken = obj.GetValue("queries", StringComparison.OrdinalIgnoreCase);
+                if (queriesToken == null || queriesToken.Type != JTokenType.Array)
+                {
+                    throw new UnityCoreException(UnityCoreErrorCode.InvalidArgument, "queriesJson 对象必须包含 queries 数组。");
+                }
+
+                queriesArray = (JArray)queriesToken;
+                JToken continueToken = obj.GetValue("continueOnError", StringComparison.OrdinalIgnoreCase);
+                if (continueToken != null && continueToken.Type != JTokenType.Null)
+                {
+                    if (continueToken.Type != JTokenType.Boolean)
+                    {
+                        throw new UnityCoreException(UnityCoreErrorCode.InvalidArgument, "continueOnError 必须是布尔值。");
+                    }
+
+                    continueOnError = continueToken.Value<bool>();
+                }
+            }
+            else
+            {
+                throw new UnityCoreException(UnityCoreErrorCode.InvalidArgument, "queriesJson 必须是 JSON 数组或包含 queries 的 JSON 对象。");
+            }
+
+            List<ComponentInspectionRequest> queries;
+            try
+            {
+                queries = queriesArray.ToObject<List<ComponentInspectionRequest>>();
+            }
+            catch (JsonException ex)
+            {
+                throw new UnityCoreException(UnityCoreErrorCode.InvalidArgument, "queriesJson 查询项解析失败：" + ex.Message, ex);
+            }
+
+            return new ComponentBatchInspectionRequest
+            {
+                Queries = queries ?? new List<ComponentInspectionRequest>(),
+                ContinueOnError = continueOnError
+            };
+        }
+
+        private static List<object> ProjectProperties(List<SerializedPropertyEntryModel> source)
+        {
+            if (source == null || source.Count == 0)
+            {
+                return new List<object>();
+            }
+
+            var properties = new List<object>(source.Count);
+            for (int i = 0; i < source.Count; i++)
+            {
+                SerializedPropertyEntryModel prop = source[i];
+                properties.Add(new
+                {
+                    propertyPath = prop.PropertyPath,
+                    name = prop.Name,
+                    displayName = prop.DisplayName,
+                    propertyType = prop.PropertyType,
+                    depth = prop.Depth,
+                    isArray = prop.IsArray,
+                    arraySize = prop.ArraySize,
+                    valueText = prop.ValueText,
+                    enumName = prop.EnumName,
+                    enumIndex = prop.EnumIndex,
+                    objectReference = prop.ObjectReference == null ? null : new
+                    {
+                        name = prop.ObjectReference.Name,
+                        typeName = prop.ObjectReference.TypeName,
+                        assetPath = prop.ObjectReference.AssetPath,
+                        guid = prop.ObjectReference.Guid,
+                        localFileId = prop.ObjectReference.LocalFileId,
+                        instanceId = prop.ObjectReference.InstanceId,
+                        globalObjectId = prop.ObjectReference.GlobalObjectId,
+                        isMissingReference = prop.ObjectReference.IsMissingReference
+                    },
+                    childrenTruncated = prop.ChildrenTruncated
+                });
+            }
+
+            return properties;
         }
     }
 }

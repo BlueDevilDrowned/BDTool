@@ -569,6 +569,7 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
 
         var items = new List<UnityPluginSetupItem>();
         var plannedCopies = new List<(string PackageName, string SourceDir)>();
+        var outOfSyncPackages = new List<string>();
         var anyChanged = false;
         var needOpenUpm = false;
 
@@ -629,7 +630,45 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
                 continue;
             }
 
-            var changed = !string.Equals(existingRef, resolvedRef, StringComparison.Ordinal);
+            var contentOutOfSync = false;
+            if (string.Equals(resolvedMode, "copy", StringComparison.Ordinal)
+                && !string.IsNullOrWhiteSpace(localSourceDir)
+                && Directory.Exists(localSourceDir))
+            {
+                string destDir;
+                try
+                {
+                    destDir = PathPolicy.ResolveRelativePath(projectRoot, Path.Combine("Packages", pkg));
+                    PathPolicy.EnsureNoReparsePoint(projectRoot, destDir);
+                }
+                catch (PathPolicyException ex)
+                {
+                    return FailSetup(ErrorCodes.InvalidArgument, ex.Message);
+                }
+
+                if (!string.Equals(
+                        Path.TrimEndingDirectorySeparator(Path.GetFullPath(localSourceDir)),
+                        Path.TrimEndingDirectorySeparator(Path.GetFullPath(destDir)),
+                        PathPolicy.PathComparison))
+                {
+                    try
+                    {
+                        contentOutOfSync = !AreDirectoriesInSync(projectRoot, localSourceDir, destDir);
+                    }
+                    catch (PathPolicyException ex)
+                    {
+                        return FailSetup(ErrorCodes.InvalidArgument, ex.Message);
+                    }
+
+                    if (contentOutOfSync)
+                    {
+                        plannedCopies.Add((pkg, localSourceDir));
+                        outOfSyncPackages.Add(pkg);
+                    }
+                }
+            }
+
+            var changed = !string.Equals(existingRef, resolvedRef, StringComparison.Ordinal) || contentOutOfSync;
             if (changed)
             {
                 anyChanged = true;
@@ -638,11 +677,6 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
             if (scopedRegistry)
             {
                 needOpenUpm = true;
-            }
-
-            if (string.Equals(resolvedMode, "copy", StringComparison.Ordinal) && !string.IsNullOrWhiteSpace(localSourceDir))
-            {
-                plannedCopies.Add((pkg, localSourceDir));
             }
 
             deps[pkg] = resolvedRef;
@@ -672,7 +706,9 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
                     ManifestSha256Before = beforeSha,
                     ManifestSha256After = beforeSha,
                     Items = items,
-                    Message = $"Dry-run 预览：规划配置 {items.Count} 个插件包（待变更={items.Count(i => i.Changed)}）。"
+                    Message = outOfSyncPackages.Count > 0
+                        ? $"Dry-run 预览：规划配置 {items.Count} 个插件包（待变更={items.Count(i => i.Changed)}，其中目录内容与源包不同步需覆盖同步：{string.Join(", ", outOfSyncPackages)}）。"
+                        : $"Dry-run 预览：规划配置 {items.Count} 个插件包（待变更={items.Count(i => i.Changed)}）。"
                 }
             };
         }
@@ -765,6 +801,107 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
                     : "部分插件安装未能通过回读校验，请检查明细。"
             }
         };
+    }
+
+    /// <summary>
+    /// 只读检查项目 Packages/ 下的受管 BDTool Unity 插件是否与客户端内置源码包一致。
+    /// </summary>
+    public IReadOnlyList<string> InspectBundledPackageDrift(string projectPath)
+    {
+        var drifts = new List<string>();
+        if (!TryResolveManifestPath(projectPath, out var projectRoot, out var manifestPath, out _)
+            || !File.Exists(manifestPath))
+        {
+            return drifts;
+        }
+
+        JsonObject? deps;
+        try
+        {
+            var bytes = File.ReadAllBytes(manifestPath);
+            deps = ParseManifestJsonObject(bytes)["dependencies"]?.AsObject();
+        }
+        catch
+        {
+            return drifts;
+        }
+
+        if (deps is null)
+        {
+            return drifts;
+        }
+
+        foreach (var pkg in new[] { BdtoolCorePackage, BdtoolAkioAdapterPackage })
+        {
+            var declaredRef = deps[pkg]?.ToString();
+            if (string.IsNullOrWhiteSpace(declaredRef))
+            {
+                continue;
+            }
+
+            var bundledSourceDir = FindLocalPackageDirectory(pkg);
+            if (string.IsNullOrWhiteSpace(bundledSourceDir) || !Directory.Exists(bundledSourceDir))
+            {
+                continue;
+            }
+
+            string projectPkgDir;
+            try
+            {
+                projectPkgDir = PathPolicy.ResolveRelativePath(projectRoot, Path.Combine("Packages", pkg));
+                PathPolicy.EnsureNoReparsePoint(projectRoot, projectPkgDir);
+            }
+            catch
+            {
+                continue;
+            }
+
+            if (string.Equals(
+                    Path.TrimEndingDirectorySeparator(Path.GetFullPath(bundledSourceDir)),
+                    Path.TrimEndingDirectorySeparator(Path.GetFullPath(projectPkgDir)),
+                    PathPolicy.PathComparison))
+            {
+                continue;
+            }
+
+            if (!Directory.Exists(projectPkgDir))
+            {
+                drifts.Add($"Unity 插件目录缺失：{pkg}（manifest 已声明 {declaredRef}，建议运行 project.bootstrap 同步）。");
+                continue;
+            }
+
+            if (!AreDirectoriesInSync(projectRoot, bundledSourceDir, projectPkgDir))
+            {
+                var projVer = TryReadPackageJsonVersion(projectPkgDir) ?? "unknown";
+                var clientVer = TryReadPackageJsonVersion(bundledSourceDir) ?? "unknown";
+                drifts.Add(string.Equals(projVer, clientVer, StringComparison.Ordinal)
+                    ? $"Unity 插件源码与客户端内置版本存在文件差异：{pkg}（版本 {projVer}）。"
+                    : $"Unity 插件版本漂移：{pkg}（项目 {projVer} ≠ 客户端内置 {clientVer}）。");
+            }
+        }
+
+        return drifts;
+    }
+
+    private static string? TryReadPackageJsonVersion(string packageDir)
+    {
+        try
+        {
+            var path = Path.Combine(packageDir, "package.json");
+            if (!File.Exists(path))
+            {
+                return null;
+            }
+
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            return doc.RootElement.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.String
+                ? v.GetString()
+                : null;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private bool TryResolveInstallTarget(
@@ -1149,9 +1286,105 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
         CopyDirectory(packageDir, backupAbs);
     }
 
+    private static bool AreDirectoriesInSync(string projectRoot, string sourceDir, string destDir)
+    {
+        PathPolicy.EnsureNoReparsePoint(projectRoot, destDir);
+        if (!Directory.Exists(destDir) || PathPolicy.IsReparsePoint(sourceDir))
+        {
+            return false;
+        }
+
+        var sourceFiles = ReadDirectoryFingerprint(sourceDir, reparseRootProject: null);
+        var destFiles = ReadDirectoryFingerprint(destDir, reparseRootProject: projectRoot);
+        if (sourceFiles.Count != destFiles.Count)
+        {
+            return false;
+        }
+
+        foreach (var kv in sourceFiles)
+        {
+            if (!destFiles.TryGetValue(kv.Key, out var destHash)
+                || !string.Equals(kv.Value, destHash, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static Dictionary<string, string> ReadDirectoryFingerprint(string rootDir, string? reparseRootProject)
+    {
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        var stack = new Stack<string>();
+        stack.Push(rootDir);
+
+        while (stack.Count > 0)
+        {
+            var currentDir = stack.Pop();
+            if (reparseRootProject is not null)
+            {
+                PathPolicy.EnsureNoReparsePoint(reparseRootProject, currentDir);
+            }
+            else if (PathPolicy.IsReparsePoint(currentDir))
+            {
+                continue;
+            }
+
+            foreach (var file in Directory.EnumerateFiles(currentDir))
+            {
+                if (reparseRootProject is not null)
+                {
+                    PathPolicy.EnsureNoReparsePoint(reparseRootProject, file);
+                }
+                else if (PathPolicy.IsReparsePoint(file))
+                {
+                    continue;
+                }
+
+                var fileName = Path.GetFileName(file);
+                if (fileName.EndsWith(".meta", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var relPath = Path.GetRelativePath(rootDir, file).Replace('\\', '/');
+                using var stream = File.OpenRead(file);
+                var hash = Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+                map[relPath] = hash;
+            }
+
+            foreach (var subDir in Directory.EnumerateDirectories(currentDir))
+            {
+                var dirName = Path.GetFileName(subDir);
+                if (string.Equals(dirName, ".git", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (reparseRootProject is not null)
+                {
+                    PathPolicy.EnsureNoReparsePoint(reparseRootProject, subDir);
+                }
+                else if (PathPolicy.IsReparsePoint(subDir))
+                {
+                    continue;
+                }
+
+                stack.Push(subDir);
+            }
+        }
+
+        return map;
+    }
+
     private static void CopyDirectory(string sourceDir, string destinationDir)
     {
         Directory.CreateDirectory(destinationDir);
+
+        var expectedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var expectedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         foreach (var file in Directory.EnumerateFiles(sourceDir))
         {
             if (PathPolicy.IsReparsePoint(file))
@@ -1160,6 +1393,7 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
             }
 
             var name = Path.GetFileName(file);
+            expectedFiles.Add(name);
             File.Copy(file, Path.Combine(destinationDir, name), overwrite: true);
         }
 
@@ -1176,7 +1410,50 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
                 continue;
             }
 
+            expectedDirs.Add(name);
             CopyDirectory(subDir, Path.Combine(destinationDir, name));
+        }
+
+        // 清理目标目录中源包已移除的过期文件与子目录（保留对应源条目的 Unity .meta 文件以维持 GUID 稳定）。
+        foreach (var destFile in Directory.EnumerateFiles(destinationDir))
+        {
+            if (PathPolicy.IsReparsePoint(destFile))
+            {
+                continue;
+            }
+
+            var name = Path.GetFileName(destFile);
+            if (expectedFiles.Contains(name))
+            {
+                continue;
+            }
+
+            if (name.EndsWith(".meta", StringComparison.OrdinalIgnoreCase))
+            {
+                var targetName = name[..^5];
+                if (expectedFiles.Contains(targetName) || expectedDirs.Contains(targetName))
+                {
+                    continue;
+                }
+            }
+
+            File.Delete(destFile);
+        }
+
+        foreach (var destSubDir in Directory.EnumerateDirectories(destinationDir))
+        {
+            if (PathPolicy.IsReparsePoint(destSubDir))
+            {
+                continue;
+            }
+
+            var name = Path.GetFileName(destSubDir);
+            if (string.Equals(name, ".git", StringComparison.OrdinalIgnoreCase) || expectedDirs.Contains(name))
+            {
+                continue;
+            }
+
+            Directory.Delete(destSubDir, recursive: true);
         }
     }
 

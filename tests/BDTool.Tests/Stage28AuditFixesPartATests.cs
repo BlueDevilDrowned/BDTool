@@ -198,6 +198,195 @@ public sealed class Stage28AuditFixesPartATests : IDisposable
     }
 
     [Fact]
+    public async Task A1_ProjectBootstrap_DetectsStalePackageContentAndCompileFailureInDryRun_AndOverwritesCleanlyOnApply()
+    {
+        // Default ProjectBootstrapData must not claim CompileSelfCheckPassed=true before check runs
+        var defaultData = new ProjectBootstrapData();
+        Assert.False(defaultData.CompileSelfCheckPassed);
+        Assert.False(defaultData.CompileSelfCheckExecuted);
+        Assert.Equal("not-run", defaultData.CompileSelfCheckStatus);
+
+        // Verify unity package manifests were bumped to 0.3.1
+        using (var corePkgDoc = JsonDocument.Parse(File.ReadAllText(Path.Combine(RepoPaths.Root, "unity", "com.bdtool.ai-core", "package.json"))))
+        {
+            Assert.Equal("0.3.1", corePkgDoc.RootElement.GetProperty("version").GetString());
+        }
+
+        using (var adapterPkgDoc = JsonDocument.Parse(File.ReadAllText(Path.Combine(RepoPaths.Root, "unity", "com.bdtool.ai-adapter-akio", "package.json"))))
+        {
+            Assert.Equal("0.3.1", adapterPkgDoc.RootElement.GetProperty("version").GetString());
+            Assert.Equal("0.3.1", adapterPkgDoc.RootElement.GetProperty("dependencies").GetProperty("com.bdtool.ai-core").GetString());
+        }
+
+        // 1. Seed stale 0.3.0 com.bdtool.ai-core on disk with the SAME manifest reference ("file:./com.bdtool.ai-core")
+        var targetCoreDir = Path.Combine(_project.ProjectPath, "Packages", UnityPackageManagerService.BdtoolCorePackage);
+        Directory.CreateDirectory(Path.Combine(targetCoreDir, "Editor", "Services"));
+        File.WriteAllText(
+            Path.Combine(targetCoreDir, "package.json"),
+            """{"name":"com.bdtool.ai-core","version":"0.3.0"}""");
+        File.WriteAllText(
+            Path.Combine(targetCoreDir, "Editor", "StaleBrokenScript.cs"),
+            "namespace BDTool.UnityCore { public static class StaleBrokenScript { public static int Bad() => MissingStaleSymbol; } }\n");
+        File.WriteAllText(
+            Path.Combine(targetCoreDir, "Editor", "StaleBrokenScript.cs.meta"),
+            "guid: 11111111111111111111111111111111\n");
+        File.WriteAllText(
+            Path.Combine(targetCoreDir, "Editor", "Services", "KeepMeta.cs"),
+            "namespace BDTool.UnityCore { public static class KeepMeta { public static int V() => 1; } }\n");
+        File.WriteAllText(
+            Path.Combine(targetCoreDir, "Editor", "Services", "KeepMeta.cs.meta"),
+            "guid: 22222222222222222222222222222222\n");
+
+        var targetPipelineDir = Path.Combine(_project.ProjectPath, "Packages", UnityPackageManagerService.OfficialPipelinePackage);
+        Directory.CreateDirectory(targetPipelineDir);
+        File.WriteAllText(
+            Path.Combine(targetPipelineDir, "package.json"),
+            """{"name":"com.unity.pipeline","version":"1.0.0"}""");
+
+        File.WriteAllText(
+            Path.Combine(_project.ProjectPath, "Packages", "manifest.json"),
+            """{"dependencies":{"com.bdtool.ai-core":"file:./com.bdtool.ai-core","com.unity.pipeline":"file:./com.unity.pipeline"}}""");
+
+        // 2. Prepare fixed 0.3.1 source root (removes StaleBrokenScript.cs, adds FixedCoreScript.cs)
+        var customSourceRoot = Path.Combine(_project.ProjectPath, "_source_packages");
+        var fixedSrcCore = Path.Combine(customSourceRoot, UnityPackageManagerService.BdtoolCorePackage);
+        Directory.CreateDirectory(Path.Combine(fixedSrcCore, "Editor", "Services"));
+        File.WriteAllText(
+            Path.Combine(fixedSrcCore, "package.json"),
+            """{"name":"com.bdtool.ai-core","version":"0.3.1"}""");
+        File.WriteAllText(
+            Path.Combine(fixedSrcCore, "Editor", "FixedCoreScript.cs"),
+            "namespace BDTool.UnityCore { public static class FixedCoreScript { public static int Ok() => 42; } }\n");
+        File.WriteAllText(
+            Path.Combine(fixedSrcCore, "Editor", "Services", "KeepMeta.cs"),
+            "namespace BDTool.UnityCore { public static class KeepMeta { public static int V() => 2; } }\n");
+
+        var pipelineSrc = Path.Combine(customSourceRoot, UnityPackageManagerService.OfficialPipelinePackage);
+        Directory.CreateDirectory(pipelineSrc);
+        File.WriteAllText(
+            Path.Combine(pipelineSrc, "package.json"),
+            """{"name":"com.unity.pipeline","version":"1.0.0"}""");
+
+        File.WriteAllText(
+            Path.Combine(_project.ProjectPath, "BDTool.UnityCore.Editor.csproj"),
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>netstandard2.1</TargetFramework>
+                <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+              </PropertyGroup>
+              <ItemGroup>
+                <Compile Include="Packages\com.bdtool.ai-core\Editor\**\*.cs" />
+              </ItemGroup>
+            </Project>
+            """);
+
+        var pkgService = new UnityPackageManagerService(customSourceRoot);
+        var bootstrap = new ProjectBootstrapService(
+            new StubUnityEnvService(),
+            pkgService,
+            skillsSourceRoot: Path.Combine(_project.ProjectPath, "no-skills"),
+            agentsSourceRoot: Path.Combine(_project.ProjectPath, "no-agents"),
+            mcpServerAssemblyPath: string.Empty);
+
+        // 3. dryRun=true detects content out-of-sync AND runs non-mutating compile self-check on stale package
+        var dryRes = await bootstrap.BootstrapAsync(new ProjectBootstrapRequest
+        {
+            ProjectPath = _project.ProjectPath,
+            Provider = "official",
+            SourceMode = "copy",
+            InstallPlugins = true,
+            InstallSkills = false,
+            InstallAgents = false,
+            SetupCodexMcp = false,
+            SetupMcpJson = false,
+            SetupGitignore = false,
+            VerifyAfterInstall = true,
+            RollbackBackup = true,
+            DryRun = true
+        }, CancellationToken.None);
+
+        Assert.Equal(OperationStatus.Completed, dryRes.Status);
+        Assert.True(dryRes.Data.PluginsChanged);
+        var dryCoreItem = Assert.Single(
+            dryRes.Data.PluginItems,
+            i => i.PackageName == UnityPackageManagerService.BdtoolCorePackage);
+        Assert.Equal("planned", dryCoreItem.Status);
+        Assert.True(dryCoreItem.Changed);
+        Assert.True(dryRes.Data.CompileSelfCheckExecuted);
+        Assert.False(dryRes.Data.CompileSelfCheckPassed);
+        Assert.Equal("failed", dryRes.Data.CompileSelfCheckStatus);
+        Assert.False(dryRes.Data.RolledBack);
+        Assert.Contains(dryRes.Data.PackageCompileErrors, e => e.Contains("CS0103", StringComparison.Ordinal));
+        Assert.Contains("project.bootstrap(dryRun=false)", dryRes.Data.CompileSelfCheckMessage, StringComparison.Ordinal);
+        Assert.True(File.Exists(Path.Combine(targetCoreDir, "Editor", "StaleBrokenScript.cs")));
+        Assert.False(File.Exists(Path.Combine(targetCoreDir, "Editor", "FixedCoreScript.cs")));
+
+        // 4. dryRun=false overwrites stale package, prunes removed files/orphan metas, preserves kept .meta, and passes compile check
+        var applyRes = await bootstrap.BootstrapAsync(new ProjectBootstrapRequest
+        {
+            ProjectPath = _project.ProjectPath,
+            Provider = "official",
+            SourceMode = "copy",
+            InstallPlugins = true,
+            InstallSkills = false,
+            InstallAgents = false,
+            SetupCodexMcp = false,
+            SetupMcpJson = false,
+            SetupGitignore = false,
+            VerifyAfterInstall = true,
+            RollbackBackup = false,
+            DryRun = false
+        }, CancellationToken.None);
+
+        Assert.Equal(OperationStatus.Completed, applyRes.Status);
+        Assert.True(applyRes.Data.PluginsChanged);
+        Assert.True(applyRes.Data.PluginsVerified);
+        var applyCoreItem = Assert.Single(
+            applyRes.Data.PluginItems,
+            i => i.PackageName == UnityPackageManagerService.BdtoolCorePackage);
+        Assert.Equal("installed", applyCoreItem.Status);
+        Assert.True(applyCoreItem.Changed);
+        Assert.True(applyRes.Data.CompileSelfCheckExecuted);
+        Assert.True(applyRes.Data.CompileSelfCheckPassed);
+        Assert.Equal("passed", applyRes.Data.CompileSelfCheckStatus);
+        Assert.Empty(applyRes.Data.PackageCompileErrors);
+        Assert.True(File.Exists(Path.Combine(targetCoreDir, "Editor", "FixedCoreScript.cs")));
+        Assert.False(File.Exists(Path.Combine(targetCoreDir, "Editor", "StaleBrokenScript.cs")));
+        Assert.False(File.Exists(Path.Combine(targetCoreDir, "Editor", "StaleBrokenScript.cs.meta")));
+        Assert.True(File.Exists(Path.Combine(targetCoreDir, "Editor", "Services", "KeepMeta.cs.meta")));
+        Assert.Contains("0.3.1", File.ReadAllText(Path.Combine(targetCoreDir, "package.json")), StringComparison.Ordinal);
+
+        // 5. Subsequent dryRun=true reports up-to-date and CompileSelfCheckPassed=true
+        var dryAfterRes = await bootstrap.BootstrapAsync(new ProjectBootstrapRequest
+        {
+            ProjectPath = _project.ProjectPath,
+            Provider = "official",
+            SourceMode = "copy",
+            InstallPlugins = true,
+            InstallSkills = false,
+            InstallAgents = false,
+            SetupCodexMcp = false,
+            SetupMcpJson = false,
+            SetupGitignore = false,
+            VerifyAfterInstall = true,
+            RollbackBackup = false,
+            DryRun = true
+        }, CancellationToken.None);
+
+        Assert.Equal(OperationStatus.Completed, dryAfterRes.Status);
+        Assert.False(dryAfterRes.Data.PluginsChanged);
+        var afterCoreItem = Assert.Single(
+            dryAfterRes.Data.PluginItems,
+            i => i.PackageName == UnityPackageManagerService.BdtoolCorePackage);
+        Assert.Equal("up-to-date", afterCoreItem.Status);
+        Assert.False(afterCoreItem.Changed);
+        Assert.True(dryAfterRes.Data.CompileSelfCheckExecuted);
+        Assert.True(dryAfterRes.Data.CompileSelfCheckPassed);
+        Assert.Equal("passed", dryAfterRes.Data.CompileSelfCheckStatus);
+    }
+
+    [Fact]
     public async Task A2_CompileDiagnoseAuto_AlignsLiveConsole_FallsBackToDotnetWhenLogEmpty_AndGroupsByScope()
     {
         // Setup Editor.log with 0 errors (stale clean refresh) while live Editor reports compilationFailed=true

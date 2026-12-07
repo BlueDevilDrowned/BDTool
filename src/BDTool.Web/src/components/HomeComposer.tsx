@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   ArrowUp, ClipboardPaste, Cpu, Eraser, FileCode2, FilePlus2, Folder, FolderPlus, KeyRound, LoaderCircle, Paperclip, SlidersHorizontal, Sparkles, X,
 } from 'lucide-react'
@@ -12,6 +12,7 @@ import {
 import type { DroppedFolder } from '../lib/attachment'
 import { bdtoolApi, formatModelSelectionLabel } from '../lib/bdtoolApi'
 import type { BdtoolAggregatedModelGroup } from '../lib/bdtoolApi'
+import { isFileDrag, useGlobalDragReset } from '../lib/useGlobalDragReset'
 import { agentStatusLabels } from './AgentStatusRow'
 import { useContextMenu } from './ContextMenu'
 import { StyledSelect } from './StyledSelect'
@@ -66,6 +67,8 @@ export function HomeComposer({ workbench, workspace, workspaces, targets, permis
   const ready = target?.availability === 'ready'
   const supportsImages = target?.capabilities.supportsImages === true
   const canSend = online && ready && (!!prompt.trim() || staged.length > 0)
+  const clearDragging = useCallback(() => setDragging(false), [])
+  useGlobalDragReset(clearDragging)
 
   useEffect(() => {
     setSelectedWorkspaceId(workspace?.id ?? generalWorkspaceOption)
@@ -301,7 +304,7 @@ export function HomeComposer({ workbench, workspace, workspaces, targets, permis
 
   return <div className={`home-start ${dragging ? 'chat-main-dragging' : ''}`}
     onDragOver={(event) => {
-      if (!Array.from(event.dataTransfer.types ?? []).includes('Files')) return
+      if (!isFileDrag(event.dataTransfer)) return
       event.preventDefault()
       setDragging(true)
     }}
@@ -310,7 +313,7 @@ export function HomeComposer({ workbench, workspace, workspaces, targets, permis
     }}
     onDrop={(event) => {
       setDragging(false)
-      if (!Array.from(event.dataTransfer.types ?? []).includes('Files') && !event.dataTransfer.files?.length) return
+      if (!isFileDrag(event.dataTransfer)) return
       event.preventDefault()
       const items = Array.from(event.dataTransfer.items ?? [])
       const hasEntryApi = items.some((item) => typeof (item as DataTransferItem & { webkitGetAsEntry?: unknown }).webkitGetAsEntry === 'function')

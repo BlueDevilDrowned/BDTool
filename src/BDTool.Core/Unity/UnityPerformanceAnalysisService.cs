@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using BDTool.Contracts;
 using BDTool.Contracts.Errors;
@@ -79,11 +80,30 @@ public sealed class UnityPerformanceAnalysisService
         }
 
         ApplyThresholds(data, maxP95FrameMs, maxGcAllocKb);
-        return new OperationResult<UnityProfilerAnalyzeData>
+        var result = new OperationResult<UnityProfilerAnalyzeData>
         {
             Status = OperationStatus.Completed,
             Data = data
         };
+
+        if (data.SampleCount == 0 && data.TopMarkers.Count == 0)
+        {
+            const string emptyProfilerMsg = "未从文件解析到任何有效 Profiler 帧样本或 Marker（sampleCount=0）。";
+            data.ThresholdPassed = false;
+            if (!data.ThresholdViolations.Contains(emptyProfilerMsg, StringComparer.Ordinal))
+            {
+                data.ThresholdViolations.Add(emptyProfilerMsg);
+            }
+
+            data.Message = emptyProfilerMsg;
+            result.Warnings.Add(new KernelWarning
+            {
+                Code = "EMPTY_PROFILER_SAMPLES",
+                Message = emptyProfilerMsg
+            });
+        }
+
+        return result;
     }
 
     public Task<OperationResult<UnityTestsParsePerformanceData>> ParsePerformanceTestsAsync(
@@ -177,16 +197,37 @@ public sealed class UnityPerformanceAnalysisService
             }
 
             data.SampleGroupCount = data.Metrics.Count;
-            data.Message = $"已解析 {data.TotalTests} 个测试（通过={data.PassedTests}，失败={data.FailedTests}），提取 {data.SampleGroupCount} 组性能样本"
-                + (!data.ThresholdPassed
-                    ? $"（未通过自定义阈值门禁：{data.ThresholdViolations.Count} 项）"
-                    : data.HasRegression ? "（检测到性能回归）" : "。");
-
-            return new OperationResult<UnityTestsParsePerformanceData>
+            var result = new OperationResult<UnityTestsParsePerformanceData>
             {
                 Status = OperationStatus.Completed,
                 Data = data
             };
+
+            if (data.SampleGroupCount == 0)
+            {
+                const string emptyPerfMsg = "未从文件解析到任何性能测试样本组（sampleGroupCount=0）。";
+                data.ThresholdPassed = false;
+                if (!data.ThresholdViolations.Contains(emptyPerfMsg, StringComparer.Ordinal))
+                {
+                    data.ThresholdViolations.Add(emptyPerfMsg);
+                }
+
+                data.Message = emptyPerfMsg;
+                result.Warnings.Add(new KernelWarning
+                {
+                    Code = "EMPTY_PERFORMANCE_SAMPLES",
+                    Message = emptyPerfMsg
+                });
+            }
+            else
+            {
+                data.Message = $"已解析 {data.TotalTests} 个测试（通过={data.PassedTests}，失败={data.FailedTests}），提取 {data.SampleGroupCount} 组性能样本"
+                    + (!data.ThresholdPassed
+                        ? $"（未通过自定义阈值门禁：{data.ThresholdViolations.Count} 项）"
+                        : data.HasRegression ? "（检测到性能回归）" : "。");
+            }
+
+            return result;
         }
         catch (Exception ex) when (ex is System.Xml.XmlException or JsonException or FormatException or InvalidOperationException)
         {
@@ -394,38 +435,72 @@ public sealed class UnityPerformanceAnalysisService
         return ParseNUnitXmlPerformanceResults(rawText, relPath);
     }
 
+    private static readonly Regex StrictMetadataKeyRegex = new(
+        @"(?:^|[\s_\-./(])(generated|timestamp|date|utc|unity|version|branch|commit|author|seed|preset|driver|os|platform|device|machine|hardware|resolution|note)(?:$|[\s_\-./)])",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase,
+        TimeSpan.FromMilliseconds(100));
+
+    private static readonly Regex ConditionalMetadataKeyRegex = new(
+        @"(?:^|[\s_\-./(])(time|gpu|cpu|ram|memory_spec|scene|project|env|environment|summary|status)(?:$|[\s_\-./)])",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase,
+        TimeSpan.FromMilliseconds(100));
+
+    private static readonly Regex MetricIndicatorRegex = new(
+        @"(frame\s*time|frametime|fps|latency|duration|alloc|gc|draw\s*calls|batches|tris|throughput|ops/s|p50|p95|p99|\(ms\)|\(s\)|\(kb\)|\(mb\)|\(gb\)|\(fps\)|timems|time_ms)",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase,
+        TimeSpan.FromMilliseconds(100));
+
+    private static readonly Regex NonMetricMetadataValueRegex = new(
+        @"(\d{4}-\d{2}-\d{2}|\d{4}\.\d+\.\d+|\b(?:RTX|GTX|RX|Intel|AMD|NVIDIA|Ryzen|Core)\b)",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase,
+        TimeSpan.FromMilliseconds(100));
+
+    private static readonly Regex StrictMetricValueRegex = new(
+        @"^\s*(-?\d+(?:\.\d+)?)\s*(ms|s|fps|kb|mb|gb|%|ops/s|calls|count|batches|tris)?\s*$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase,
+        TimeSpan.FromMilliseconds(100));
+
     private static UnityTestsParsePerformanceData ParseJsonPerformanceResults(string rawText, string relPath)
     {
         using var doc = JsonDocument.Parse(rawText);
         var root = doc.RootElement;
         var data = new UnityTestsParsePerformanceData { ResultsPath = relPath };
 
-        if (root.TryGetProperty("results", out var resultsArr) && resultsArr.ValueKind == JsonValueKind.Array)
+        if (TryGetPropertyIgnoreCase(root, "results", out var resultsArr) && resultsArr.ValueKind == JsonValueKind.Array)
         {
-            foreach (var test in resultsArr.EnumerateArray())
+            ParseJsonTestContainerArray(resultsArr, data);
+        }
+        else if (TryGetPropertyIgnoreCase(root, "tests", out var testsArr) && testsArr.ValueKind == JsonValueKind.Array)
+        {
+            ParseJsonTestContainerArray(testsArr, data);
+        }
+        else if (TryGetPropertyIgnoreCase(root, "suites", out var suitesArr) && suitesArr.ValueKind == JsonValueKind.Array)
+        {
+            ParseJsonTestContainerArray(suitesArr, data);
+        }
+        else if (TryGetPropertyIgnoreCase(root, "benchmarks", out var benchmarksArr) && benchmarksArr.ValueKind == JsonValueKind.Array)
+        {
+            var hasNestedGroups = benchmarksArr.EnumerateArray().Any(el =>
+                el.ValueKind == JsonValueKind.Object
+                && (TryGetSampleGroupsArray(el, out _) || (TryGetPropertyIgnoreCase(el, "tests", out var nestedTests) && nestedTests.ValueKind == JsonValueKind.Array)));
+            if (hasNestedGroups)
             {
-                data.TotalTests++;
-                data.PassedTests++;
-                var testName = test.TryGetProperty("Name", out var n1) ? n1.GetString()
-                    : (test.TryGetProperty("name", out var n2) ? n2.GetString() : "UnknownTest");
-                if (test.TryGetProperty("SampleGroups", out var sgArr) && sgArr.ValueKind == JsonValueKind.Array)
-                {
-                    AddJsonSampleGroups(testName ?? "UnknownTest", sgArr, data.Metrics);
-                }
-                else if (test.TryGetProperty("sampleGroups", out var sgArrLower) && sgArrLower.ValueKind == JsonValueKind.Array)
-                {
-                    AddJsonSampleGroups(testName ?? "UnknownTest", sgArrLower, data.Metrics);
-                }
+                ParseJsonTestContainerArray(benchmarksArr, data);
+            }
+            else
+            {
+                data.TotalTests = 1;
+                data.PassedTests = 1;
+                AddJsonSampleGroups("CustomBenchmark", benchmarksArr, data.Metrics);
             }
         }
-        else if (root.TryGetProperty("sampleGroups", out var topSg) && topSg.ValueKind == JsonValueKind.Array)
+        else if (TryGetPropertyIgnoreCase(root, "sampleGroups", out var topSg) && topSg.ValueKind == JsonValueKind.Array)
         {
             data.TotalTests = 1;
             data.PassedTests = 1;
             AddJsonSampleGroups("PerformanceSuite", topSg, data.Metrics);
         }
-        else if ((root.TryGetProperty("metrics", out var metricsArr) || root.TryGetProperty("benchmarks", out metricsArr))
-                 && metricsArr.ValueKind == JsonValueKind.Array)
+        else if (TryGetPropertyIgnoreCase(root, "metrics", out var metricsArr) && metricsArr.ValueKind == JsonValueKind.Array)
         {
             data.TotalTests = 1;
             data.PassedTests = 1;
@@ -435,6 +510,11 @@ public sealed class UnityPerformanceAnalysisService
         {
             foreach (var prop in root.EnumerateObject())
             {
+                if (IsMetadataKey(prop.Name))
+                {
+                    continue;
+                }
+
                 if (prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetDouble(out var num))
                 {
                     data.Metrics.Add(CreateSingleMetric("CustomBenchmark", prop.Name, InferUnitFromName(prop.Name), num, num, num, num));
@@ -448,6 +528,124 @@ public sealed class UnityPerformanceAnalysisService
         }
 
         return data;
+    }
+
+    private static void ParseJsonTestContainerArray(JsonElement arr, UnityTestsParsePerformanceData data)
+    {
+        foreach (var item in arr.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            if (TryGetPropertyIgnoreCase(item, "tests", out var nestedTests) && nestedTests.ValueKind == JsonValueKind.Array)
+            {
+                ParseJsonTestContainerArray(nestedTests, data);
+                continue;
+            }
+
+            data.TotalTests++;
+            if (IsJsonTestPassed(item))
+            {
+                data.PassedTests++;
+            }
+            else
+            {
+                data.FailedTests++;
+            }
+
+            var testName = GetJsonTestName(item);
+            if (TryGetSampleGroupsArray(item, out var sgArr))
+            {
+                AddJsonSampleGroups(testName, sgArr, data.Metrics);
+            }
+        }
+    }
+
+    private static bool TryGetPropertyIgnoreCase(JsonElement obj, string name, out JsonElement value)
+    {
+        if (obj.ValueKind == JsonValueKind.Object)
+        {
+            if (obj.TryGetProperty(name, out value))
+            {
+                return true;
+            }
+
+            foreach (var prop in obj.EnumerateObject())
+            {
+                if (string.Equals(prop.Name, name, StringComparison.OrdinalIgnoreCase))
+                {
+                    value = prop.Value;
+                    return true;
+                }
+            }
+        }
+
+        value = default;
+        return false;
+    }
+
+    private static bool TryGetSampleGroupsArray(JsonElement obj, out JsonElement sgArr)
+    {
+        if ((TryGetPropertyIgnoreCase(obj, "sampleGroups", out sgArr) || TryGetPropertyIgnoreCase(obj, "metrics", out sgArr))
+            && sgArr.ValueKind == JsonValueKind.Array)
+        {
+            return true;
+        }
+
+        sgArr = default;
+        return false;
+    }
+
+    private static string GetJsonTestName(JsonElement test)
+    {
+        foreach (var propName in new[] { "Name", "name", "testName", "fullName", "fullname" })
+        {
+            if (TryGetPropertyIgnoreCase(test, propName, out var el) && el.ValueKind == JsonValueKind.String)
+            {
+                var val = el.GetString();
+                if (!string.IsNullOrWhiteSpace(val))
+                {
+                    return val!;
+                }
+            }
+        }
+
+        return "UnknownTest";
+    }
+
+    private static bool IsJsonTestPassed(JsonElement test)
+    {
+        if (TryGetPropertyIgnoreCase(test, "passed", out var passedEl))
+        {
+            if (passedEl.ValueKind == JsonValueKind.True) return true;
+            if (passedEl.ValueKind == JsonValueKind.False) return false;
+        }
+
+        foreach (var key in new[] { "status", "result" })
+        {
+            if (TryGetPropertyIgnoreCase(test, key, out var el) && el.ValueKind == JsonValueKind.String)
+            {
+                var text = el.GetString()?.Trim();
+                if (string.Equals(text, "failed", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(text, "fail", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(text, "error", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                if (string.Equals(text, "passed", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(text, "pass", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(text, "ok", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(text, "success", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return true;
     }
 
     private static UnityTestsParsePerformanceData ParseCsvBenchmarkResults(string rawText, string relPath)
@@ -497,11 +695,18 @@ public sealed class UnityPerformanceAnalysisService
     private static UnityTestsParsePerformanceData ParseMarkdownBenchmarkResults(string rawText, string relPath)
     {
         var data = new UnityTestsParsePerformanceData { ResultsPath = relPath };
-        var lines = rawText.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+        var lines = rawText.Split(['\r', '\n'], StringSplitOptions.None);
         int nameIdx = 0, valIdx = 1, p95Idx = 2, maxIdx = 3, unitIdx = -1;
+        var skipCurrentTable = false;
         foreach (var rawLine in lines)
         {
             var line = rawLine.Trim();
+            if (line.Length == 0)
+            {
+                skipCurrentTable = false;
+                continue;
+            }
+
             if (line.StartsWith('|') && line.EndsWith('|'))
             {
                 var cells = line.Trim('|').Split('|').Select(c => c.Trim()).ToArray();
@@ -511,10 +716,19 @@ public sealed class UnityPerformanceAnalysisService
                 }
 
                 var lower = cells.Select(c => c.Trim('*', '`', ' ').ToLowerInvariant()).ToArray();
-                if (lower.Any(h => h is "metric" or "samplegroup" or "group" or "name")
+                var hasMetricValueHeader = lower.Any(h => h is "mean" or "avg" or "average" or "frametimems" or "fps" or "p95" or "p95ms" or "min" or "max" or "unit");
+                var hasMetadataHeaderKey = lower.Any(h => h is "key" or "property" or "field" or "item" or "setting" or "environment" or "param" or "parameter" or "info");
+                if (hasMetadataHeaderKey && !hasMetricValueHeader)
+                {
+                    skipCurrentTable = true;
+                    continue;
+                }
+
+                if (lower.Any(h => h is "metric" or "samplegroup" or "group" or "name" or "test" or "benchmark")
                     && lower.Any(h => h is "value" or "mean" or "avg" or "average" or "frametimems" or "fps"))
                 {
-                    nameIdx = Array.FindIndex(lower, h => h is "metric" or "samplegroup" or "group" or "name");
+                    skipCurrentTable = false;
+                    nameIdx = Array.FindIndex(lower, h => h is "metric" or "samplegroup" or "group" or "name" or "test" or "benchmark");
                     valIdx = Array.FindIndex(lower, h => h is "value" or "mean" or "avg" or "average" or "frametimems" or "fps");
                     p95Idx = Array.FindIndex(lower, h => h is "p95" or "p95ms");
                     maxIdx = Array.FindIndex(lower, h => h is "max" or "maxms");
@@ -522,20 +736,46 @@ public sealed class UnityPerformanceAnalysisService
                     continue;
                 }
 
+                if (skipCurrentTable)
+                {
+                    continue;
+                }
+
                 if (cells.Length > Math.Max(nameIdx, valIdx))
                 {
                     var metricName = cells[nameIdx].Trim('*', '`', ' ');
-                    if (!string.IsNullOrWhiteSpace(metricName) && TryParseFirstNumber(cells[valIdx], out var val, out var unit))
+                    var rawValCell = cells[valIdx];
+                    if (!string.IsNullOrWhiteSpace(metricName)
+                        && !IsMetadataKey(metricName)
+                        && !IsNonMetricMetadataValue(rawValCell)
+                        && TryParseStrictMetricValue(rawValCell, out var val, out var unit))
                     {
                         if (unitIdx >= 0 && unitIdx < cells.Length && !string.IsNullOrWhiteSpace(cells[unitIdx]))
                         {
                             unit = cells[unitIdx].Trim();
                         }
-                        var p95 = p95Idx >= 0 && p95Idx < cells.Length && TryParseFirstNumber(cells[p95Idx], out var c3, out _) ? c3 : val;
-                        var max = maxIdx >= 0 && maxIdx < cells.Length && TryParseFirstNumber(cells[maxIdx], out var c4, out _) ? c4 : Math.Max(val, p95);
+                        var p95 = p95Idx >= 0 && p95Idx < cells.Length && TryParseStrictMetricValue(cells[p95Idx], out var c3, out _) ? c3 : val;
+                        var max = maxIdx >= 0 && maxIdx < cells.Length && TryParseStrictMetricValue(cells[maxIdx], out var c4, out _) ? c4 : Math.Max(val, p95);
                         data.Metrics.Add(CreateSingleMetric("MarkdownBenchmark", metricName, unit ?? InferUnitFromName(metricName), val, val, max, p95));
                     }
                 }
+                continue;
+            }
+
+            skipCurrentTable = false;
+            nameIdx = 0;
+            valIdx = 1;
+            p95Idx = 2;
+            maxIdx = 3;
+            unitIdx = -1;
+
+            if (line.StartsWith('#') || line.StartsWith('>') || line.StartsWith('`'))
+            {
+                continue;
+            }
+
+            if (!(line.StartsWith("- ", StringComparison.Ordinal) || line.StartsWith("* ", StringComparison.Ordinal)))
+            {
                 continue;
             }
 
@@ -545,7 +785,10 @@ public sealed class UnityPerformanceAnalysisService
             {
                 var key = cleaned[..colon].Trim('*', '`', ' ');
                 var valStr = cleaned[(colon + 1)..].Trim();
-                if (!string.IsNullOrWhiteSpace(key) && TryParseFirstNumber(valStr, out var val, out var unit))
+                if (!string.IsNullOrWhiteSpace(key)
+                    && !IsMetadataKey(key)
+                    && !IsNonMetricMetadataValue(valStr)
+                    && TryParseStrictMetricValue(valStr, out var val, out var unit))
                 {
                     data.Metrics.Add(CreateSingleMetric("MarkdownBenchmark", key, unit ?? InferUnitFromName(key), val, val, val, val));
                 }
@@ -560,15 +803,72 @@ public sealed class UnityPerformanceAnalysisService
         return data;
     }
 
-    private static bool TryParseFirstNumber(string text, out double value, out string? unit)
+    private static bool IsMetadataKey(string key)
+    {
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            return true;
+        }
+
+        try
+        {
+            if (StrictMetadataKeyRegex.IsMatch(key))
+            {
+                return true;
+            }
+
+            if (ConditionalMetadataKeyRegex.IsMatch(key) && !MetricIndicatorRegex.IsMatch(key))
+            {
+                return true;
+            }
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsNonMetricMetadataValue(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return true;
+        }
+
+        try
+        {
+            return NonMetricMetadataValueRegex.IsMatch(text);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return true;
+        }
+    }
+
+    private static bool TryParseStrictMetricValue(string text, out double value, out string? unit)
     {
         value = 0;
         unit = null;
-        var match = System.Text.RegularExpressions.Regex.Match(text, @"(-?\d+(?:\.\d+)?)\s*(ms|fps|kb|mb|%|s)?", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-        if (!match.Success) return false;
-        if (!double.TryParse(match.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out value)) return false;
-        unit = match.Groups[2].Success && !string.IsNullOrWhiteSpace(match.Groups[2].Value) ? match.Groups[2].Value : null;
-        return true;
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+
+        var normalized = text.Trim('*', '`', ' ');
+        try
+        {
+            var match = StrictMetricValueRegex.Match(normalized);
+            if (!match.Success) return false;
+            if (!double.TryParse(match.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out value)) return false;
+            unit = match.Groups[2].Success && !string.IsNullOrWhiteSpace(match.Groups[2].Value) ? match.Groups[2].Value : null;
+            return true;
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return false;
+        }
     }
 
     private static string InferUnitFromName(string metricName) =>
@@ -742,14 +1042,19 @@ public sealed class UnityPerformanceAnalysisService
         foreach (var sg in sgArr.EnumerateArray())
         {
             if (sg.ValueKind != JsonValueKind.Object) continue;
-            var groupName = sg.TryGetProperty("Name", out var g1) ? g1.GetString()
-                : (sg.TryGetProperty("name", out var g2) ? g2.GetString() : "FrameTime");
-            var unit = sg.TryGetProperty("Unit", out var u1) ? u1.GetString()
-                : (sg.TryGetProperty("unit", out var u2) ? u2.GetString() : "ms");
+            var groupName = TryGetPropertyIgnoreCase(sg, "name", out var gEl) && gEl.ValueKind == JsonValueKind.String
+                ? gEl.GetString()
+                : TryGetPropertyIgnoreCase(sg, "sampleGroup", out var sgNameEl) && sgNameEl.ValueKind == JsonValueKind.String
+                    ? sgNameEl.GetString()
+                    : TryGetPropertyIgnoreCase(sg, "metric", out var mNameEl) && mNameEl.ValueKind == JsonValueKind.String
+                        ? mNameEl.GetString()
+                        : "FrameTime";
+            var unit = TryGetPropertyIgnoreCase(sg, "unit", out var uEl) && uEl.ValueKind == JsonValueKind.String
+                ? uEl.GetString()
+                : "ms";
 
             var samples = new List<double>();
-            if ((sg.TryGetProperty("Samples", out var sArr) || sg.TryGetProperty("samples", out sArr))
-                && sArr.ValueKind == JsonValueKind.Array)
+            if (TryGetPropertyIgnoreCase(sg, "samples", out var sArr) && sArr.ValueKind == JsonValueKind.Array)
             {
                 foreach (var v in sArr.EnumerateArray())
                 {
@@ -766,7 +1071,7 @@ public sealed class UnityPerformanceAnalysisService
                 metrics.Add(new UnityPerformanceSampleGroupMetric
                 {
                     TestName = testName,
-                    SampleGroup = groupName ?? "FrameTime",
+                    SampleGroup = string.IsNullOrWhiteSpace(groupName) ? "FrameTime" : groupName!,
                     Unit = string.IsNullOrWhiteSpace(unit) ? "ms" : unit!,
                     SampleCount = samples.Count,
                     Min = stats.Min,
@@ -778,28 +1083,70 @@ public sealed class UnityPerformanceAnalysisService
                     StdDev = stats.StdDev
                 });
             }
-            else if (TryReadDouble(sg, "Average", out var avg) || TryReadDouble(sg, "mean", out avg))
+            else if (TryReadDoubleIgnoreCase(sg, out var avg, "Average", "mean", "value"))
             {
-                TryReadDouble(sg, "Median", out var med);
-                TryReadDouble(sg, "Min", out var min);
-                TryReadDouble(sg, "Max", out var max);
-                TryReadDouble(sg, "StandardDeviation", out var sd);
+                var hasMed = TryReadDoubleIgnoreCase(sg, out var med, "Median", "medianP50", "p50");
+                var hasMin = TryReadDoubleIgnoreCase(sg, out var min, "Min");
+                var hasMax = TryReadDoubleIgnoreCase(sg, out var max, "Max");
+                var hasP95 = TryReadDoubleIgnoreCase(sg, out var p95, "P95");
+                var hasP99 = TryReadDoubleIgnoreCase(sg, out var p99, "P99");
+                TryReadDoubleIgnoreCase(sg, out var sd, "StandardDeviation", "stdDev");
+                var sampleCount = TryReadIntIgnoreCase(sg, out var sc, "SampleCount", "SamplesCount", "count") && sc > 0 ? sc : 1;
+
+                var resolvedMin = hasMin ? Math.Round(min, 4) : Math.Round(avg, 4);
+                var resolvedMax = hasMax ? Math.Round(max, 4) : Math.Round(avg, 4);
+                var resolvedMed = hasMed ? Math.Round(med, 4) : Math.Round(avg, 4);
+                var resolvedP95 = hasP95 ? Math.Round(p95, 4) : resolvedMax;
+                var resolvedP99 = hasP99 ? Math.Round(p99, 4) : (hasMax ? resolvedMax : resolvedP95);
+
                 metrics.Add(new UnityPerformanceSampleGroupMetric
                 {
                     TestName = testName,
-                    SampleGroup = groupName ?? "FrameTime",
+                    SampleGroup = string.IsNullOrWhiteSpace(groupName) ? "FrameTime" : groupName!,
                     Unit = string.IsNullOrWhiteSpace(unit) ? "ms" : unit!,
-                    SampleCount = 1,
-                    Min = min > 0 ? min : avg,
-                    Max = max > 0 ? max : avg,
+                    SampleCount = sampleCount,
+                    Min = resolvedMin,
+                    Max = resolvedMax,
                     Mean = Math.Round(avg, 4),
-                    MedianP50 = med > 0 ? Math.Round(med, 4) : Math.Round(avg, 4),
-                    P95 = max > 0 ? Math.Round(max, 4) : Math.Round(avg, 4),
-                    P99 = max > 0 ? Math.Round(max, 4) : Math.Round(avg, 4),
+                    MedianP50 = resolvedMed,
+                    P95 = resolvedP95,
+                    P99 = resolvedP99,
                     StdDev = Math.Round(sd, 4)
                 });
             }
         }
+    }
+
+    private static bool TryReadDoubleIgnoreCase(JsonElement el, out double value, params string[] names)
+    {
+        foreach (var name in names)
+        {
+            if (TryGetPropertyIgnoreCase(el, name, out var prop)
+                && prop.ValueKind == JsonValueKind.Number
+                && prop.TryGetDouble(out value))
+            {
+                return true;
+            }
+        }
+
+        value = 0;
+        return false;
+    }
+
+    private static bool TryReadIntIgnoreCase(JsonElement el, out int value, params string[] names)
+    {
+        foreach (var name in names)
+        {
+            if (TryGetPropertyIgnoreCase(el, name, out var prop)
+                && prop.ValueKind == JsonValueKind.Number
+                && prop.TryGetInt32(out value))
+            {
+                return true;
+            }
+        }
+
+        value = 0;
+        return false;
     }
 
     private static void CompareBaseline(

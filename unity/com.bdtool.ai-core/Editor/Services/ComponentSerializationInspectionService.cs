@@ -21,6 +21,122 @@ namespace BDTool.UnityCore
         public const int MaximumMaxProperties = 1000;
         public const int MinimumMaxArrayElements = 0;
         public const int MaximumMaxArrayElements = 256;
+        public const int MaxBatchItems = 50;
+
+        public ComponentBatchInspectionResult InspectBatch(ComponentBatchInspectionRequest request)
+        {
+            if (request == null)
+            {
+                throw new ArgumentNullException(nameof(request));
+            }
+
+            if (request.Queries == null || request.Queries.Count == 0)
+            {
+                throw new UnityCoreException(UnityCoreErrorCode.InvalidArgument, "批量组件检查请求 queries 不能为空。");
+            }
+
+            if (request.Queries.Count > MaxBatchItems)
+            {
+                throw new UnityCoreException(
+                    UnityCoreErrorCode.InvalidArgument,
+                    "批量组件检查最多支持 " + MaxBatchItems.ToString(CultureInfo.InvariantCulture) + " 项查询。");
+            }
+
+            var items = new List<ComponentBatchInspectionItemResult>(request.Queries.Count);
+            int succeeded = 0;
+            int failed = 0;
+
+            for (int i = 0; i < request.Queries.Count; i++)
+            {
+                ComponentInspectionRequest query = request.Queries[i];
+                if (query == null)
+                {
+                    failed++;
+                    items.Add(new ComponentBatchInspectionItemResult
+                    {
+                        Ok = false,
+                        ErrorCode = "INVALID_ARGUMENT",
+                        ErrorMessage = "批量查询项不能为空。"
+                    });
+                    if (!request.ContinueOnError)
+                    {
+                        break;
+                    }
+
+                    continue;
+                }
+
+                try
+                {
+                    ComponentInspectionResult single = Inspect(query);
+                    succeeded++;
+                    items.Add(new ComponentBatchInspectionItemResult
+                    {
+                        Ok = true,
+                        TargetKind = single.TargetKind,
+                        AssetOrScenePath = single.AssetOrScenePath,
+                        ObjectPath = single.ObjectPath,
+                        ObjectName = single.ObjectName,
+                        ComponentType = single.ComponentType,
+                        ComponentShortName = single.ComponentShortName,
+                        ComponentIndex = single.ComponentIndex,
+                        GlobalObjectId = single.GlobalObjectId,
+                        InstanceId = single.InstanceId,
+                        PropertyCount = single.PropertyCount,
+                        Truncated = single.Truncated,
+                        Properties = single.Properties ?? new List<SerializedPropertyEntryModel>()
+                    });
+                }
+                catch (UnityCoreException ex)
+                {
+                    failed++;
+                    items.Add(new ComponentBatchInspectionItemResult
+                    {
+                        Ok = false,
+                        TargetKind = !string.IsNullOrWhiteSpace(query.PrefabPath) ? "prefab" : "scene",
+                        AssetOrScenePath = query.PrefabPath ?? query.ScenePath ?? string.Empty,
+                        ObjectPath = query.ObjectPath ?? string.Empty,
+                        ComponentType = query.ComponentType ?? string.Empty,
+                        ComponentIndex = query.ComponentIndex ?? 0,
+                        GlobalObjectId = query.GlobalObjectId,
+                        InstanceId = query.InstanceId,
+                        ErrorCode = MapErrorCode(ex.Code),
+                        ErrorMessage = ex.Message
+                    });
+
+                    if (!request.ContinueOnError)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            return new ComponentBatchInspectionResult
+            {
+                BatchCount = items.Count,
+                SucceededCount = succeeded,
+                FailedCount = failed,
+                Items = items
+            };
+        }
+
+        private static string MapErrorCode(UnityCoreErrorCode code)
+        {
+            switch (code)
+            {
+                case UnityCoreErrorCode.InvalidArgument:
+                case UnityCoreErrorCode.NotPrefab:
+                    return "INVALID_ARGUMENT";
+                case UnityCoreErrorCode.AssetNotFound:
+                    return "NOT_FOUND";
+                case UnityCoreErrorCode.PreconditionFailed:
+                    return "PRECONDITION_FAILED";
+                case UnityCoreErrorCode.CapabilityUnsupported:
+                    return "CAPABILITY_UNSUPPORTED";
+                default:
+                    return "EXECUTION_FAILED";
+            }
+        }
 
         public ComponentInspectionResult Inspect(ComponentInspectionRequest request)
         {

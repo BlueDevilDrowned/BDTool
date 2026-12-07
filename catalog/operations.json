@@ -10055,11 +10055,12 @@
           }
         }
       },
-      "timeoutSeconds": 30,
+      "timeoutSeconds": 90,
       "artifacts": [],
       "implemented": true,
       "milestone": "S12",
-      "availability": "available"
+      "availability": "available",
+      "notes": "批量查询优先走单次 Editor IPC（Akio bdtool_core_component_inspect_batch / Official 单次 script eval），旧版编辑器插件会自动降级回退。跨不同对象查询不同组件时，建议使用 targets[] 精确一对一配对，避免 paths[] × componentTypes[] 笛卡尔积产生无效组合。"
     },
     {
       "id": "unity.component.add-generic",
