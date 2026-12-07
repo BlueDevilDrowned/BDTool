@@ -117,10 +117,27 @@ export function Markdown({ text, renderOutputs = true }: { text: string; renderO
     await context.api.revealOutput(context.seatId, { path: link.path })
   }
 
+  function openInSidebar(anchor: HTMLElement, link: OutputLink) {
+    if (!('path' in link) || !context?.openOutput) return
+    context.openOutput({
+      path: link.path,
+      line: link.line,
+      endLine: link.endLine,
+      label: anchor.textContent || link.path,
+    })
+  }
+
   function onContextMenu(event: MouseEvent | KeyboardEvent) {
     const selected = findLink(event)
     if (!selected) return
-    const opened = openOutputMenu(event, selected.anchor, outputLinkActions(selected.link, () => reveal(selected.link)))
+    const openSidebar = 'path' in selected.link && context?.openOutput
+      ? () => openInSidebar(selected.anchor, selected.link)
+      : undefined
+    const opened = openOutputMenu(
+      event,
+      selected.anchor,
+      outputLinkActions(selected.link, () => reveal(selected.link), openSidebar),
+    )
     if (opened) setMenu(opened)
   }
 
@@ -131,6 +148,7 @@ export function Markdown({ text, renderOutputs = true }: { text: string; renderO
       setStatus('')
       try {
         if ('url' in selected.link) openWebOutput(selected.link.url)
+        else if (context?.openOutput) openInSidebar(selected.anchor, selected.link)
         else await reveal(selected.link)
       } catch (error) { setStatus(errorText(error)) }
       return

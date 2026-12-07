@@ -282,6 +282,12 @@ public sealed class UnityScriptRecompileHandler : IOperationHandler
     public const string StableOperationId = CapabilityIds.UnityScriptRecompile;
     private static readonly string[] s_allowedProperties = ["focus", "timeoutSeconds"];
     private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web);
+    private readonly IRuntimeEditorProviderSlot? _editorSlot;
+
+    public UnityScriptRecompileHandler(IRuntimeEditorProviderSlot? editorSlot = null)
+    {
+        _editorSlot = editorSlot;
+    }
 
     public string OperationId => StableOperationId;
 
@@ -347,6 +353,11 @@ public sealed class UnityScriptRecompileHandler : IOperationHandler
                     Message = data.Message,
                     Retryable = false
                 });
+            }
+            else
+            {
+                await Stage67EditorHelpers.TryRefreshEditorSlotAsync(_editorSlot, request.ProjectPath, cancellationToken)
+                    .ConfigureAwait(false);
             }
 
             return res;
@@ -939,6 +950,26 @@ internal static class Stage67EditorHelpers
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return null;
+        }
+    }
+
+    public static async Task TryRefreshEditorSlotAsync(
+        IRuntimeEditorProviderSlot? editorSlot,
+        string? projectPath,
+        CancellationToken cancellationToken)
+    {
+        if (editorSlot is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await editorSlot.RefreshAsync(projectPath, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Provider 热刷新失败不阻断已成功完成的包/编译操作。
         }
     }
 }

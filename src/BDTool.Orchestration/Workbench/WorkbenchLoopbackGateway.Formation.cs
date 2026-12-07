@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using BDTool.Contracts;
@@ -15,6 +17,8 @@ public sealed partial class WorkbenchLoopbackGateway
     private static readonly TimeSpan SubagentTurnTimeout = TimeSpan.FromMinutes(3);
     private static readonly AsyncLocal<int> s_subagentDispatchDepth = new();
     private readonly FileWorkspaceLeaseService _leaseService = new();
+    private readonly ConcurrentDictionary<string, SubagentDispatchRecord> _subagentDispatches = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Task> _pendingTurnStartBarriers = new(StringComparer.Ordinal);
 
     private async Task<WorkbenchSeatSubagentsResponseDto> ReadSeatSubagentsAsync(
         string seatId,
@@ -516,11 +520,80 @@ public sealed partial class WorkbenchLoopbackGateway
         return QueueMessage(targetSeatId, body);
     }
 
-    private async Task<string> DispatchSubagentFromTurnAsync(
+    private Task AwaitTurnStartBarrierAsync(string seatId, CancellationToken cancellationToken)
+    {
+        return _pendingTurnStartBarriers.TryGetValue(seatId, out var barrier)
+            ? barrier.WaitAsync(cancellationToken)
+            : Task.CompletedTask;
+    }
+
+    private void CancelTurnIfMatches(string seatId, string turnId)
+    {
+        lock (_seatGate)
+        {
+            if (_activeTurns.TryGetValue(seatId, out var turn)
+                && string.Equals(turn.TurnId, turnId, StringComparison.Ordinal))
+            {
+                turn.Cancel();
+            }
+        }
+    }
+
+    private async Task<string> HandleSubagentToolFromTurnAsync(
+        string callerSeatId,
+        DirectLlmAgentRunner.SubagentToolRequest req,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(req);
+
+        return req.ToolName switch
+        {
+            "subagent__dispatch" => await DispatchSubagentCoreAsync(
+                callerSeatId,
+                req.SeatId,
+                req.Prompt,
+                req.Role,
+                req.FormationId,
+                req.TaskId,
+                req.Async,
+                cancellationToken).ConfigureAwait(false),
+            "subagent__status" => BuildSubagentStatusJson(req.DispatchId),
+            "subagent__wait" => await WaitForSubagentsAsync(req, cancellationToken).ConfigureAwait(false),
+            "subagent__cancel" => CancelSubagentDispatch(req.DispatchId),
+            _ => JsonSerializer.Serialize(new
+            {
+                status = "failed",
+                error = $"不支持的 subagent 工具：{req.ToolName}"
+            }, WorkbenchJson.Options)
+        };
+    }
+
+    private Task<string> DispatchSubagentFromTurnAsync(
         string callerSeatId,
         string requestedSeatId,
         string prompt,
         string? role,
+        string? formationId,
+        string? taskId,
+        CancellationToken cancellationToken) =>
+        DispatchSubagentCoreAsync(
+            callerSeatId,
+            requestedSeatId,
+            prompt,
+            role,
+            formationId,
+            taskId,
+            isAsync: false,
+            cancellationToken);
+
+    private async Task<string> DispatchSubagentCoreAsync(
+        string callerSeatId,
+        string requestedSeatId,
+        string prompt,
+        string? role,
+        string? formationId,
+        string? taskId,
+        bool isAsync,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(prompt))
@@ -537,26 +610,116 @@ public sealed partial class WorkbenchLoopbackGateway
             }, WorkbenchJson.Options);
         }
 
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCts.CancelAfter(SubagentTurnTimeout);
+        var trimmedFormationId = string.IsNullOrWhiteSpace(formationId) ? null : formationId.Trim();
+        var trimmedTaskId = string.IsNullOrWhiteSpace(taskId) ? null : taskId.Trim();
+        if ((trimmedFormationId is null) != (trimmedTaskId is null))
+        {
+            return JsonSerializer.Serialize(new
+            {
+                status = "failed",
+                error = "绑定编队任务时必须同时提供 formationId 与 taskId"
+            }, WorkbenchJson.Options);
+        }
 
+        var dispatchId = "disp-" + Guid.NewGuid().ToString("N")[..12];
         WorkbenchSeatSessionDto? targetSeat = null;
+        var turnStartBarrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        string? barrierSeatId = null;
+
         try
         {
+            WorkbenchSeatSessionDto callerSeat;
+            lock (_seatGate)
+            {
+                callerSeat = RequireSeat(callerSeatId);
+            }
+
+            FormationData? targetFormation = null;
+            FormationTaskData? targetTask = null;
+            FormationSeatData? targetExecutorSeat = null;
+            IFormationService? formationService = null;
+
+            if (trimmedFormationId is not null && trimmedTaskId is not null)
+            {
+                var callerServices = ResolveWorkspaceServices(callerSeat.WorkspaceId);
+                formationService = callerServices.Formation;
+                var getRes = await formationService.GetFormationAsync(trimmedFormationId, includeReceipts: false, cancellationToken).ConfigureAwait(false);
+                if (getRes.Status != OperationStatus.Completed)
+                {
+                    return JsonSerializer.Serialize(new
+                    {
+                        status = "failed",
+                        dispatchId,
+                        formationId = trimmedFormationId,
+                        taskId = trimmedTaskId,
+                        error = getRes.Errors.FirstOrDefault()?.Message ?? $"未找到编队 {trimmedFormationId}"
+                    }, WorkbenchJson.Options);
+                }
+
+                targetFormation = getRes.Data;
+                targetTask = targetFormation.Tasks.FirstOrDefault(t => string.Equals(t.Id, trimmedTaskId, StringComparison.Ordinal));
+                if (targetTask is null)
+                {
+                    return JsonSerializer.Serialize(new
+                    {
+                        status = "failed",
+                        dispatchId,
+                        formationId = trimmedFormationId,
+                        taskId = trimmedTaskId,
+                        error = $"编队 {trimmedFormationId} 中不存在任务 {trimmedTaskId}"
+                    }, WorkbenchJson.Options);
+                }
+
+                targetExecutorSeat = targetFormation.Seats.FirstOrDefault(s =>
+                    string.Equals(s.Id, targetTask.ExecutorSeatId, StringComparison.Ordinal));
+            }
+
+            var effectiveRequestedSeatId = !string.IsNullOrWhiteSpace(requestedSeatId)
+                ? requestedSeatId
+                : (targetTask?.ExecutorSeatId ?? string.Empty);
+            var effectiveRole = !string.IsNullOrWhiteSpace(role)
+                ? role
+                : targetExecutorSeat?.Role;
+
             targetSeat = await ResolveOrCreateSubagentTargetSeatAsync(
                 callerSeatId,
-                requestedSeatId,
-                role,
-                timeoutCts.Token).ConfigureAwait(false);
+                effectiveRequestedSeatId,
+                effectiveRole,
+                targetExecutorSeat,
+                cancellationToken).ConfigureAwait(false);
 
             if (string.Equals(targetSeat.Id, callerSeatId, StringComparison.Ordinal))
             {
                 return JsonSerializer.Serialize(new
                 {
                     status = "failed",
+                    dispatchId,
                     seatId = targetSeat.Id,
                     error = "不能将子任务派发给当前正在执行的席位自身"
                 }, WorkbenchJson.Options);
+            }
+
+            if (targetTask is not null && string.IsNullOrWhiteSpace(targetSeat.FormationMemberId))
+            {
+                lock (_seatGate)
+                {
+                    var latest = _store.FindSeat(targetSeat.Id) ?? targetSeat;
+                    if (string.IsNullOrWhiteSpace(latest.FormationMemberId))
+                    {
+                        targetSeat = latest with { FormationMemberId = targetTask.ExecutorSeatId, UpdatedAt = DateTimeOffset.UtcNow };
+                        _store.SaveSeat(targetSeat);
+                    }
+                    else
+                    {
+                        targetSeat = latest;
+                    }
+                }
+            }
+
+            if (targetTask is not null)
+            {
+                barrierSeatId = targetSeat.Id;
+                _pendingTurnStartBarriers[barrierSeatId] = turnStartBarrier.Task;
             }
 
             var requestBody = JsonSerializer.SerializeToElement(new
@@ -578,80 +741,592 @@ public sealed partial class WorkbenchLoopbackGateway
                 s_subagentDispatchDepth.Value = previousDepth;
             }
 
-            if (completion is not null)
+            var targetSessionId = !string.IsNullOrWhiteSpace(targetSeat.ExternalSessionId)
+                ? targetSeat.ExternalSessionId
+                : targetSeat.Id;
+            var targetActorId = !string.IsNullOrWhiteSpace(targetSeat.FormationMemberId)
+                ? targetSeat.FormationMemberId
+                : targetSeat.Id;
+            var startedAtUtc = DateTimeOffset.UtcNow;
+
+            string? attemptId = null;
+            if (trimmedFormationId is not null && trimmedTaskId is not null && targetTask is not null)
             {
-                await completion.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+                var targetServices = ResolveWorkspaceServices(targetSeat.WorkspaceId);
+                var effectiveFormationService = targetServices.Formation ?? formationService!;
+                var (boundOk, boundAttemptId, bindError) = await BindFormationTaskForSubagentDispatchAsync(
+                    effectiveFormationService,
+                    callerSeat,
+                    targetSeat,
+                    targetActorId,
+                    targetSessionId,
+                    trimmedFormationId,
+                    trimmedTaskId,
+                    dispatchId,
+                    turnId,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (!boundOk)
+                {
+                    CancelTurnIfMatches(targetSeat.Id, turnId);
+                    return JsonSerializer.Serialize(new
+                    {
+                        status = "failed",
+                        dispatchId,
+                        seatId = targetSeat.Id,
+                        sessionId = targetSessionId,
+                        turnId,
+                        formationId = trimmedFormationId,
+                        taskId = trimmedTaskId,
+                        error = bindError ?? "编队任务运行时绑定失败"
+                    }, WorkbenchJson.Options);
+                }
+
+                attemptId = boundAttemptId;
             }
 
-            List<WorkbenchTranscriptItemDto> items;
-            List<WorkbenchCommandReceiptDto> receipts;
-            WorkbenchSeatSessionDto latestSeat;
-            lock (_seatGate)
+            if (barrierSeatId is not null)
             {
-                items = _store.ListItems(targetSeat.Id);
-                receipts = _store.ListReceipts(targetSeat.Id);
-                latestSeat = _store.FindSeat(targetSeat.Id) ?? targetSeat;
+                _pendingTurnStartBarriers.TryRemove(barrierSeatId, out _);
+                turnStartBarrier.TrySetResult();
+                barrierSeatId = null;
             }
 
-            var receipt = receipts.LastOrDefault(r => string.Equals(r.TurnId, turnId, StringComparison.Ordinal));
-            var assistantMessage = items.LastOrDefault(i =>
-                string.Equals(i.TurnId, turnId, StringComparison.Ordinal)
-                && string.Equals(i.Kind, "assistantMessage", StringComparison.Ordinal));
-            var errorItem = items.LastOrDefault(i =>
-                string.Equals(i.TurnId, turnId, StringComparison.Ordinal)
-                && string.Equals(i.Kind, "systemNotice", StringComparison.Ordinal)
-                && string.Equals(i.Status, "failed", StringComparison.Ordinal));
-
-            var terminalState = receipt?.State ?? "completed";
-            var isFailed = !string.Equals(terminalState, "completed", StringComparison.OrdinalIgnoreCase);
-            var errorMessage = isFailed
-                ? (!string.IsNullOrWhiteSpace(receipt?.ErrorMessage) ? receipt.ErrorMessage : errorItem?.Text)
-                : null;
-
-            return JsonSerializer.Serialize(new
-            {
-                status = isFailed ? "failed" : "completed",
-                seatId = latestSeat.Id,
-                sessionId = !string.IsNullOrWhiteSpace(latestSeat.ExternalSessionId) ? latestSeat.ExternalSessionId : latestSeat.Id,
+            var record = new SubagentDispatchRecord(
+                dispatchId,
+                callerSeatId,
+                targetSeat.Id,
+                targetSessionId,
                 turnId,
-                role = !string.IsNullOrWhiteSpace(role) ? role.Trim() : latestSeat.FormationMemberId,
-                model = latestSeat.Model,
-                output = assistantMessage?.Text ?? string.Empty,
-                error = errorMessage
-            }, WorkbenchJson.Options);
+                !string.IsNullOrWhiteSpace(effectiveRole) ? effectiveRole.Trim() : targetSeat.FormationMemberId,
+                targetSeat.Model,
+                trimmedFormationId,
+                trimmedTaskId,
+                attemptId,
+                startedAtUtc);
+            _subagentDispatches[dispatchId] = record;
+
+            _ = Task.Run(async () =>
+            {
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, record.Cts.Token);
+                timeoutCts.CancelAfter(SubagentTurnTimeout);
+
+                try
+                {
+                    if (completion is not null)
+                    {
+                        await completion.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+                    }
+
+                    List<WorkbenchTranscriptItemDto> items;
+                    List<WorkbenchCommandReceiptDto> receipts;
+                    WorkbenchSeatSessionDto latestSeat;
+                    lock (_seatGate)
+                    {
+                        items = _store.ListItems(targetSeat.Id);
+                        receipts = _store.ListReceipts(targetSeat.Id);
+                        latestSeat = _store.FindSeat(targetSeat.Id) ?? targetSeat;
+                    }
+
+                    var receipt = receipts.LastOrDefault(r => string.Equals(r.TurnId, turnId, StringComparison.Ordinal));
+                    var assistantMessage = items.LastOrDefault(i =>
+                        string.Equals(i.TurnId, turnId, StringComparison.Ordinal)
+                        && string.Equals(i.Kind, "assistantMessage", StringComparison.Ordinal));
+                    var errorItem = items.LastOrDefault(i =>
+                        string.Equals(i.TurnId, turnId, StringComparison.Ordinal)
+                        && string.Equals(i.Kind, "systemNotice", StringComparison.Ordinal)
+                        && string.Equals(i.Status, "failed", StringComparison.Ordinal));
+
+                    var terminalState = receipt?.State ?? "completed";
+                    var mappedState = terminalState.ToLowerInvariant() switch
+                    {
+                        "completed" => "completed",
+                        "cancelled" => "cancelled",
+                        _ => "failed"
+                    };
+                    var errorMessage = mappedState != "completed"
+                        ? (!string.IsNullOrWhiteSpace(receipt?.ErrorMessage) ? receipt.ErrorMessage : errorItem?.Text)
+                        : null;
+
+                    record.MarkTerminal(
+                        mappedState,
+                        DateTimeOffset.UtcNow,
+                        assistantMessage?.Text ?? string.Empty,
+                        errorMessage,
+                        latestSeat.Model);
+                }
+                catch (OperationCanceledException) when (record.Cts.IsCancellationRequested)
+                {
+                    record.MarkTerminal("cancelled", DateTimeOffset.UtcNow, string.Empty, "子智能体派发已取消", targetSeat.Model);
+                }
+                catch (OperationCanceledException) when (!_lifetime.Token.IsCancellationRequested && timeoutCts.IsCancellationRequested)
+                {
+                    CancelTurnIfMatches(targetSeat.Id, turnId);
+                    record.MarkTerminal(
+                        "failed",
+                        DateTimeOffset.UtcNow,
+                        string.Empty,
+                        $"子智能体席位执行超时（>{SubagentTurnTimeout.TotalSeconds:F0}s）",
+                        targetSeat.Model);
+                }
+                catch (OperationCanceledException)
+                {
+                    record.MarkTerminal("cancelled", DateTimeOffset.UtcNow, string.Empty, "子智能体派发已取消", targetSeat.Model);
+                }
+                catch (Exception ex)
+                {
+                    record.MarkTerminal("failed", DateTimeOffset.UtcNow, string.Empty, ex.Message, targetSeat.Model);
+                }
+                finally
+                {
+                    record.CompletionTcs.TrySetResult();
+                }
+            }, CancellationToken.None);
+
+            if (isAsync)
+            {
+                return JsonSerializer.Serialize(new
+                {
+                    status = "running",
+                    dispatchId,
+                    seatId = targetSeat.Id,
+                    sessionId = targetSessionId,
+                    turnId,
+                    formationId = trimmedFormationId,
+                    taskId = trimmedTaskId,
+                    attemptId,
+                    startedAtUtc
+                }, WorkbenchJson.Options);
+            }
+
+            try
+            {
+                await record.CompletionTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                record.Cts.Cancel();
+                CancelTurnIfMatches(targetSeat.Id, turnId);
+                throw;
+            }
+
+            return SerializeDispatchSnapshot(record, includeDetails: true);
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
         {
             return JsonSerializer.Serialize(new
             {
                 status = "failed",
+                dispatchId,
                 seatId = targetSeat?.Id,
                 sessionId = targetSeat?.ExternalSessionId ?? targetSeat?.Id,
-                error = $"子智能体席位执行超时（>{SubagentTurnTimeout.TotalSeconds:F0}s）"
-            }, WorkbenchJson.Options);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            return JsonSerializer.Serialize(new
-            {
-                status = "failed",
-                seatId = targetSeat?.Id,
-                sessionId = targetSeat?.ExternalSessionId ?? targetSeat?.Id,
+                formationId = trimmedFormationId,
+                taskId = trimmedTaskId,
                 error = ex.Message
             }, WorkbenchJson.Options);
         }
+        finally
+        {
+            if (barrierSeatId is not null)
+            {
+                _pendingTurnStartBarriers.TryRemove(barrierSeatId, out _);
+                turnStartBarrier.TrySetResult();
+            }
+        }
+    }
+
+    private async Task<(bool Success, string? AttemptId, string? Error)> BindFormationTaskForSubagentDispatchAsync(
+        IFormationService formationService,
+        WorkbenchSeatSessionDto callerSeat,
+        WorkbenchSeatSessionDto targetSeat,
+        string targetActorId,
+        string targetSessionId,
+        string formationId,
+        string taskId,
+        string dispatchId,
+        string turnId,
+        CancellationToken cancellationToken)
+    {
+        var currentRes = await formationService.GetFormationAsync(formationId, includeReceipts: false, cancellationToken).ConfigureAwait(false);
+        if (currentRes.Status != OperationStatus.Completed)
+        {
+            return (false, null, currentRes.Errors.FirstOrDefault()?.Message ?? "读取编队失败");
+        }
+
+        var formation = currentRes.Data;
+        var task = formation.Tasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.Ordinal));
+        if (task is null)
+        {
+            return (false, null, $"编队 {formationId} 中不存在任务 {taskId}");
+        }
+
+        var executorSeat = formation.Seats.FirstOrDefault(s => string.Equals(s.Id, task.ExecutorSeatId, StringComparison.Ordinal));
+        if (executorSeat is null)
+        {
+            return (false, null, $"编队任务 {taskId} 的执行席位 {task.ExecutorSeatId} 不存在");
+        }
+
+        var callerActorId = !string.IsNullOrWhiteSpace(callerSeat.FormationMemberId)
+            ? callerSeat.FormationMemberId
+            : callerSeat.Id;
+
+        if (string.Equals(task.State, FormationTaskStates.NeedsRework, StringComparison.Ordinal))
+        {
+            var reworkRes = await formationService.PrepareReworkAsync(new TaskCommandRequest
+            {
+                FormationId = formationId,
+                TaskId = taskId,
+                RequestId = $"{dispatchId}-rework",
+                ActorId = callerActorId
+            }, cancellationToken).ConfigureAwait(false);
+            if (reworkRes.Status != OperationStatus.Completed)
+            {
+                return (false, null, reworkRes.Errors.FirstOrDefault()?.Message ?? "准备返工失败");
+            }
+
+            formation = reworkRes.Data.Formation;
+            task = formation.Tasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.Ordinal))!;
+        }
+
+        var isNativeOrSession = string.Equals(executorSeat.DispatchMode, DispatchModes.Native, StringComparison.Ordinal)
+            || string.Equals(executorSeat.DispatchMode, DispatchModes.Session, StringComparison.Ordinal);
+
+        if (isNativeOrSession)
+        {
+            if (string.Equals(task.State, FormationTaskStates.Ready, StringComparison.Ordinal))
+            {
+                var isSessionMode = string.Equals(executorSeat.DispatchMode, DispatchModes.Session, StringComparison.Ordinal);
+                var prepRes = await formationService.PrepareTaskDispatchAsync(new PrepareTaskDispatchRequest
+                {
+                    FormationId = formationId,
+                    TaskId = taskId,
+                    RequestId = $"{dispatchId}-prepare",
+                    ActorId = callerActorId,
+                    DispatchMode = executorSeat.DispatchMode,
+                    UserAuthorized = isSessionMode,
+                    AuthorizationQuote = isSessionMode ? "Workbench subagent dispatch" : string.Empty,
+                    AuthorizationScope = isSessionMode ? taskId : string.Empty,
+                    Model = targetSeat.Model
+                }, cancellationToken).ConfigureAwait(false);
+                if (prepRes.Status != OperationStatus.Completed)
+                {
+                    return (false, null, prepRes.Errors.FirstOrDefault()?.Message ?? "准备运行时派发失败");
+                }
+
+                formation = prepRes.Data.Formation;
+                task = formation.Tasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.Ordinal))!;
+            }
+
+            if (string.Equals(task.State, FormationTaskStates.DispatchRequested, StringComparison.Ordinal))
+            {
+                var rawHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{turnId}:{targetSeat.Id}")));
+                var evidence = $"workbench seat={targetSeat.Id} turn={turnId}";
+                var bindRes = await formationService.BindTaskRuntimeAsync(new BindTaskRuntimeRequest
+                {
+                    FormationId = formationId,
+                    TaskId = taskId,
+                    RequestId = $"{dispatchId}-bind",
+                    ActorId = callerActorId,
+                    AgentId = targetActorId,
+                    SessionId = targetSessionId,
+                    BindingEvidence = evidence,
+                    HostAttestation = new FormationHostAttestationData
+                    {
+                        HostId = "workbench",
+                        ToolCallId = dispatchId,
+                        CapturedAt = DateTimeOffset.UtcNow,
+                        RawResultSha256 = rawHash,
+                        Evidence = evidence
+                    }
+                }, cancellationToken).ConfigureAwait(false);
+                if (bindRes.Status != OperationStatus.Completed)
+                {
+                    return (false, null, bindRes.Errors.FirstOrDefault()?.Message ?? "绑定任务运行时身份失败");
+                }
+
+                formation = bindRes.Data.Formation;
+                task = formation.Tasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.Ordinal))!;
+            }
+            else if (!string.Equals(task.State, FormationTaskStates.Running, StringComparison.Ordinal))
+            {
+                return (false, null, $"任务 {taskId} 当前状态为 {task.State}，无法绑定并进入 Running");
+            }
+        }
+        else
+        {
+            if (string.Equals(task.State, FormationTaskStates.Ready, StringComparison.Ordinal))
+            {
+                var dispRes = await formationService.DispatchTaskAsync(new TaskCommandRequest
+                {
+                    FormationId = formationId,
+                    TaskId = taskId,
+                    RequestId = $"{dispatchId}-dispatch",
+                    ActorId = callerActorId,
+                    DispatchId = dispatchId
+                }, cancellationToken).ConfigureAwait(false);
+                if (dispRes.Status != OperationStatus.Completed)
+                {
+                    return (false, null, dispRes.Errors.FirstOrDefault()?.Message ?? "派发手动任务失败");
+                }
+
+                formation = dispRes.Data.Formation;
+                task = formation.Tasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.Ordinal))!;
+            }
+
+            if (string.Equals(task.State, FormationTaskStates.DispatchRequested, StringComparison.Ordinal))
+            {
+                var startRes = await formationService.StartManualTaskAsync(new TaskCommandRequest
+                {
+                    FormationId = formationId,
+                    TaskId = taskId,
+                    RequestId = $"{dispatchId}-start",
+                    ActorId = targetActorId,
+                    AgentId = targetActorId,
+                    SessionId = targetSessionId,
+                    DispatchId = dispatchId
+                }, cancellationToken).ConfigureAwait(false);
+                if (startRes.Status != OperationStatus.Completed)
+                {
+                    return (false, null, startRes.Errors.FirstOrDefault()?.Message ?? "启动任务执行失败");
+                }
+
+                formation = startRes.Data.Formation;
+                task = formation.Tasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.Ordinal))!;
+            }
+            else if (!string.Equals(task.State, FormationTaskStates.ManualInProgress, StringComparison.Ordinal))
+            {
+                return (false, null, $"任务 {taskId} 当前状态为 {task.State}，无法启动执行");
+            }
+        }
+
+        return (true, task.Attempts.LastOrDefault()?.Id, null);
+    }
+
+    private string BuildSubagentStatusJson(string? dispatchId)
+    {
+        if (string.IsNullOrWhiteSpace(dispatchId))
+        {
+            return JsonSerializer.Serialize(new { status = "failed", error = "dispatchId 不能为空" }, WorkbenchJson.Options);
+        }
+
+        var trimmed = dispatchId.Trim();
+        if (!_subagentDispatches.TryGetValue(trimmed, out var record))
+        {
+            return JsonSerializer.Serialize(new
+            {
+                status = "not_found",
+                dispatchId = trimmed,
+                error = $"未找到 dispatchId={trimmed}"
+            }, WorkbenchJson.Options);
+        }
+
+        return SerializeDispatchSnapshot(record, includeDetails: true);
+    }
+
+    private async Task<string> WaitForSubagentsAsync(
+        DirectLlmAgentRunner.SubagentToolRequest req,
+        CancellationToken cancellationToken)
+    {
+        var ids = new List<string>();
+        if (!string.IsNullOrWhiteSpace(req.DispatchId))
+        {
+            ids.Add(req.DispatchId.Trim());
+        }
+
+        if (req.DispatchIds is not null)
+        {
+            foreach (var rawId in req.DispatchIds)
+            {
+                if (!string.IsNullOrWhiteSpace(rawId))
+                {
+                    var trimmed = rawId.Trim();
+                    if (!ids.Contains(trimmed, StringComparer.Ordinal))
+                    {
+                        ids.Add(trimmed);
+                    }
+                }
+            }
+        }
+
+        if (ids.Count == 0)
+        {
+            return JsonSerializer.Serialize(new { status = "failed", error = "dispatchId 或 dispatchIds 不能为空" }, WorkbenchJson.Options);
+        }
+
+        var timeoutSeconds = Math.Clamp(req.TimeoutSeconds ?? 120, 1, 300);
+        var pendingTasks = new List<Task>();
+        foreach (var id in ids)
+        {
+            if (_subagentDispatches.TryGetValue(id, out var record) && !record.CompletionTask.IsCompleted)
+            {
+                pendingTasks.Add(record.CompletionTask);
+            }
+        }
+
+        var timedOut = false;
+        if (pendingTasks.Count > 0)
+        {
+            using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            waitCts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
+            try
+            {
+                await Task.WhenAll(pendingTasks).WaitAsync(waitCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && waitCts.IsCancellationRequested)
+            {
+                timedOut = true;
+            }
+        }
+
+        var results = new List<object>(ids.Count);
+        var runningCount = 0;
+        var finishedCount = 0;
+        foreach (var id in ids)
+        {
+            if (_subagentDispatches.TryGetValue(id, out var record))
+            {
+                var snap = record.Snapshot();
+                if (string.Equals(snap.State, "running", StringComparison.Ordinal))
+                {
+                    runningCount++;
+                }
+                else
+                {
+                    finishedCount++;
+                }
+
+                results.Add(new
+                {
+                    status = snap.State,
+                    dispatchId = record.DispatchId,
+                    seatId = record.TargetSeatId,
+                    sessionId = record.SessionId,
+                    turnId = record.TurnId,
+                    formationId = record.FormationId,
+                    taskId = record.TaskId,
+                    attemptId = record.AttemptId,
+                    role = record.Role,
+                    model = snap.Model ?? record.InitialModel,
+                    output = snap.Output ?? string.Empty,
+                    error = snap.Error,
+                    startedAtUtc = record.StartedAtUtc,
+                    completedAtUtc = snap.CompletedAtUtc
+                });
+            }
+            else
+            {
+                results.Add(new
+                {
+                    status = "not_found",
+                    dispatchId = id,
+                    error = $"未找到 dispatchId={id}"
+                });
+            }
+        }
+
+        var aggregateStatus = runningCount == 0
+            ? "completed"
+            : (finishedCount > 0 ? "partial" : (timedOut ? "timeout" : "partial"));
+
+        return JsonSerializer.Serialize(new
+        {
+            status = aggregateStatus,
+            results
+        }, WorkbenchJson.Options);
+    }
+
+    private string CancelSubagentDispatch(string? dispatchId)
+    {
+        if (string.IsNullOrWhiteSpace(dispatchId))
+        {
+            return JsonSerializer.Serialize(new { status = "failed", error = "dispatchId 不能为空" }, WorkbenchJson.Options);
+        }
+
+        var trimmed = dispatchId.Trim();
+        if (!_subagentDispatches.TryGetValue(trimmed, out var record))
+        {
+            return JsonSerializer.Serialize(new
+            {
+                status = "not_found",
+                dispatchId = trimmed,
+                error = $"未找到 dispatchId={trimmed}"
+            }, WorkbenchJson.Options);
+        }
+
+        var snap = record.Snapshot();
+        if (string.Equals(snap.State, "running", StringComparison.Ordinal))
+        {
+            record.Cts.Cancel();
+            CancelTurnIfMatches(record.TargetSeatId, record.TurnId);
+            record.MarkTerminal("cancelled", DateTimeOffset.UtcNow, string.Empty, "子智能体派发已取消", snap.Model);
+            record.CompletionTcs.TrySetResult();
+            snap = record.Snapshot();
+        }
+
+        return JsonSerializer.Serialize(new
+        {
+            status = snap.State,
+            dispatchId = record.DispatchId,
+            seatId = record.TargetSeatId,
+            sessionId = record.SessionId,
+            turnId = record.TurnId
+        }, WorkbenchJson.Options);
+    }
+
+    private static string SerializeDispatchSnapshot(SubagentDispatchRecord record, bool includeDetails)
+    {
+        var snap = record.Snapshot();
+        if (!includeDetails)
+        {
+            return JsonSerializer.Serialize(new
+            {
+                status = snap.State,
+                dispatchId = record.DispatchId,
+                seatId = record.TargetSeatId,
+                sessionId = record.SessionId,
+                turnId = record.TurnId,
+                formationId = record.FormationId,
+                taskId = record.TaskId,
+                attemptId = record.AttemptId,
+                startedAtUtc = record.StartedAtUtc
+            }, WorkbenchJson.Options);
+        }
+
+        return JsonSerializer.Serialize(new
+        {
+            status = snap.State,
+            dispatchId = record.DispatchId,
+            seatId = record.TargetSeatId,
+            sessionId = record.SessionId,
+            turnId = record.TurnId,
+            formationId = record.FormationId,
+            taskId = record.TaskId,
+            attemptId = record.AttemptId,
+            role = record.Role,
+            model = snap.Model ?? record.InitialModel,
+            output = snap.Output ?? string.Empty,
+            error = snap.Error,
+            startedAtUtc = record.StartedAtUtc,
+            completedAtUtc = snap.CompletedAtUtc
+        }, WorkbenchJson.Options);
     }
 
     private async Task<WorkbenchSeatSessionDto> ResolveOrCreateSubagentTargetSeatAsync(
         string callerSeatId,
         string requestedSeatId,
         string? role,
+        FormationSeatData? formationSeat,
         CancellationToken cancellationToken)
     {
         WorkbenchSeatSessionDto callerSeat;
         WorkbenchThreadGroupDto? group;
         WorkbenchWorkspaceDto workspace;
         List<WorkbenchSeatSessionDto> groupSeats;
+        List<WorkbenchSeatSessionDto> workspaceSeats;
         HashSet<string> runningSeatIds;
 
         lock (_seatGate)
@@ -660,6 +1335,9 @@ public sealed partial class WorkbenchLoopbackGateway
             group = _store.FindGroup(callerSeat.GroupId);
             workspace = RequireWorkspace(callerSeat.WorkspaceId);
             groupSeats = group is not null ? _store.ListSeats(group.Id) : [];
+            workspaceSeats = _store.ListSeats()
+                .Where(s => string.Equals(s.WorkspaceId, workspace.Id, StringComparison.Ordinal))
+                .ToList();
             runningSeatIds = _activeTurns.Keys.ToHashSet(StringComparer.Ordinal);
         }
 
@@ -683,7 +1361,11 @@ public sealed partial class WorkbenchLoopbackGateway
                 return callerSeat;
             }
 
-            var workspaceSeat = _store.FindSeat(trimmedRequested);
+            var workspaceSeat = _store.FindSeat(trimmedRequested)
+                ?? workspaceSeats.FirstOrDefault(s =>
+                    !string.Equals(s.Id, callerSeatId, StringComparison.Ordinal)
+                    && (string.Equals(s.Id, trimmedRequested, StringComparison.Ordinal)
+                        || MatchesSeatIdentity(s.FormationMemberId, trimmedRequested)));
             if (workspaceSeat is not null && string.Equals(workspaceSeat.WorkspaceId, workspace.Id, StringComparison.Ordinal))
             {
                 return workspaceSeat;
@@ -749,13 +1431,22 @@ public sealed partial class WorkbenchLoopbackGateway
         var memberLabel = !string.IsNullOrWhiteSpace(trimmedRequested)
             ? trimmedRequested
             : (!string.IsNullOrWhiteSpace(trimmedRole) ? trimmedRole : "worker-" + Guid.NewGuid().ToString("N")[..6]);
-        var workerTitle = !string.IsNullOrWhiteSpace(trimmedRole)
-            ? $"{RoleDisplayName(trimmedRole)} ({memberLabel})"
-            : $"子智能体 ({memberLabel})";
+        var workerTitle = !string.IsNullOrWhiteSpace(formationSeat?.DisplayName)
+            ? formationSeat.DisplayName
+            : (!string.IsNullOrWhiteSpace(trimmedRole)
+                ? $"{RoleDisplayName(trimmedRole)} ({memberLabel})"
+                : $"子智能体 ({memberLabel})");
+
+        var effectiveModel = !string.IsNullOrWhiteSpace(formationSeat?.Model)
+            ? formationSeat.Model
+            : callerSeat.Model;
+        var effectiveThinking = !string.IsNullOrWhiteSpace(formationSeat?.Effort)
+            ? formationSeat.Effort
+            : callerSeat.Thinking;
 
         var backendId = WorkbenchWorkspaceStore.MapWireToBackend(callerSeat.Provider, callerSeat.InstanceId);
         var (wireProvider, wireInstanceId) = WorkbenchWorkspaceStore.MapBackendToWire(backendId);
-        var (profId, _) = ResolveModelSelection(callerSeat.Model, null);
+        var (profId, _) = ResolveModelSelection(effectiveModel, null);
         var permission = WorkbenchWorkspaceStore.MapWireToPermission(callerSeat.PermissionMode);
         var createdSession = _agentWorkbench.CreateSession(
             effectiveDir,
@@ -774,8 +1465,8 @@ public sealed partial class WorkbenchLoopbackGateway
             wireInstanceId,
             createdSession.SessionId,
             workerTitle,
-            callerSeat.Model,
-            callerSeat.Thinking,
+            effectiveModel,
+            effectiveThinking,
             "workbench",
             memberLabel,
             WorkbenchWorkspaceStore.MapPermissionToWire(permission),
@@ -1292,5 +1983,73 @@ public sealed partial class WorkbenchLoopbackGateway
             UnverifiedItems = unverified,
             Message = $"变更 {changedFiles.Count} 项 · 轨迹 {trace.Count} 条 · Activity {activityEvidence.ActivityIds.Count} 条"
         };
+    }
+
+    private sealed class SubagentDispatchRecord(
+        string dispatchId,
+        string callerSeatId,
+        string targetSeatId,
+        string sessionId,
+        string turnId,
+        string? role,
+        string? initialModel,
+        string? formationId,
+        string? taskId,
+        string? attemptId,
+        DateTimeOffset startedAtUtc)
+    {
+        private readonly object _gate = new();
+        private string _state = "running";
+        private string? _output;
+        private string? _error;
+        private string? _model = initialModel;
+        private DateTimeOffset? _completedAtUtc;
+
+        public string DispatchId { get; } = dispatchId;
+        public string CallerSeatId { get; } = callerSeatId;
+        public string TargetSeatId { get; } = targetSeatId;
+        public string SessionId { get; } = sessionId;
+        public string TurnId { get; } = turnId;
+        public string? Role { get; } = role;
+        public string? InitialModel { get; } = initialModel;
+        public string? FormationId { get; } = formationId;
+        public string? TaskId { get; } = taskId;
+        public string? AttemptId { get; } = attemptId;
+        public DateTimeOffset StartedAtUtc { get; } = startedAtUtc;
+        public DateTimeOffset? CompletedAtUtc
+        {
+            get { lock (_gate) return _completedAtUtc; }
+        }
+        public CancellationTokenSource Cts { get; } = new();
+        public TaskCompletionSource CompletionTcs { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task CompletionTask => CompletionTcs.Task;
+
+        public void MarkTerminal(string state, DateTimeOffset completedAtUtc, string? output, string? error, string? model)
+        {
+            lock (_gate)
+            {
+                if (!string.Equals(_state, "running", StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                _state = state;
+                _completedAtUtc = completedAtUtc;
+                _output = output;
+                _error = error;
+                if (!string.IsNullOrWhiteSpace(model))
+                {
+                    _model = model;
+                }
+            }
+        }
+
+        public (string State, string? Output, string? Error, string? Model, DateTimeOffset? CompletedAtUtc) Snapshot()
+        {
+            lock (_gate)
+            {
+                return (_state, _output, _error, _model, _completedAtUtc);
+            }
+        }
     }
 }

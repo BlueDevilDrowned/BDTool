@@ -690,7 +690,7 @@ public sealed class ProjectBootstrapService : IProjectBootstrapService
             data.CompileSelfCheckExecuted = true;
             data.CompileSelfCheckPassed = true;
             data.CompileSelfCheckStatus = "skipped-no-build-target";
-            data.CompileSelfCheckMessage = "未检测到 .sln/.csproj 或 Editor.log，已跳过安装后离线编译自检；请在 Unity Editor 中打开项目确认编译。";
+            data.CompileSelfCheckMessage = "未检测到 .sln/.slnx/.csproj 或 Editor.log，已跳过安装后离线编译自检；请在 Unity Editor 中打开项目确认编译。";
             return;
         }
 
@@ -698,6 +698,10 @@ public sealed class ProjectBootstrapService : IProjectBootstrapService
             .Where(d => string.Equals(d.Severity, "error", StringComparison.OrdinalIgnoreCase)
                         && IsManagedCorePackageDiagnostic(d))
             .ToList();
+        var packageWarnings = diagRes.Data.Diagnostics
+            .Count(d => string.Equals(d.Severity, "warning", StringComparison.OrdinalIgnoreCase)
+                        && IsManagedCorePackageDiagnostic(d));
+        var projectWarnings = Math.Max(0, diagRes.Data.WarningCount - packageWarnings);
 
         data.CompileSelfCheckExecuted = true;
         if (packageErrors.Count == 0)
@@ -705,8 +709,8 @@ public sealed class ProjectBootstrapService : IProjectBootstrapService
             data.CompileSelfCheckPassed = true;
             data.CompileSelfCheckStatus = "passed";
             data.CompileSelfCheckMessage = dryRun
-                ? $"[Dry-Run] 当前托管包 {UnityPackageManagerService.BdtoolCorePackage} 编译自检通过（mode={diagRes.Data.ModeUsed}, warnings={diagRes.Data.WarningCount}）。"
-                : $"托管包 {UnityPackageManagerService.BdtoolCorePackage} 编译自检通过（mode={diagRes.Data.ModeUsed}, warnings={diagRes.Data.WarningCount}）。";
+                ? $"[Dry-Run] 当前托管包 {UnityPackageManagerService.BdtoolCorePackage} 编译自检通过（mode={diagRes.Data.ModeUsed}, packageWarnings={packageWarnings}, projectWarnings={projectWarnings}）。"
+                : $"托管包 {UnityPackageManagerService.BdtoolCorePackage} 编译自检通过（mode={diagRes.Data.ModeUsed}, packageWarnings={packageWarnings}, projectWarnings={projectWarnings}）。";
             return;
         }
 
@@ -787,6 +791,7 @@ public sealed class ProjectBootstrapService : IProjectBootstrapService
         try
         {
             return Directory.EnumerateFiles(projectRoot, "*.sln", SearchOption.TopDirectoryOnly).Any()
+                || Directory.EnumerateFiles(projectRoot, "*.slnx", SearchOption.TopDirectoryOnly).Any()
                 || Directory.EnumerateFiles(projectRoot, "*.csproj", SearchOption.TopDirectoryOnly).Any();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

@@ -37,5 +37,9 @@ namespace BDTool.Contracts.Editor
             string? preferredProvider,
             string? projectPath,
             CancellationToken cancellationToken);
+
+        Task RefreshAsync(
+            string? projectPath,
+            CancellationToken cancellationToken);
     }
 }

@@ -613,8 +613,8 @@ internal static class WorkspaceLeaseGuard
 
         if (check.ActiveLease is { } lease)
         {
-            if (string.IsNullOrWhiteSpace(holderId) ||
-                !string.Equals(lease.HolderId, holderId, StringComparison.Ordinal))
+            if (!string.Equals(lease.HolderId, holderId, StringComparison.Ordinal)
+                && !FormationWorkspaceScopeGuard.IsHolderEquivalentForFormationLease(projectPath, holderId, lease.HolderId))
             {
                 return OperationResults.Failure<TResult>(
                     ErrorCodes.PreconditionFailed,

@@ -1,14 +1,18 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using BDTool.Contracts;
 using BDTool.Contracts.Errors;
 using BDTool.Contracts.Formation;
+using BDTool.Contracts.Git;
 using BDTool.Contracts.Operations;
 using BDTool.Contracts.Workspace;
+using BDTool.Core.Projects;
 using BDTool.Core.Workspace;
 using BDTool.Operations.Handlers;
 using BDTool.Operations.Input;
@@ -16,12 +20,15 @@ using BDTool.Operations.Input;
 namespace BDTool.Operations.Formation;
 
 /// <summary>formation.create：创建编队，并支持在一次调用中预配置预算、席位与任务。</summary>
-public sealed class FormationCreateHandler(IFormationServiceFactory formationFactory) : IOperationHandler
+public sealed class FormationCreateHandler(
+    IFormationServiceFactory formationFactory,
+    IGitWorkspaceService? gitService = null) : IOperationHandler
 {
     public const string StableOperationId = "formation.create";
     private static readonly string[] s_allowed = ["objective", "formationId", "requestId", "budget", "seats", "tasks", "dryRun"];
     private static readonly string[] s_budgetAllowed = ["subagentMax", "sessionMax", "treeSessionMax", "maxDepth", "reviewRetryMax", "timeoutMinutes"];
     private readonly IFormationServiceFactory _factory = formationFactory ?? throw new ArgumentNullException(nameof(formationFactory));
+    private readonly IGitWorkspaceService? _git = gitService;
 
     public string OperationId => StableOperationId;
 
@@ -66,6 +73,12 @@ public sealed class FormationCreateHandler(IFormationServiceFactory formationFac
             return OperationResults.Failure<FormationCreateData>(ErrorCodes.InvalidArgument, "input", ex.Message);
         }
 
+        var preValidationFailure = PreValidateSeatsAndTasks(request.ProjectPath, seatRequests, taskRequests);
+        if (preValidationFailure is not null)
+        {
+            return preValidationFailure;
+        }
+
         var logicalScopeOnly = !FormationWorkspaceScopeGuard.IsHostSubagentDispatchEnabled();
         var warnings = BuildLogicalRoleWarnings(seatRequests, logicalScopeOnly);
 
@@ -91,13 +104,19 @@ public sealed class FormationCreateHandler(IFormationServiceFactory formationFac
             };
         }
 
+        var (baselineDirtyPaths, baselineDirtyHashes) = await CaptureBaselineGitStateAsync(
+            request.ProjectPath,
+            cancellationToken).ConfigureAwait(false);
+
         var service = _factory.Create(request.ProjectPath);
         var created = await service.CreateFormationAsync(new CreateFormationRequest
         {
             FormationId = formationId,
             Objective = objective,
             RequestId = reqId,
-            Budget = budget
+            Budget = budget,
+            BaselineDirtyPaths = baselineDirtyPaths,
+            BaselineDirtyHashes = baselineDirtyHashes
         }, cancellationToken).ConfigureAwait(false);
 
         if (created.Status != OperationStatus.Completed)
@@ -111,76 +130,449 @@ public sealed class FormationCreateHandler(IFormationServiceFactory formationFac
 
         var currentFormation = created.Data.Formation;
         var seatsAdded = 0;
-        foreach (var seatReq in seatRequests)
+        var tasksCreated = 0;
+        try
         {
-            seatReq.RequestId = $"{reqId}-seat-{seatReq.SeatId}";
-            var seatRes = await service.AddSeatAsync(seatReq, cancellationToken).ConfigureAwait(false);
-            if (seatRes.Status != OperationStatus.Completed)
+            foreach (var seatReq in seatRequests)
             {
-                return FormationStage21Input.ForwardFailure(seatRes, new FormationCreateData
+                seatReq.RequestId = $"{reqId}-seat-{seatReq.SeatId}";
+                var seatRes = await service.AddSeatAsync(seatReq, cancellationToken).ConfigureAwait(false);
+                if (seatRes.Status != OperationStatus.Completed)
                 {
-                    FormationId = formationId,
-                    RequestId = reqId,
-                    Formation = currentFormation,
-                    SeatsAdded = seatsAdded
-                });
+                    RollbackIncompleteFormation(request.ProjectPath, formationId);
+                    return FormationStage21Input.ForwardFailure(seatRes, new FormationCreateData
+                    {
+                        FormationId = formationId,
+                        RequestId = reqId,
+                        Formation = currentFormation,
+                        SeatsAdded = seatsAdded
+                    });
+                }
+
+                currentFormation = seatRes.Data.Formation;
+                seatsAdded++;
             }
 
-            currentFormation = seatRes.Data.Formation;
-            seatsAdded++;
-        }
-
-        var tasksCreated = 0;
-        foreach (var taskReq in taskRequests)
-        {
-            taskReq.RequestId = $"{reqId}-task-{taskReq.TaskId}";
-            var taskRes = await service.CreateTaskAsync(taskReq, cancellationToken).ConfigureAwait(false);
-            if (taskRes.Status != OperationStatus.Completed)
+            foreach (var taskReq in taskRequests)
             {
-                return FormationStage21Input.ForwardFailure(taskRes, new FormationCreateData
+                taskReq.RequestId = $"{reqId}-task-{taskReq.TaskId}";
+                var taskRes = await service.CreateTaskAsync(taskReq, cancellationToken).ConfigureAwait(false);
+                if (taskRes.Status != OperationStatus.Completed)
+                {
+                    RollbackIncompleteFormation(request.ProjectPath, formationId);
+                    return FormationStage21Input.ForwardFailure(taskRes, new FormationCreateData
+                    {
+                        FormationId = formationId,
+                        RequestId = reqId,
+                        Formation = currentFormation,
+                        SeatsAdded = seatsAdded,
+                        TasksCreated = tasksCreated
+                    });
+                }
+
+                currentFormation = taskRes.Data.Formation;
+                tasksCreated++;
+            }
+
+            var sessionToken = FormationWorkspaceScopeGuard.IssueSessionHolderToken(request.ProjectPath, currentFormation);
+            var proof = new ProofData();
+            proof.Evidence["formationId"] = formationId;
+            proof.Evidence["logicalRoleScopeOnly"] = logicalScopeOnly ? "true" : "false";
+            if (!string.IsNullOrWhiteSpace(sessionToken))
+            {
+                proof.Evidence["defaultHolderId"] = sessionToken;
+                proof.Evidence["sessionHolderToken"] = sessionToken;
+            }
+
+            return new OperationResult<FormationCreateData>
+            {
+                Status = OperationStatus.Completed,
+                Warnings = warnings,
+                Proof = proof,
+                Data = new FormationCreateData
                 {
                     FormationId = formationId,
                     RequestId = reqId,
                     Formation = currentFormation,
                     SeatsAdded = seatsAdded,
-                    TasksCreated = tasksCreated
-                });
-            }
-
-            currentFormation = taskRes.Data.Formation;
-            tasksCreated++;
+                    TasksCreated = tasksCreated,
+                    DryRun = false,
+                    LogicalRoleScopeOnly = logicalScopeOnly,
+                    Message = !string.IsNullOrWhiteSpace(sessionToken)
+                        ? $"已创建编队 {formationId}（席位={seatsAdded}，任务={tasksCreated}，单会话默认令牌={sessionToken}）。"
+                        : $"已创建编队 {formationId}（席位={seatsAdded}，任务={tasksCreated}）。"
+                }
+            };
         }
-
-        var sessionToken = FormationWorkspaceScopeGuard.IssueSessionHolderToken(request.ProjectPath, currentFormation);
-        var proof = new ProofData();
-        proof.Evidence["formationId"] = formationId;
-        proof.Evidence["logicalRoleScopeOnly"] = logicalScopeOnly ? "true" : "false";
-        if (!string.IsNullOrWhiteSpace(sessionToken))
+        catch
         {
-            proof.Evidence["defaultHolderId"] = sessionToken;
-            proof.Evidence["sessionHolderToken"] = sessionToken;
+            RollbackIncompleteFormation(request.ProjectPath, formationId);
+            throw;
         }
-
-        return new OperationResult<FormationCreateData>
-        {
-            Status = OperationStatus.Completed,
-            Warnings = warnings,
-            Proof = proof,
-            Data = new FormationCreateData
-            {
-                FormationId = formationId,
-                RequestId = reqId,
-                Formation = currentFormation,
-                SeatsAdded = seatsAdded,
-                TasksCreated = tasksCreated,
-                DryRun = false,
-                LogicalRoleScopeOnly = logicalScopeOnly,
-                Message = !string.IsNullOrWhiteSpace(sessionToken)
-                    ? $"已创建编队 {formationId}（席位={seatsAdded}，任务={tasksCreated}，单会话默认令牌={sessionToken}）。"
-                    : $"已创建编队 {formationId}（席位={seatsAdded}，任务={tasksCreated}）。"
-            }
-        };
     }
+
+    private async Task<(List<string> Paths, Dictionary<string, string> Hashes)> CaptureBaselineGitStateAsync(
+        string projectPath,
+        CancellationToken cancellationToken)
+    {
+        var paths = new List<string>();
+        var hashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (_git is null || string.IsNullOrWhiteSpace(projectPath))
+        {
+            return (paths, hashes);
+        }
+
+        try
+        {
+            var gitStatus = await _git.GetStatusAsync(projectPath, includeUntracked: true, cancellationToken).ConfigureAwait(false);
+            if (!gitStatus.IsGitRepository)
+            {
+                return (paths, hashes);
+            }
+
+            var projectRoot = PathPolicy.NormalizeProjectRoot(projectPath);
+            foreach (var file in gitStatus.Files)
+            {
+                if (string.IsNullOrWhiteSpace(file.Path))
+                {
+                    continue;
+                }
+
+                var normPath = file.Path.Trim().Replace('\\', '/');
+                if (!paths.Contains(normPath, StringComparer.OrdinalIgnoreCase))
+                {
+                    paths.Add(normPath);
+                }
+
+                var hash = string.Empty;
+                try
+                {
+                    var absPath = PathPolicy.ResolveRelativePath(projectRoot, normPath);
+                    if (File.Exists(absPath))
+                    {
+                        using var stream = File.OpenRead(absPath);
+                        hash = Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+                    }
+                }
+                catch (Exception ex) when (ex is PathPolicyException or IOException or UnauthorizedAccessException)
+                {
+                    hash = string.Empty;
+                }
+
+                hashes[normPath] = hash;
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Git 不可用或仓库异常时不阻断编队创建。
+        }
+
+        return (paths, hashes);
+    }
+
+    private static void RollbackIncompleteFormation(string projectPath, string formationId)
+    {
+        if (string.IsNullOrWhiteSpace(projectPath) || string.IsNullOrWhiteSpace(formationId))
+        {
+            return;
+        }
+
+        try
+        {
+            FormationWorkspaceScopeGuard.RevokeSessionHolderToken(projectPath, formationId);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            // 回滚清理尽力而为
+        }
+
+        try
+        {
+            var formationsRoot = ProjectLayout.GetFormationsRoot(projectPath);
+            TryDeleteFile(Path.Combine(formationsRoot, formationId + ".json"));
+            TryDeleteFile(Path.Combine(formationsRoot, formationId + ".lock"));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            // 回滚清理尽力而为
+        }
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // 回滚清理尽力而为
+        }
+    }
+
+    private static OperationResult<FormationCreateData>? PreValidateSeatsAndTasks(
+        string projectPath,
+        List<AddSeatRequest> seats,
+        List<CreateFormationTaskRequest> tasks)
+    {
+        string? projectRoot = null;
+        if (!string.IsNullOrWhiteSpace(projectPath))
+        {
+            try
+            {
+                projectRoot = PathPolicy.NormalizeProjectRoot(projectPath);
+            }
+            catch (PathPolicyException ex)
+            {
+                return OperationResults.Failure<FormationCreateData>(ErrorCodes.InvalidArgument, "projectPath", ex.Message);
+            }
+        }
+
+        // 1. Normalize & validate each seat's writePaths, and check cross-seat write overlap.
+        var normalizedSeatWritePaths = new List<(string SeatId, List<string> WritePaths)>();
+        foreach (var seat in seats)
+        {
+            var normalized = NormalizeScopePaths(
+                projectRoot,
+                seat.WritePaths,
+                $"席位 {seat.SeatId}",
+                out var failure);
+            if (failure is not null)
+            {
+                return failure;
+            }
+
+            seat.WritePaths.Clear();
+            seat.WritePaths.AddRange(normalized!);
+
+            if (string.Equals(seat.Access, WorkspaceAccesses.Write, StringComparison.Ordinal))
+            {
+                foreach (var (otherSeatId, otherPaths) in normalizedSeatWritePaths)
+                {
+                    if (seat.WritePaths.Any(p => otherPaths.Any(op => PathsOverlap(p, op))))
+                    {
+                        return OperationResults.Failure<FormationCreateData>(
+                            ErrorCodes.PreconditionFailed,
+                            "seatId",
+                            $"Executor 席位写入范围重叠：{seat.SeatId} 与 {otherSeatId}。");
+                    }
+                }
+
+                normalizedSeatWritePaths.Add((seat.SeatId, seat.WritePaths));
+            }
+        }
+
+        // 2. Normalize & validate each task's writePaths, seat containment, and dependency-aware write overlap.
+        var seatsById = seats.ToDictionary(s => s.SeatId, StringComparer.Ordinal);
+        var tasksById = tasks.ToDictionary(t => t.TaskId, StringComparer.Ordinal);
+        var ancestorsByTaskId = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        foreach (var task in tasks)
+        {
+            ancestorsByTaskId[task.TaskId] = CollectTransitiveAncestors(task, tasksById);
+        }
+
+        var writeTasks = new List<CreateFormationTaskRequest>();
+        foreach (var task in tasks)
+        {
+            var normalized = NormalizeScopePaths(
+                projectRoot,
+                task.WritePaths,
+                $"任务 {task.TaskId}",
+                out var failure);
+            if (failure is not null)
+            {
+                return failure;
+            }
+
+            task.WritePaths.Clear();
+            task.WritePaths.AddRange(normalized!);
+
+            if (!string.Equals(task.Access, WorkspaceAccesses.Write, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var executorSeat = seatsById[task.ExecutorSeatId];
+            if (!string.Equals(executorSeat.Access, WorkspaceAccesses.Write, StringComparison.Ordinal))
+            {
+                return OperationResults.Failure<FormationCreateData>(
+                    ErrorCodes.PreconditionFailed,
+                    "executorSeatId",
+                    $"Executor 席位 {executorSeat.SeatId} 没有写访问。");
+            }
+
+            foreach (var path in task.WritePaths)
+            {
+                if (!executorSeat.WritePaths.Any(scope => IsWithinScope(path, scope)))
+                {
+                    return OperationResults.Failure<FormationCreateData>(
+                        ErrorCodes.PreconditionFailed,
+                        "writePaths",
+                        $"Task 写入范围超出 Executor 席位范围：{path}");
+                }
+            }
+
+            foreach (var other in writeTasks)
+            {
+                var ordered = ancestorsByTaskId[task.TaskId].Contains(other.TaskId)
+                    || ancestorsByTaskId[other.TaskId].Contains(task.TaskId);
+                if (ordered)
+                {
+                    continue;
+                }
+
+                if (task.WritePaths.Any(p => other.WritePaths.Any(op => PathsOverlap(p, op))))
+                {
+                    return OperationResults.Failure<FormationCreateData>(
+                        ErrorCodes.PreconditionFailed,
+                        "taskId",
+                        $"Task 写入范围与其他活动任务重叠：{task.TaskId} 与 {other.TaskId}。");
+                }
+            }
+
+            writeTasks.Add(task);
+        }
+
+        return null;
+    }
+
+    private static List<string>? NormalizeScopePaths(
+        string? projectRoot,
+        List<string> rawPaths,
+        string label,
+        out OperationResult<FormationCreateData>? failure)
+    {
+        failure = null;
+        var normalized = new List<string>();
+        foreach (var raw in rawPaths)
+        {
+            if (string.IsNullOrWhiteSpace(raw) || raw.IndexOfAny(['\r', '\n', '\0']) >= 0)
+            {
+                failure = OperationResults.Failure<FormationCreateData>(
+                    ErrorCodes.InvalidArgument,
+                    "writePaths",
+                    $"{label} 包含空白或非法路径。");
+                return null;
+            }
+
+            try
+            {
+                string relative;
+                if (Path.IsPathRooted(raw))
+                {
+                    if (string.IsNullOrWhiteSpace(projectRoot))
+                    {
+                        failure = OperationResults.Failure<FormationCreateData>(
+                            ErrorCodes.PreconditionFailed,
+                            "writePaths",
+                            $"路径越出项目范围：{raw}");
+                        return null;
+                    }
+
+                    var fullPath = Path.GetFullPath(raw);
+                    if (!PathPolicy.IsWithinProjectRoot(projectRoot, fullPath))
+                    {
+                        failure = OperationResults.Failure<FormationCreateData>(
+                            ErrorCodes.PreconditionFailed,
+                            "writePaths",
+                            $"路径越出项目范围：{raw}");
+                        return null;
+                    }
+
+                    relative = Path.GetRelativePath(projectRoot, fullPath).Replace('\\', '/');
+                }
+                else
+                {
+                    relative = PathPolicy.NormalizeRelativePath(raw);
+                }
+
+                relative = PathPolicy.NormalizeRelativePath(relative);
+                var isStatePath = string.Equals(relative, ".bdtool", PathPolicy.PathComparison)
+                    || relative.StartsWith(".bdtool/", PathPolicy.PathComparison);
+                if (isStatePath)
+                {
+                    failure = OperationResults.Failure<FormationCreateData>(
+                        ErrorCodes.InvalidArgument,
+                        "writePaths",
+                        $"{label} 不能指向 BDTool 内部状态目录。");
+                    return null;
+                }
+
+                if (!string.IsNullOrWhiteSpace(projectRoot))
+                {
+                    var absPath = PathPolicy.ResolveRelativePath(projectRoot, relative);
+                    PathPolicy.EnsureNoReparsePoint(projectRoot, absPath);
+                }
+
+                normalized.Add(relative);
+            }
+            catch (PathPolicyException ex)
+            {
+                var code = ex.Violation == PathPolicyViolation.InvalidPath
+                    ? ErrorCodes.InvalidArgument
+                    : ErrorCodes.PreconditionFailed;
+                failure = OperationResults.Failure<FormationCreateData>(
+                    code,
+                    "writePaths",
+                    $"{label} 路径不合法：{ex.Message}");
+                return null;
+            }
+        }
+
+        normalized.Sort(StringComparer.OrdinalIgnoreCase);
+        for (var i = 1; i < normalized.Count; i++)
+        {
+            if (PathsOverlap(normalized[i - 1], normalized[i]))
+            {
+                failure = OperationResults.Failure<FormationCreateData>(
+                    ErrorCodes.InvalidArgument,
+                    "writePaths",
+                    $"{label} 的 writePaths 不能重叠。");
+                return null;
+            }
+        }
+
+        return normalized;
+    }
+
+    private static HashSet<string> CollectTransitiveAncestors(
+        CreateFormationTaskRequest task,
+        Dictionary<string, CreateFormationTaskRequest> tasksById)
+    {
+        var ancestors = new HashSet<string>(StringComparer.Ordinal);
+        var queue = new Queue<string>(task.DependsOn);
+        while (queue.Count > 0)
+        {
+            var depId = queue.Dequeue();
+            if (!ancestors.Add(depId))
+            {
+                continue;
+            }
+
+            if (tasksById.TryGetValue(depId, out var depTask))
+            {
+                foreach (var next in depTask.DependsOn)
+                {
+                    if (!ancestors.Contains(next))
+                    {
+                        queue.Enqueue(next);
+                    }
+                }
+            }
+        }
+
+        return ancestors;
+    }
+
+    private static bool IsWithinScope(string path, string scope) =>
+        string.Equals(path, scope, PathPolicy.PathComparison)
+        || path.StartsWith(scope + "/", PathPolicy.PathComparison);
+
+    private static bool PathsOverlap(string left, string right) =>
+        IsWithinScope(left, right) || IsWithinScope(right, left);
 
     internal static List<KernelWarning> BuildLogicalRoleWarnings(IEnumerable<AddSeatRequest> seats, bool logicalScopeOnly)
     {

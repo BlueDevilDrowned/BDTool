@@ -59,9 +59,7 @@ public static class CapabilityRegistryFactory
                     if (allDeclared && verifiedEntries is not null && verifiedEntries.Count > 0)
                     {
                         allRuntimeVerified = declarations.All(item =>
-                            verifiedEntries.TryGetValue(
-                                ProjectVerifiedCapabilitiesStore.BuildKey(provider.Id, item.Id),
-                                out verifiedMatch));
+                            TryGetVerifiedCapabilityRecord(provider, item.Id, verifiedEntries, out verifiedMatch));
                     }
 
                     var evidence = declarations.Select(item => new CapabilityEvidence
@@ -109,6 +107,44 @@ public static class CapabilityRegistryFactory
         }
 
         return new CapabilityRegistry(descriptors);
+    }
+
+    private static bool TryGetVerifiedCapabilityRecord(
+        ProviderDescriptor provider,
+        string capabilityId,
+        IReadOnlyDictionary<string, VerifiedCapabilityRecord> verifiedEntries,
+        out VerifiedCapabilityRecord? record)
+    {
+        if (verifiedEntries.TryGetValue(
+                ProjectVerifiedCapabilitiesStore.BuildKey(provider.Id, capabilityId),
+                out record))
+        {
+            return true;
+        }
+
+        if (string.Equals(provider.Id, "composite", StringComparison.Ordinal))
+        {
+            if (provider.Limits.TryGetValue("primaryProvider", out var primaryId)
+                && !string.IsNullOrWhiteSpace(primaryId)
+                && verifiedEntries.TryGetValue(
+                    ProjectVerifiedCapabilitiesStore.BuildKey(primaryId, capabilityId),
+                    out record))
+            {
+                return true;
+            }
+
+            if (provider.Limits.TryGetValue("secondaryProvider", out var secondaryId)
+                && !string.IsNullOrWhiteSpace(secondaryId)
+                && verifiedEntries.TryGetValue(
+                    ProjectVerifiedCapabilitiesStore.BuildKey(secondaryId, capabilityId),
+                    out record))
+            {
+                return true;
+            }
+        }
+
+        record = null;
+        return false;
     }
 
     private static string GetBindingStatus(ProviderDescriptor provider, bool declared, bool runtimeVerified)

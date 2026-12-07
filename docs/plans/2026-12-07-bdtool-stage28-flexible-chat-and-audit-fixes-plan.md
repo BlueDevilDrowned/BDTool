@@ -172,3 +172,88 @@
 - **Subagent 3（Agent DX + Formation + 新工具）**：`src/BDTool.Contracts/Capabilities/ProviderDescriptor.cs`（仅 `CapabilityIds`）、`src/BDTool.Contracts/Formation/**`、`src/BDTool.Contracts/Workspace/IWorkspaceKernel.cs`、`src/BDTool.Contracts/Unity/UnityComponentInspectData.cs`、`src/BDTool.Contracts/Unity/UnityStage27Data.cs`、`src/BDTool.Contracts/Jobs/JobModels.cs`、`src/BDTool.Provider.Local/**`、`src/BDTool.Core/Workspace/**`、`src/BDTool.Core/Formation/**`、`src/BDTool.Orchestration/FormationStateMachine.cs`、`src/BDTool.Orchestration/FileFormationService.cs`、`src/BDTool.Operations/Workspace/**`、`src/BDTool.Operations/Formation/**`、`src/BDTool.Operations/Jobs/**`、`src/BDTool.Operations/Unity/UnityComponentInspectHandler.cs`、`src/BDTool.Operations/Unity/VerifyCodeChangeWorkflowHandler.cs`、`src/BDTool.Operations/Unity/UnityAssetImportExternalHandler.cs`、`src/BDTool.Operations/Projects/ProjectContextHandler.cs`。
 - **Subagent 4（Workbench 截断落盘 + 外部只读目录同步 + 子智能体派发 + Web UI）**：`src/BDTool.Orchestration/Workbench/**`、`src/BDTool.Web/**`。
 - **主控（Catalog 注册、版本测试对齐、全量编译验证、提交发版 `v1.3.10`）**。
+
+---
+
+## Stage 28.5：`v1.3.10` 实测复核问题收口 + 对话侧边栏文件/图片预览（目标版本 `v1.3.11` / 插件 `0.3.3`）
+
+> 更新时间：2026-12-07（基于 `BDTool v1.3.10` 与 `0.3.2` Unity 插件真机实测复核反馈 + OpenCode 风格侧边栏文件/图片查看需求）
+
+### 一、实测遗留与新发现问题修复
+1. **`unity.ecs.inspect` 兼容 `com.unity.entities` `1.5.0`（插件 `0.3.3`）**：
+   - **根因**：Entities `1.5.0` 的 `World.All` 与 `World.Systems` 为 `NoAllocReadOnlyCollection<T>`，强转为 `IEnumerable` 并 `foreach` 会直接抛出 `NotSupportedException: To avoid boxing, do not cast NoAllocReadOnlyCollection to IEnumerable.`；且 `World.All` 遍历位于 `try/catch` 外层，导致 `action: "subscenes"` 也被连带阻断。
+   - **修复**：在 `Stage26UnityServices.cs` 增加零装箱反射集合遍历助手（优先 `Count` + `get_Item(int)` 索引器，其次公开结构体 `GetEnumerator()` 反射，最后才容错 `IEnumerable`），并将 `subscenes` 查询与 `World.All` 遍历彻底解耦。
+2. **`unity.tests.parse-performance` 修复 CRLF Markdown 表格解析归零**：
+   - **根因**：`ParseMarkdownBenchmarkResults` 使用 `rawText.Split(['\r', '\n'], StringSplitOptions.None)`，在 Windows `\r\n` 文件上会在每一行后产生一个空行 `""`，触发 `ResetTableState()` 在表头行之后立即将 `valIdx` 重置为 `1`（命中 `"Unit"` 列而非 `"Mean"` 列），导致所有样本行解析失败；同时表头 `Median (P50)` 未命中 `p50Idx`。
+   - **修复**：在分割前统一规范化 `\r\n` / `\r` 为 `\n`；表头匹配支持 `Median (P50)` / `Median(P50)` 与带括号单位列名，并按 `## <Section>` 分组统计 `TotalTests`。
+3. **`unity.prefab.inspect` 与 `unity.prefab.validate` 补齐 Akio Custom Tool**：
+   - **根因**：`com.bdtool.ai-core` 已有 `PrefabInspectionService`，`BDTool.Provider.Akio` 已有 `AkioPrefabInspectionProtocol`（`bdtool_prefab_inspect`），但 `unity/com.bdtool.ai-adapter-akio/Editor/Tools/` 缺少 `CorePrefabInspectTool.cs` 暴露该工具。
+   - **修复**：新增 `CorePrefabInspectTool.cs`（严格遵守 `includeRootBoxColliderState == false` 时省略 `rootBoxCollider` 的契约），并在 `AkioEditorKernel.ProbeCapabilitiesAsync` 中探测 `bdtool_prefab_inspect` 可用性。
+4. **Provider 热刷新与双 Provider（`official` / `akio`）Console/能力状态统一**：
+   - **根因**：`project.bootstrap` 安装插件或 `unity.script.recompile` 成功后未刷新 `IRuntimeEditorProviderSlot`；`ConnectAsync` 在已探测状态后再次重复并发拉起 `unity-cli` 易造成首轮瞬态 `akio=error`；`CompositeEditorKernel` 将 `console-status` / `console-get` 路由给 `official` 而将 `console-clear` 路由给 `akio`，导致双侧缓冲割裂；`verified-capabilities.json` 按 `composite:` 查找使原 `akio:` 核验的能力（如 `project.console-clear`）回退为 `unverified`。
+   - **修复**：
+     - 在 `IRuntimeEditorProviderSlot` 新增 `RefreshAsync`，由 `ProjectBootstrapHandler`、`UnityPluginSetupHandler`、`UnityPackageInstallHandler`、`UnityPackageRemoveHandler` 与 `UnityScriptRecompileHandler` 在变更/重编译成功后自动触发刷新。
+     - `ConnectAsync` 复用已成功探测的 `Status` 快照，并在 `CompositeEditorKernel.GetStatusAsync` 增加单次瞬态重试韧性。
+     - `CompositeEditorKernel` 对 `project.console-status`、`project.console-get`、`project.console-clear` 统一路由到同时支持 Console 清空的内核（`akio` 优先，缺省回退 `official`），消除读写缓冲割裂。
+     - `CapabilityRegistryFactory` 对 `composite` Provider 兼容继承 `primaryProvider` / `secondaryProvider` 的已核验记录。
+5. **两项轻量化体验优化**：
+   - **`unity.component.inspect(compact: true)` 深度瘦身**：对 `UnitySerializedPropertyEntry` / `UnitySerializedObjectRef` 的可空/默认字段启用 `WhenWritingNull` / `WhenWritingDefault` 忽略序列化，在 `compact: true` 时置空 `Name` / `PropertyType` / `DisplayName` 与默认 `0`/`false`，大幅压缩响应体避免触发宿主截断。
+   - **`project.bootstrap` 自检区分包警告与项目警告**：`HasDotnetBuildTarget` 纳入 `*.slnx`；`VerifyInstalledCorePackageAsync` 单独统计 `com.bdtool.ai-core` 自身警告数（`packageWarnings`）与全工程增量警告数（`projectWarnings`），消除误导提示。
+
+### 二、参考 OpenCode 优化对话文件与图片在侧边栏直接查看
+1. **后端真实文件/媒体预览与定位接口（`WorkbenchLoopbackGateway.cs`）**：
+   - 实现真实的 `POST /api/v1/seats/{seatId}/outputs/preview`：安全解析工作区/已授权只读根目录/会话附件路径（及 `itemId`），图片/音视频返回带令牌的 `/outputs/{token}` 媒体流地址，文本/代码/Markdown/JSON 返回正文、语言标识、行数与截断状态。
+   - 实现 `GET /outputs/{token}` 安全流式输出与 `POST /api/v1/seats/{seatId}/outputs/reveal` 本地资源管理器定位。
+2. **前端 Inspector 右侧栏新增“预览 (Preview)”页签（`BDTool.Web`）**：
+   - 在 `Markdown.tsx` 与 `ChatOutput.tsx` 中支持点击文件链接、行内代码路径与图片直接在右侧 Inspector“预览”页签打开（并保留右键菜单“在资源管理器中显示”与单元测试向后兼容）。
+   - 支持 `#L123-L145` / `:12` 行号解析高亮并自动滚动定位、代码带行号展示、Markdown 源码/渲染切换、图片放大灯箱与路径/内容一键复制。
+
+### 三、并行协作分工（Stage 28.5）
+- **Subagent 1（Unity Core & Akio Prefab/ECS 插件 `0.3.3`）**：`unity/com.bdtool.ai-core/**`、`unity/com.bdtool.ai-adapter-akio/**`、`src/BDTool.Provider.Akio/AkioEditorKernel.cs`、`tests/BDTool.Tests/Editor/AkioEditorKernelTests.cs`。
+- **Subagent 2（Markdown Benchmark + Provider 热刷新与路由统一 + Component 紧凑序列化 + Bootstrap 诊断，版本 `1.3.11`）**：`Directory.Build.props`、`src/BDTool.Core/BDToolIdentity.cs`、`src/BDTool.Core/Unity/UnityPerformanceAnalysisService.cs`、`src/BDTool.Core/Capabilities/CapabilityRegistryFactory.cs`、`src/BDTool.Core/Projects/ProjectBootstrapService.cs`、`src/BDTool.Contracts/Editor/IRuntimeEditorProviderSlot.cs`、`src/BDTool.Contracts/Unity/UnityComponentInspectData.cs`、`src/BDTool.Operations/Unity/**`、`src/BDTool.Composition/**` 及对应测试。
+- **Subagent 3（OpenCode 风格侧边栏文件/图片预览前后端）**：`src/BDTool.Orchestration/Workbench/**`、`src/BDTool.Web/**`、`tests/BDTool.Tests/Stage28Track4WorkbenchTests.cs`。
+- **主控（Catalog 描述同步、版本断言对齐、全量构建/测试验证、Git 提交与 `v1.3.11` 发版）**。
+
+---
+
+## Stage 28.6：Formation 编队会话绑定、租约联动、异步并行派发与审核基线隔离（合并随 `v1.3.11` 一并发布）
+
+> 更新时间：2026-12-07（基于独立测试编队全流程实测审计的 P0/P1/P2 问题）
+
+### 一、P0 核心闭环修复
+1. **细分派发能力上报 + 编队任务与子会话运行时双向绑定**：
+   - 在 `ProjectCollaborationContext`（`ProjectContextData.cs` / `ProjectContextHandler.cs`）将单一布尔值扩展为三项精细能力字段（保留 `HostSubagentDispatchSupported` 向后兼容）：
+     - `CanDispatchDirectly`：宿主是否支持直接派发独立子智能体（含工作台多席位引擎与 `BDTOOL_HOST_SUBAGENTS`）。
+     - `CanBindFormationTasks`：是否支持将真实子会话绑定到 `formationId / seatId / taskId / attemptId / sessionId`。
+     - `CanAutoSchedule`：是否支持持久化队列自动交接/触发（当前通过异步派发句柄 + 持久化交接队列显式驱动）。
+   - 升级 `FormationWorkspaceScopeGuard`（新增运行时作用域登记 / 环境变量与会话上下文 `PushActorScope` 协同）与 `FormationTaskClaimHandler`：
+     - 认领时自动读取环境/输入中的 `agentId` 与 `sessionId`；当存在真实会话标识时绑定席位与 Attempt 的 `AgentId` / `SessionId` / `ActorKind = Agent`，并在通过 `subagent__dispatch(formationId, taskId, ...)` 派发时使用 `PrepareTaskDispatch` + `BindTaskRuntime` 将任务真正推进到 `Running` 状态，回收/提交统一走 `CollectTaskResult` 或自动兼容 `Running` / `ManualInProgress`。
+   - 升级 `DirectLlmAgentRunner` 与 `WorkbenchLoopbackGateway.Formation.cs` 中的 `subagent__dispatch`：支持传入可选 `formationId`、`taskId`、`async` 参数；子会话执行期间自动压入 `FormationWorkspaceScopeGuard.PushActorScope(seatId, childSessionId)`，使执行者/审核者在子会话内调用的所有工具自动携带真实归属身份。
+2. **写范围与写租约联动（`claim` 获租约、`submit` 记指纹并释放、冲突返回占用者与到期时间）**：
+   - 在 `FormationTaskClaimHandler` 注入 `IWorkspaceLeaseService`：当任务为 `Access = Write` 且声明 `writePaths` 时，认领成功前自动对全部 `writePaths` 申请写租约（`holderId = seatId`）；若任一路径存在租约冲突，原子回滚本次已申请租约并返回 `LEASE_CONFLICT`（附带 `conflictHolderId` 与 `expiresAtUtc`）。
+   - 在 `FormationTaskSubmitHandler` 注入 `IWorkspaceLeaseService`：提交时计算每个 `changedPath` 的当前文件 SHA-256 指纹持久化至 `FormationSubmissionData.FileFingerprints`，提交完成后自动释放该任务已持有的写租约（保留同席位其他活跃任务仍需使用的路径），并在返回值明确列出 `acquiredLeases` / `releasedLeases` / `submissionId`。
+   - 在 `FormationTaskReviewHandler` 校验待审提交绑定 `submissionId` 与文件指纹一致性，并在返工（`NeedsRework`）重新认领时重新申请写租约。
+
+### 二、P1 交接队列、真正并行异步派发与审核包基线隔离
+3. **持久化交接队列（`HandoffQueue`）与返工认领状态机修复**：
+   - **修复 `NeedsRework` 认领状态断层 Bug**：`FormationTaskClaimHandler` 对 `NeedsRework` 任务调用 `PrepareReworkAsync` 恢复 `Ready` 后，必须继续执行 `DispatchTaskAsync` 进入 `DispatchRequested` 再进入 `StartManualTaskAsync`，彻底消除“首次认领必失败、回读 Ready 重试才成功”的问题。
+   - 在 `FormationData` 新增 `Handoffs`（`List<FormationHandoffItem>`）持久化交接队列：在任务 `Ready`（`execute`）、`Submitted`（`review`）、`NeedsRework`（`rework`）及依赖解锁时自动入队（附带 `taskId`、`submissionId`、`reviewId`、`reworkInstruction`、`targetSeatId`），认领/审核后自动标记已消费；并在 `formation.status` 与 `formation.task-claim` / `formation.task-review` 返回 `pendingHandoffs` 方便协调者与执行者直接获取退回意见。
+4. **异步并行子智能体派发接口（`subagent__dispatch(async: true)` + `subagent__status` / `subagent__wait` / `subagent__cancel`）**：
+   - 在 `WorkbenchLoopbackGateway.Formation.cs` 维护全局并发派发追踪表 `_subagentDispatches`（记录 `dispatchId`、`seatId`、`sessionId`、`turnId`、`formationId`、`taskId`、`state`、`startedAtUtc`、`completedAtUtc`、`output`、`error`）。
+   - `subagent__dispatch(..., async: true)` 立即在后台调度子会话并返回 `{ status: "running", dispatchId, seatId, sessionId, turnId, startedAtUtc }`，允许在同一批并行发起多个独立只读诊断/执行任务并真实产生执行时间重叠；新增 `subagent__status`、`subagent__wait`（支持等待多个 `dispatchIds`）、`subagent__cancel`。
+   - 保持同一 Unity Editor 独占写锁（`FileEditorWriteMutex`）串行排队保护不受影响。
+5. **审核包基线隔离与协作轨迹修正**：
+   - 在 `FormationData` 新增 `BaselineDirtyPaths` / `BaselineDirtyHashes`（于 `formation.create` 时捕获创建前已存在的 Git 脏路径及文件哈希）。
+   - `FormationReviewBundleHandler` 计算 `changedFiles` 时排除未在编队内被再次修改的创建前既有脏文件，仅归集编队任务提交的 `ChangedPaths` 及编队启动后新增/内容哈希发生变化的变更文件，同时记录 `baselineExcludedCount`。
+   - 修复 `FormationCollaborationTraceBuilder`：`task.claimed` 事件不再拼接可变的 `attempt.State`（避免提交后历史认领事件显示为 `Submitted`），改记不可变的初始认领摘要、真实 `ActorId` 与 `SessionId`；提交与审核事件绑定 `submissionId` / `reviewId`。
+
+### 三、P2 原子创建校验与依赖串行共享写路径
+6. **`formation.create` 全量前置校验 + 失败原子回滚；依赖任务串行交接写范围**：
+   - `FormationCreateHandler` 在落盘前一次性预校验全部席位路径（含 `.bdtool` 内部目录拦截、席位写范围不重叠）与全部任务（`writePaths`、依赖 DAG 环检测、非依赖并发任务写范围冲突）；若落盘过程中任何一步失败，立即清理已创建的编队文件与会话令牌，杜绝留下半成品。
+   - 放行存在明确 `DependsOn` 串行依赖链路的同席位或前置-后继任务共享写范围（运行时由 `claim` / `submit` 租约串行交接保护），同时继续阻止无依赖关系的并行任务写范围重叠。
+
+### 四、并行协作分工（Stage 28.6）
+- **Subagent A（Contracts + ScopeGuard + Core Trace/Collaboration）**：`src/BDTool.Contracts/Projects/ProjectContextData.cs`、`src/BDTool.Contracts/Formation/**`、`src/BDTool.Core/Workspace/FormationWorkspaceScopeGuard.cs`、`src/BDTool.Core/Formation/FormationCollaborationTraceBuilder.cs`、`src/BDTool.Operations/Projects/ProjectContextHandler.cs`。
+- **Subagent B（Orchestration StateMachine + ScopeValidator + FileFormationService + Formation Handlers）**：`src/BDTool.Orchestration/FormationScopeValidator.cs`、`src/BDTool.Orchestration/FormationStateMachine.cs`、`src/BDTool.Orchestration/FileFormationService.cs`、`src/BDTool.Operations/Formation/FormationStage18Handlers.cs`、`src/BDTool.Operations/Formation/FormationStage21Handlers.cs`、`src/BDTool.Composition/BDToolComposition.cs`（注入新依赖）。
+- **Subagent C（Workbench 异步并行派发与编队任务绑定 + 综合回归测试）**：`src/BDTool.Orchestration/Workbench/DirectLlmAgentRunner.cs`、`src/BDTool.Orchestration/Workbench/WorkbenchLoopbackGateway.Formation.cs`、新增 `tests/BDTool.Tests/Stage28FormationBindingAndParallelTests.cs`。
+- **主控（Catalog 同步、全量构建测试、提交并推送 `v1.3.11`）**。

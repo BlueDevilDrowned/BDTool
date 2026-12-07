@@ -491,6 +491,116 @@ public sealed class Stage28Track4WorkbenchTests : IDisposable
         Assert.Contains(Path.GetFileName(_linkedDir), fileTextAfterLink, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Fact]
+    public async Task WorkbenchOutputs_PreviewServeAndReveal_EnforcesWorkspaceRootsAndReturnsRealContent()
+    {
+        var scriptPath = Path.Combine(_projectDir, "Assets", "Scripts", "Player.cs");
+        await File.WriteAllTextAsync(scriptPath, "using UnityEngine;\npublic class Player\n{\n}\n");
+
+        var imageBytes = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D };
+        var imagePath = Path.Combine(_linkedDir, "shot.png");
+        await File.WriteAllBytesAsync(imagePath, imageBytes);
+
+        var outsideDir = Path.Combine(_rootDir, "OutsideSecret");
+        Directory.CreateDirectory(outsideDir);
+        var outsideFile = Path.Combine(outsideDir, "secret.txt");
+        await File.WriteAllTextAsync(outsideFile, "TOP_SECRET");
+
+        string? revealedPath = null;
+        using var gateway = BDToolComposition.CreateWorkbenchGateway(new WorkbenchGatewayOptions
+        {
+            DataRoot = _dataDir,
+            StorageRoot = _storageDir,
+            StaticWebRoot = _webDir,
+            OpenDirectory = path => revealedPath = path
+        });
+        await gateway.StartAsync();
+
+        using var http = new HttpClient { BaseAddress = gateway.BaseUri };
+        http.DefaultRequestHeaders.Add(WorkbenchJson.TokenHeader, gateway.SessionToken);
+
+        var createWsRes = await http.PostAsync("/api/v1/workspaces", JsonBody(new
+        {
+            rootPath = _projectDir,
+            name = "PreviewProj"
+        }));
+        Assert.Equal(HttpStatusCode.Created, createWsRes.StatusCode);
+        using var wsDoc = JsonDocument.Parse(await createWsRes.Content.ReadAsStringAsync());
+        var wsId = wsDoc.RootElement.GetProperty("id").GetString()!;
+
+        var groupRes = await http.PostAsync("/api/v1/groups", JsonBody(new
+        {
+            workspaceId = wsId,
+            title = "预览测试",
+            provider = "dsh",
+            instanceId = AgentWorkbenchService.DirectModelBackendId
+        }));
+        Assert.Equal(HttpStatusCode.Created, groupRes.StatusCode);
+        using var groupDoc = JsonDocument.Parse(await groupRes.Content.ReadAsStringAsync());
+        var seatId = groupDoc.RootElement.GetProperty("seat").GetProperty("id").GetString()!;
+
+        // Link _linkedDir so shot.png is authorized via linked context / external read roots
+        var linkRes = await http.PostAsync($"/api/v1/seats/{Uri.EscapeDataString(seatId)}/contexts/link", JsonBody(new
+        {
+            paths = new[] { _linkedDir },
+            bindToSeat = true
+        }));
+        Assert.Equal(HttpStatusCode.Created, linkRes.StatusCode);
+
+        // 1) Relative text preview with #L2-L3 suffix
+        var textPreviewRes = await http.PostAsync($"/api/v1/seats/{Uri.EscapeDataString(seatId)}/outputs/preview", JsonBody(new
+        {
+            path = "Assets/Scripts/Player.cs#L2-L3"
+        }));
+        Assert.Equal(HttpStatusCode.OK, textPreviewRes.StatusCode);
+        using var textDoc = JsonDocument.Parse(await textPreviewRes.Content.ReadAsStringAsync());
+        Assert.Equal("text", textDoc.RootElement.GetProperty("kind").GetString());
+        Assert.Equal("cs", textDoc.RootElement.GetProperty("language").GetString());
+        Assert.Contains("public class Player", textDoc.RootElement.GetProperty("content").GetString(), StringComparison.Ordinal);
+        Assert.False(textDoc.RootElement.GetProperty("truncated").GetBoolean());
+        Assert.Equal(Path.GetFullPath(scriptPath), textDoc.RootElement.GetProperty("path").GetString());
+
+        // 2) Image preview returns /outputs/{token}, and GET /outputs/{token} streams real bytes
+        var imgPreviewRes = await http.PostAsync($"/api/v1/seats/{Uri.EscapeDataString(seatId)}/outputs/preview", JsonBody(new
+        {
+            path = imagePath
+        }));
+        Assert.Equal(HttpStatusCode.OK, imgPreviewRes.StatusCode);
+        using var imgDoc = JsonDocument.Parse(await imgPreviewRes.Content.ReadAsStringAsync());
+        Assert.Equal("image", imgDoc.RootElement.GetProperty("kind").GetString());
+        var outputUrl = imgDoc.RootElement.GetProperty("url").GetString()!;
+        Assert.StartsWith("/outputs/", outputUrl, StringComparison.Ordinal);
+
+        using var unauthClient = new HttpClient { BaseAddress = gateway.BaseUri };
+        var streamRes = await unauthClient.GetAsync(outputUrl);
+        Assert.Equal(HttpStatusCode.OK, streamRes.StatusCode);
+        Assert.Equal("image/png", streamRes.Content.Headers.ContentType?.MediaType);
+        Assert.True(streamRes.Headers.TryGetValues("X-Content-Type-Options", out var nosniff) && nosniff.Contains("nosniff"));
+        var streamedBytes = await streamRes.Content.ReadAsByteArrayAsync();
+        Assert.Equal(imageBytes, streamedBytes);
+
+        // 3) Unauthorized outside path & traversal are rejected with 403
+        var outsideRes = await http.PostAsync($"/api/v1/seats/{Uri.EscapeDataString(seatId)}/outputs/preview", JsonBody(new
+        {
+            path = outsideFile
+        }));
+        Assert.Equal(HttpStatusCode.Forbidden, outsideRes.StatusCode);
+
+        var traversalRes = await http.PostAsync($"/api/v1/seats/{Uri.EscapeDataString(seatId)}/outputs/preview", JsonBody(new
+        {
+            path = "../OutsideSecret/secret.txt"
+        }));
+        Assert.Equal(HttpStatusCode.Forbidden, traversalRes.StatusCode);
+
+        // 4) Reveal endpoint resolves and invokes OpenDirectory with 204 No Content
+        var revealRes = await http.PostAsync($"/api/v1/seats/{Uri.EscapeDataString(seatId)}/outputs/reveal", JsonBody(new
+        {
+            path = "Assets/Scripts/Player.cs:2"
+        }));
+        Assert.Equal(HttpStatusCode.NoContent, revealRes.StatusCode);
+        Assert.Equal(Path.GetFullPath(scriptPath), revealedPath);
+    }
+
     private static StringContent JsonBody(object payload) =>
         new(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
 

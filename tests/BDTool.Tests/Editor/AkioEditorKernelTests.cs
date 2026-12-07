@@ -80,7 +80,7 @@ public sealed class AkioEditorKernelTests
         Assert.Equal("akio", descriptor.Id);
         Assert.Equal(ProviderKinds.Editor, descriptor.Kind);
         Assert.Equal(BDToolContract.Version, descriptor.ContractVersion);
-        Assert.Equal("0.3.2", descriptor.ImplementationVersion);
+        Assert.Equal("0.3.3", descriptor.ImplementationVersion);
         Assert.True(descriptor.Capabilities[CapabilityIds.EditorStatus]);
         Assert.True(descriptor.Capabilities[CapabilityIds.EditorToolRead]);
         Assert.True(descriptor.Capabilities[CapabilityIds.EditorToolWrite]);
@@ -1047,6 +1047,7 @@ public sealed class AkioEditorKernelTests
             Assert.False(snapshot.Capabilities[CapabilityIds.EditorConsoleStatus]);
             Assert.False(snapshot.Capabilities[CapabilityIds.UnitySceneInspect]);
             Assert.False(snapshot.Capabilities[CapabilityIds.UnityComponentInspect]);
+            Assert.False(snapshot.Capabilities[CapabilityIds.UnityPrefabInspect]);
         }
         finally
         {
@@ -1122,6 +1123,148 @@ public sealed class AkioEditorKernelTests
             Assert.True(snapshot.Capabilities[CapabilityIds.UnitySceneInspect]);
             Assert.True(snapshot.Capabilities[CapabilityIds.EditorConsoleStatus]);
             Assert.True(snapshot.Capabilities[CapabilityIds.UnityComponentInspect]);
+            Assert.True(snapshot.Capabilities[CapabilityIds.UnityPrefabInspect]);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                Directory.Delete(tempRoot, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ProbeCapabilities_MarksPrefabInspectFalseWhenUnknownTool()
+    {
+        var tempRoot = Path.Combine(
+            Path.GetTempPath(),
+            "BDTool.Tests",
+            nameof(ProbeCapabilities_MarksPrefabInspectFalseWhenUnknownTool) + "-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var coreDir = Path.Combine(tempRoot, "Packages", "com.bdtool.ai-core");
+            var adapterDir = Path.Combine(tempRoot, "Packages", "com.bdtool.ai-adapter-akio");
+            Directory.CreateDirectory(coreDir);
+            Directory.CreateDirectory(adapterDir);
+            await File.WriteAllTextAsync(
+                Path.Combine(coreDir, "package.json"),
+                """{"name":"com.bdtool.ai-core","version":"0.3.2"}""");
+            await File.WriteAllTextAsync(
+                Path.Combine(adapterDir, "package.json"),
+                """{"name":"com.bdtool.ai-adapter-akio","version":"0.3.2"}""");
+
+            var readyJson =
+                $$"""
+                {
+                  "state": "ready",
+                  "projectPath": {{System.Text.Json.JsonSerializer.Serialize(tempRoot)}},
+                  "pid": 1234,
+                  "editor": { "isPlaying": false }
+                }
+                """;
+
+            using var kernel = CreateKernel((invocation, _) =>
+            {
+                if (HasSequence(invocation, "editor", "status"))
+                {
+                    return Task.FromResult(Success(readyJson));
+                }
+
+                if (HasSequence(invocation, "tool", "schema", "bdtool_prefab_inspect"))
+                {
+                    return Task.FromResult(new UnityCliProcessResult
+                    {
+                        ExitCode = 2,
+                        Stdout = """{"success":false,"errors":[{"code":"INVALID_ARGUMENT","message":"INVALID_ARGUMENT: Unknown tool `bdtool_prefab_inspect`."}]}"""
+                    });
+                }
+
+                if (HasSequence(invocation, "tool", "schema"))
+                {
+                    var toolName = invocation.Arguments[^1];
+                    return Task.FromResult(Success(System.Text.Json.JsonSerializer.Serialize(
+                        new { name = toolName, mutating = false, params_schema = new { } })));
+                }
+
+                throw new InvalidOperationException("意外调用: " + string.Join(" ", invocation.Arguments));
+            }, projectPath: tempRoot);
+
+            var snapshot = await kernel.ProbeCapabilitiesAsync(tempRoot, CancellationToken.None);
+
+            Assert.Equal("0.3.2", snapshot.CoreVersion);
+            Assert.Equal("0.3.2", snapshot.AdapterVersion);
+            Assert.False(snapshot.Capabilities[CapabilityIds.UnityPrefabInspect]);
+            Assert.True(snapshot.Capabilities[CapabilityIds.UnitySceneInspect]);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                Directory.Delete(tempRoot, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ProbeCapabilities_MarksPrefabInspectTrueWhen033SchemaExists()
+    {
+        var tempRoot = Path.Combine(
+            Path.GetTempPath(),
+            "BDTool.Tests",
+            nameof(ProbeCapabilities_MarksPrefabInspectTrueWhen033SchemaExists) + "-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var coreDir = Path.Combine(tempRoot, "Packages", "com.bdtool.ai-core");
+            var adapterDir = Path.Combine(tempRoot, "Packages", "com.bdtool.ai-adapter-akio");
+            Directory.CreateDirectory(coreDir);
+            Directory.CreateDirectory(adapterDir);
+            await File.WriteAllTextAsync(
+                Path.Combine(coreDir, "package.json"),
+                """{"name":"com.bdtool.ai-core","version":"0.3.3"}""");
+            await File.WriteAllTextAsync(
+                Path.Combine(adapterDir, "package.json"),
+                """{"name":"com.bdtool.ai-adapter-akio","version":"0.3.3"}""");
+
+            var readyJson =
+                $$"""
+                {
+                  "state": "ready",
+                  "projectPath": {{System.Text.Json.JsonSerializer.Serialize(tempRoot)}},
+                  "pid": 1234,
+                  "editor": { "isPlaying": false }
+                }
+                """;
+
+            var probedPrefabInspect = false;
+            using var kernel = CreateKernel((invocation, _) =>
+            {
+                if (HasSequence(invocation, "editor", "status"))
+                {
+                    return Task.FromResult(Success(readyJson));
+                }
+
+                if (HasSequence(invocation, "tool", "schema"))
+                {
+                    var toolName = invocation.Arguments[^1];
+                    if (toolName == "bdtool_prefab_inspect")
+                    {
+                        probedPrefabInspect = true;
+                    }
+
+                    return Task.FromResult(Success(System.Text.Json.JsonSerializer.Serialize(
+                        new { name = toolName, mutating = false, params_schema = new { } })));
+                }
+
+                throw new InvalidOperationException("意外调用: " + string.Join(" ", invocation.Arguments));
+            }, projectPath: tempRoot);
+
+            var snapshot = await kernel.ProbeCapabilitiesAsync(tempRoot, CancellationToken.None);
+
+            Assert.True(probedPrefabInspect);
+            Assert.Equal("0.3.3", snapshot.CoreVersion);
+            Assert.Equal("0.3.3", snapshot.AdapterVersion);
+            Assert.True(snapshot.Capabilities[CapabilityIds.UnityPrefabInspect]);
         }
         finally
         {

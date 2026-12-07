@@ -370,7 +370,8 @@ public sealed class ProjectContextHandler : IOperationHandler
         string projectPath,
         CancellationToken cancellationToken)
     {
-        var hostSubagentSupported = FormationWorkspaceScopeGuard.IsHostSubagentDispatchEnabled();
+        var caps = FormationWorkspaceScopeGuard.GetHostDispatchCapabilities();
+        var hostSubagentSupported = caps.CanDispatchDirectly;
 
         var activeFormations = FormationWorkspaceScopeGuard.LoadInProgressFormations(projectPath);
         var activeFormationIds = activeFormations
@@ -389,7 +390,10 @@ public sealed class ProjectContextHandler : IOperationHandler
 
         return new ProjectCollaborationContext
         {
-            HostSubagentDispatchSupported = hostSubagentSupported,
+            HostSubagentDispatchSupported = caps.CanDispatchDirectly,
+            CanDispatchDirectly = caps.CanDispatchDirectly,
+            CanBindFormationTasks = caps.CanBindFormationTasks,
+            CanAutoSchedule = caps.CanAutoSchedule,
             FallbackMode = "single-coordinator-sequential",
             ActiveFormationCount = activeFormationIds.Count,
             ActiveFormationIds = activeFormationIds,

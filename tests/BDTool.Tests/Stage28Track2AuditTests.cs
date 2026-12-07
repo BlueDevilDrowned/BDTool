@@ -21,6 +21,7 @@ using BDTool.Contracts.Unity;
 using BDTool.Contracts.Workspace;
 using BDTool.Core;
 using BDTool.Core.Capabilities;
+using BDTool.Core.Projects;
 using BDTool.Core.Unity;
 using BDTool.Operations.Capabilities;
 using BDTool.Operations.Catalog;
@@ -454,11 +455,234 @@ public sealed class Stage28Track2AuditTests : IDisposable
     }
 
     [Fact]
-    public void T6_IdentityVersionAndMilestone_MatchTargetOneThreeTen()
+    public void T6_IdentityVersionAndMilestone_MatchTargetOneThreeEleven()
     {
-        Assert.Equal("1.3.10", BDToolIdentity.Version);
+        Assert.Equal("1.3.11", BDToolIdentity.Version);
         Assert.Equal("M8.1", BDToolIdentity.Milestone);
         Assert.Equal(BDToolIdentity.Milestone, DoctorHandler.CurrentMilestone);
+    }
+
+    [Fact]
+    public async Task T7_ParsePerformance_CrlfMultiSectionPlayModeLatestFormat()
+    {
+        var mdPath = Path.Combine(_project.ProjectPath, ".bdtool", "artifacts", "benchmarks", "playmode-latest.md");
+        Directory.CreateDirectory(Path.GetDirectoryName(mdPath)!);
+        var crlfMarkdown = string.Join(
+            "\r\n",
+            [
+                "# PlayMode Benchmark Report",
+                "",
+                "## Radius12_Baseline",
+                "",
+                "| SampleGroup | Unit | N | Min | Median (P50) | Mean | P95 | P99 | Max | StdDev |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+                "| `WorldStreaming.Pump` | ms | 240 | 0.41 | 0.85 | 0.92 | 1.45 | 1.92 | 2.30 | 0.31 |",
+                "",
+                "## Radius24_Stress",
+                "",
+                "| SampleGroup | Unit | N | Min | Median (P50) | Mean | P95 | P99 | Max | StdDev |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+                "| `WorldStreaming.Pump` | ms | 180 | 1.10 | 2.15 | 2.28 | 3.60 | 4.10 | 4.85 | 0.62 |"
+            ]);
+        File.WriteAllText(mdPath, crlfMarkdown);
+
+        var service = new UnityPerformanceAnalysisService();
+        var res = await service.ParsePerformanceTestsAsync(
+            _project.ProjectPath,
+            ".bdtool/artifacts/benchmarks/playmode-latest.md",
+            baselinePath: null,
+            regressionThresholdPercent: 10.0,
+            thresholds: null,
+            CancellationToken.None);
+
+        Assert.Equal(OperationStatus.Completed, res.Status);
+        Assert.Equal(2, res.Data.SampleGroupCount);
+        Assert.Equal(2, res.Data.TotalTests);
+        Assert.Equal(2, res.Data.PassedTests);
+
+        var baseline = Assert.Single(res.Data.Metrics, m => m.TestName == "Radius12_Baseline");
+        Assert.Equal("WorldStreaming.Pump", baseline.SampleGroup);
+        Assert.Equal("ms", baseline.Unit);
+        Assert.Equal(240, baseline.SampleCount);
+        Assert.Equal(0.41, baseline.Min);
+        Assert.Equal(0.85, baseline.MedianP50);
+        Assert.Equal(0.92, baseline.Mean);
+        Assert.Equal(1.45, baseline.P95);
+        Assert.Equal(1.92, baseline.P99);
+        Assert.Equal(2.3, baseline.Max);
+        Assert.Equal(0.31, baseline.StdDev);
+
+        var stress = Assert.Single(res.Data.Metrics, m => m.TestName == "Radius24_Stress");
+        Assert.Equal("WorldStreaming.Pump", stress.SampleGroup);
+        Assert.Equal(180, stress.SampleCount);
+        Assert.Equal(2.15, stress.MedianP50);
+        Assert.Equal(2.28, stress.Mean);
+        Assert.Equal(3.6, stress.P95);
+        Assert.Equal(4.1, stress.P99);
+        Assert.Equal(4.85, stress.Max);
+        Assert.Equal(0.62, stress.StdDev);
+    }
+
+    [Fact]
+    public async Task T8_CompositeEditorKernel_UnifiedConsoleRouting_AndCapabilityRegistryInheritsAkioVerified()
+    {
+        var official = new Track2StubEditorKernel(
+            "official",
+            _project.ProjectPath,
+            "ready",
+            new ProjectConsoleStatusData { Errors = 0, Warnings = 1 },
+            capabilities: new Dictionary<string, bool>(StringComparer.Ordinal)
+            {
+                [CapabilityIds.EditorStatus] = true,
+                [CapabilityIds.EditorConsoleStatus] = true,
+                [CapabilityIds.EditorConsoleGet] = true
+            });
+        var akio = new Track2StubEditorKernel(
+            "akio",
+            _project.ProjectPath,
+            "ready",
+            new ProjectConsoleStatusData { Errors = 3, Warnings = 2 },
+            capabilities: new Dictionary<string, bool>(StringComparer.Ordinal)
+            {
+                [CapabilityIds.EditorStatus] = true,
+                [CapabilityIds.EditorConsoleStatus] = true,
+                [CapabilityIds.EditorConsoleGet] = true,
+                [CapabilityIds.EditorConsoleClear] = true
+            });
+
+        var officialDesc = await official.DescribeAsync(CancellationToken.None);
+        var akioDesc = await akio.DescribeAsync(CancellationToken.None);
+        using var composite = new CompositeEditorKernel(official, officialDesc, akio, akioDesc);
+        var compositeDesc = await composite.DescribeAsync(CancellationToken.None);
+
+        var statusHandle = await composite.SubmitAsync(
+            new EditorOperationRequest { OperationId = ProjectConsoleStatusHandler.StableOperationId, ProjectPath = _project.ProjectPath, InputJson = "{}" },
+            CancellationToken.None);
+        Assert.StartsWith("akio-", statusHandle.JobId, StringComparison.Ordinal);
+
+        var getHandle = await composite.SubmitAsync(
+            new EditorOperationRequest { OperationId = ProjectConsoleGetHandler.StableOperationId, ProjectPath = _project.ProjectPath, InputJson = "{}" },
+            CancellationToken.None);
+        Assert.StartsWith("akio-", getHandle.JobId, StringComparison.Ordinal);
+
+        var clearHandle = await composite.SubmitAsync(
+            new EditorOperationRequest { OperationId = ProjectConsoleClearHandler.StableOperationId, ProjectPath = _project.ProjectPath, InputJson = "{}", Mutating = true },
+            CancellationToken.None);
+        Assert.StartsWith("akio-", clearHandle.JobId, StringComparison.Ordinal);
+
+        // CapabilityRegistryFactory inherits verified akio entries under composite
+        var workspaceDesc = await new LocalWorkspaceKernel(_project.ProjectPath).DescribeAsync(CancellationToken.None);
+        var verified = new Dictionary<string, VerifiedCapabilityRecord>(StringComparer.Ordinal)
+        {
+            [ProjectVerifiedCapabilitiesStore.BuildKey("akio", CapabilityIds.EditorConsoleClear)] = new VerifiedCapabilityRecord
+            {
+                ProviderId = "akio",
+                CapabilityId = CapabilityIds.EditorConsoleClear,
+                OperationId = ProjectConsoleClearHandler.StableOperationId,
+                ActivityId = "act-clear-1",
+                VerifiedAtUtc = "2026-12-07T00:00:00Z"
+            }
+        };
+        var registry = CapabilityRegistryFactory.Create([workspaceDesc, compositeDesc], verified);
+        var clearCap = registry.Describe(ProjectConsoleClearHandler.StableOperationId);
+        Assert.NotNull(clearCap);
+        Assert.Equal(CapabilityStatuses.Available, clearCap!.Status);
+        var compositeBinding = Assert.Single(clearCap.Bindings, b => b.ProviderId == "composite");
+        Assert.Equal(CapabilityStatuses.Available, compositeBinding.Status);
+    }
+
+    [Fact]
+    public async Task T9_ProviderHotRefresh_TriggeredByProjectBootstrapAndScriptRecompile()
+    {
+        var slot = new RecordingEditorSlot();
+        var workspace = new LocalWorkspaceKernel(_project.ProjectPath);
+        var artifacts = new FileArtifactStore(_project.ProjectPath);
+        var caps = new StubCapabilities();
+
+        // 1. ProjectBootstrapHandler triggers RefreshAsync on non-dry-run plugin change
+        var bootHandler = new ProjectBootstrapHandler(new StubBootstrapService(pluginsChanged: true), slot);
+        var bootRes = await bootHandler.ExecuteAsync(
+            new OperationRequest
+            {
+                OperationId = ProjectBootstrapHandler.StableOperationId,
+                ProjectPath = _project.ProjectPath,
+                InputJson = """{"dryRun":false}"""
+            },
+            new TestOpContext(workspace, artifacts, caps, new Track2StubEditorKernel("akio", _project.ProjectPath, "ready")),
+            CancellationToken.None);
+        Assert.Equal(OperationStatus.Completed, bootRes.Status);
+        Assert.Single(slot.RefreshedProjectPaths);
+        Assert.Equal(_project.ProjectPath, slot.RefreshedProjectPaths[0]);
+
+        // 2. UnityScriptRecompileHandler triggers RefreshAsync only on success
+        var recompileOkEditor = new RecompileStubEditorKernel(failed: false);
+        var recompileHandler = new UnityScriptRecompileHandler(slot);
+        var recompileOkRes = await recompileHandler.ExecuteAsync(
+            new OperationRequest
+            {
+                OperationId = UnityScriptRecompileHandler.StableOperationId,
+                ProjectPath = _project.ProjectPath,
+                InputJson = "{}"
+            },
+            new TestOpContext(workspace, artifacts, caps, recompileOkEditor),
+            CancellationToken.None);
+        Assert.Equal(OperationStatus.Completed, recompileOkRes.Status);
+        Assert.Equal(2, slot.RefreshedProjectPaths.Count);
+
+        var recompileFailEditor = new RecompileStubEditorKernel(failed: true);
+        var recompileFailRes = await recompileHandler.ExecuteAsync(
+            new OperationRequest
+            {
+                OperationId = UnityScriptRecompileHandler.StableOperationId,
+                ProjectPath = _project.ProjectPath,
+                InputJson = "{}"
+            },
+            new TestOpContext(workspace, artifacts, caps, recompileFailEditor),
+            CancellationToken.None);
+        Assert.Equal(OperationStatus.Failed, recompileFailRes.Status);
+        Assert.Equal(2, slot.RefreshedProjectPaths.Count);
+    }
+
+    [Fact]
+    public async Task T10_ProjectBootstrapService_DetectsSlnx_AndSplitsPackageWarnings()
+    {
+        var projectName = Path.GetFileName(_project.ProjectPath);
+        File.WriteAllText(Path.Combine(_project.ProjectPath, $"{projectName}.slnx"), "<Solution />\n");
+        var corePkgDir = Path.Combine(_project.ProjectPath, "Packages", UnityPackageManagerService.BdtoolCorePackage);
+        Directory.CreateDirectory(corePkgDir);
+
+        var diagStub = new StubCompileDiagnosticService();
+        var service = new ProjectBootstrapService(
+            new StubUnityEnvironmentService(),
+            new StubPackageManagerService(),
+            skillsSourceRoot: Path.Combine(_project.ProjectPath, "_no_skills"),
+            agentsSourceRoot: Path.Combine(_project.ProjectPath, "_no_agents"),
+            mcpServerAssemblyPath: string.Empty,
+            compileDiagnosticService: diagStub);
+
+        var res = await service.BootstrapAsync(
+            new ProjectBootstrapRequest
+            {
+                ProjectPath = _project.ProjectPath,
+                Provider = "both",
+                InstallPlugins = true,
+                InstallSkills = false,
+                InstallAgents = false,
+                SetupCodexMcp = false,
+                SetupMcpJson = false,
+                SetupGitignore = false,
+                DryRun = false,
+                VerifyAfterInstall = true
+            },
+            CancellationToken.None);
+
+        Assert.Equal(OperationStatus.Completed, res.Status);
+        Assert.NotNull(diagStub.LastRequest);
+        Assert.Equal("dotnet", diagStub.LastRequest!.Mode);
+        Assert.True(res.Data.CompileSelfCheckExecuted);
+        Assert.True(res.Data.CompileSelfCheckPassed);
+        Assert.Equal("passed", res.Data.CompileSelfCheckStatus);
+        Assert.Contains("packageWarnings=0, projectWarnings=52", res.Data.CompileSelfCheckMessage, StringComparison.Ordinal);
     }
 
     private static ActivityContext NewActivity(string id) => new()
@@ -510,7 +734,8 @@ public sealed class Stage28Track2AuditTests : IDisposable
         string editorState,
         ProjectConsoleStatusData? consoleStatus = null,
         Exception? submitException = null,
-        UnityProfilerAnalyzeData? profilerData = null) : IEditorKernel
+        UnityProfilerAnalyzeData? profilerData = null,
+        IReadOnlyDictionary<string, bool>? capabilities = null) : IEditorKernel
     {
         public Task<ProviderDescriptor> DescribeAsync(CancellationToken cancellationToken) =>
             Task.FromResult(new ProviderDescriptor
@@ -519,14 +744,16 @@ public sealed class Stage28Track2AuditTests : IDisposable
                 DisplayName = id,
                 Kind = ProviderKinds.Editor,
                 ContractVersion = BDToolContract.Version,
-                ImplementationVersion = "0.3.2",
-                Capabilities = new Dictionary<string, bool>(StringComparer.Ordinal)
-                {
-                    [CapabilityIds.EditorStatus] = true,
-                    [CapabilityIds.EditorConsoleStatus] = true,
-                    [CapabilityIds.EditorConsoleGet] = true,
-                    [CapabilityIds.UnityProfilerAnalyze] = true
-                }
+                ImplementationVersion = "0.3.3",
+                Capabilities = capabilities is not null
+                    ? new Dictionary<string, bool>(capabilities, StringComparer.Ordinal)
+                    : new Dictionary<string, bool>(StringComparer.Ordinal)
+                    {
+                        [CapabilityIds.EditorStatus] = true,
+                        [CapabilityIds.EditorConsoleStatus] = true,
+                        [CapabilityIds.EditorConsoleGet] = true,
+                        [CapabilityIds.UnityProfilerAnalyze] = true
+                    }
             });
 
         public Task<EditorStatus> GetStatusAsync(EditorStatusRequest request, CancellationToken cancellationToken) =>
@@ -574,5 +801,198 @@ public sealed class Stage28Track2AuditTests : IDisposable
         }
 
         public Task CancelAsync(OperationHandle handle, CancellationToken cancellationToken) => Task.CompletedTask;
+    }
+
+    private sealed class RecordingEditorSlot : IRuntimeEditorProviderSlot
+    {
+        public List<string?> RefreshedProjectPaths { get; } = new();
+        public IEditorKernel? CurrentEditor => null;
+        public IReadOnlyList<ProviderDescriptor> CurrentProviders => Array.Empty<ProviderDescriptor>();
+        public string ActiveProviderId => "akio";
+
+        public Task<OperationResult<UnityEditorConnectData>> ConnectAsync(
+            string? preferredProvider,
+            string? projectPath,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(new OperationResult<UnityEditorConnectData>
+            {
+                Status = OperationStatus.Completed,
+                Data = new UnityEditorConnectData { Connected = true, Assembled = true, ProviderId = "akio" }
+            });
+
+        public Task RefreshAsync(string? projectPath, CancellationToken cancellationToken)
+        {
+            RefreshedProjectPaths.Add(projectPath);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class StubBootstrapService(bool pluginsChanged) : IProjectBootstrapService
+    {
+        public Task<OperationResult<ProjectBootstrapData>> BootstrapAsync(
+            ProjectBootstrapRequest request,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult(new OperationResult<ProjectBootstrapData>
+            {
+                Status = OperationStatus.Completed,
+                Data = new ProjectBootstrapData
+                {
+                    ProjectPath = request.ProjectPath,
+                    Provider = request.Provider,
+                    DryRun = request.DryRun,
+                    PluginsChanged = pluginsChanged,
+                    PluginsVerified = true
+                }
+            });
+    }
+
+    private sealed class RecompileStubEditorKernel(bool failed) : IEditorKernel
+    {
+        public Task<ProviderDescriptor> DescribeAsync(CancellationToken cancellationToken) =>
+            Task.FromResult(new ProviderDescriptor
+            {
+                Id = "akio",
+                Kind = ProviderKinds.Editor,
+                DisplayName = "akio",
+                Capabilities = new Dictionary<string, bool>(StringComparer.Ordinal)
+                {
+                    [CapabilityIds.UnityScriptRecompile] = true
+                }
+            });
+
+        public Task<EditorStatus> GetStatusAsync(EditorStatusRequest request, CancellationToken cancellationToken) =>
+            Task.FromResult(new EditorStatus { State = "ready", ProjectPath = request.ProjectPath });
+
+        public Task<OperationHandle> SubmitAsync(EditorOperationRequest request, CancellationToken cancellationToken) =>
+            Task.FromResult(new OperationHandle { JobId = "recompile-1", OperationId = request.OperationId });
+
+        public Task<EditorOperationResult> GetResultAsync(OperationHandle handle, CancellationToken cancellationToken) =>
+            Task.FromResult(new EditorOperationResult
+            {
+                Handle = handle,
+                Status = OperationStatus.Completed,
+                OutputJson = JsonSerializer.Serialize(new UnityScriptRecompileData
+                {
+                    Status = failed ? "failed" : "completed",
+                    Compiled = !failed,
+                    Failed = failed,
+                    CompilationFailed = failed,
+                    Message = failed ? "compile failed" : "ok"
+                })
+            });
+
+        public Task CancelAsync(OperationHandle handle, CancellationToken cancellationToken) => Task.CompletedTask;
+    }
+
+    private sealed class StubCompileDiagnosticService : IUnityOfflineCompileDiagnosticService
+    {
+        public UnityCompileDiagnoseRequest? LastRequest { get; private set; }
+
+        public Task<OperationResult<UnityCompileDiagnoseData>> DiagnoseAsync(
+            UnityCompileDiagnoseRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            LastRequest = request;
+            var diagnostics = Enumerable.Range(1, 52)
+                .Select(i => new UnityCompileDiagnosticItem
+                {
+                    Severity = "warning",
+                    Code = "CS0168",
+                    File = $"Assets/Scripts/File{i}.cs",
+                    Line = i,
+                    Column = 1,
+                    Message = "Unused local variable",
+                    Category = "Assets"
+                })
+                .ToList();
+            return Task.FromResult(new OperationResult<UnityCompileDiagnoseData>
+            {
+                Status = OperationStatus.Completed,
+                Data = new UnityCompileDiagnoseData
+                {
+                    ModeUsed = "dotnet",
+                    HasErrors = false,
+                    ErrorCount = 0,
+                    WarningCount = 52,
+                    Diagnostics = diagnostics
+                }
+            });
+        }
+    }
+
+    private sealed class StubUnityEnvironmentService : IUnityEnvironmentService
+    {
+        public Task<OperationResult<UnityEditorDiscoverData>> DiscoverAsync(
+            string currentProjectPath,
+            bool includeHubProjects = true,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult(new OperationResult<UnityEditorDiscoverData>
+            {
+                Status = OperationStatus.Completed,
+                Data = new UnityEditorDiscoverData()
+            });
+
+        public Task<OperationResult<UnityEditorLaunchData>> LaunchOrAssociateAsync(
+            string projectPath,
+            string preferredEditorPath = "",
+            bool dryRun = false,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult(new OperationResult<UnityEditorLaunchData>
+            {
+                Status = OperationStatus.Completed,
+                Data = new UnityEditorLaunchData()
+            });
+    }
+
+    private sealed class StubPackageManagerService : IUnityPackageManagerService
+    {
+        public Task<OperationResult<UnityPackageListData>> ListAsync(
+            string projectPath,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult(new OperationResult<UnityPackageListData>
+            {
+                Status = OperationStatus.Completed,
+                Data = new UnityPackageListData()
+            });
+
+        public Task<OperationResult<UnityPackageChangeData>> InstallAsync(
+            UnityPackageInstallRequest request,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult(new OperationResult<UnityPackageChangeData>
+            {
+                Status = OperationStatus.Completed,
+                Data = new UnityPackageChangeData()
+            });
+
+        public Task<OperationResult<UnityPackageChangeData>> RemoveAsync(
+            UnityPackageRemoveRequest request,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult(new OperationResult<UnityPackageChangeData>
+            {
+                Status = OperationStatus.Completed,
+                Data = new UnityPackageChangeData()
+            });
+
+        public Task<OperationResult<UnityPluginSetupData>> SetupPluginsAsync(
+            UnityPluginSetupRequest request,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult(new OperationResult<UnityPluginSetupData>
+            {
+                Status = OperationStatus.Completed,
+                Data = new UnityPluginSetupData
+                {
+                    Changed = true,
+                    Verified = true,
+                    Items =
+                    [
+                        new UnityPluginSetupItem
+                        {
+                            PackageName = UnityPackageManagerService.BdtoolCorePackage,
+                            Status = "installed",
+                            Changed = true
+                        }
+                    ]
+                }
+            });
     }
 }

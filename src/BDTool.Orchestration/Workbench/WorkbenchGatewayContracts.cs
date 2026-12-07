@@ -224,6 +224,17 @@ public sealed record WorkbenchContextAttachmentDto(
     string PreviewText,
     string Url);
 
+public sealed record WorkbenchOutputPreviewDto(
+    string Path,
+    string Url,
+    string? Kind = null,
+    string? Content = null,
+    string? Language = null,
+    int? LineCount = null,
+    bool? Truncated = null,
+    long? SizeBytes = null,
+    string? MimeType = null);
+
 public sealed record WorkbenchTranscriptItemDto(
     string ItemId,
     string SeatId,

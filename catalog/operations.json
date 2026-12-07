@@ -14481,6 +14481,9 @@
                   "type": "string"
                 }
               },
+              "pendingHandoffs": {
+                "type": "array"
+              },
               "message": {
                 "type": "string"
               }
@@ -14550,6 +14553,9 @@
             "type": "string"
           },
           "sessionId": {
+            "type": "string"
+          },
+          "dispatchId": {
             "type": "string"
           },
           "requestId": {
@@ -14631,6 +14637,30 @@
               },
               "sessionId": {
                 "type": "string"
+              },
+              "attemptId": {
+                "type": "string"
+              },
+              "submissionId": {
+                "type": "string"
+              },
+              "reviewId": {
+                "type": "string"
+              },
+              "acquiredLeases": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "releasedLeases": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "pendingHandoffs": {
+                "type": "array"
               },
               "message": {
                 "type": "string"
@@ -14799,6 +14829,30 @@
                   "object",
                   "null"
                 ]
+              },
+              "attemptId": {
+                "type": "string"
+              },
+              "submissionId": {
+                "type": "string"
+              },
+              "reviewId": {
+                "type": "string"
+              },
+              "acquiredLeases": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "releasedLeases": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "pendingHandoffs": {
+                "type": "array"
               },
               "message": {
                 "type": "string"
@@ -14978,6 +15032,30 @@
                   "null"
                 ]
               },
+              "attemptId": {
+                "type": "string"
+              },
+              "submissionId": {
+                "type": "string"
+              },
+              "reviewId": {
+                "type": "string"
+              },
+              "acquiredLeases": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "releasedLeases": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "pendingHandoffs": {
+                "type": "array"
+              },
               "message": {
                 "type": "string"
               }
@@ -15111,6 +15189,16 @@
               },
               "unverifiedItems": {
                 "type": "array"
+              },
+              "baselineExcludedCount": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "baselineExcludedFiles": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               },
               "message": {
                 "type": "string"

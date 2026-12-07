@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using BDTool.Activity;
+using BDTool.Application.Serialization;
 using BDTool.Contracts;
 using BDTool.Contracts.Artifacts;
 using BDTool.Contracts.Capabilities;
@@ -193,12 +194,23 @@ public sealed class Stage28Track3DxAndToolsTests : IDisposable
         Assert.True(singleCompact.Data.Compact);
         Assert.Equal(50, singleCompact.Data.Properties.Count);
         Assert.True(singleCompact.Data.Truncated);
-        Assert.All(singleCompact.Data.Properties, p => Assert.Null(p.DisplayName));
-        var serializedSingle = JsonSerializer.Serialize(singleCompact.Data, new JsonSerializerOptions(JsonSerializerDefaults.Web)
+        Assert.All(singleCompact.Data.Properties, p =>
         {
-            DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+            Assert.Null(p.DisplayName);
+            Assert.Null(p.Name);
+            Assert.Null(p.PropertyType);
         });
+        var serializedSingle = OperationResultJsonSerializer.Serialize(singleCompact);
         Assert.DoesNotContain("\"displayName\"", serializedSingle, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"name\"", serializedSingle, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"propertyType\"", serializedSingle, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"depth\"", serializedSingle, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"isArray\"", serializedSingle, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"arraySize\"", serializedSingle, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"enumName\"", serializedSingle, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"enumIndex\"", serializedSingle, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"objectReference\"", serializedSingle, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"childrenTruncated\"", serializedSingle, StringComparison.Ordinal);
 
         var batchCompact = Assert.IsType<OperationResult<UnityComponentInspectData>>(
             await handler.ExecuteAsync(new OperationRequest
@@ -217,6 +229,8 @@ public sealed class Stage28Track3DxAndToolsTests : IDisposable
         Assert.Equal("Assets/Prefabs/Enemy.prefab", batchCompact.Data.BatchItems[1].AssetOrScenePath);
         Assert.Null(batchCompact.Data.BatchItems[1].GlobalObjectId);
         Assert.Null(batchCompact.Data.BatchItems[1].Properties[0].DisplayName);
+        Assert.Null(batchCompact.Data.BatchItems[1].Properties[0].Name);
+        Assert.Null(batchCompact.Data.BatchItems[1].Properties[0].PropertyType);
     }
 
     [Fact]

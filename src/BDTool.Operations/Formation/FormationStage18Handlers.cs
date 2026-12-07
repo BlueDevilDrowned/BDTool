@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -163,6 +166,11 @@ public sealed class FormationStatusHandler(
             ? new List<BDTool.Contracts.Projects.FormationRecommendedHolderData>()
             : FormationWorkspaceScopeGuard.BuildRecommendedHolders(formations);
         var (uncommittedCount, dirtySummary) = await InspectGitDirtySummaryAsync(request.ProjectPath, cancellationToken).ConfigureAwait(false);
+        var pendingHandoffs = formations
+            .SelectMany(f => f.Handoffs)
+            .Where(h => !h.Consumed)
+            .OrderBy(h => h.CreatedAt)
+            .ToList();
 
         if (compact)
         {
@@ -208,6 +216,7 @@ public sealed class FormationStatusHandler(
                 RecommendedHolders = recommendedHolders,
                 UncommittedChangesCount = uncommittedCount,
                 WorkspaceDirtySummary = dirtySummary,
+                PendingHandoffs = pendingHandoffs,
                 Message = statusMessage
             }
         };
@@ -289,11 +298,14 @@ public sealed class FormationStatusHandler(
 }
 
 /// <summary>formation.task-claim：认领 Ready / NeedsRework 任务进入执行状态。</summary>
-public sealed class FormationTaskClaimHandler(IFormationServiceFactory formationFactory) : IOperationHandler
+public sealed class FormationTaskClaimHandler(
+    IFormationServiceFactory formationFactory,
+    IWorkspaceLeaseService? leaseService = null) : IOperationHandler
 {
     public const string StableOperationId = CapabilityIds.FormationTaskClaim;
-    private static readonly string[] s_allowed = ["formationId", "taskId", "seatId", "agentId", "sessionId", "requestId", "dryRun"];
+    private static readonly string[] s_allowed = ["formationId", "taskId", "seatId", "agentId", "sessionId", "dispatchId", "requestId", "dryRun"];
     private readonly IFormationServiceFactory _factory = formationFactory ?? throw new ArgumentNullException(nameof(formationFactory));
+    private readonly IWorkspaceLeaseService? _leases = leaseService;
 
     public string OperationId => StableOperationId;
 
@@ -307,6 +319,7 @@ public sealed class FormationTaskClaimHandler(IFormationServiceFactory formation
         string seatId;
         string agentId;
         string sessionId;
+        string dispatchId;
         string reqId;
         bool dryRun;
         try
@@ -318,12 +331,28 @@ public sealed class FormationTaskClaimHandler(IFormationServiceFactory formation
             seatId = OperationInputParser.RequireString(root, "seatId").Trim();
             agentId = OperationInputParser.GetNullableString(root, "agentId")?.Trim() ?? string.Empty;
             sessionId = OperationInputParser.GetNullableString(root, "sessionId")?.Trim() ?? string.Empty;
+            dispatchId = OperationInputParser.GetNullableString(root, "dispatchId")?.Trim() ?? string.Empty;
             reqId = OperationInputParser.GetNullableString(root, "requestId")?.Trim() ?? ("claim-" + Guid.NewGuid().ToString("N")[..10]);
             dryRun = OperationInputParser.GetBoolean(root, "dryRun", true) || request.DryRun;
         }
         catch (OperationInputException ex)
         {
             return OperationResults.Failure<FormationTaskOperationData>(ErrorCodes.InvalidArgument, "input", ex.Message);
+        }
+
+        if (FormationWorkspaceScopeGuard.IsBoundSeatTurnActive()
+            && (string.IsNullOrWhiteSpace(agentId) || string.IsNullOrWhiteSpace(sessionId)))
+        {
+            var actorScope = FormationWorkspaceScopeGuard.GetCurrentActorScope();
+            if (string.IsNullOrWhiteSpace(agentId) && !string.IsNullOrWhiteSpace(actorScope.AgentId))
+            {
+                agentId = actorScope.AgentId;
+            }
+
+            if (string.IsNullOrWhiteSpace(sessionId) && !string.IsNullOrWhiteSpace(actorScope.SessionId))
+            {
+                sessionId = actorScope.SessionId;
+            }
         }
 
         var service = _factory.Create(request.ProjectPath);
@@ -379,76 +408,272 @@ public sealed class FormationTaskClaimHandler(IFormationServiceFactory formation
                     WritePaths = new List<string>(task.Workspace.WritePaths),
                     AgentId = !string.IsNullOrWhiteSpace(agentId) ? agentId : (seatPreview?.AgentId ?? string.Empty),
                     SessionId = !string.IsNullOrWhiteSpace(sessionId) ? sessionId : (seatPreview?.SessionId ?? string.Empty),
+                    PendingHandoffs = current.Data.Handoffs.Where(h => !h.Consumed).OrderBy(h => h.CreatedAt).ToList(),
                     Message = $"dry-run：席位 {seatId} 可认领任务 {taskId}。"
                 }
             };
         }
 
-        if (task.State == FormationTaskStates.Ready)
+        var acquiredLeases = new List<string>();
+        if (_leases is not null
+            && string.Equals(task.Workspace.Access, WorkspaceAccesses.Write, StringComparison.Ordinal)
+            && task.Workspace.WritePaths.Count > 0)
         {
-            var disp = await service.DispatchTaskAsync(new TaskCommandRequest
+            foreach (var writePath in task.Workspace.WritePaths)
             {
-                FormationId = formationId,
-                TaskId = taskId,
-                RequestId = reqId + "-disp",
-                ActorId = seatId
-            }, cancellationToken).ConfigureAwait(false);
-            if (disp.Status != OperationStatus.Completed)
-            {
-                return ForwardFailure(disp, "claim", formationId, taskId, seatId);
-            }
-        }
-        else if (task.State == FormationTaskStates.NeedsRework)
-        {
-            var rework = await service.PrepareReworkAsync(new TaskCommandRequest
-            {
-                FormationId = formationId,
-                TaskId = taskId,
-                RequestId = reqId + "-rework",
-                ActorId = seatId
-            }, cancellationToken).ConfigureAwait(false);
-            if (rework.Status != OperationStatus.Completed)
-            {
-                return ForwardFailure(rework, "claim", formationId, taskId, seatId);
+                var checkRes = await _leases.ExecuteAsync(new WorkspaceLeaseRequest
+                {
+                    ProjectPath = request.ProjectPath,
+                    Action = "check",
+                    RelativePath = writePath,
+                    HolderId = seatId,
+                    DryRun = true
+                }, cancellationToken).ConfigureAwait(false);
+
+                if (checkRes.ConflictDetected)
+                {
+                    return await BuildLeaseConflictFailureAsync(
+                        request.ProjectPath,
+                        formationId,
+                        taskId,
+                        seatId,
+                        writePath,
+                        checkRes.ActiveLease,
+                        acquiredLeases,
+                        cancellationToken).ConfigureAwait(false);
+                }
+
+                WorkspaceLeaseData leaseRes;
+                try
+                {
+                    leaseRes = await _leases.ExecuteAsync(new WorkspaceLeaseRequest
+                    {
+                        ProjectPath = request.ProjectPath,
+                        Action = "acquire",
+                        RelativePath = writePath,
+                        HolderId = seatId,
+                        Reason = $"formation:{formationId}:task:{taskId}",
+                        DryRun = false
+                    }, cancellationToken).ConfigureAwait(false);
+                }
+                catch (WorkspaceException)
+                {
+                    var latestCheck = await _leases.ExecuteAsync(new WorkspaceLeaseRequest
+                    {
+                        ProjectPath = request.ProjectPath,
+                        Action = "check",
+                        RelativePath = writePath,
+                        HolderId = seatId,
+                        DryRun = true
+                    }, cancellationToken).ConfigureAwait(false);
+                    return await BuildLeaseConflictFailureAsync(
+                        request.ProjectPath,
+                        formationId,
+                        taskId,
+                        seatId,
+                        writePath,
+                        latestCheck.ActiveLease,
+                        acquiredLeases,
+                        cancellationToken).ConfigureAwait(false);
+                }
+
+                if (leaseRes.ConflictDetected || !leaseRes.Acquired)
+                {
+                    return await BuildLeaseConflictFailureAsync(
+                        request.ProjectPath,
+                        formationId,
+                        taskId,
+                        seatId,
+                        writePath,
+                        leaseRes.ActiveLease,
+                        acquiredLeases,
+                        cancellationToken).ConfigureAwait(false);
+                }
+
+                acquiredLeases.Add(writePath);
             }
         }
 
-        var started = await service.StartManualTaskAsync(new TaskCommandRequest
+        try
         {
-            FormationId = formationId,
-            TaskId = taskId,
-            RequestId = reqId + "-start",
-            ActorId = seatId,
-            AgentId = agentId,
-            SessionId = sessionId
-        }, cancellationToken).ConfigureAwait(false);
-        if (started.Status != OperationStatus.Completed)
+            if (task.State == FormationTaskStates.Ready)
+            {
+                var disp = await service.DispatchTaskAsync(new TaskCommandRequest
+                {
+                    FormationId = formationId,
+                    TaskId = taskId,
+                    RequestId = reqId + "-disp",
+                    ActorId = seatId
+                }, cancellationToken).ConfigureAwait(false);
+                if (disp.Status != OperationStatus.Completed)
+                {
+                    await ReleaseLeasesBestEffortAsync(request.ProjectPath, seatId, acquiredLeases, cancellationToken).ConfigureAwait(false);
+                    return ForwardFailure(disp, "claim", formationId, taskId, seatId);
+                }
+            }
+            else if (task.State == FormationTaskStates.NeedsRework)
+            {
+                var rework = await service.PrepareReworkAsync(new TaskCommandRequest
+                {
+                    FormationId = formationId,
+                    TaskId = taskId,
+                    RequestId = reqId + "-rework",
+                    ActorId = seatId
+                }, cancellationToken).ConfigureAwait(false);
+                if (rework.Status != OperationStatus.Completed)
+                {
+                    await ReleaseLeasesBestEffortAsync(request.ProjectPath, seatId, acquiredLeases, cancellationToken).ConfigureAwait(false);
+                    return ForwardFailure(rework, "claim", formationId, taskId, seatId);
+                }
+
+                var disp = await service.DispatchTaskAsync(new TaskCommandRequest
+                {
+                    FormationId = formationId,
+                    TaskId = taskId,
+                    RequestId = reqId + "-disp",
+                    ActorId = seatId
+                }, cancellationToken).ConfigureAwait(false);
+                if (disp.Status != OperationStatus.Completed)
+                {
+                    await ReleaseLeasesBestEffortAsync(request.ProjectPath, seatId, acquiredLeases, cancellationToken).ConfigureAwait(false);
+                    return ForwardFailure(disp, "claim", formationId, taskId, seatId);
+                }
+            }
+
+            var started = await service.StartManualTaskAsync(new TaskCommandRequest
+            {
+                FormationId = formationId,
+                TaskId = taskId,
+                RequestId = reqId + "-start",
+                ActorId = seatId,
+                AgentId = agentId,
+                SessionId = sessionId,
+                DispatchId = dispatchId
+            }, cancellationToken).ConfigureAwait(false);
+            if (started.Status != OperationStatus.Completed)
+            {
+                await ReleaseLeasesBestEffortAsync(request.ProjectPath, seatId, acquiredLeases, cancellationToken).ConfigureAwait(false);
+                return ForwardFailure(started, "claim", formationId, taskId, seatId);
+            }
+
+            var updatedTask = started.Data.Formation.Tasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.Ordinal));
+            var updatedSeat = started.Data.Formation.Seats.FirstOrDefault(s => string.Equals(s.Id, seatId, StringComparison.Ordinal));
+            var updatedTaskState = updatedTask?.State ?? FormationTaskStates.ManualInProgress;
+            var attemptId = updatedTask?.Attempts.LastOrDefault()?.Id ?? string.Empty;
+            var pendingHandoffs = started.Data.Formation.Handoffs
+                .Where(h => !h.Consumed)
+                .OrderBy(h => h.CreatedAt)
+                .ToList();
+            return new OperationResult<FormationTaskOperationData>
+            {
+                Status = OperationStatus.Completed,
+                Data = new FormationTaskOperationData
+                {
+                    Action = "claim",
+                    FormationId = formationId,
+                    TaskId = taskId,
+                    SeatId = seatId,
+                    TaskState = updatedTaskState,
+                    FormationStatus = started.Data.Formation.Status,
+                    DryRun = false,
+                    Executed = true,
+                    RecommendedHolderId = seatId,
+                    Access = updatedTask?.Workspace.Access ?? task.Workspace.Access,
+                    WritePaths = new List<string>(updatedTask?.Workspace.WritePaths ?? task.Workspace.WritePaths),
+                    AgentId = updatedSeat?.AgentId ?? agentId,
+                    SessionId = updatedSeat?.SessionId ?? sessionId,
+                    AttemptId = attemptId,
+                    AcquiredLeases = acquiredLeases,
+                    PendingHandoffs = pendingHandoffs,
+                    Message = $"席位 {seatId} 已认领任务 {taskId}（状态：{updatedTaskState}）。"
+                }
+            };
+        }
+        catch
         {
-            return ForwardFailure(started, "claim", formationId, taskId, seatId);
+            await ReleaseLeasesBestEffortAsync(request.ProjectPath, seatId, acquiredLeases, CancellationToken.None).ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private async Task ReleaseLeasesBestEffortAsync(
+        string projectPath,
+        string seatId,
+        IReadOnlyList<string> paths,
+        CancellationToken cancellationToken)
+    {
+        if (_leases is null || paths.Count == 0)
+        {
+            return;
         }
 
-        var updatedTask = started.Data.Formation.Tasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.Ordinal));
-        var updatedSeat = started.Data.Formation.Seats.FirstOrDefault(s => string.Equals(s.Id, seatId, StringComparison.Ordinal));
-        var updatedTaskState = updatedTask?.State ?? FormationTaskStates.ManualInProgress;
+        foreach (var path in paths)
+        {
+            try
+            {
+                await _leases.ExecuteAsync(new WorkspaceLeaseRequest
+                {
+                    ProjectPath = projectPath,
+                    Action = "release",
+                    RelativePath = path,
+                    HolderId = seatId,
+                    DryRun = false
+                }, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // 回滚租约尽力而为
+            }
+        }
+    }
+
+    private async Task<OperationResult<FormationTaskOperationData>> BuildLeaseConflictFailureAsync(
+        string projectPath,
+        string formationId,
+        string taskId,
+        string seatId,
+        string writePath,
+        WorkspaceLeaseEntry? activeLease,
+        IReadOnlyList<string> acquiredLeases,
+        CancellationToken cancellationToken)
+    {
+        await ReleaseLeasesBestEffortAsync(projectPath, seatId, acquiredLeases, cancellationToken).ConfigureAwait(false);
+        var details = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["conflictingPath"] = writePath
+        };
+        string conflictMessage;
+        if (activeLease is not null)
+        {
+            details["conflictHolderId"] = activeLease.HolderId;
+            details["expiresAtUtc"] = activeLease.ExpiresAtUtc.ToString("O");
+            conflictMessage = $"写租约冲突：路径 {writePath} 已被 {activeLease.HolderId} 持有（过期时间：{activeLease.ExpiresAtUtc:O}）。";
+        }
+        else
+        {
+            conflictMessage = $"写租约冲突：路径 {writePath} 获取租约失败。";
+        }
+
         return new OperationResult<FormationTaskOperationData>
         {
-            Status = OperationStatus.Completed,
+            Status = OperationStatus.Failed,
+            Errors =
+            {
+                new KernelError
+                {
+                    Code = "LEASE_CONFLICT",
+                    Stage = "formation",
+                    Message = conflictMessage,
+                    Retryable = true,
+                    Details = details
+                }
+            },
             Data = new FormationTaskOperationData
             {
                 Action = "claim",
                 FormationId = formationId,
                 TaskId = taskId,
-                SeatId = seatId,
-                TaskState = updatedTaskState,
-                FormationStatus = started.Data.Formation.Status,
-                DryRun = false,
-                Executed = true,
-                RecommendedHolderId = seatId,
-                Access = updatedTask?.Workspace.Access ?? task.Workspace.Access,
-                WritePaths = new List<string>(updatedTask?.Workspace.WritePaths ?? task.Workspace.WritePaths),
-                AgentId = updatedSeat?.AgentId ?? agentId,
-                SessionId = updatedSeat?.SessionId ?? sessionId,
-                Message = $"席位 {seatId} 已认领任务 {taskId}（状态：{updatedTaskState}）。"
+                SeatId = seatId
             }
         };
     }
@@ -474,7 +699,9 @@ public sealed class FormationTaskClaimHandler(IFormationServiceFactory formation
 }
 
 /// <summary>formation.task-submit：Executor 提交阶段性成果并交接 Reviewer。</summary>
-public sealed class FormationTaskSubmitHandler(IFormationServiceFactory formationFactory) : IOperationHandler
+public sealed class FormationTaskSubmitHandler(
+    IFormationServiceFactory formationFactory,
+    IWorkspaceLeaseService? leaseService = null) : IOperationHandler
 {
     public const string StableOperationId = CapabilityIds.FormationTaskSubmit;
     private static readonly string[] s_allowed =
@@ -484,6 +711,7 @@ public sealed class FormationTaskSubmitHandler(IFormationServiceFactory formatio
         "requestId", "dryRun"
     ];
     private readonly IFormationServiceFactory _factory = formationFactory ?? throw new ArgumentNullException(nameof(formationFactory));
+    private readonly IWorkspaceLeaseService? _leases = leaseService;
 
     public string OperationId => StableOperationId;
 
@@ -563,32 +791,123 @@ public sealed class FormationTaskSubmitHandler(IFormationServiceFactory formatio
                     DryRun = true,
                     Executed = false,
                     EvidenceVerification = evidenceVerification,
+                    PendingHandoffs = current.Data.Handoffs.Where(h => !h.Consumed).OrderBy(h => h.CreatedAt).ToList(),
                     Message = $"dry-run：将由 {seatId} 提交任务 {taskId}。"
                 }
             };
         }
 
-        var submitted = await service.SubmitTaskAsync(new SubmitFormationTaskRequest
+        var fileFingerprints = BuildFileFingerprints(request.ProjectPath, changedPaths);
+        OperationResult<FormationCommandData> submitted;
+        if (string.Equals(task.State, FormationTaskStates.Running, StringComparison.Ordinal))
         {
-            FormationId = formationId,
-            TaskId = taskId,
-            RequestId = reqId,
-            ActorId = seatId,
-            Summary = summary,
-            ChangedPaths = changedPaths,
-            ActivityIds = activityIds,
-            TestJobIds = testJobIds,
-            ArtifactPaths = artifactPaths,
-            Artifacts = resolvedArtifacts,
-            Unverified = unverified
-        }, cancellationToken).ConfigureAwait(false);
+            var activeAttempt = task.Attempts.LastOrDefault(a =>
+                    a.CompletedAt is null && string.Equals(a.State, AttemptStates.Running, StringComparison.Ordinal))
+                ?? task.Attempts.LastOrDefault();
+            var threadId = !string.IsNullOrWhiteSpace(activeAttempt?.AgentId)
+                ? activeAttempt.AgentId
+                : (activeAttempt?.SessionId ?? string.Empty);
+            var contentSha256 = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(summary))).ToLowerInvariant();
+            submitted = await service.CollectTaskResultAsync(new CollectFormationTaskResultRequest
+            {
+                FormationId = formationId,
+                TaskId = taskId,
+                RequestId = reqId,
+                ActorId = seatId,
+                Summary = summary,
+                ChangedPaths = changedPaths,
+                Artifacts = resolvedArtifacts,
+                Unverified = unverified,
+                HostResult = new FormationHostResultReferenceData
+                {
+                    HostId = "workbench",
+                    ThreadId = threadId,
+                    CollectedAt = DateTimeOffset.UtcNow,
+                    ContentSha256 = contentSha256,
+                    AttestedBy = seatId
+                }
+            }, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            submitted = await service.SubmitTaskAsync(new SubmitFormationTaskRequest
+            {
+                FormationId = formationId,
+                TaskId = taskId,
+                RequestId = reqId,
+                ActorId = seatId,
+                Summary = summary,
+                ChangedPaths = changedPaths,
+                ActivityIds = activityIds,
+                TestJobIds = testJobIds,
+                ArtifactPaths = artifactPaths,
+                Artifacts = resolvedArtifacts,
+                FileFingerprints = fileFingerprints,
+                Unverified = unverified
+            }, cancellationToken).ConfigureAwait(false);
+        }
 
         if (submitted.Status != OperationStatus.Completed)
         {
             return FormationTaskClaimHandler.ForwardFailure(submitted, "submit", formationId, taskId, seatId);
         }
 
-        var updatedTaskState = submitted.Data.Formation.Tasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.Ordinal))?.State ?? FormationTaskStates.Submitted;
+        var updatedFormation = submitted.Data.Formation;
+        var updatedTask = updatedFormation.Tasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.Ordinal));
+        var updatedTaskState = updatedTask?.State ?? FormationTaskStates.Submitted;
+        var submissionId = updatedTask?.Submissions.LastOrDefault()?.Id ?? string.Empty;
+
+        var releasedLeases = new List<string>();
+        if (_leases is not null
+            && string.Equals(task.Workspace.Access, WorkspaceAccesses.Write, StringComparison.Ordinal)
+            && task.Workspace.WritePaths.Count > 0)
+        {
+            var otherActiveWritePaths = updatedFormation.Tasks
+                .Where(t => !string.Equals(t.Id, taskId, StringComparison.Ordinal)
+                    && string.Equals(t.ExecutorSeatId, seatId, StringComparison.Ordinal)
+                    && t.State is FormationTaskStates.DispatchRequested or FormationTaskStates.ManualInProgress or FormationTaskStates.Running
+                    && string.Equals(t.Workspace.Access, WorkspaceAccesses.Write, StringComparison.Ordinal))
+                .SelectMany(t => t.Workspace.WritePaths)
+                .ToList();
+
+            foreach (var writePath in task.Workspace.WritePaths)
+            {
+                if (otherActiveWritePaths.Any(other => PathsOverlap(other, writePath)))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    var releaseRes = await _leases.ExecuteAsync(new WorkspaceLeaseRequest
+                    {
+                        ProjectPath = request.ProjectPath,
+                        Action = "release",
+                        RelativePath = writePath,
+                        HolderId = seatId,
+                        DryRun = false
+                    }, cancellationToken).ConfigureAwait(false);
+                    if (releaseRes.Released)
+                    {
+                        releasedLeases.Add(writePath);
+                    }
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    warnings.Add(new KernelWarning
+                    {
+                        Code = "FORMATION_LEASE_RELEASE_FAILED",
+                        Message = $"提交后释放写租约 {writePath}（holder={seatId}）失败：{ex.Message}"
+                    });
+                }
+            }
+        }
+
+        var pendingHandoffs = updatedFormation.Handoffs
+            .Where(h => !h.Consumed)
+            .OrderBy(h => h.CreatedAt)
+            .ToList();
+
         return new OperationResult<FormationTaskOperationData>
         {
             Status = OperationStatus.Completed,
@@ -601,14 +920,75 @@ public sealed class FormationTaskSubmitHandler(IFormationServiceFactory formatio
                 TaskId = taskId,
                 SeatId = seatId,
                 TaskState = updatedTaskState,
-                FormationStatus = submitted.Data.Formation.Status,
+                FormationStatus = updatedFormation.Status,
                 DryRun = false,
                 Executed = true,
+                SubmissionId = submissionId,
+                ReleasedLeases = releasedLeases,
+                PendingHandoffs = pendingHandoffs,
                 EvidenceVerification = evidenceVerification,
                 Message = $"任务 {taskId} 已提交待审（状态：{updatedTaskState}）。"
             }
         };
     }
+
+    internal static string ComputeFileSha256(string absolutePath)
+    {
+        using var stream = File.OpenRead(absolutePath);
+        return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+    }
+
+    private static List<FormationFileFingerprint> BuildFileFingerprints(string projectPath, IEnumerable<string> changedPaths)
+    {
+        var fingerprints = new List<FormationFileFingerprint>();
+        if (string.IsNullOrWhiteSpace(projectPath))
+        {
+            return fingerprints;
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var rawPath in changedPaths)
+        {
+            if (string.IsNullOrWhiteSpace(rawPath))
+            {
+                continue;
+            }
+
+            try
+            {
+                var normalized = PathPolicy.NormalizeRelativePath(rawPath.Trim());
+                if (!seen.Add(normalized))
+                {
+                    continue;
+                }
+
+                var absPath = PathPolicy.ResolveRelativePath(projectPath, normalized);
+                if (File.Exists(absPath))
+                {
+                    fingerprints.Add(new FormationFileFingerprint
+                    {
+                        Path = normalized,
+                        Sha256 = ComputeFileSha256(absPath),
+                        CapturedAt = now
+                    });
+                }
+            }
+            catch (Exception ex) when (ex is PathPolicyException or IOException or UnauthorizedAccessException)
+            {
+                // 保持由后续 SubmitTaskAsync 统一执行路径范围与合法性校验。
+            }
+        }
+
+        return fingerprints;
+    }
+
+    private static bool IsWithinScope(string path, string scope) =>
+        string.Equals(path, scope, PathPolicy.PathComparison)
+        || path.StartsWith(scope + "/", PathPolicy.PathComparison);
+
+    private static bool PathsOverlap(string left, string right) =>
+        IsWithinScope(left, right) || IsWithinScope(right, left);
 
     internal static List<KernelWarning> BuildEvidenceWarnings(FormationEvidenceVerificationData verification)
     {
@@ -799,6 +1179,34 @@ public sealed class FormationTaskReviewHandler(IFormationServiceFactory formatio
         }
 
         var warnings = passed ? FormationTaskSubmitHandler.BuildEvidenceWarnings(evidenceVerification) : new List<KernelWarning>();
+        foreach (var fp in latestSubmission.FileFingerprints)
+        {
+            if (string.IsNullOrWhiteSpace(fp.Path) || string.IsNullOrWhiteSpace(fp.Sha256))
+            {
+                continue;
+            }
+
+            try
+            {
+                var absPath = PathPolicy.ResolveRelativePath(request.ProjectPath, fp.Path);
+                if (File.Exists(absPath))
+                {
+                    var currentSha256 = FormationTaskSubmitHandler.ComputeFileSha256(absPath);
+                    if (!string.Equals(currentSha256, fp.Sha256, StringComparison.OrdinalIgnoreCase))
+                    {
+                        warnings.Add(new KernelWarning
+                        {
+                            Code = "SUBMISSION_FINGERPRINT_DRIFT",
+                            Message = $"已提交文件在审核前发生变更：{fp.Path}"
+                        });
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is PathPolicyException or IOException or UnauthorizedAccessException)
+            {
+                // 指纹漂移检查为提示性告警，不因 IO 异常阻断审核。
+            }
+        }
 
         if (dryRun)
         {
@@ -816,6 +1224,8 @@ public sealed class FormationTaskReviewHandler(IFormationServiceFactory formatio
                     FormationStatus = current.Data.Status,
                     DryRun = true,
                     Executed = false,
+                    SubmissionId = latestSubmission.Id,
+                    PendingHandoffs = current.Data.Handoffs.Where(h => !h.Consumed).OrderBy(h => h.CreatedAt).ToList(),
                     EvidenceVerification = evidenceVerification,
                     Message = $"dry-run：Reviewer {reviewerSeatId} 将对任务 {taskId} 给出 passed={passed} 审核。"
                 }
@@ -843,8 +1253,14 @@ public sealed class FormationTaskReviewHandler(IFormationServiceFactory formatio
             return FormationTaskClaimHandler.ForwardFailure(reviewed, "review", formationId, taskId, reviewerSeatId);
         }
 
-        var updatedTaskState = reviewed.Data.Formation.Tasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.Ordinal))?.State
+        var updatedTask = reviewed.Data.Formation.Tasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.Ordinal));
+        var updatedTaskState = updatedTask?.State
             ?? (passed ? FormationTaskStates.Passed : FormationTaskStates.NeedsRework);
+        var reviewId = updatedTask?.Reviews.LastOrDefault()?.Id ?? string.Empty;
+        var pendingHandoffs = reviewed.Data.Formation.Handoffs
+            .Where(h => !h.Consumed)
+            .OrderBy(h => h.CreatedAt)
+            .ToList();
         return new OperationResult<FormationTaskOperationData>
         {
             Status = OperationStatus.Completed,
@@ -859,6 +1275,9 @@ public sealed class FormationTaskReviewHandler(IFormationServiceFactory formatio
                 FormationStatus = reviewed.Data.Formation.Status,
                 DryRun = false,
                 Executed = true,
+                SubmissionId = latestSubmission.Id,
+                ReviewId = reviewId,
+                PendingHandoffs = pendingHandoffs,
                 EvidenceVerification = evidenceVerification,
                 Message = passed ? $"审核通过：任务 {taskId} 状态={updatedTaskState}。" : $"已退回返工：任务 {taskId} 状态={updatedTaskState}。"
             }
@@ -940,13 +1359,58 @@ public sealed class FormationReviewBundleHandler(
         }, cancellationToken).ConfigureAwait(false);
 
         var changedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var baselineExcludedFiles = new List<string>();
         var diffSummary = string.Empty;
+        var hasBaseline = targetFormation is not null
+            && (targetFormation.BaselineDirtyPaths.Count > 0 || targetFormation.BaselineDirtyHashes.Count > 0);
+        var submittedPaths = targetFormation is not null
+            ? new HashSet<string>(
+                targetFormation.Tasks
+                    .SelectMany(t => t.Submissions)
+                    .SelectMany(s => s.ChangedPaths)
+                    .Select(p => p.Replace('\\', '/')),
+                StringComparer.OrdinalIgnoreCase)
+            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var baselineDirtyPathSet = targetFormation is not null
+            ? new HashSet<string>(
+                targetFormation.BaselineDirtyPaths.Select(p => p.Replace('\\', '/')),
+                StringComparer.OrdinalIgnoreCase)
+            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         try
         {
             var gitStatus = await _git.GetStatusAsync(request.ProjectPath, includeUntracked: true, cancellationToken).ConfigureAwait(false);
             foreach (var f in gitStatus.Files)
             {
-                changedFiles.Add(f.Path);
+                var normPath = f.Path.Replace('\\', '/');
+                if (hasBaseline
+                    && !submittedPaths.Contains(normPath)
+                    && baselineDirtyPathSet.Contains(normPath))
+                {
+                    var currentHash = string.Empty;
+                    try
+                    {
+                        var absPath = PathPolicy.ResolveRelativePath(request.ProjectPath, normPath);
+                        if (File.Exists(absPath))
+                        {
+                            currentHash = FormationTaskSubmitHandler.ComputeFileSha256(absPath);
+                        }
+                    }
+                    catch (Exception ex) when (ex is PathPolicyException or IOException or UnauthorizedAccessException)
+                    {
+                        currentHash = string.Empty;
+                    }
+
+                    var isUnchangedFromBaseline = !targetFormation!.BaselineDirtyHashes.TryGetValue(normPath, out var baselineHash)
+                        || string.Equals(currentHash, baselineHash, StringComparison.OrdinalIgnoreCase);
+                    if (isUnchangedFromBaseline)
+                    {
+                        baselineExcludedFiles.Add(normPath);
+                        continue;
+                    }
+                }
+
+                changedFiles.Add(normPath);
             }
             if (includeDiff && gitStatus.IsGitRepository)
             {
@@ -1004,6 +1468,14 @@ public sealed class FormationReviewBundleHandler(
             }
         }
 
+        var orderedBaselineExcludedFiles = baselineExcludedFiles
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var bundleMessage = orderedBaselineExcludedFiles.Count > 0
+            ? $"已生成交付审查包（变更文件={changedFiles.Count}，已排除基线脏文件={orderedBaselineExcludedFiles.Count}，轨迹事件={trace.Count}，Activity={activityEvidence.ActivityIds.Count}）。"
+            : $"已生成交付审查包（变更文件={changedFiles.Count}，轨迹事件={trace.Count}，Activity={activityEvidence.ActivityIds.Count}）。";
+
         return new OperationResult<FormationReviewBundleData>
         {
             Status = OperationStatus.Completed,
@@ -1021,7 +1493,9 @@ public sealed class FormationReviewBundleHandler(
                 ArtifactPaths = activityEvidence.ArtifactPaths,
                 UnityZeroErrorsVerified = activityEvidence.UnityZeroErrorsVerified,
                 UnverifiedItems = unverifiedItems,
-                Message = $"已生成交付审查包（变更文件={changedFiles.Count}，轨迹事件={trace.Count}，Activity={activityEvidence.ActivityIds.Count}）。"
+                BaselineExcludedCount = orderedBaselineExcludedFiles.Count,
+                BaselineExcludedFiles = orderedBaselineExcludedFiles,
+                Message = bundleMessage
             }
         };
     }

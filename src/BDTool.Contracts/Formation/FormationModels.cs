@@ -23,6 +23,10 @@ namespace BDTool.Contracts.Formation
             new List<FormationSessionAuthorizationData>();
         public Dictionary<string, FormationRequestReceiptData> RequestReceipts { get; set; } =
             new Dictionary<string, FormationRequestReceiptData>(StringComparer.Ordinal);
+        public List<string> BaselineDirtyPaths { get; set; } = new List<string>();
+        public Dictionary<string, string> BaselineDirtyHashes { get; set; } =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        public List<FormationHandoffItem> Handoffs { get; set; } = new List<FormationHandoffItem>();
         public DateTimeOffset CreatedAt { get; set; }
         public DateTimeOffset UpdatedAt { get; set; }
     }
@@ -111,6 +115,8 @@ namespace BDTool.Contracts.Formation
         public string AgentId { get; set; } = string.Empty;
         public string SessionId { get; set; } = string.Empty;
         public string State { get; set; } = AttemptStates.Dispatching;
+        public string InitialState { get; set; } = string.Empty;
+        public string DispatchId { get; set; } = string.Empty;
         public string ActorKind { get; set; } = FormationActorKinds.Human;
         public string ActorId { get; set; } = string.Empty;
         public DateTimeOffset StartedAt { get; set; }
@@ -142,6 +148,8 @@ namespace BDTool.Contracts.Formation
         public List<string> TestJobIds { get; set; } = new List<string>();
         public List<string> ArtifactPaths { get; set; } = new List<string>();
         public List<FormationArtifactData> Artifacts { get; set; } = new List<FormationArtifactData>();
+        public List<FormationFileFingerprint> FileFingerprints { get; set; } =
+            new List<FormationFileFingerprint>();
         public List<string> Unverified { get; set; } = new List<string>();
         public DateTimeOffset CreatedAt { get; set; }
     }
@@ -177,6 +185,31 @@ namespace BDTool.Contracts.Formation
         public string Kind { get; set; } = string.Empty;
         public string Path { get; set; } = string.Empty;
         public string Sha256 { get; set; } = string.Empty;
+    }
+
+    /// <summary>待消费的席位交接项（执行/审核/返工）。</summary>
+    public sealed class FormationHandoffItem
+    {
+        public string Id { get; set; } = string.Empty;
+        public string Kind { get; set; } = string.Empty;
+        public string TaskId { get; set; } = string.Empty;
+        public string TaskTitle { get; set; } = string.Empty;
+        public string FromSeatId { get; set; } = string.Empty;
+        public string TargetSeatId { get; set; } = string.Empty;
+        public string SubmissionId { get; set; } = string.Empty;
+        public string ReviewId { get; set; } = string.Empty;
+        public string ReworkInstruction { get; set; } = string.Empty;
+        public bool Consumed { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+        public DateTimeOffset? ConsumedAt { get; set; }
+    }
+
+    /// <summary>提交时采集的文件内容指纹，用于基线排除与真实变更归因。</summary>
+    public sealed class FormationFileFingerprint
+    {
+        public string Path { get; set; } = string.Empty;
+        public string Sha256 { get; set; } = string.Empty;
+        public DateTimeOffset CapturedAt { get; set; }
     }
 
     /// <summary>Coordinator 对宿主返回事实的声明；BDTool 记录但不宣称独立验证。</summary>

@@ -311,6 +311,13 @@ export type WorkbenchOutputReference = { path: string } | { itemId: string };
 export interface WorkbenchOutputPreview {
   path: string;
   url: string;
+  kind?: "text" | "image" | "video" | "audio" | "binary";
+  content?: string;
+  language?: string;
+  lineCount?: number;
+  truncated?: boolean;
+  sizeBytes?: number;
+  mimeType?: string;
 }
 
 export interface WorkbenchUserInputQuestion {

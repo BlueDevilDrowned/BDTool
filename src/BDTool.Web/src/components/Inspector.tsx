@@ -19,6 +19,8 @@ import { ContextMeter } from './ContextMeter'
 import { UnityPanel } from './UnityPanel'
 import { OperationsPanel } from './OperationsPanel'
 import { ActivityArtifactsPanel } from './ActivityArtifactsPanel'
+import { PreviewPanel } from './PreviewPanel'
+import type { PreviewTarget } from './PreviewPanel'
 import type { BdtoolUnityStatus } from '../lib/bdtoolApi'
 import { pluginApi } from '../lib/pluginApi'
 import { usePluginHost } from '../plugins/pluginRegistry'
@@ -226,7 +228,7 @@ function SeatSubagents({ workbench, seatId, active, revision, onJumpActivity }: 
   </div>
 }
 
-export type InspectorTab = 'changes' | 'unity' | 'operations' | 'activity' | 'subagents' | 'session' | `ext:${string}`
+export type InspectorTab = 'changes' | 'preview' | 'unity' | 'operations' | 'activity' | 'subagents' | 'session' | `ext:${string}`
 
 function SessionInfo({ workbench, seat, target }: { workbench: Workbench; seat: WorkbenchSeatSession; target?: WorkbenchAgentTarget }) {
   const items = useStore(workbench.store, (state) => state.transcripts[seat.id]?.items)
@@ -245,10 +247,11 @@ function SessionInfo({ workbench, seat, target }: { workbench: Workbench; seat: 
   </section>
 }
 
-export default function Inspector({ workbench, workspace, seat, target, visible, online, revision, width, close, tabRequest, onUnityStatus }: {
+export default function Inspector({ workbench, workspace, seat, target, visible, online, revision, width, close, tabRequest, previewRequest, onUnityStatus }: {
   workbench: Workbench; workspace?: WorkbenchWorkspace; seat?: WorkbenchSeatSession; target?: WorkbenchAgentTarget;
   visible: boolean; online: boolean; revision: number; width: number; close: () => void
   tabRequest?: { tab: InspectorTab; activityId?: string; nonce: number }
+  previewRequest?: PreviewTarget
   onUnityStatus?: (status: BdtoolUnityStatus) => void
 }) {
   const [tab, setTab] = useState<InspectorTab>('changes')
@@ -262,6 +265,7 @@ export default function Inspector({ workbench, workspace, seat, target, visible,
 
   const visibleTabs: Array<{ id: InspectorTab; label: string }> = [
     ...(gitEnabled ? [{ id: 'changes' as const, label: '变更' }] : []),
+    { id: 'preview', label: '预览' },
     ...(unityEnabled ? [
       { id: 'unity' as const, label: 'Unity' },
       { id: 'operations' as const, label: '操作' },
@@ -300,6 +304,9 @@ export default function Inspector({ workbench, workspace, seat, target, visible,
     {gitEnabled && <div className="inspector-scroll" role="tabpanel" id={`${id}-changes`} aria-labelledby={`${id}-changes-tab`} hidden={currentTab !== 'changes'}>
       <GitPanel workbench={workbench} workspaceId={workspace?.id ?? ''} active={active} revision={revision} />
     </div>}
+    <div className="inspector-scroll" role="tabpanel" id={`${id}-preview`} aria-labelledby={`${id}-preview-tab`} hidden={currentTab !== 'preview'}>
+      <PreviewPanel seatId={seat?.id} target={previewRequest} api={workbench.api} />
+    </div>
     {unityEnabled && <div className="inspector-scroll" role="tabpanel" id={`${id}-unity`} aria-labelledby={`${id}-unity-tab`} hidden={currentTab !== 'unity'}>
       <UnityPanel workspaceId={workspace?.id} active={active && currentTab === 'unity'} onStatusLoaded={onUnityStatus} />
     </div>}

@@ -77,3 +77,28 @@ it('shows a historical Codex-generated image below the final reply with process 
   expect(screen.getByRole('button', { name: /已思考并执行 1 步/ }).getAttribute('aria-expanded')).toBe('false')
   expect(previewOutput).toHaveBeenCalledWith(seat.id, { itemId: 'exec-123' })
 })
+
+it('routes file links and relative code paths to openOutput with line numbers while ignoring dotted identifiers', () => {
+  const openOutput = vi.fn()
+  const revealOutput = vi.fn(async () => {})
+  const text = [
+    '查看 [入口](src/App.tsx#L10-L20)、`Assets/Scripts/Foo.cs#L5` 和 `.bdtool/state/tool-outputs/x.json`。',
+    '不要把 `UnityEngine.Debug` 或 `1.3.10` 识别为文件路径。',
+  ].join('\n\n')
+  render(<ChatOutputContext.Provider value={{ seatId: seat.id, api: { ...createApi('test'), revealOutput }, openOutput }}>
+    <Markdown text={text} />
+  </ChatOutputContext.Provider>)
+
+  fireEvent.click(screen.getByRole('link', { name: '入口' }))
+  expect(openOutput).toHaveBeenLastCalledWith({ path: 'src/App.tsx', line: 10, endLine: 20, label: '入口' })
+
+  fireEvent.click(screen.getByRole('link', { name: 'Assets/Scripts/Foo.cs#L5' }))
+  expect(openOutput).toHaveBeenLastCalledWith({ path: 'Assets/Scripts/Foo.cs', line: 5, endLine: undefined, label: 'Assets/Scripts/Foo.cs#L5' })
+
+  fireEvent.click(screen.getByRole('link', { name: '.bdtool/state/tool-outputs/x.json' }))
+  expect(openOutput).toHaveBeenLastCalledWith({ path: '.bdtool/state/tool-outputs/x.json', line: undefined, endLine: undefined, label: '.bdtool/state/tool-outputs/x.json' })
+
+  expect(revealOutput).not.toHaveBeenCalled()
+  expect(screen.queryByRole('link', { name: 'UnityEngine.Debug' })).toBeNull()
+  expect(screen.queryByRole('link', { name: '1.3.10' })).toBeNull()
+})

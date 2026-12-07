@@ -27,6 +27,8 @@ import { startWindowDrag, TitleBar } from './components/TitleBar'
 import { useHostMaximized, usesCustomTitleBar, useHostWindowResize } from './lib/hostWindow'
 import type { SettingsPage } from './components/SettingsView'
 import type { InspectorTab } from './components/Inspector'
+import type { PreviewTarget } from './components/PreviewPanel'
+import type { OpenOutputTarget } from './components/ChatOutput'
 import { bdtoolApi } from './lib/bdtoolApi'
 import type { BdtoolUnityStatus } from './lib/bdtoolApi'
 
@@ -77,6 +79,7 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsPage, setSettingsPage] = useState<SettingsPage>('general')
   const [inspectorTabRequest, setInspectorTabRequest] = useState<{ tab: InspectorTab; activityId?: string; nonce: number }>()
+  const [previewRequest, setPreviewRequest] = useState<PreviewTarget>()
   const [unityStatus, setUnityStatus] = useState<BdtoolUnityStatus | null>(null)
   const [activeModelLabel, setActiveModelLabel] = useState('')
   const [customChrome] = useState(usesCustomTitleBar)
@@ -179,10 +182,19 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
     setInspectorTabRequest((prev) => ({ tab, activityId, nonce: (prev?.nonce ?? 0) + 1 }))
   }, [showPane])
 
+  const openOutputPreview = useCallback((target: OpenOutputTarget) => {
+    setPreviewRequest((prev) => ({ ...target, nonce: (prev?.nonce ?? 0) + 1 }))
+    openInspectorTab('preview')
+  }, [openInspectorTab])
+
   useEffect(() => {
     function onInspectActivity(event: Event) {
       const activityId = (event as CustomEvent<string>).detail
       if (activityId) openInspectorTab('activity', activityId)
+    }
+    function onPreviewOutput(event: Event) {
+      const detail = (event as CustomEvent<OpenOutputTarget>).detail
+      if (detail && (detail.path || detail.itemId)) openOutputPreview(detail)
     }
     function onOpenModels() {
       setSettingsPage('models')
@@ -196,14 +208,16 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
       }
     }
     window.addEventListener('bdtool:inspect-activity', onInspectActivity)
+    window.addEventListener('bdtool:preview-output', onPreviewOutput)
     window.addEventListener('bdtool:open-models', onOpenModels)
     window.addEventListener('bdtool:edit-formation', onEditFormation)
     return () => {
       window.removeEventListener('bdtool:inspect-activity', onInspectActivity)
+      window.removeEventListener('bdtool:preview-output', onPreviewOutput)
       window.removeEventListener('bdtool:open-models', onOpenModels)
       window.removeEventListener('bdtool:edit-formation', onEditFormation)
     }
-  }, [openInspectorTab])
+  }, [openInspectorTab, openOutputPreview])
 
   useEffect(() => {
     initNotificationAudioUnlock()
@@ -391,7 +405,7 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
       <div className="workspace-body">
         <div className="conversation-column">
           {seat ? <Chat key={seat.id} workbench={workbench} seat={seat} title={seatTitle || seat.title} target={target} transcript={transcript} online={online}
-            collapseSteps={preferences.collapseStepsByDefault} typewriter={preferences.typewriterStreaming} defaultPermissionMode={preferences.defaultPermissionMode} /> :
+            collapseSteps={preferences.collapseStepsByDefault} typewriter={preferences.typewriterStreaming} defaultPermissionMode={preferences.defaultPermissionMode} onOpenOutput={openOutputPreview} /> :
             bootstrapReady && targets.length ? <HomeComposer key={workspace?.id ?? 'general'} workbench={workbench} workspace={workspace} workspaces={workspaces} targets={targets}
               permissionMode={preferences.defaultPermissionMode} online={online} more={() => setModal({ type: 'session' })} addWorkspace={() => void addWorkspace()} /> :
             <div className="home-empty">
@@ -412,7 +426,7 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
         {gitOpen && desktop && <PaneResize pane="inspectorWidth" width={widths.inspector} maxWidth={widths.inspectorMax} disabled={preferenceChecking} save={(inspectorWidth) => workbench.setPreferences({ inspectorWidth })} />}
         <Suspense fallback={gitOpen && <aside id="workbench-inspector" className="git-panel panel-empty" style={paneStyle('inspectorWidth', widths.inspector)}>正在加载检视面板…</aside>}>
           <Inspector workbench={workbench} workspace={workspace} seat={seat} target={target} visible={gitOpen} online={online} width={widths.inspector} close={closeInspector}
-            tabRequest={inspectorTabRequest} onUnityStatus={setUnityStatus}
+            tabRequest={inspectorTabRequest} previewRequest={previewRequest} onUnityStatus={setUnityStatus}
             revision={Math.max(0, ...transcript.receipts.filter((receipt) => receipt.state === 'completed').map((receipt) => receipt.seq))} />
         </Suspense>
       </div>

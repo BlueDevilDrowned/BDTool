@@ -1008,10 +1008,7 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
     private static void ApplyCompactSingleProjection(UnityComponentInspectData data)
     {
         data.Compact = true;
-        foreach (var entry in data.Properties)
-        {
-            entry.DisplayName = null;
-        }
+        SlimPropertyEntries(data.Properties);
     }
 
     private static void ApplyCompactBatchProjection(UnityComponentInspectData batchData)
@@ -1035,10 +1032,17 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
                 item.GlobalObjectId = null;
             }
 
-            foreach (var entry in item.Properties)
-            {
-                entry.DisplayName = null;
-            }
+            SlimPropertyEntries(item.Properties);
+        }
+    }
+
+    private static void SlimPropertyEntries(List<UnitySerializedPropertyEntry> entries)
+    {
+        foreach (var entry in entries)
+        {
+            entry.DisplayName = null;
+            entry.Name = null;
+            entry.PropertyType = null;
         }
     }
 
@@ -1110,7 +1114,8 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
 
     private static bool IsDefaultOrBoilerplateProperty(UnitySerializedPropertyEntry entry)
     {
-        if (s_boilerplatePropertyNames.Contains(entry.Name) || s_boilerplatePropertyNames.Contains(entry.PropertyPath))
+        if ((!string.IsNullOrEmpty(entry.Name) && s_boilerplatePropertyNames.Contains(entry.Name))
+            || s_boilerplatePropertyNames.Contains(entry.PropertyPath))
         {
             return true;
         }

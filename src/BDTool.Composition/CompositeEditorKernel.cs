@@ -80,34 +80,27 @@ internal sealed class CompositeEditorKernel : IEditorKernel, IDisposable
         ThrowIfDisposed();
         cancellationToken.ThrowIfCancellationRequested();
 
-        EditorStatus? primaryStatus = null;
-        Exception? primaryError = null;
-        try
-        {
-            primaryStatus = await _primary.GetStatusAsync(request, cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            primaryError = ex;
-        }
+        var (primaryStatus, primaryError) = await TryProbeKernelStatusAsync(_primary, request, cancellationToken)
+            .ConfigureAwait(false);
+        var (secondaryStatus, secondaryError) = await TryProbeKernelStatusAsync(_secondary, request, cancellationToken)
+            .ConfigureAwait(false);
 
-        EditorStatus? secondaryStatus = null;
-        Exception? secondaryError = null;
-        try
+        var shouldRetryPrimary = primaryError is not null || !string.Equals(primaryStatus?.State, "ready", StringComparison.Ordinal);
+        var shouldRetrySecondary = secondaryError is not null || !string.Equals(secondaryStatus?.State, "ready", StringComparison.Ordinal);
+        if (shouldRetryPrimary || shouldRetrySecondary)
         {
-            secondaryStatus = await _secondary.GetStatusAsync(request, cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            secondaryError = ex;
+            await Task.Delay(150, cancellationToken).ConfigureAwait(false);
+            if (shouldRetryPrimary)
+            {
+                (primaryStatus, primaryError) = await TryProbeKernelStatusAsync(_primary, request, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            if (shouldRetrySecondary)
+            {
+                (secondaryStatus, secondaryError) = await TryProbeKernelStatusAsync(_secondary, request, cancellationToken)
+                    .ConfigureAwait(false);
+            }
         }
 
         if (primaryStatus is null && secondaryStatus is null)
@@ -123,6 +116,11 @@ internal sealed class CompositeEditorKernel : IEditorKernel, IDisposable
             }
         }
 
+        return MergeStatuses(primaryStatus, secondaryStatus);
+    }
+
+    internal EditorStatus MergeStatuses(EditorStatus? primaryStatus, EditorStatus? secondaryStatus)
+    {
         var primaryReady = string.Equals(primaryStatus?.State, "ready", StringComparison.Ordinal);
         var secondaryReady = string.Equals(secondaryStatus?.State, "ready", StringComparison.Ordinal);
         var summaryPrefix = $"[composite: {_primaryDescriptor.Id}={primaryStatus?.State ?? "error"}, {_secondaryDescriptor.Id}={secondaryStatus?.State ?? "error"}]";
@@ -146,6 +144,26 @@ internal sealed class CompositeEditorKernel : IEditorKernel, IDisposable
                 ? summaryPrefix
                 : $"{summaryPrefix} {chosen.Message}"
         };
+    }
+
+    private static async Task<(EditorStatus? Status, Exception? Error)> TryProbeKernelStatusAsync(
+        IEditorKernel kernel,
+        EditorStatusRequest request,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var status = await kernel.GetStatusAsync(request, cancellationToken).ConfigureAwait(false);
+            return (status, null);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return (null, ex);
+        }
     }
 
     public async Task<OperationHandle> SubmitAsync(EditorOperationRequest request, CancellationToken cancellationToken)
@@ -243,6 +261,24 @@ internal sealed class CompositeEditorKernel : IEditorKernel, IDisposable
         var primarySupports = SupportsOperation(_primaryDescriptor, operationId);
         var secondarySupports = SupportsOperation(_secondaryDescriptor, operationId);
 
+        if (operationId is "project.console-status" or "project.console-get" or "project.console-clear" or CapabilityIds.EditorConsoleClear)
+        {
+            var primarySupportsClear = HasCapability(_primaryDescriptor, CapabilityIds.EditorConsoleClear);
+            var secondarySupportsClear = HasCapability(_secondaryDescriptor, CapabilityIds.EditorConsoleClear);
+            if (secondarySupportsClear && !primarySupportsClear)
+            {
+                if (primarySupports && secondarySupports)
+                {
+                    return [_secondary, _primary];
+                }
+
+                if (secondarySupports)
+                {
+                    return [_secondary];
+                }
+            }
+        }
+
         if (primarySupports && !secondarySupports)
         {
             return [_primary];
@@ -279,6 +315,9 @@ internal sealed class CompositeEditorKernel : IEditorKernel, IDisposable
                 return HasCapability(descriptor, CapabilityIds.EditorConsoleStatus);
             case "project.console-get":
                 return HasCapability(descriptor, CapabilityIds.EditorConsoleGet);
+            case "project.console-clear":
+            case CapabilityIds.EditorConsoleClear:
+                return HasCapability(descriptor, CapabilityIds.EditorConsoleClear);
             case "project.inspect":
             case "unity.gameobject.inspect":
                 return HasCapability(descriptor, CapabilityIds.UnitySceneInspect);

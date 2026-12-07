@@ -125,6 +125,11 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         CapabilityIds.UnityComponentInspect
     ];
 
+    private static readonly string[] CorePrefabInspectCapabilities =
+    [
+        CapabilityIds.UnityPrefabInspect
+    ];
+
     private static readonly string[] CoreStage13Capabilities =
     [
         CapabilityIds.UnityComponentAddGeneric,
@@ -221,7 +226,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             DisplayName = "Akio Unity Editor",
             Kind = ProviderKinds.Editor,
             ContractVersion = BDToolContract.Version,
-            ImplementationVersion = "0.3.2",
+            ImplementationVersion = "0.3.3",
             Capabilities = CreateDefaultCapabilities(),
             Limits = new Dictionary<string, string>(StringComparer.Ordinal)
             {
@@ -318,6 +323,14 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 AkioComponentInspectProtocol.ToolName,
                 capabilities,
                 CoreComponentInspectCapabilities,
+                cancellationToken)
+            .ConfigureAwait(false);
+        await ProbeToolAvailabilityAsync(
+                resolvedProjectPath,
+                shortTimeoutMs,
+                AkioPrefabInspectionProtocol.ToolName,
+                capabilities,
+                CorePrefabInspectCapabilities,
                 cancellationToken)
             .ConfigureAwait(false);
 
@@ -422,6 +435,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         DisableCapabilities(capabilities, CoreConsoleCapabilities);
         DisableCapabilities(capabilities, CoreSceneInspectCapabilities);
         DisableCapabilities(capabilities, CoreComponentInspectCapabilities);
+        DisableCapabilities(capabilities, CorePrefabInspectCapabilities);
         DisableCapabilities(capabilities, CoreStage13Capabilities);
         DisableCapabilities(capabilities, CoreStage14Capabilities);
         DisableCapabilities(capabilities, CoreStage15Capabilities);

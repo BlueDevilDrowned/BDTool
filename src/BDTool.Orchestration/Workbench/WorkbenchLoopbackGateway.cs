@@ -7,6 +7,7 @@ using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading.Channels;
 using BDTool.Contracts.Activity;
 using BDTool.Contracts.Gateway;
@@ -14,6 +15,7 @@ using BDTool.Contracts.Plugins;
 using BDTool.Contracts.Workbench;
 using BDTool.Core;
 using BDTool.Core.Plugins;
+using BDTool.Core.Workspace;
 using BDTool.Orchestration.Plugins;
 using BDTool.Orchestration.Plugins.BuiltIn;
 
@@ -32,6 +34,8 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
     private const int MaxContextRequestBytes = 48 * 1024 * 1024;
     private const int TerminalReplayCharacters = 64 * 1024;
     private const int MaxReplayEvents = 200;
+    private const int MaxOutputPreviewTokens = 2048;
+    private const int MaxOutputPreviewBytes = 256 * 1024;
     private static readonly TimeSpan ExchangeCodeLifetime = TimeSpan.FromSeconds(60);
 
     private readonly object _lifecycleGate = new();
@@ -56,6 +60,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
     private readonly Dictionary<string, ActiveTurn> _activeTurns = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> _pendingApprovals = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _workspaceProviders = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, string> _outputPreviewTokens = new(StringComparer.Ordinal);
     private readonly Dictionary<string, TerminalReplay> _terminalReplays = new(StringComparer.Ordinal);
     private HttpListener? _listener;
     private Task? _acceptTask;
@@ -320,6 +325,10 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             else if (pathValue.StartsWith("/avatars/", StringComparison.Ordinal))
             {
                 await ServeAvatarAsync(context, pathValue["/avatars/".Length..], cancellationToken).ConfigureAwait(false);
+            }
+            else if (pathValue.StartsWith("/outputs/", StringComparison.Ordinal))
+            {
+                await ServeOutputAsync(context, pathValue["/outputs/".Length..], cancellationToken).ConfigureAwait(false);
             }
             else
             {
@@ -881,11 +890,14 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 result = UnbindSeatContext(seatId, contextId);
                 break;
 
-            case ["seats", _, "outputs", "preview"] when method == "POST":
-                result = new { kind = "text", text = string.Empty };
+            case ["seats", var seatId, "outputs", "preview"] when method == "POST":
+                var previewBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+                result = await PreviewSeatOutputAsync(seatId, previewBody, cancellationToken).ConfigureAwait(false);
                 break;
 
-            case ["seats", _, "outputs", "reveal"] when method == "POST":
+            case ["seats", var seatId, "outputs", "reveal"] when method == "POST":
+                var revealBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+                RevealSeatOutput(seatId, revealBody);
                 result = null;
                 break;
 
@@ -1598,12 +1610,29 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
 
         try
         {
-            var services = ResolveWorkspaceServices(
-                _store.FindSeat(seatId)?.WorkspaceId);
+            await AwaitTurnStartBarrierAsync(seatId, turn.Token).ConfigureAwait(false);
+            var currentSeat = _store.FindSeat(seatId);
+            var services = ResolveWorkspaceServices(currentSeat?.WorkspaceId);
             var workbench = services.AgentWorkbench ?? _agentWorkbench;
-            using var subagentScope = s_subagentDispatchDepth.Value < MaxSubagentDispatchDepth
+            var actorAgentId = !string.IsNullOrWhiteSpace(currentSeat?.FormationMemberId)
+                ? currentSeat.FormationMemberId
+                : currentSeat?.Id;
+            var actorSessionId = !string.IsNullOrWhiteSpace(currentSeat?.ExternalSessionId)
+                ? currentSeat.ExternalSessionId
+                : currentSeat?.Id;
+            using var actorScope = FormationWorkspaceScopeGuard.PushActorScope(actorAgentId, actorSessionId, isBoundSeatTurn: true);
+            var canDispatchDirectly = s_subagentDispatchDepth.Value < MaxSubagentDispatchDepth;
+            using var dispatchCapsScope = FormationWorkspaceScopeGuard.PushHostDispatchCapabilities(
+                canDispatchDirectly,
+                canBindFormationTasks: true,
+                canAutoSchedule: false);
+            using var subagentScope = canDispatchDirectly
                 ? DirectLlmAgentRunner.BeginSubagentScope((targetSeatId, subPrompt, subRole, ct) =>
-                    DispatchSubagentFromTurnAsync(seatId, targetSeatId, subPrompt, subRole, ct))
+                    DispatchSubagentFromTurnAsync(seatId, targetSeatId, subPrompt, subRole, null, null, ct))
+                : null;
+            using var subagentBridgeScope = canDispatchDirectly
+                ? DirectLlmAgentRunner.BeginSubagentBridgeScope((req, ct) =>
+                    HandleSubagentToolFromTurnAsync(seatId, req, ct))
                 : null;
             var sessionResult = await workbench.RunTurnAsync(
                 turnRequest,
@@ -2332,6 +2361,463 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         await context.Response.OutputStream.WriteAsync(bytes.AsMemory(), cancellationToken).ConfigureAwait(false);
     }
 
+    private async Task ServeOutputAsync(HttpListenerContext context, string tail, CancellationToken cancellationToken)
+    {
+        if (context.Request.HttpMethod is not ("GET" or "HEAD"))
+        {
+            throw new ApiError(405, "method_not_allowed", "输出预览仅接受 GET 和 HEAD");
+        }
+
+        var token = Uri.UnescapeDataString(tail).Trim();
+        if (string.IsNullOrWhiteSpace(token) || !_outputPreviewTokens.TryGetValue(token, out var fullPath) || !File.Exists(fullPath))
+        {
+            throw NotFound("预览资源不存在或已过期");
+        }
+
+        var info = new FileInfo(fullPath);
+        context.Response.ContentType = GetMimeType(fullPath);
+        context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+        context.Response.Headers["Referrer-Policy"] = "no-referrer";
+        context.Response.Headers["Cache-Control"] = "no-store";
+        context.Response.ContentLength64 = info.Length;
+        if (context.Request.HttpMethod != "HEAD")
+        {
+            await using var stream = File.OpenRead(fullPath);
+            await stream.CopyToAsync(context.Response.OutputStream, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<WorkbenchOutputPreviewDto> PreviewSeatOutputAsync(
+        string seatId,
+        JsonElement body,
+        CancellationToken cancellationToken)
+    {
+        var rawPath = OptionalText(body, "path");
+        var itemId = OptionalText(body, "itemId");
+        if (string.IsNullOrWhiteSpace(rawPath) && string.IsNullOrWhiteSpace(itemId))
+        {
+            throw BadRequest("缺少 path 或 itemId");
+        }
+
+        var fullPath = ResolveAuthorizedOutputPath(seatId, rawPath, itemId, allowDirectory: false);
+        var ext = Path.GetExtension(fullPath).ToLowerInvariant();
+        var info = new FileInfo(fullPath);
+        var mimeType = GetMimeType(fullPath);
+        var mediaKind = ClassifyMediaExtension(ext);
+        if (mediaKind is not null)
+        {
+            var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+            if (_outputPreviewTokens.Count >= MaxOutputPreviewTokens)
+            {
+                _outputPreviewTokens.Clear();
+            }
+
+            _outputPreviewTokens[token] = fullPath;
+            return new WorkbenchOutputPreviewDto(
+                fullPath,
+                $"/outputs/{token}",
+                Kind: mediaKind,
+                SizeBytes: info.Length,
+                MimeType: mimeType);
+        }
+
+        var isKnownText = IsTextPreviewExtension(ext, Path.GetFileName(fullPath));
+        if (isKnownText || info.Length <= MaxOutputPreviewBytes)
+        {
+            var toRead = (int)Math.Min(info.Length, MaxOutputPreviewBytes);
+            var buffer = new byte[toRead];
+            var readTotal = 0;
+            await using (var stream = File.OpenRead(fullPath))
+            {
+                while (readTotal < toRead)
+                {
+                    var read = await stream.ReadAsync(buffer.AsMemory(readTotal, toRead - readTotal), cancellationToken).ConfigureAwait(false);
+                    if (read == 0) break;
+                    readTotal += read;
+                }
+            }
+
+            var slice = buffer.AsSpan(0, readTotal);
+            var truncated = info.Length > MaxOutputPreviewBytes;
+            if (IsTextContent(slice, isKnownText, truncated))
+            {
+                if (slice.Length >= 3 && slice[0] == 0xEF && slice[1] == 0xBB && slice[2] == 0xBF)
+                {
+                    slice = slice[3..];
+                }
+
+                var content = Encoding.UTF8.GetString(slice);
+                var lineCount = content.Length == 0 ? 0 : content.Split('\n').Length;
+                var language = MapLanguageFromExtension(ext, Path.GetFileName(fullPath));
+                return new WorkbenchOutputPreviewDto(
+                    fullPath,
+                    string.Empty,
+                    Kind: "text",
+                    Content: content,
+                    Language: language,
+                    LineCount: lineCount,
+                    Truncated: truncated,
+                    SizeBytes: info.Length,
+                    MimeType: mimeType);
+            }
+        }
+
+        return new WorkbenchOutputPreviewDto(
+            fullPath,
+            string.Empty,
+            Kind: "binary",
+            SizeBytes: info.Length,
+            MimeType: mimeType);
+    }
+
+    private void RevealSeatOutput(string seatId, JsonElement body)
+    {
+        var rawPath = OptionalText(body, "path");
+        var itemId = OptionalText(body, "itemId");
+        if (string.IsNullOrWhiteSpace(rawPath) && string.IsNullOrWhiteSpace(itemId))
+        {
+            throw BadRequest("缺少 path 或 itemId");
+        }
+
+        var fullPath = ResolveAuthorizedOutputPath(seatId, rawPath, itemId, allowDirectory: true);
+        if (_options.OpenDirectory is not null)
+        {
+            _options.OpenDirectory(fullPath);
+            return;
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            var args = Directory.Exists(fullPath)
+                ? $"\"{fullPath}\""
+                : $"/select,\"{fullPath}\"";
+            Process.Start(new ProcessStartInfo("explorer.exe", args) { UseShellExecute = true });
+        }
+        else if (OperatingSystem.IsMacOS())
+        {
+            Process.Start(new ProcessStartInfo("open") { ArgumentList = { "-R", fullPath } });
+        }
+        else
+        {
+            var dir = Directory.Exists(fullPath) ? fullPath : (Path.GetDirectoryName(fullPath) ?? fullPath);
+            Process.Start(new ProcessStartInfo("xdg-open") { ArgumentList = { dir } });
+        }
+    }
+
+    private string ResolveAuthorizedOutputPath(string seatId, string? rawPath, string? itemId, bool allowDirectory)
+    {
+        var seat = RequireSeat(seatId);
+        var workspace = _store.FindWorkspace(seat.WorkspaceId);
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
+        var wsRoots = _store.GetWorkspaceRootPaths(seat.WorkspaceId);
+        var primaryRoot = wsRoots.FirstOrDefault() ?? workspace?.RootPath ?? seat.WorkingDirectory;
+        var allowedRoots = new HashSet<string>(comparer);
+
+        void AddRoot(string? candidate)
+        {
+            if (string.IsNullOrWhiteSpace(candidate)) return;
+            try
+            {
+                allowedRoots.Add(Path.GetFullPath(candidate));
+            }
+            catch
+            {
+            }
+        }
+
+        foreach (var root in wsRoots) AddRoot(root);
+        AddRoot(workspace?.RootPath);
+        AddRoot(seat.WorkingDirectory);
+        AddRoot(_store.RootDirectory);
+
+        if (!string.IsNullOrWhiteSpace(primaryRoot))
+        {
+            foreach (var extRoot in ExternalReadRootsStore.LoadAuthorizedRoots(primaryRoot))
+            {
+                AddRoot(extRoot);
+            }
+        }
+
+        if (seat.LinkedContexts is not null)
+        {
+            foreach (var ctx in seat.LinkedContexts)
+            {
+                AddRoot(ctx.Path);
+                if (_store.TryGetContext(ctx.ContextId, out _, out var ctxFullPath, out _))
+                {
+                    AddRoot(ctxFullPath);
+                }
+            }
+        }
+
+        var pathInput = rawPath;
+        if (string.IsNullOrWhiteSpace(pathInput) && !string.IsNullOrWhiteSpace(itemId))
+        {
+            pathInput = ResolveOutputPathFromItemId(seatId, itemId.Trim());
+        }
+
+        if (string.IsNullOrWhiteSpace(pathInput))
+        {
+            throw NotFound("未找到对应的输出文件");
+        }
+
+        var cleaned = CleanOutputPathInput(pathInput);
+        if (cleaned.IndexOf('\0') >= 0)
+        {
+            throw BadRequest("路径包含无效字符");
+        }
+
+        string fullPath;
+        if (Path.IsPathRooted(cleaned))
+        {
+            fullPath = Path.GetFullPath(cleaned);
+        }
+        else
+        {
+            var baseDirs = new List<string>();
+            if (!string.IsNullOrWhiteSpace(seat.WorkingDirectory)) baseDirs.Add(seat.WorkingDirectory);
+            foreach (var r in wsRoots) baseDirs.Add(r);
+            if (!string.IsNullOrWhiteSpace(workspace?.RootPath)) baseDirs.Add(workspace.RootPath);
+            if (baseDirs.Count == 0) baseDirs.Add(_store.RootDirectory);
+
+            fullPath = Path.GetFullPath(Path.Combine(baseDirs[0], cleaned));
+            foreach (var baseDir in baseDirs.Skip(1))
+            {
+                if (File.Exists(fullPath) || (allowDirectory && Directory.Exists(fullPath))) break;
+                var candidate = Path.GetFullPath(Path.Combine(baseDir, cleaned));
+                if (File.Exists(candidate) || (allowDirectory && Directory.Exists(candidate)))
+                {
+                    fullPath = candidate;
+                    break;
+                }
+            }
+        }
+
+        if (!IsPathWithinAnyRoot(fullPath, allowedRoots, comparison))
+        {
+            throw new ApiError(403, "forbidden_path", "路径不在当前工作区或已授权只读目录内");
+        }
+
+        if (allowDirectory)
+        {
+            if (!File.Exists(fullPath) && !Directory.Exists(fullPath))
+            {
+                throw NotFound("文件不存在");
+            }
+        }
+        else if (!File.Exists(fullPath))
+        {
+            throw NotFound("文件不存在");
+        }
+
+        return fullPath;
+    }
+
+    private string? ResolveOutputPathFromItemId(string seatId, string itemId)
+    {
+        var item = _store.FindItem(seatId, itemId);
+        if (item is not null)
+        {
+            if (item.Attachments is { Count: > 0 })
+            {
+                foreach (var att in item.Attachments)
+                {
+                    if (_store.TryGetAttachment(att.AttachmentId, out _, out var attPath) && File.Exists(attPath))
+                    {
+                        return attPath;
+                    }
+                }
+            }
+
+            if (item.ContextAttachments is { Count: > 0 })
+            {
+                foreach (var ctx in item.ContextAttachments)
+                {
+                    if (_store.TryGetContext(ctx.ContextId, out _, out var ctxPath, out _) && File.Exists(ctxPath))
+                    {
+                        return ctxPath;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(ctx.Path) && File.Exists(ctx.Path))
+                    {
+                        return ctx.Path;
+                    }
+                }
+            }
+
+            var outputText = item.Tool?.OutputText;
+            if (!string.IsNullOrWhiteSpace(outputText) && outputText.TrimStart().StartsWith('{'))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(outputText);
+                    var root = doc.RootElement;
+                    foreach (var key in new[] { "fullOutputPath", "imagePath", "filePath", "outputPath", "path" })
+                    {
+                        if (root.TryGetProperty(key, out var prop) && prop.ValueKind == JsonValueKind.String)
+                        {
+                            var val = prop.GetString();
+                            if (!string.IsNullOrWhiteSpace(val)) return val;
+                        }
+                    }
+
+                    if (root.TryGetProperty("artifacts", out var artifacts) && artifacts.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var entry in artifacts.EnumerateArray())
+                        {
+                            if (entry.ValueKind == JsonValueKind.Object &&
+                                entry.TryGetProperty("path", out var artPath) &&
+                                artPath.ValueKind == JsonValueKind.String)
+                            {
+                                var val = artPath.GetString();
+                                if (!string.IsNullOrWhiteSpace(val)) return val;
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        if (_store.TryGetAttachment(itemId, out _, out var directAttPath) && File.Exists(directAttPath))
+        {
+            return directAttPath;
+        }
+
+        if (_store.TryGetContext(itemId, out _, out var directCtxPath, out _) && File.Exists(directCtxPath))
+        {
+            return directCtxPath;
+        }
+
+        return null;
+    }
+
+    private static string CleanOutputPathInput(string rawPath)
+    {
+        var p = rawPath.Trim();
+        if (p.StartsWith('<') && p.EndsWith('>') && p.Length >= 2)
+        {
+            p = p[1..^1].Trim();
+        }
+
+        if (p.StartsWith("file:///", StringComparison.OrdinalIgnoreCase))
+        {
+            p = OperatingSystem.IsWindows()
+                ? p["file:///".Length..]
+                : "/" + p["file:///".Length..];
+            try { p = Uri.UnescapeDataString(p); } catch { }
+        }
+        else if (p.StartsWith("file://", StringComparison.OrdinalIgnoreCase))
+        {
+            p = p["file://".Length..];
+            try { p = Uri.UnescapeDataString(p); } catch { }
+        }
+
+        if (OperatingSystem.IsWindows() && p.Length >= 3 && p[0] == '/' && char.IsLetter(p[1]) && p[2] == ':')
+        {
+            p = p[1..];
+        }
+
+        p = Regex.Replace(p, @"(?:#L\d+(?:-L?\d+)?|(?<=.{2,}):\d+(?::\d+)?)$", string.Empty, RegexOptions.IgnoreCase);
+        return p;
+    }
+
+    private static bool IsPathWithinAnyRoot(string fullPath, IEnumerable<string> allowedRoots, StringComparison comparison)
+    {
+        foreach (var root in allowedRoots)
+        {
+            var normalizedRoot = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (string.Equals(fullPath, normalizedRoot, comparison))
+            {
+                return true;
+            }
+
+            var prefix = normalizedRoot.EndsWith(Path.DirectorySeparatorChar)
+                ? normalizedRoot
+                : normalizedRoot + Path.DirectorySeparatorChar;
+            if (fullPath.StartsWith(prefix, comparison))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string? ClassifyMediaExtension(string ext) => ext switch
+    {
+        ".png" or ".jpg" or ".jpeg" or ".gif" or ".webp" or ".avif" or ".bmp" or ".svg" => "image",
+        ".mp4" or ".m4v" or ".mov" or ".webm" or ".ogv" => "video",
+        ".mp3" or ".wav" or ".ogg" or ".oga" or ".m4a" or ".flac" => "audio",
+        _ => null
+    };
+
+    private static bool IsTextPreviewExtension(string ext, string fileName)
+    {
+        if (ext is ".txt" or ".md" or ".markdown" or ".json" or ".jsonl" or ".jsonc"
+            or ".cs" or ".ts" or ".tsx" or ".js" or ".jsx" or ".mjs" or ".cjs"
+            or ".css" or ".scss" or ".less" or ".html" or ".htm" or ".xml" or ".xaml"
+            or ".csproj" or ".sln" or ".props" or ".targets"
+            or ".yaml" or ".yml" or ".toml" or ".ini" or ".cfg" or ".conf" or ".env"
+            or ".log" or ".csv" or ".tsv" or ".sql"
+            or ".sh" or ".bash" or ".zsh" or ".ps1" or ".psm1" or ".bat" or ".cmd"
+            or ".py" or ".rb" or ".go" or ".rs" or ".java" or ".kt" or ".cpp" or ".c" or ".h" or ".hpp"
+            or ".shader" or ".cginc" or ".hlsl" or ".compute" or ".uss" or ".uxml"
+            or ".asmdef" or ".asmref" or ".asset" or ".prefab" or ".unity" or ".mat" or ".meta" or ".anim" or ".controller"
+            or ".gitignore" or ".gitattributes" or ".editorconfig" or ".dockerignore")
+        {
+            return true;
+        }
+
+        return string.IsNullOrEmpty(ext) && fileName.ToUpperInvariant() is "README" or "LICENSE" or "MAKEFILE" or "DOCKERFILE";
+    }
+
+    private static bool IsTextContent(ReadOnlySpan<byte> bytes, bool knownTextExtension, bool truncated)
+    {
+        if (bytes.IndexOf((byte)0) >= 0) return false;
+        if (knownTextExtension) return true;
+
+        var checkLen = truncated && bytes.Length > 4 ? bytes.Length - 4 : bytes.Length;
+        try
+        {
+            _ = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true)
+                .GetString(bytes[..checkLen]);
+            return true;
+        }
+        catch (DecoderFallbackException)
+        {
+            return false;
+        }
+    }
+
+    private static string MapLanguageFromExtension(string ext, string fileName) => ext switch
+    {
+        ".cs" => "cs",
+        ".ts" => "ts",
+        ".tsx" => "tsx",
+        ".js" or ".mjs" or ".cjs" => "js",
+        ".jsx" => "jsx",
+        ".json" or ".jsonl" or ".jsonc" or ".asmdef" or ".asmref" => "json",
+        ".md" or ".markdown" => "markdown",
+        ".css" or ".scss" or ".less" or ".uss" => "css",
+        ".html" or ".htm" => "html",
+        ".xml" or ".xaml" or ".csproj" or ".props" or ".targets" or ".uxml" => "xml",
+        ".yaml" or ".yml" or ".asset" or ".prefab" or ".unity" or ".mat" or ".meta" or ".anim" or ".controller" => "yaml",
+        ".shader" or ".cginc" or ".hlsl" or ".compute" => "hlsl",
+        ".py" => "python",
+        ".sh" or ".bash" or ".zsh" => "bash",
+        ".ps1" or ".psm1" => "powershell",
+        ".sql" => "sql",
+        ".toml" => "toml",
+        ".log" => "log",
+        ".txt" => "txt",
+        _ => string.IsNullOrEmpty(ext) ? (fileName.Equals("Dockerfile", StringComparison.OrdinalIgnoreCase) ? "dockerfile" : "txt") : ext.TrimStart('.')
+    };
+
     private async Task ServeAvatarAsync(HttpListenerContext context, string name, CancellationToken cancellationToken)
     {
         var safeName = Path.GetFileName(name);
@@ -2442,7 +2928,21 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         ".jpg" or ".jpeg" => "image/jpeg",
         ".gif" => "image/gif",
         ".webp" => "image/webp",
+        ".avif" => "image/avif",
+        ".bmp" => "image/bmp",
         ".ico" => "image/x-icon",
+        ".mp4" or ".m4v" => "video/mp4",
+        ".mov" => "video/quicktime",
+        ".webm" => "video/webm",
+        ".ogv" => "video/ogg",
+        ".mp3" => "audio/mpeg",
+        ".wav" => "audio/wav",
+        ".ogg" or ".oga" => "audio/ogg",
+        ".m4a" => "audio/mp4",
+        ".flac" => "audio/flac",
+        ".txt" or ".log" => "text/plain; charset=utf-8",
+        ".md" or ".markdown" => "text/markdown; charset=utf-8",
+        ".cs" => "text/x-csharp; charset=utf-8",
         ".woff" => "font/woff",
         ".woff2" => "font/woff2",
         ".ttf" => "font/ttf",

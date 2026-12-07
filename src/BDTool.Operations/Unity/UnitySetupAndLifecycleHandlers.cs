@@ -203,10 +203,14 @@ public sealed class UnityPackageInstallHandler : IOperationHandler
     ];
 
     private readonly IUnityPackageManagerService _packageService;
+    private readonly IRuntimeEditorProviderSlot? _editorSlot;
 
-    public UnityPackageInstallHandler(IUnityPackageManagerService packageService)
+    public UnityPackageInstallHandler(
+        IUnityPackageManagerService packageService,
+        IRuntimeEditorProviderSlot? editorSlot = null)
     {
         _packageService = packageService ?? throw new ArgumentNullException(nameof(packageService));
+        _editorSlot = editorSlot;
     }
 
     public string OperationId => StableOperationId;
@@ -243,6 +247,8 @@ public sealed class UnityPackageInstallHandler : IOperationHandler
         if (result.Status == OperationStatus.Completed && !installReq.DryRun && result.Data.Changed)
         {
             result.ChangedAssets.AddRange(result.Data.ChangedAssets);
+            await Stage67EditorHelpers.TryRefreshEditorSlotAsync(_editorSlot, request.ProjectPath, cancellationToken)
+                .ConfigureAwait(false);
         }
 
         return result;
@@ -255,10 +261,14 @@ public sealed class UnityPackageRemoveHandler : IOperationHandler
     public const string StableOperationId = CapabilityIds.UnityPackageRemove;
     private static readonly string[] s_allowedProperties = ["packageName", "dryRun", "expectedManifestSha256"];
     private readonly IUnityPackageManagerService _packageService;
+    private readonly IRuntimeEditorProviderSlot? _editorSlot;
 
-    public UnityPackageRemoveHandler(IUnityPackageManagerService packageService)
+    public UnityPackageRemoveHandler(
+        IUnityPackageManagerService packageService,
+        IRuntimeEditorProviderSlot? editorSlot = null)
     {
         _packageService = packageService ?? throw new ArgumentNullException(nameof(packageService));
+        _editorSlot = editorSlot;
     }
 
     public string OperationId => StableOperationId;
@@ -293,6 +303,8 @@ public sealed class UnityPackageRemoveHandler : IOperationHandler
         if (result.Status == OperationStatus.Completed && !removeReq.DryRun && result.Data.Changed)
         {
             result.ChangedAssets.AddRange(result.Data.ChangedAssets);
+            await Stage67EditorHelpers.TryRefreshEditorSlotAsync(_editorSlot, request.ProjectPath, cancellationToken)
+                .ConfigureAwait(false);
         }
 
         return result;
@@ -305,10 +317,14 @@ public sealed class UnityPluginSetupHandler : IOperationHandler
     public const string StableOperationId = CapabilityIds.UnityPluginSetup;
     private static readonly string[] s_allowedProperties = ["provider", "sourceMode", "includeTestFramework", "dryRun"];
     private readonly IUnityPackageManagerService _packageService;
+    private readonly IRuntimeEditorProviderSlot? _editorSlot;
 
-    public UnityPluginSetupHandler(IUnityPackageManagerService packageService)
+    public UnityPluginSetupHandler(
+        IUnityPackageManagerService packageService,
+        IRuntimeEditorProviderSlot? editorSlot = null)
     {
         _packageService = packageService ?? throw new ArgumentNullException(nameof(packageService));
+        _editorSlot = editorSlot;
     }
 
     public string OperationId => StableOperationId;
@@ -344,6 +360,8 @@ public sealed class UnityPluginSetupHandler : IOperationHandler
         if (result.Status == OperationStatus.Completed && !setupReq.DryRun && result.Data.Changed)
         {
             result.ChangedAssets.AddRange(result.Data.ChangedAssets);
+            await Stage67EditorHelpers.TryRefreshEditorSlotAsync(_editorSlot, request.ProjectPath, cancellationToken)
+                .ConfigureAwait(false);
         }
 
         return result;
@@ -606,10 +624,14 @@ public sealed class ProjectBootstrapHandler : IOperationHandler
     ];
 
     private readonly IProjectBootstrapService _bootstrapService;
+    private readonly IRuntimeEditorProviderSlot? _editorSlot;
 
-    public ProjectBootstrapHandler(IProjectBootstrapService bootstrapService)
+    public ProjectBootstrapHandler(
+        IProjectBootstrapService bootstrapService,
+        IRuntimeEditorProviderSlot? editorSlot = null)
     {
         _bootstrapService = bootstrapService ?? throw new ArgumentNullException(nameof(bootstrapService));
+        _editorSlot = editorSlot;
     }
 
     public string OperationId => StableOperationId;
@@ -704,6 +726,12 @@ public sealed class ProjectBootstrapHandler : IOperationHandler
             {
                 result.Data.ReportArtifact = null;
             }
+        }
+
+        if (!bootReq.DryRun && result.Data is not null && (result.Data.PluginsChanged || result.Data.PluginsVerified))
+        {
+            await Stage67EditorHelpers.TryRefreshEditorSlotAsync(_editorSlot, request.ProjectPath, cancellationToken)
+                .ConfigureAwait(false);
         }
 
         return result;

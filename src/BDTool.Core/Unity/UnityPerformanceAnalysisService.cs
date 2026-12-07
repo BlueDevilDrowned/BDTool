@@ -258,7 +258,9 @@ public sealed class UnityPerformanceAnalysisService
 
     private static UnityProfilerAnalyzeData ParseCsvProfiler(string text, string relPath)
     {
-        var lines = text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+        var lines = text.Replace("\r\n", "\n", StringComparison.Ordinal)
+            .Replace('\r', '\n')
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries);
         var frames = new List<double>();
         double totalGcKb = 0;
 
@@ -651,7 +653,9 @@ public sealed class UnityPerformanceAnalysisService
     private static UnityTestsParsePerformanceData ParseCsvBenchmarkResults(string rawText, string relPath)
     {
         var data = new UnityTestsParsePerformanceData { ResultsPath = relPath };
-        var lines = rawText.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+        var lines = rawText.Replace("\r\n", "\n", StringComparison.Ordinal)
+            .Replace('\r', '\n')
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries)
             .Select(l => l.Trim())
             .Where(l => !string.IsNullOrWhiteSpace(l) && !l.StartsWith('#'))
             .ToArray();
@@ -695,9 +699,12 @@ public sealed class UnityPerformanceAnalysisService
     private static UnityTestsParsePerformanceData ParseMarkdownBenchmarkResults(string rawText, string relPath)
     {
         var data = new UnityTestsParsePerformanceData { ResultsPath = relPath };
-        var lines = rawText.Split(['\r', '\n'], StringSplitOptions.None);
+        var lines = rawText.Replace("\r\n", "\n", StringComparison.Ordinal)
+            .Replace('\r', '\n')
+            .Split('\n', StringSplitOptions.None);
         int nameIdx = 0, valIdx = 1, minIdx = -1, p50Idx = -1, p95Idx = 2, p99Idx = -1, maxIdx = 3, stdDevIdx = -1, sampleCountIdx = -1, unitIdx = -1;
         var skipCurrentTable = false;
+        var currentSection = "MarkdownBenchmark";
 
         void ResetTableState()
         {
@@ -732,21 +739,24 @@ public sealed class UnityPerformanceAnalysisService
                 }
 
                 var lower = cells.Select(c => c.Trim('*', '`', ' ').ToLowerInvariant()).ToArray();
-                var hasMetricValueHeader = lower.Any(h => h is "mean" or "avg" or "average" or "frametimems" or "fps" or "p50" or "median" or "medianp50" or "p50ms" or "p95" or "p95ms" or "p99" or "p99ms" or "min" or "minms" or "max" or "maxms" or "stddev" or "std" or "sd" or "unit");
-                var hasMetadataHeaderKey = lower.Any(h => h is "key" or "property" or "field" or "item" or "setting" or "environment" or "param" or "parameter" or "info");
+                var compact = lower.Select(h => h.Replace(" ", string.Empty, StringComparison.Ordinal)
+                    .Replace("(", string.Empty, StringComparison.Ordinal)
+                    .Replace(")", string.Empty, StringComparison.Ordinal)).ToArray();
+                var hasMetricValueHeader = compact.Any(h => h is "mean" or "meanms" or "avg" or "avgms" or "average" or "averagems" or "frametimems" or "fps" or "p50" or "median" or "medianp50" or "p50ms" or "p95" or "p95ms" or "p99" or "p99ms" or "min" or "minms" or "max" or "maxms" or "stddev" or "std" or "sd" or "unit");
+                var hasMetadataHeaderKey = compact.Any(h => h is "key" or "property" or "field" or "item" or "setting" or "environment" or "param" or "parameter" or "info");
                 if (hasMetadataHeaderKey && !hasMetricValueHeader)
                 {
                     skipCurrentTable = true;
                     continue;
                 }
 
-                var hdrNameIdx = Array.FindIndex(lower, h => h is "metric" or "samplegroup" or "group" or "name" or "test" or "benchmark");
-                var hdrValIdx = Array.FindIndex(lower, h => h is "value" or "mean" or "avg" or "average" or "frametimems" or "fps");
-                var hdrMinIdx = Array.FindIndex(lower, h => h is "min" or "minms");
-                var hdrP50Idx = Array.FindIndex(lower, h => h is "p50" or "median" or "medianp50" or "p50ms");
-                var hdrP95Idx = Array.FindIndex(lower, h => h is "p95" or "p95ms");
-                var hdrP99Idx = Array.FindIndex(lower, h => h is "p99" or "p99ms");
-                var hdrMaxIdx = Array.FindIndex(lower, h => h is "max" or "maxms");
+                var hdrNameIdx = Array.FindIndex(compact, h => h is "metric" or "samplegroup" or "group" or "name" or "test" or "benchmark");
+                var hdrValIdx = Array.FindIndex(compact, h => h is "value" or "mean" or "meanms" or "avg" or "avgms" or "average" or "averagems" or "frametimems" or "fps");
+                var hdrMinIdx = Array.FindIndex(compact, h => h is "min" or "minms");
+                var hdrP50Idx = Array.FindIndex(compact, h => h is "p50" or "median" or "medianp50" or "p50ms");
+                var hdrP95Idx = Array.FindIndex(compact, h => h is "p95" or "p95ms");
+                var hdrP99Idx = Array.FindIndex(compact, h => h is "p99" or "p99ms");
+                var hdrMaxIdx = Array.FindIndex(compact, h => h is "max" or "maxms");
                 if (hdrNameIdx >= 0 && (hdrValIdx >= 0 || hdrP50Idx >= 0 || hdrP95Idx >= 0 || hdrMinIdx >= 0 || hdrMaxIdx >= 0))
                 {
                     skipCurrentTable = false;
@@ -765,9 +775,9 @@ public sealed class UnityPerformanceAnalysisService
                     p95Idx = hdrP95Idx;
                     p99Idx = hdrP99Idx;
                     maxIdx = hdrMaxIdx;
-                    stdDevIdx = Array.FindIndex(lower, h => h is "stddev" or "std" or "sd");
-                    sampleCountIdx = Array.FindIndex(lower, h => h is "samples" or "samplecount" or "count" or "n");
-                    unitIdx = Array.FindIndex(lower, h => h is "unit");
+                    stdDevIdx = Array.FindIndex(compact, h => h is "stddev" or "std" or "sd");
+                    sampleCountIdx = Array.FindIndex(compact, h => h is "samples" or "samplecount" or "count" or "n");
+                    unitIdx = Array.FindIndex(compact, h => h is "unit");
                     continue;
                 }
 
@@ -817,7 +827,7 @@ public sealed class UnityPerformanceAnalysisService
 
                         data.Metrics.Add(new UnityPerformanceSampleGroupMetric
                         {
-                            TestName = "MarkdownBenchmark",
+                            TestName = currentSection,
                             SampleGroup = metricName,
                             Unit = unit ?? InferUnitFromName(metricName),
                             SampleCount = sampleCount,
@@ -835,6 +845,16 @@ public sealed class UnityPerformanceAnalysisService
             }
 
             ResetTableState();
+
+            if (line.StartsWith("## ", StringComparison.Ordinal) || line.StartsWith("### ", StringComparison.Ordinal))
+            {
+                var heading = line.Trim('#', '*', '`', ' ', '\t');
+                if (!string.IsNullOrWhiteSpace(heading))
+                {
+                    currentSection = heading;
+                }
+                continue;
+            }
 
             if (line.StartsWith('#') || line.StartsWith('>') || line.StartsWith('`'))
             {
@@ -857,15 +877,16 @@ public sealed class UnityPerformanceAnalysisService
                     && !IsNonMetricMetadataValue(valStr)
                     && TryParseStrictMetricValue(valStr, out var val, out var unit))
                 {
-                    data.Metrics.Add(CreateSingleMetric("MarkdownBenchmark", key, unit ?? InferUnitFromName(key), val, val, val, val));
+                    data.Metrics.Add(CreateSingleMetric(currentSection, key, unit ?? InferUnitFromName(key), val, val, val, val));
                 }
             }
         }
 
         if (data.Metrics.Count > 0)
         {
-            data.TotalTests = 1;
-            data.PassedTests = 1;
+            var distinctTests = data.Metrics.Select(m => m.TestName).Distinct(StringComparer.Ordinal).Count();
+            data.TotalTests = distinctTests;
+            data.PassedTests = distinctTests;
         }
         return data;
     }

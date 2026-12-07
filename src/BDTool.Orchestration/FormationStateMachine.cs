@@ -113,7 +113,8 @@ internal static class FormationStateMachine
         FormationData formation,
         string taskId,
         string? agentId = null,
-        string? sessionId = null)
+        string? sessionId = null,
+        string? dispatchId = null)
     {
         EnsureFormationStatus(formation, FormationStatuses.InProgress, "Formation 当前状态不允许开始任务。");
         var task = RequireTask(formation, taskId);
@@ -142,9 +143,18 @@ internal static class FormationStateMachine
             attempt.SessionId = seat.SessionId;
         }
 
+        var now = DateTimeOffset.UtcNow;
         attempt.State = AttemptStates.ManualInProgress;
+        attempt.InitialState = FormationTaskStates.ManualInProgress;
+        if (!string.IsNullOrWhiteSpace(dispatchId))
+        {
+            attempt.DispatchId = dispatchId.Trim();
+        }
+
         task.State = FormationTaskStates.ManualInProgress;
-        task.UpdatedAt = DateTimeOffset.UtcNow;
+        task.UpdatedAt = now;
+        ConsumeHandoffs(formation, task.Id, "execute", now);
+        ConsumeHandoffs(formation, task.Id, "rework", now);
     }
 
     public static FormationAttemptData PrepareRuntimeDispatch(
@@ -301,10 +311,19 @@ internal static class FormationStateMachine
         };
         attempt.BoundAt = now;
         attempt.State = AttemptStates.Running;
+        attempt.InitialState = FormationTaskStates.Running;
+        if (string.IsNullOrWhiteSpace(attempt.DispatchId)
+            && !string.IsNullOrWhiteSpace(attestation.ToolCallId))
+        {
+            attempt.DispatchId = attestation.ToolCallId;
+        }
+
         seat.AgentId = attempt.AgentId;
         seat.SessionId = attempt.SessionId;
         task.State = FormationTaskStates.Running;
         task.UpdatedAt = now;
+        ConsumeHandoffs(formation, task.Id, "execute", now);
+        ConsumeHandoffs(formation, task.Id, "rework", now);
     }
 
     public static void Submit(
@@ -401,6 +420,16 @@ internal static class FormationStateMachine
 
         task.State = FormationTaskStates.Submitted;
         task.UpdatedAt = now;
+        ConsumeHandoffs(formation, task.Id, "execute", now);
+        ConsumeHandoffs(formation, task.Id, "rework", now);
+        EnqueueHandoff(
+            formation,
+            "review",
+            task,
+            fromSeatId: task.ExecutorSeatId,
+            targetSeatId: task.ReviewerSeatId,
+            submissionId: submission.Id,
+            timestamp: now);
     }
 
     public static void Review(
@@ -456,6 +485,7 @@ internal static class FormationStateMachine
 
         task.Reviews.Add(review);
         var now = review.CreatedAt;
+        ConsumeHandoffs(formation, task.Id, "review", now);
         if (review.Passed)
         {
             task.State = FormationTaskStates.Passed;
@@ -478,10 +508,21 @@ internal static class FormationStateMachine
                 formation.Status = FormationStatuses.Blocked;
                 formation.BlockedReason = ReviewRetryExceeded;
                 ClearActiveSeat(formation, task.ExecutorSeatId);
+                ConsumeHandoffs(formation, task.Id, timestamp: now);
             }
             else
             {
                 task.State = FormationTaskStates.NeedsRework;
+                EnqueueHandoff(
+                    formation,
+                    "rework",
+                    task,
+                    fromSeatId: review.ReviewerSeatId,
+                    targetSeatId: task.ExecutorSeatId,
+                    submissionId: review.SubmissionId,
+                    reviewId: review.Id,
+                    reworkInstruction: review.ReworkInstruction,
+                    timestamp: now);
             }
         }
 
@@ -590,10 +631,12 @@ internal static class FormationStateMachine
             return;
         }
 
+        var cancelNow = DateTimeOffset.UtcNow;
         CancelAttempts(task, TaskCancelled);
         task.State = FormationTaskStates.Cancelled;
-        task.UpdatedAt = DateTimeOffset.UtcNow;
+        task.UpdatedAt = cancelNow;
         ClearActiveSeat(formation, task.ExecutorSeatId);
+        ConsumeHandoffs(formation, task.Id, timestamp: cancelNow);
     }
 
     public static void ConfirmTaskCancellation(
@@ -616,13 +659,15 @@ internal static class FormationStateMachine
         var attempt = task.Attempts.LastOrDefault(item =>
             string.Equals(item.State, AttemptStates.CancelRequested, StringComparison.Ordinal))
             ?? throw Conflict("没有待确认的取消 Attempt。", taskId, "attempt");
+        var confirmNow = DateTimeOffset.UtcNow;
         attempt.State = AttemptStates.Cancelled;
-        attempt.CompletedAt = DateTimeOffset.UtcNow;
+        attempt.CompletedAt = confirmNow;
         attempt.FailureCode = "TASK_CANCELLED_CONFIRMED";
         attempt.CancellationEvidence = cancellationEvidence;
         task.State = FormationTaskStates.Cancelled;
-        task.UpdatedAt = DateTimeOffset.UtcNow;
+        task.UpdatedAt = confirmNow;
         ClearActiveSeat(formation, task.ExecutorSeatId);
+        ConsumeHandoffs(formation, task.Id, timestamp: confirmNow);
         if (string.Equals(formation.Status, FormationStatuses.CancelRequested, StringComparison.Ordinal)
             && formation.Tasks.All(item =>
                 string.Equals(item.State, FormationTaskStates.Cancelled, StringComparison.Ordinal)
@@ -662,9 +707,11 @@ internal static class FormationStateMachine
                 continue;
             }
 
+            var cancelAt = DateTimeOffset.UtcNow;
             CancelAttempts(task, FormationCancelled);
             task.State = FormationTaskStates.Cancelled;
-            task.UpdatedAt = DateTimeOffset.UtcNow;
+            task.UpdatedAt = cancelAt;
+            ConsumeHandoffs(formation, task.Id, timestamp: cancelAt);
         }
 
         var awaitingConfirmation = formation.Tasks.Any(item =>
@@ -707,6 +754,7 @@ internal static class FormationStateMachine
             task.State = FormationTaskStates.Cancelled;
             task.UpdatedAt = now;
             ClearActiveSeat(formation, task.ExecutorSeatId);
+            ConsumeHandoffs(formation, task.Id, timestamp: now);
         }
 
         formation.Status = FormationStatuses.TimedOut;
@@ -761,7 +809,80 @@ internal static class FormationStateMachine
             {
                 candidate.State = FormationTaskStates.Ready;
                 candidate.UpdatedAt = now;
+                EnqueueHandoff(
+                    formation,
+                    "execute",
+                    candidate,
+                    fromSeatId: "coordinator",
+                    targetSeatId: candidate.ExecutorSeatId,
+                    timestamp: now);
             }
+        }
+    }
+
+    public static void EnqueueHandoff(
+        FormationData formation,
+        string kind,
+        FormationTaskData task,
+        string fromSeatId,
+        string targetSeatId,
+        string submissionId = "",
+        string reviewId = "",
+        string reworkInstruction = "",
+        DateTimeOffset? timestamp = null)
+    {
+        var normalizedSubmissionId = submissionId ?? string.Empty;
+        var normalizedReviewId = reviewId ?? string.Empty;
+        var duplicate = formation.Handoffs.Any(h =>
+            !h.Consumed
+            && string.Equals(h.TaskId, task.Id, StringComparison.Ordinal)
+            && string.Equals(h.Kind, kind, StringComparison.Ordinal)
+            && string.Equals(h.SubmissionId, normalizedSubmissionId, StringComparison.Ordinal)
+            && string.Equals(h.ReviewId, normalizedReviewId, StringComparison.Ordinal));
+        if (duplicate)
+        {
+            return;
+        }
+
+        formation.Handoffs.Add(new FormationHandoffItem
+        {
+            Id = FormationRepository.NextId("handoff"),
+            Kind = kind,
+            TaskId = task.Id,
+            TaskTitle = task.Title,
+            FromSeatId = fromSeatId ?? string.Empty,
+            TargetSeatId = targetSeatId ?? string.Empty,
+            SubmissionId = normalizedSubmissionId,
+            ReviewId = normalizedReviewId,
+            ReworkInstruction = reworkInstruction ?? string.Empty,
+            Consumed = false,
+            CreatedAt = timestamp ?? DateTimeOffset.UtcNow
+        });
+    }
+
+    public static void ConsumeHandoffs(
+        FormationData formation,
+        string taskId,
+        string? kind = null,
+        DateTimeOffset? timestamp = null)
+    {
+        var now = timestamp ?? DateTimeOffset.UtcNow;
+        foreach (var handoff in formation.Handoffs)
+        {
+            if (handoff.Consumed
+                || !string.Equals(handoff.TaskId, taskId, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (kind is not null
+                && !string.Equals(handoff.Kind, kind, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            handoff.Consumed = true;
+            handoff.ConsumedAt = now;
         }
     }
 

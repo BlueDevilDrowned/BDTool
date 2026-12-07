@@ -162,6 +162,7 @@ public sealed class Stage18CollaborationAndLeaseTests : IDisposable
             }, NewActivity("claim"), CancellationToken.None));
         Assert.Equal(OperationStatus.Completed, claimRes.Status);
         Assert.Equal(FormationTaskStates.ManualInProgress, claimRes.Data.TaskState);
+        Assert.Contains("Assets/Scripts/PlayerJump.cs", claimRes.Data.AcquiredLeases);
 
         var submitRes = Assert.IsType<OperationResult<FormationTaskOperationData>>(
             await runtime.Gateway.ExecuteAsync(new OperationRequest
@@ -180,6 +181,7 @@ public sealed class Stage18CollaborationAndLeaseTests : IDisposable
             }, NewActivity("submit"), CancellationToken.None));
         Assert.Equal(OperationStatus.Completed, submitRes.Status);
         Assert.Equal(FormationTaskStates.Submitted, submitRes.Data.TaskState);
+        Assert.Contains("Assets/Scripts/PlayerJump.cs", submitRes.Data.ReleasedLeases);
 
         var reviewRes = Assert.IsType<OperationResult<FormationTaskOperationData>>(
             await runtime.Gateway.ExecuteAsync(new OperationRequest
@@ -208,7 +210,7 @@ public sealed class Stage18CollaborationAndLeaseTests : IDisposable
             }, NewActivity("status"), CancellationToken.None));
         Assert.Equal(OperationStatus.Completed, statusRes.Status);
         Assert.Single(statusRes.Data.Formations);
-        Assert.Single(statusRes.Data.ActiveLeases);
+        Assert.Empty(statusRes.Data.ActiveLeases);
         Assert.Contains(statusRes.Data.CollaborationTrace, e => e.Kind == "task.submitted" && e.ToSeatId == "reviewer-1");
         Assert.Contains(statusRes.Data.CollaborationTrace, e => e.Kind == "task.review-passed");
 
@@ -238,7 +240,7 @@ public sealed class Stage18CollaborationAndLeaseTests : IDisposable
                     dryRun = false
                 })
             }, NewActivity("lease-rel"), CancellationToken.None));
-        Assert.True(releaseRes.Data.Released);
+        Assert.False(releaseRes.Data.Released);
     }
 
     [Fact]

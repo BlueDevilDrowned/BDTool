@@ -39,6 +39,7 @@ namespace BDTool.Contracts.Formation
         public List<FormationRecommendedHolderData> RecommendedHolders { get; set; } = new List<FormationRecommendedHolderData>();
         public int UncommittedChangesCount { get; set; }
         public string WorkspaceDirtySummary { get; set; } = string.Empty;
+        public List<FormationHandoffItem> PendingHandoffs { get; set; } = new List<FormationHandoffItem>();
         public string Message { get; set; } = string.Empty;
     }
 
@@ -64,6 +65,12 @@ namespace BDTool.Contracts.Formation
         public List<string> WritePaths { get; set; } = new List<string>();
         public string AgentId { get; set; } = string.Empty;
         public string SessionId { get; set; } = string.Empty;
+        public string AttemptId { get; set; } = string.Empty;
+        public string SubmissionId { get; set; } = string.Empty;
+        public string ReviewId { get; set; } = string.Empty;
+        public List<string> AcquiredLeases { get; set; } = new List<string>();
+        public List<string> ReleasedLeases { get; set; } = new List<string>();
+        public List<FormationHandoffItem> PendingHandoffs { get; set; } = new List<FormationHandoffItem>();
         public FormationEvidenceVerificationData? EvidenceVerification { get; set; }
     }
 
@@ -94,6 +101,8 @@ namespace BDTool.Contracts.Formation
         public List<string> ArtifactPaths { get; set; } = new List<string>();
         public bool UnityZeroErrorsVerified { get; set; }
         public List<string> UnverifiedItems { get; set; } = new List<string>();
+        public int BaselineExcludedCount { get; set; }
+        public List<string> BaselineExcludedFiles { get; set; } = new List<string>();
         public string Message { get; set; } = string.Empty;
     }
 

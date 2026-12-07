@@ -294,14 +294,14 @@ public static class BDToolComposition
         handlers.Register(new UnityCompileDiagnoseHandler(offlineCompileDiagnose));
         handlers.Register(new VerifyCodeChangeWorkflowHandler(jobStore, offlineCompileDiagnose));
         handlers.Register(new UnityPackageListHandler(unityPackages));
-        handlers.Register(new UnityPackageInstallHandler(unityPackages));
-        handlers.Register(new UnityPackageRemoveHandler(unityPackages));
-        handlers.Register(new UnityPluginSetupHandler(unityPackages));
+        handlers.Register(new UnityPackageInstallHandler(unityPackages, editorSlot));
+        handlers.Register(new UnityPackageRemoveHandler(unityPackages, editorSlot));
+        handlers.Register(new UnityPluginSetupHandler(unityPackages, editorSlot));
         handlers.Register(new UnityProjectSettingsHandler(localProjectSettings));
-        handlers.Register(new ProjectBootstrapHandler(bootstrapService));
+        handlers.Register(new ProjectBootstrapHandler(bootstrapService, editorSlot));
         handlers.Register(new ProjectGcHandler(new ProjectGcService()));
         handlers.Register(new UnityScriptCreateHandler());
-        handlers.Register(new UnityScriptRecompileHandler());
+        handlers.Register(new UnityScriptRecompileHandler(editorSlot));
         handlers.Register(new UnityScriptAttachHandler());
         handlers.Register(new AuthorScriptWorkflowHandler());
         handlers.Register(new UnityAssetFindHandler());
@@ -352,7 +352,7 @@ public static class BDToolComposition
         handlers.Register(new BDTool.Operations.Git.GitRestoreHandler(gitService));
         handlers.Register(new WorkspaceLeaseHandler(leaseService));
         handlers.Register(new BDTool.Operations.Formation.FormationStatusHandler(formationFactory, leaseService, gitService));
-        handlers.Register(new BDTool.Operations.Formation.FormationCreateHandler(formationFactory));
+        handlers.Register(new BDTool.Operations.Formation.FormationCreateHandler(formationFactory, gitService));
         handlers.Register(new BDTool.Operations.Formation.FormationSeatAssignHandler(formationFactory));
         handlers.Register(new BDTool.Operations.Formation.FormationSeatUpdateHandler(formationFactory));
         handlers.Register(new BDTool.Operations.Formation.FormationTaskCreateHandler(formationFactory));
@@ -362,8 +362,8 @@ public static class BDToolComposition
         handlers.Register(new BDTool.Operations.Formation.FormationPauseHandler(formationFactory));
         handlers.Register(new BDTool.Operations.Formation.FormationResumeHandler(formationFactory));
         handlers.Register(new BDTool.Operations.Formation.FormationCloseHandler(formationFactory, leaseService));
-        handlers.Register(new BDTool.Operations.Formation.FormationTaskClaimHandler(formationFactory));
-        handlers.Register(new BDTool.Operations.Formation.FormationTaskSubmitHandler(formationFactory));
+        handlers.Register(new BDTool.Operations.Formation.FormationTaskClaimHandler(formationFactory, leaseService));
+        handlers.Register(new BDTool.Operations.Formation.FormationTaskSubmitHandler(formationFactory, leaseService));
         handlers.Register(new BDTool.Operations.Formation.FormationTaskReviewHandler(formationFactory));
         handlers.Register(new BDTool.Operations.Formation.FormationReviewBundleHandler(formationFactory, leaseService, gitService));
         // 隔离移除没有普通 Handler，由同一绑定的专用路由执行；基础目录仍须与注册表完全一致。
@@ -969,7 +969,7 @@ public static class BDToolComposition
             : full;
     }
 
-    private const string BundledUnityPluginVersion = "0.3.2";
+    private const string BundledUnityPluginVersion = "0.3.3";
 
     private static ProviderDescriptor CalibrateDescriptorFromLocalPackages(
         ProviderDescriptor descriptor,
@@ -1187,6 +1187,25 @@ public static class BDToolComposition
             }
         }
 
+        public async Task RefreshAsync(
+            string? projectPath,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var effectiveProjectPath = string.IsNullOrWhiteSpace(projectPath)
+                ? _defaultProjectPath
+                : projectPath;
+            string preferredMode;
+            lock (_lock)
+            {
+                preferredMode = _editor is not null && string.Equals(_activeProviderId, "composite", StringComparison.Ordinal)
+                    ? "both"
+                    : "auto";
+            }
+
+            await ConnectAsync(preferredMode, effectiveProjectPath, cancellationToken).ConfigureAwait(false);
+        }
+
         public async Task<OperationResult<UnityEditorConnectData>> ConnectAsync(
             string? preferredProvider,
             string? projectPath,
@@ -1363,64 +1382,98 @@ public static class BDToolComposition
 
             foreach (var candidateId in candidates)
             {
-                IEditorKernel candidateKernel = string.Equals(candidateId, "akio", StringComparison.Ordinal)
-                    ? CreateAkioEditor(unityCliPath!, effectiveProjectPath, _options)
-                    : CreateOfficialEditor(effectiveProjectPath, _options);
-
-                try
+                var maxAttempts = string.Equals(candidateId, "akio", StringComparison.Ordinal) ? 2 : 1;
+                for (var attempt = 0; attempt < maxAttempts; attempt++)
                 {
-                    var descriptor = await candidateKernel.DescribeAsync(cancellationToken).ConfigureAwait(false);
-                    if (candidateKernel is AkioEditorKernel akioKernel)
+                    IEditorKernel candidateKernel = string.Equals(candidateId, "akio", StringComparison.Ordinal)
+                        ? CreateAkioEditor(unityCliPath!, effectiveProjectPath, _options)
+                        : CreateOfficialEditor(effectiveProjectPath, _options);
+
+                    try
                     {
-                        try
+                        var descriptor = await candidateKernel.DescribeAsync(cancellationToken).ConfigureAwait(false);
+                        if (candidateKernel is AkioEditorKernel akioKernel)
                         {
-                            var probe = await akioKernel.ProbeCapabilitiesAsync(effectiveProjectPath, cancellationToken)
-                                .ConfigureAwait(false);
-                            var coreVersion = probe.CoreVersion
-                                ?? TryReadLocalPackageJsonVersion(effectiveProjectPath, UnityPackageManagerService.BdtoolCorePackage);
-                            var adapterVersion = probe.AdapterVersion
-                                ?? TryReadLocalPackageJsonVersion(effectiveProjectPath, UnityPackageManagerService.BdtoolAkioAdapterPackage);
-                            descriptor = MergeAkioProbeSnapshot(descriptor, coreVersion, adapterVersion, probe.Capabilities);
+                            try
+                            {
+                                var probe = await akioKernel.ProbeCapabilitiesAsync(effectiveProjectPath, cancellationToken)
+                                    .ConfigureAwait(false);
+                                var coreVersion = probe.CoreVersion
+                                    ?? TryReadLocalPackageJsonVersion(effectiveProjectPath, UnityPackageManagerService.BdtoolCorePackage);
+                                var adapterVersion = probe.AdapterVersion
+                                    ?? TryReadLocalPackageJsonVersion(effectiveProjectPath, UnityPackageManagerService.BdtoolAkioAdapterPackage);
+                                descriptor = MergeAkioProbeSnapshot(descriptor, coreVersion, adapterVersion, probe.Capabilities);
+                            }
+                            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                            {
+                                throw;
+                            }
+                            catch
+                            {
+                                descriptor = CalibrateDescriptorFromLocalPackages(descriptor, effectiveProjectPath);
+                            }
                         }
-                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                        {
-                            throw;
-                        }
-                        catch
+                        else
                         {
                             descriptor = CalibrateDescriptorFromLocalPackages(descriptor, effectiveProjectPath);
                         }
-                    }
-                    else
-                    {
-                        descriptor = CalibrateDescriptorFromLocalPackages(descriptor, effectiveProjectPath);
-                    }
 
-                    var status = await candidateKernel.GetStatusAsync(
-                        new EditorStatusRequest { ProjectPath = effectiveProjectPath },
-                        cancellationToken).ConfigureAwait(false);
+                        var status = await candidateKernel.GetStatusAsync(
+                            new EditorStatusRequest { ProjectPath = effectiveProjectPath },
+                            cancellationToken).ConfigureAwait(false);
 
-                    var projectMatches = MatchesProjectPath(effectiveProjectPath, status.ProjectPath);
-                    var connected = string.Equals(status.State, "ready", StringComparison.Ordinal) && projectMatches;
-                    assembledResults.Add((candidateId, candidateKernel, descriptor, status));
-                    if (connected)
-                    {
-                        connectedResults.Add((candidateId, candidateKernel, descriptor, status));
+                        var projectMatches = MatchesProjectPath(effectiveProjectPath, status.ProjectPath);
+                        var connected = string.Equals(status.State, "ready", StringComparison.Ordinal) && projectMatches;
+                        assembledResults.Add((candidateId, candidateKernel, descriptor, status));
+                        if (connected)
+                        {
+                            connectedResults.Add((candidateId, candidateKernel, descriptor, status));
+                        }
+
+                        break;
                     }
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (TimeoutException ex)
-                {
-                    lastErrorCode = ErrorCodes.Timeout;
-                    lastErrorMessage = ex.Message;
-                }
-                catch (EditorException ex)
-                {
-                    lastErrorCode = ex.Code;
-                    lastErrorMessage = ex.Message;
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        if (candidateKernel is IDisposable disposableOnCancel)
+                        {
+                            disposableOnCancel.Dispose();
+                        }
+
+                        throw;
+                    }
+                    catch (TimeoutException ex)
+                    {
+                        if (candidateKernel is IDisposable disposableOnTimeout)
+                        {
+                            disposableOnTimeout.Dispose();
+                        }
+
+                        lastErrorCode = ErrorCodes.Timeout;
+                        lastErrorMessage = ex.Message;
+                        if (attempt + 1 < maxAttempts)
+                        {
+                            await Task.Delay(200, cancellationToken).ConfigureAwait(false);
+                            continue;
+                        }
+                    }
+                    catch (EditorException ex)
+                    {
+                        if (candidateKernel is IDisposable disposableOnEditorEx)
+                        {
+                            disposableOnEditorEx.Dispose();
+                        }
+
+                        lastErrorCode = ex.Code;
+                        lastErrorMessage = ex.Message;
+                        if (attempt + 1 < maxAttempts
+                            && ex.Code is ErrorCodes.Timeout or ErrorCodes.EditorNotReady or ErrorCodes.EditorDisconnected or ErrorCodes.ExecutionFailed)
+                        {
+                            await Task.Delay(200, cancellationToken).ConfigureAwait(false);
+                            continue;
+                        }
+
+                        break;
+                    }
                 }
             }
 
@@ -1448,9 +1501,7 @@ public static class BDToolComposition
                             compositeDesc.Limits[limitKey] = limitVal;
                         }
                     }
-                    var compositeStatus = await composite.GetStatusAsync(
-                        new EditorStatusRequest { ProjectPath = effectiveProjectPath },
-                        cancellationToken).ConfigureAwait(false);
+                    var compositeStatus = composite.MergeStatuses(officialEntry.Status, akioEntry.Status);
                     var isConnected = connectedResults.Count > 0;
                     SwapSlot(composite, compositeDesc);
                     return new OperationResult<UnityEditorConnectData>

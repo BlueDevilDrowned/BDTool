@@ -252,6 +252,16 @@ internal sealed class FormationScopeValidator
         .Select(value => value.Trim())
         .ToList();
 
+    public List<string> NormalizeAndValidateTaskWritePaths(
+        FormationSeatData executor,
+        string access,
+        List<string>? rawPaths)
+    {
+        var writePaths = NormalizeWorkspace(access, rawPaths, "task workspace");
+        EnsureWritePathsWithinSeat(executor, access, writePaths);
+        return writePaths;
+    }
+
     public void EnsureWritePathsWithinSeat(
         FormationSeatData seat,
         string access,
@@ -299,17 +309,28 @@ internal sealed class FormationScopeValidator
         FormationData formation,
         string newTaskId,
         string access,
-        List<string> writePaths)
+        List<string> writePaths,
+        IReadOnlyList<string>? dependsOn = null)
     {
         if (!string.Equals(access, WorkspaceAccesses.Write, StringComparison.Ordinal))
         {
             return;
         }
 
+        var effectiveDependsOn = dependsOn
+            ?? formation.Tasks.FirstOrDefault(t => string.Equals(t.Id, newTaskId, StringComparison.Ordinal))?.DependsOn;
+        var newTaskAncestors = GetTransitiveDependencies(formation, effectiveDependsOn, skipTaskId: newTaskId);
+
         foreach (var task in formation.Tasks.Where(t =>
                      !string.Equals(t.Id, newTaskId, StringComparison.Ordinal)
                      && IsActiveWriteTask(t)))
         {
+            if (newTaskAncestors.Contains(task.Id)
+                || GetTransitiveDependencies(formation, task.DependsOn, skipTaskId: null).Contains(newTaskId))
+            {
+                continue;
+            }
+
             foreach (var path in writePaths)
             {
                 if (task.Workspace.WritePaths.Any(existing => PathsOverlap(existing, path)))
@@ -321,6 +342,57 @@ internal sealed class FormationScopeValidator
                 }
             }
         }
+    }
+
+    private static HashSet<string> GetTransitiveDependencies(
+        FormationData formation,
+        IReadOnlyList<string>? initialDependsOn,
+        string? skipTaskId)
+    {
+        var result = new HashSet<string>(StringComparer.Ordinal);
+        if (initialDependsOn is null || initialDependsOn.Count == 0)
+        {
+            return result;
+        }
+
+        var queue = new Queue<string>();
+        foreach (var depId in initialDependsOn)
+        {
+            if (!string.IsNullOrWhiteSpace(depId))
+            {
+                queue.Enqueue(depId);
+            }
+        }
+
+        while (queue.Count > 0)
+        {
+            var current = queue.Dequeue();
+            if (!result.Add(current))
+            {
+                continue;
+            }
+
+            if (skipTaskId is not null && string.Equals(current, skipTaskId, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var depTask = formation.Tasks.FirstOrDefault(t => string.Equals(t.Id, current, StringComparison.Ordinal));
+            if (depTask is null)
+            {
+                continue;
+            }
+
+            foreach (var next in depTask.DependsOn)
+            {
+                if (!string.IsNullOrWhiteSpace(next) && !result.Contains(next))
+                {
+                    queue.Enqueue(next);
+                }
+            }
+        }
+
+        return result;
     }
 
     private static bool IsActiveWriteTask(FormationTaskData task) =>

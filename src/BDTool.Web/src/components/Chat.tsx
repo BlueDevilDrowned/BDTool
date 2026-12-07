@@ -15,6 +15,7 @@ import { ArtifactImagePreview } from './ArtifactImagePreview'
 import { DraftImages, MessageImages } from './ChatImages'
 import { DraftContextChips, MessageContextChips, SeatLinkedContextBar } from './ContextAttachments'
 import { ChatOutputContext, OutputMedia } from './ChatOutput'
+import type { OpenOutputTarget } from './ChatOutput'
 import { Markdown } from './Markdown'
 import { useContextMenu } from './ContextMenu'
 import { StyledSelect } from './StyledSelect'
@@ -465,9 +466,10 @@ const TimelineTurn = memo(function TimelineTurn({ entries, seatId, workbench, ta
       (item.status !== 'streaming' || (item.seq <= left.revealThrough) === (item.seq <= right.revealThrough))
   }))
 
-export const Chat = memo(function Chat({ workbench, seat, title, target, transcript, online, collapseSteps, typewriter, defaultPermissionMode }: {
+export const Chat = memo(function Chat({ workbench, seat, title, target, transcript, online, collapseSteps, typewriter, defaultPermissionMode, onOpenOutput }: {
   workbench: Workbench; seat: WorkbenchSeatSession; title: string; target?: WorkbenchAgentTarget; transcript: Transcript; online: boolean
   collapseSteps: boolean; typewriter: boolean; defaultPermissionMode: WorkbenchPermissionMode
+  onOpenOutput?: (target: OpenOutputTarget) => void
 }) {
   const scroller = useRef<HTMLDivElement>(null)
   const content = useRef<HTMLDivElement>(null)
@@ -504,7 +506,10 @@ export const Chat = memo(function Chat({ workbench, seat, title, target, transcr
   // 有计划且本轮仍在执行工具时 过程步骤移到计划卡片下方 轮次出现最终回复后归位
   const detachProcess = !!plan?.steps.length && !!activeTurn && lastTurn?.[0].item.turnId === activeTurn && !lastProcess?.answer && !!lastProcess?.process.length
   const hasContent = turns.length > 0 || unboundFailures.length > 0 || !!plan?.steps.length
-  const outputContext = useMemo(() => ({ seatId: seat.id, workspaceId: seat.workspaceId, api: workbench.api }), [seat.id, seat.workspaceId, workbench.api])
+  const outputContext = useMemo(
+    () => ({ seatId: seat.id, workspaceId: seat.workspaceId, api: workbench.api, openOutput: onOpenOutput }),
+    [seat.id, seat.workspaceId, workbench.api, onOpenOutput],
+  )
 
   useLayoutEffect(() => {
     const list = scroller.current

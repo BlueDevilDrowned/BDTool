@@ -52,6 +52,7 @@ public static class FormationCollaborationTraceBuilder
 
             foreach (var attempt in task.Attempts)
             {
+                var sessionSuffix = string.IsNullOrWhiteSpace(attempt.SessionId) ? string.Empty : $", session={attempt.SessionId}";
                 events.Add(new FormationCollaborationEvent
                 {
                     Timestamp = attempt.StartedAt,
@@ -61,7 +62,7 @@ public static class FormationCollaborationTraceBuilder
                     FromSeatId = task.ExecutorSeatId,
                     ToSeatId = task.ExecutorSeatId,
                     ActorId = string.IsNullOrWhiteSpace(attempt.ActorId) ? task.ExecutorSeatId : attempt.ActorId,
-                    Summary = $"认领并执行「{task.Title}」（状态：{attempt.State}）"
+                    Summary = $"认领任务「{task.Title}」（attempt={attempt.Id}, mode={attempt.DispatchMode}{sessionSuffix}）"
                 });
             }
 

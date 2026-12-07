@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { KeyboardEvent, MouseEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { Copy, ExternalLink, FolderOpen, Image as ImageIcon } from 'lucide-react'
+import { Copy, ExternalLink, Eye, FolderOpen, Image as ImageIcon } from 'lucide-react'
 import type { WorkbenchOutputPreview, WorkbenchOutputReference } from '../types/workbench'
 import { errorText } from '../lib/api'
 import type { WorkbenchApi } from '../lib/api'
@@ -10,7 +10,20 @@ import { openWebOutput } from '../lib/outputLinks'
 import type { MediaKind, OutputLink } from '../lib/outputLinks'
 import { Dialog } from './ui'
 
-export const ChatOutputContext = createContext<{ seatId: string; workspaceId?: string; api: WorkbenchApi } | undefined>(undefined)
+export type OpenOutputTarget = {
+  path?: string
+  itemId?: string
+  line?: number
+  endLine?: number
+  label?: string
+}
+
+export const ChatOutputContext = createContext<{
+  seatId: string
+  workspaceId?: string
+  api: WorkbenchApi
+  openOutput?: (target: OpenOutputTarget) => void
+} | undefined>(undefined)
 
 type MenuAction = { label: string; icon: typeof Copy; run: () => void | Promise<void> }
 export type OutputMenuState = { x: number; y: number; anchor: HTMLElement; actions: MenuAction[] }
@@ -71,8 +84,13 @@ export function OutputMenu({ menu, close, onError }: {
   </div>, anchor.closest('dialog[open]') ?? document.body)
 }
 
-export function outputLinkActions(link: OutputLink, reveal: () => void | Promise<void>): MenuAction[] {
+export function outputLinkActions(
+  link: OutputLink,
+  reveal: () => void | Promise<void>,
+  openInSidebar?: () => void | Promise<void>,
+): MenuAction[] {
   return 'path' in link ? [
+    ...(openInSidebar ? [{ label: '在侧边栏预览', icon: Eye, run: openInSidebar }] : []),
     { label: '在资源管理器中显示', icon: FolderOpen, run: reveal },
     { label: '复制文件路径', icon: Copy, run: () => copyText(link.path) },
   ] : [
@@ -96,6 +114,8 @@ export function OutputMedia({ kind, link, itemId, label }: {
   const remote = link && 'url' in link ? link.url : undefined
   const source = remote ?? resolved?.url
   const title = path ?? resolved?.path ?? remote ?? label
+  const savedPath = path ?? resolved?.path
+  const canSidebarPreview = !!context?.openOutput && !!(savedPath ?? itemId)
 
   useEffect(() => {
     const element = node.current
@@ -120,9 +140,13 @@ export function OutputMedia({ kind, link, itemId, label }: {
 
   function showMenu(event: MouseEvent | KeyboardEvent) {
     const reference: WorkbenchOutputReference | undefined = path ? { path } : itemId ? { itemId } : undefined
-    const savedPath = path ?? resolved?.path
     const actions = remote ? outputLinkActions({ url: remote }, () => {})
       : reference && context ? [
+        ...(canSidebarPreview ? [{
+          label: '在侧边栏预览',
+          icon: Eye,
+          run: () => context.openOutput!({ path: savedPath, itemId, label }),
+        }] : []),
         { label: '在资源管理器中显示', icon: FolderOpen, run: () => context.api.revealOutput(context.seatId, reference) },
         ...(savedPath ? [{ label: '复制文件路径', icon: Copy, run: () => copyText(savedPath) }] : []),
       ] : []
@@ -136,7 +160,11 @@ export function OutputMedia({ kind, link, itemId, label }: {
 
   const fail = () => { setPreviewFailed(true); setError('无法预览此媒体，文件可能已移动或格式不受支持') }
   return <span ref={node} className="chat-output" title={title} onContextMenu={showMenu} onKeyDown={showMenu} tabIndex={kind === 'image' && source && !previewFailed ? undefined : 0}>
-    {source && !previewFailed ? kind === 'image' ? <button type="button" className="output-image-button" aria-label={label} onClick={() => setZoom(true)}>
+    {source && !previewFailed ? kind === 'image' ? <button type="button" className="output-image-button" aria-label={label}
+        onClick={() => {
+          if (canSidebarPreview) context.openOutput!({ path: savedPath, itemId, label })
+          else setZoom(true)
+        }}>
         <img src={source} alt={label} loading="lazy" decoding="async" referrerPolicy="no-referrer" onError={fail} />
       </button> : kind === 'video' ? <video src={source} aria-label={label} controls playsInline preload="metadata" onError={fail} />
         : <audio src={source} aria-label={label} controls preload="metadata" onError={fail} />

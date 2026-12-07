@@ -41,8 +41,18 @@ namespace BDTool.Contracts.Unity
         public string ComponentType { get; set; } = string.Empty;
         public string ComponentShortName { get; set; } = string.Empty;
         public int ComponentIndex { get; set; }
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
         public string? GlobalObjectId { get; set; }
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
         public string? InstanceId { get; set; }
+
         public int PropertyCount { get; set; }
         public bool Truncated { get; set; }
         public List<UnitySerializedPropertyEntry> Properties { get; set; } = new List<UnitySerializedPropertyEntry>();
@@ -91,12 +101,33 @@ namespace BDTool.Contracts.Unity
         public string ComponentType { get; set; } = string.Empty;
         public string ComponentShortName { get; set; } = string.Empty;
         public int ComponentIndex { get; set; }
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
         public string? GlobalObjectId { get; set; }
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
         public string? InstanceId { get; set; }
+
         public int PropertyCount { get; set; }
         public bool Truncated { get; set; }
         public List<UnitySerializedPropertyEntry> Properties { get; set; } = new List<UnitySerializedPropertyEntry>();
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
         public string? ErrorCode { get; set; }
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
         public string? ErrorMessage { get; set; }
     }
 
@@ -106,7 +137,12 @@ namespace BDTool.Contracts.Unity
     public sealed class UnitySerializedPropertyEntry
     {
         public string PropertyPath { get; set; } = string.Empty;
-        public string Name { get; set; } = string.Empty;
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
+        public string? Name { get; set; } = string.Empty;
 
 #if NET10_0
         [System.Text.Json.Serialization.JsonIgnore(
@@ -114,14 +150,58 @@ namespace BDTool.Contracts.Unity
 #endif
         public string? DisplayName { get; set; } = string.Empty;
 
-        public string PropertyType { get; set; } = string.Empty;
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
+        public string? PropertyType { get; set; } = string.Empty;
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+#endif
         public int Depth { get; set; }
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+#endif
         public bool IsArray { get; set; }
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
         public int? ArraySize { get; set; }
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
         public string? ValueText { get; set; }
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
         public string? EnumName { get; set; }
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
         public int? EnumIndex { get; set; }
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
         public UnitySerializedObjectRef? ObjectReference { get; set; }
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+#endif
         public bool ChildrenTruncated { get; set; }
     }
 
@@ -132,11 +212,41 @@ namespace BDTool.Contracts.Unity
     {
         public string Name { get; set; } = string.Empty;
         public string TypeName { get; set; } = string.Empty;
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
         public string? AssetPath { get; set; }
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
         public string? Guid { get; set; }
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
         public long? LocalFileId { get; set; }
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
         public string? InstanceId { get; set; }
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
         public string? GlobalObjectId { get; set; }
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+#endif
         public bool IsMissingReference { get; set; }
     }
 }

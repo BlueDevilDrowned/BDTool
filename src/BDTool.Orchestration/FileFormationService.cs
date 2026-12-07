@@ -76,7 +76,12 @@ public sealed class FileFormationService : IFormationService
                 _validator.ValidateIdentifier(request.TaskId, "taskId");
                 var agentId = _validator.NormalizeOptionalHostIdentity(request.AgentId, "agentId");
                 var sessionId = _validator.NormalizeOptionalHostIdentity(request.SessionId, "sessionId");
-                FormationStateMachine.StartManual(formation, request.TaskId, agentId, sessionId);
+                FormationStateMachine.StartManual(
+                    formation,
+                    request.TaskId,
+                    agentId,
+                    sessionId,
+                    request.DispatchId);
             },
             cancellationToken);
 
@@ -581,11 +586,44 @@ public sealed class FileFormationService : IFormationService
             }
 
             var now = DateTimeOffset.UtcNow;
+            var baselineDirtyPaths = new List<string>();
+            foreach (var rawPath in _validator.CleanStrings(request.BaselineDirtyPaths))
+            {
+                var normalized = rawPath.Replace('\\', '/');
+                if (!baselineDirtyPaths.Contains(normalized, StringComparer.OrdinalIgnoreCase))
+                {
+                    baselineDirtyPaths.Add(normalized);
+                }
+            }
+
+            var baselineDirtyHashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (request.BaselineDirtyHashes is not null)
+            {
+                foreach (var (key, val) in request.BaselineDirtyHashes)
+                {
+                    if (string.IsNullOrWhiteSpace(key))
+                    {
+                        continue;
+                    }
+
+                    var normalizedKey = key.Trim().Replace('\\', '/');
+                    baselineDirtyHashes[normalizedKey] = string.IsNullOrWhiteSpace(val)
+                        ? string.Empty
+                        : val.Trim().ToLowerInvariant();
+                    if (!baselineDirtyPaths.Contains(normalizedKey, StringComparer.OrdinalIgnoreCase))
+                    {
+                        baselineDirtyPaths.Add(normalizedKey);
+                    }
+                }
+            }
+
             var formation = new FormationData
             {
                 Id = request.FormationId,
                 Objective = objective,
                 Budget = budget,
+                BaselineDirtyPaths = baselineDirtyPaths,
+                BaselineDirtyHashes = baselineDirtyHashes,
                 CreatedAt = now,
                 UpdatedAt = now
             };
@@ -791,16 +829,10 @@ public sealed class FileFormationService : IFormationService
             formation,
             request.ReviewerSeatId,
             SeatRoles.Reviewer);
-        var writePaths = _validator.NormalizeWorkspace(
+        var writePaths = _validator.NormalizeAndValidateTaskWritePaths(
+            executor,
             request.Access,
-            request.WritePaths,
-            "task workspace");
-        _validator.EnsureWritePathsWithinSeat(executor, request.Access, writePaths);
-        _validator.EnsureNoTaskWriteOverlap(
-            formation,
-            request.TaskId,
-            request.Access,
-            writePaths);
+            request.WritePaths);
         if (request.ReviewRetryMax < 0
             || request.ReviewRetryMax > formation.Budget.ReviewRetryMax)
         {
@@ -810,12 +842,18 @@ public sealed class FileFormationService : IFormationService
         }
 
         var dependsOn = ValidateDependsOn(formation, request.TaskId, request.DependsOn);
+        _validator.EnsureNoTaskWriteOverlap(
+            formation,
+            request.TaskId,
+            request.Access,
+            writePaths,
+            dependsOn);
         var initialState = dependsOn.All(depId => FormationStateMachine.IsDependencyPassed(formation, depId))
             ? FormationTaskStates.Ready
             : FormationTaskStates.Blocked;
 
         var now = DateTimeOffset.UtcNow;
-        formation.Tasks.Add(new FormationTaskData
+        var addedTask = new FormationTaskData
         {
             Id = request.TaskId,
             Title = title,
@@ -834,7 +872,18 @@ public sealed class FileFormationService : IFormationService
             ReviewRetryMax = request.ReviewRetryMax,
             CreatedAt = now,
             UpdatedAt = now
-        });
+        };
+        formation.Tasks.Add(addedTask);
+        if (string.Equals(initialState, FormationTaskStates.Ready, StringComparison.Ordinal))
+        {
+            FormationStateMachine.EnqueueHandoff(
+                formation,
+                "execute",
+                addedTask,
+                fromSeatId: "coordinator",
+                targetSeatId: executor.Id,
+                timestamp: now);
+        }
     }
 
     private void UpdateSeat(FormationData formation, UpdateSeatRequest request)
@@ -1002,8 +1051,12 @@ public sealed class FileFormationService : IFormationService
             }
         }
 
+        var nextDependsOn = request.DependsOn is not null
+            ? ValidateDependsOn(formation, task.Id, request.DependsOn)
+            : task.DependsOn;
+
         _validator.EnsureWritePathsWithinSeat(executor, nextAccess, nextWritePaths);
-        _validator.EnsureNoTaskWriteOverlap(formation, task.Id, nextAccess, nextWritePaths);
+        _validator.EnsureNoTaskWriteOverlap(formation, task.Id, nextAccess, nextWritePaths, nextDependsOn);
 
         if (request.ReviewRetryMax.HasValue)
         {
@@ -1016,7 +1069,7 @@ public sealed class FileFormationService : IFormationService
 
         if (request.DependsOn is not null)
         {
-            task.DependsOn = ValidateDependsOn(formation, task.Id, request.DependsOn);
+            task.DependsOn = nextDependsOn;
             if (task.State is FormationTaskStates.Ready or FormationTaskStates.Blocked)
             {
                 task.State = FormationStateMachine.AreDependenciesSatisfied(formation, task)
@@ -1174,6 +1227,16 @@ public sealed class FileFormationService : IFormationService
         var artifactPaths = NormalizeOptionalArtifactPaths(request.ArtifactPaths);
         var artifacts = _validator.ValidateArtifacts(request.Artifacts);
 
+        var fileFingerprints = (request.FileFingerprints ?? new List<FormationFileFingerprint>())
+            .Where(fp => !string.IsNullOrWhiteSpace(fp.Path) && !string.IsNullOrWhiteSpace(fp.Sha256))
+            .Select(fp => new FormationFileFingerprint
+            {
+                Path = fp.Path.Trim().Replace('\\', '/'),
+                Sha256 = fp.Sha256.Trim().ToLowerInvariant(),
+                CapturedAt = fp.CapturedAt == default ? now : fp.CapturedAt
+            })
+            .ToList();
+
         var submission = new FormationSubmissionData
         {
             Id = FormationRepository.NextId("submission"),
@@ -1187,6 +1250,7 @@ public sealed class FileFormationService : IFormationService
             TestJobIds = testJobIds,
             ArtifactPaths = artifactPaths,
             Artifacts = artifacts,
+            FileFingerprints = fileFingerprints,
             Unverified = _validator.CleanStrings(request.Unverified),
             CreatedAt = now
         };

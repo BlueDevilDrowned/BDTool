@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 
 namespace BDTool.Contracts.Formation
@@ -8,6 +9,9 @@ namespace BDTool.Contracts.Formation
         public string Objective { get; set; } = string.Empty;
         public string RequestId { get; set; } = string.Empty;
         public FormationBudgetData? Budget { get; set; }
+        public List<string> BaselineDirtyPaths { get; set; } = new List<string>();
+        public Dictionary<string, string> BaselineDirtyHashes { get; set; } =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     }
 
     public sealed class AddSeatRequest
@@ -53,6 +57,7 @@ namespace BDTool.Contracts.Formation
         public string ActorId { get; set; } = "manual-user";
         public string AgentId { get; set; } = string.Empty;
         public string SessionId { get; set; } = string.Empty;
+        public string DispatchId { get; set; } = string.Empty;
 
         /// <summary>仅用于返工：在锁内校验用户确认的失败审核。null 保留旧客户端语义。</summary>
         public string? ExpectedReviewId { get; set; }
@@ -71,6 +76,8 @@ namespace BDTool.Contracts.Formation
         public List<string> ArtifactPaths { get; set; } = new List<string>();
         public List<FormationArtifactData> Artifacts { get; set; } =
             new List<FormationArtifactData>();
+        public List<FormationFileFingerprint> FileFingerprints { get; set; } =
+            new List<FormationFileFingerprint>();
         public List<string> Unverified { get; set; } = new List<string>();
     }
 

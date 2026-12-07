@@ -980,17 +980,10 @@ namespace BDTool.UnityCore
             var subScenes = new List<EcsSubSceneInfoModel>();
             int max = request.MaxResults <= 0 ? 100 : Math.Min(request.MaxResults, 500);
 
-            IEnumerable allWorlds = null;
             try
             {
-                allWorlds = worldType.GetProperty("All", BindingFlags.Public | BindingFlags.Static)?.GetValue(null) as IEnumerable;
-            }
-            catch
-            {
-            }
-
-            if (allWorlds != null)
-            {
+                object allWorldsObj = worldType.GetProperty("All", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
+                List<object> allWorlds = EnumerateCollectionSafely(allWorldsObj);
                 foreach (object world in allWorlds)
                 {
                     if (world == null) continue;
@@ -1017,38 +1010,37 @@ namespace BDTool.UnityCore
                     int sysCount = 0;
                     try
                     {
-                        if (world.GetType().GetProperty("Systems", BindingFlags.Public | BindingFlags.Instance)?.GetValue(world) is IEnumerable sysEnum)
+                        object sysObj = world.GetType().GetProperty("Systems", BindingFlags.Public | BindingFlags.Instance)?.GetValue(world);
+                        List<object> sysList = EnumerateCollectionSafely(sysObj);
+                        foreach (object sys in sysList)
                         {
-                            foreach (object sys in sysEnum)
+                            if (sys == null) continue;
+                            sysCount++;
+                            if (action == "systems" && systems.Count < max)
                             {
-                                if (sys == null) continue;
-                                sysCount++;
-                                if (action == "systems" && systems.Count < max)
+                                string sysName = string.Empty;
+                                bool enabled = true;
+                                try
                                 {
-                                    string sysName = string.Empty;
-                                    bool enabled = true;
-                                    try
+                                    Type sysType = sys.GetType();
+                                    sysName = sysType.FullName ?? sysType.Name;
+                                    PropertyInfo enabledProp = sysType.GetProperty("Enabled", BindingFlags.Public | BindingFlags.Instance);
+                                    if (enabledProp != null && enabledProp.GetValue(sys) is bool e)
                                     {
-                                        Type sysType = sys.GetType();
-                                        sysName = sysType.FullName ?? sysType.Name;
-                                        PropertyInfo enabledProp = sysType.GetProperty("Enabled", BindingFlags.Public | BindingFlags.Instance);
-                                        if (enabledProp != null && enabledProp.GetValue(sys) is bool e)
-                                        {
-                                            enabled = e;
-                                        }
+                                        enabled = e;
                                     }
-                                    catch
-                                    {
-                                        enabled = true;
-                                    }
-
-                                    systems.Add(new EcsSystemInfoModel
-                                    {
-                                        WorldName = wName,
-                                        SystemName = string.IsNullOrEmpty(sysName) ? "(unknown)" : sysName,
-                                        Enabled = enabled
-                                    });
                                 }
+                                catch
+                                {
+                                    enabled = true;
+                                }
+
+                                systems.Add(new EcsSystemInfoModel
+                                {
+                                    WorldName = wName,
+                                    SystemName = string.IsNullOrEmpty(sysName) ? "(unknown)" : sysName,
+                                    Enabled = enabled
+                                });
                             }
                         }
                     }
@@ -1139,6 +1131,9 @@ namespace BDTool.UnityCore
                     });
                 }
             }
+            catch
+            {
+            }
 
             if (action == "subscenes")
             {
@@ -1185,6 +1180,99 @@ namespace BDTool.UnityCore
                 SubScenes = subScenes,
                 Message = $"Entities 已安装：发现 {worlds.Count} 个 World，{systems.Count} 个 System，{subScenes.Count} 个 SubScene。"
             };
+        }
+
+        private static List<object> EnumerateCollectionSafely(object collection)
+        {
+            var items = new List<object>();
+            if (collection == null)
+            {
+                return items;
+            }
+
+            Type type = collection.GetType();
+            PropertyInfo countProp = type.GetProperty("Count", BindingFlags.Public | BindingFlags.Instance);
+            MethodInfo getItem = type.GetMethod(
+                "get_Item",
+                BindingFlags.Public | BindingFlags.Instance,
+                null,
+                new[] { typeof(int) },
+                null);
+            if (countProp != null && countProp.PropertyType == typeof(int) && getItem != null)
+            {
+                int count = (int)countProp.GetValue(collection);
+                if (count > 0)
+                {
+                    items.Capacity = count;
+                }
+
+                for (int i = 0; i < count; i++)
+                {
+                    items.Add(getItem.Invoke(collection, new object[] { i }));
+                }
+
+                return items;
+            }
+
+            MethodInfo getEnumerator = type.GetMethod(
+                "GetEnumerator",
+                BindingFlags.Public | BindingFlags.Instance,
+                null,
+                Type.EmptyTypes,
+                null);
+            if (getEnumerator != null)
+            {
+                object enumerator = getEnumerator.Invoke(collection, null);
+                if (enumerator != null)
+                {
+                    try
+                    {
+                        Type enumType = enumerator.GetType();
+                        MethodInfo moveNext = enumType.GetMethod(
+                            "MoveNext",
+                            BindingFlags.Public | BindingFlags.Instance,
+                            null,
+                            Type.EmptyTypes,
+                            null);
+                        PropertyInfo currentProp = enumType.GetProperty(
+                            "Current",
+                            BindingFlags.Public | BindingFlags.Instance);
+                        if (moveNext != null && currentProp != null)
+                        {
+                            while (moveNext.Invoke(enumerator, null) is bool hasNext && hasNext)
+                            {
+                                items.Add(currentProp.GetValue(enumerator));
+                            }
+
+                            return items;
+                        }
+
+                        if (enumerator is IEnumerator stdEnumerator)
+                        {
+                            while (stdEnumerator.MoveNext())
+                            {
+                                items.Add(stdEnumerator.Current);
+                            }
+
+                            return items;
+                        }
+                    }
+                    finally
+                    {
+                        (enumerator as IDisposable)?.Dispose();
+                    }
+                }
+            }
+
+            if (collection is IEnumerable enumerable)
+            {
+                foreach (object item in enumerable)
+                {
+                    items.Add(item);
+                }
+            }
+
+            return items;
         }
     }
 

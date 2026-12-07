@@ -29,6 +29,9 @@ namespace BDTool.Contracts.Projects
     public sealed class ProjectCollaborationContext
     {
         public bool HostSubagentDispatchSupported { get; set; }
+        public bool CanDispatchDirectly { get; set; }
+        public bool CanBindFormationTasks { get; set; }
+        public bool CanAutoSchedule { get; set; }
         public string FallbackMode { get; set; } = "single-coordinator-sequential";
         public int ActiveFormationCount { get; set; }
         public List<string> ActiveFormationIds { get; set; } = new List<string>();

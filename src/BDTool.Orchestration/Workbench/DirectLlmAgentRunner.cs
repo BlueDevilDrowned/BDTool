@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using BDTool.Contracts.Workbench;
+using BDTool.Core.Workspace;
 
 namespace BDTool.Orchestration.Workbench;
 
@@ -14,10 +15,26 @@ public sealed class DirectLlmAgentRunner
 {
     private const int DefaultMaxToolRounds = 24;
     private const string SubagentDispatchToolName = "subagent__dispatch";
+    private const string SubagentStatusToolName = "subagent__status";
+    private const string SubagentWaitToolName = "subagent__wait";
+    private const string SubagentCancelToolName = "subagent__cancel";
     private const string ToolLimitSummaryInstruction =
         "Tool call round limit reached. Without calling any more tools, provide a concise, accurate final summary of what you observed, completed, and any remaining work.";
 
+    internal sealed record SubagentToolRequest(
+        string ToolName,
+        string SeatId,
+        string Prompt,
+        string? Role,
+        string? FormationId,
+        string? TaskId,
+        bool Async,
+        string? DispatchId,
+        IReadOnlyList<string>? DispatchIds,
+        int? TimeoutSeconds);
+
     private static readonly AsyncLocal<Func<string, string, string?, CancellationToken, Task<string>>?> s_ambientSubagentDispatcher = new();
+    private static readonly AsyncLocal<Func<SubagentToolRequest, CancellationToken, Task<string>>?> s_ambientSubagentBridge = new();
 
     private readonly IModelProfileStore _profileStore;
     private readonly GatewayToolBridge _toolBridge;
@@ -50,12 +67,48 @@ public sealed class DirectLlmAgentRunner
         return new SubagentScope(previous);
     }
 
+    internal static IDisposable BeginSubagentBridgeScope(Func<SubagentToolRequest, CancellationToken, Task<string>> bridge)
+    {
+        ArgumentNullException.ThrowIfNull(bridge);
+        var previous = s_ambientSubagentBridge.Value;
+        s_ambientSubagentBridge.Value = bridge;
+        return new SubagentBridgeScope(previous);
+    }
+
     private Func<string, string, string?, CancellationToken, Task<string>>? ResolveSubagentDispatcher() =>
         _dispatchSubagentAsync ?? s_ambientSubagentDispatcher.Value;
 
+    private bool HasSubagentSupport() =>
+        s_ambientSubagentBridge.Value is not null || ResolveSubagentDispatcher() is not null;
+
+    private static bool IsSubagentTool(string toolName) =>
+        toolName is SubagentDispatchToolName
+            or SubagentStatusToolName
+            or SubagentWaitToolName
+            or SubagentCancelToolName;
+
     private sealed class SubagentScope(Func<string, string, string?, CancellationToken, Task<string>>? previous) : IDisposable
     {
-        public void Dispose() => s_ambientSubagentDispatcher.Value = previous;
+        private bool _disposed;
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            s_ambientSubagentDispatcher.Value = previous;
+        }
+    }
+
+    private sealed class SubagentBridgeScope(Func<SubagentToolRequest, CancellationToken, Task<string>>? previous) : IDisposable
+    {
+        private bool _disposed;
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            s_ambientSubagentBridge.Value = previous;
+        }
     }
 
     public async Task RunTurnAsync(
@@ -82,10 +135,13 @@ public sealed class DirectLlmAgentRunner
                 : profile.ModelId.Trim());
         assistantMessage.ModelId = modelId;
 
-        var systemPrompt = BuildSystemPrompt(profile, request, ResolveSubagentDispatcher() is not null);
+        var systemPrompt = BuildSystemPrompt(profile, request, HasSubagentSupport());
         var permissionMode = request.PermissionMode;
         var traceId = string.IsNullOrWhiteSpace(turnId) ? Guid.NewGuid().ToString("N") : turnId;
-        var agentId = string.IsNullOrWhiteSpace(profile.Id) ? "direct-model" : profile.Id;
+        var ambientActor = FormationWorkspaceScopeGuard.GetCurrentActorScope();
+        var agentId = !string.IsNullOrWhiteSpace(ambientActor.AgentId)
+            ? ambientActor.AgentId
+            : (string.IsNullOrWhiteSpace(profile.Id) ? "direct-model" : profile.Id);
 
         try
         {
@@ -1056,7 +1112,7 @@ public sealed class DirectLlmAgentRunner
         CancellationToken cancellationToken)
     {
         var isContextTool = IsScopedContextTool(toolName);
-        var isSubagentTool = string.Equals(toolName, SubagentDispatchToolName, StringComparison.Ordinal);
+        var isSubagentTool = IsSubagentTool(toolName);
         var isMutating = !isContextTool && !isSubagentTool && GatewayToolBridge.IsEffectMutating(
             _toolBridge.GetToolDefinitions()
                 .FirstOrDefault(t => string.Equals(t.ToolName, toolName, StringComparison.Ordinal))
@@ -1084,7 +1140,7 @@ public sealed class DirectLlmAgentRunner
         var result = isContextTool
             ? ExecuteScopedContextTool(session, request, toolName, argumentsJson, callId)
             : isSubagentTool
-                ? await ExecuteSubagentDispatchToolAsync(toolName, argumentsJson, callId, cancellationToken).ConfigureAwait(false)
+                ? await ExecuteSubagentToolAsync(toolName, argumentsJson, callId, cancellationToken).ConfigureAwait(false)
                 : await _toolBridge.ExecuteToolAsync(
                     toolName,
                     argumentsJson,
@@ -1092,7 +1148,7 @@ public sealed class DirectLlmAgentRunner
                     projectPath,
                     permissionMode,
                     agentId,
-                    session.SessionId,
+                    FormationWorkspaceScopeGuard.GetCurrentActorScope().SessionId ?? session.SessionId,
                     traceId,
                     approveMutatingToolAsync,
                     cancellationToken).ConfigureAwait(false);
@@ -1305,7 +1361,7 @@ public sealed class DirectLlmAgentRunner
         if (hasSubagentDispatcher)
         {
             sb.AppendLine();
-            sb.AppendLine("Workbench multi-seat subagent dispatch is active: you may call subagent__dispatch(prompt, seatId?, role?) to delegate an isolated subtask turn to a formation/group seat or workspace worker and wait for its verified output.");
+            sb.AppendLine("Workbench multi-seat subagent dispatch is active: you may call subagent__dispatch(prompt, seatId?, role?, formationId?, taskId?, async?) to delegate an isolated subtask turn to a formation/group seat or workspace worker (set async=true for parallel execution and monitor with subagent__status, subagent__wait, subagent__cancel).");
         }
 
         return sb.ToString().Trim();
@@ -1729,7 +1785,7 @@ public sealed class DirectLlmAgentRunner
         }
     }
 
-    private static (string Name, string Description, JsonObject Schema) GetSubagentToolSchema(bool includeAdditionalProperties = true)
+    private static (string Name, string Description, JsonObject Schema) GetSubagentDispatchToolSchema(bool includeAdditionalProperties = true)
     {
         var schema = new JsonObject
         {
@@ -1750,6 +1806,21 @@ public sealed class DirectLlmAgentRunner
                 {
                     ["type"] = "string",
                     ["description"] = "Optional target role (e.g. 'executor', 'reviewer', 'outsider')."
+                },
+                ["formationId"] = new JsonObject
+                {
+                    ["type"] = "string",
+                    ["description"] = "Optional formation ID to bind this dispatch to an assigned formation task."
+                },
+                ["taskId"] = new JsonObject
+                {
+                    ["type"] = "string",
+                    ["description"] = "Optional formation task ID to bind runtime identity and transition to Running/ManualInProgress."
+                },
+                ["async"] = new JsonObject
+                {
+                    ["type"] = "boolean",
+                    ["description"] = "When true, starts the subagent turn in the background and returns immediately with a dispatchId receipt for parallel execution."
                 }
             },
             ["required"] = new JsonArray { "prompt" }
@@ -1761,64 +1832,161 @@ public sealed class DirectLlmAgentRunner
 
         return (
             SubagentDispatchToolName,
-            "Dispatch an isolated subtask turn to a workbench formation/group seat or workspace worker and wait for its completion output.",
+            "Dispatch an isolated subtask turn to a workbench formation/group seat or workspace worker (set async=true for non-blocking parallel dispatch).",
             schema);
+    }
+
+    private static IReadOnlyList<(string Name, string Description, JsonObject Schema)> GetSubagentBridgeToolSchemas(bool includeAdditionalProperties = true)
+    {
+        JsonObject BuildStatusSchema()
+        {
+            var s = new JsonObject
+            {
+                ["type"] = "object",
+                ["properties"] = new JsonObject
+                {
+                    ["dispatchId"] = new JsonObject
+                    {
+                        ["type"] = "string",
+                        ["description"] = "Dispatch ID returned by subagent__dispatch."
+                    }
+                },
+                ["required"] = new JsonArray { "dispatchId" }
+            };
+            if (includeAdditionalProperties) s["additionalProperties"] = false;
+            return s;
+        }
+
+        JsonObject BuildWaitSchema()
+        {
+            var s = new JsonObject
+            {
+                ["type"] = "object",
+                ["properties"] = new JsonObject
+                {
+                    ["dispatchId"] = new JsonObject
+                    {
+                        ["type"] = "string",
+                        ["description"] = "Single dispatch ID to wait on."
+                    },
+                    ["dispatchIds"] = new JsonObject
+                    {
+                        ["type"] = "array",
+                        ["items"] = new JsonObject { ["type"] = "string" },
+                        ["description"] = "List of dispatch IDs to wait for concurrently."
+                    },
+                    ["timeoutSeconds"] = new JsonObject
+                    {
+                        ["type"] = "integer",
+                        ["description"] = "Maximum seconds to wait (default 120, max 300)."
+                    }
+                }
+            };
+            if (includeAdditionalProperties) s["additionalProperties"] = false;
+            return s;
+        }
+
+        JsonObject BuildCancelSchema()
+        {
+            var s = new JsonObject
+            {
+                ["type"] = "object",
+                ["properties"] = new JsonObject
+                {
+                    ["dispatchId"] = new JsonObject
+                    {
+                        ["type"] = "string",
+                        ["description"] = "Dispatch ID of the running subagent turn to cancel."
+                    }
+                },
+                ["required"] = new JsonArray { "dispatchId" }
+            };
+            if (includeAdditionalProperties) s["additionalProperties"] = false;
+            return s;
+        }
+
+        return
+        [
+            GetSubagentDispatchToolSchema(includeAdditionalProperties),
+            (SubagentStatusToolName, "Query the current status and output of a subagent dispatch by dispatchId.", BuildStatusSchema()),
+            (SubagentWaitToolName, "Wait for one or more async subagent dispatches to complete.", BuildWaitSchema()),
+            (SubagentCancelToolName, "Cancel an in-flight async subagent dispatch.", BuildCancelSchema())
+        ];
+    }
+
+    private IReadOnlyList<(string Name, string Description, JsonObject Schema)> ResolveExposedSubagentSchemas(bool includeAdditionalProperties = true)
+    {
+        if (s_ambientSubagentBridge.Value is not null)
+        {
+            return GetSubagentBridgeToolSchemas(includeAdditionalProperties);
+        }
+
+        if (ResolveSubagentDispatcher() is not null)
+        {
+            return [GetSubagentDispatchToolSchema(includeAdditionalProperties)];
+        }
+
+        return [];
     }
 
     private void AppendSubagentToolsForOpenAiChat(JsonArray tools)
     {
-        if (ResolveSubagentDispatcher() is null) return;
-        var (name, desc, schema) = GetSubagentToolSchema();
-        tools.Add(new JsonObject
+        foreach (var (name, desc, schema) in ResolveExposedSubagentSchemas())
         {
-            ["type"] = "function",
-            ["function"] = new JsonObject
+            tools.Add(new JsonObject
             {
-                ["name"] = name,
-                ["description"] = desc,
-                ["parameters"] = schema
-            }
-        });
+                ["type"] = "function",
+                ["function"] = new JsonObject
+                {
+                    ["name"] = name,
+                    ["description"] = desc,
+                    ["parameters"] = schema
+                }
+            });
+        }
     }
 
     private void AppendSubagentToolsForOpenAiResponses(JsonArray tools)
     {
-        if (ResolveSubagentDispatcher() is null) return;
-        var (name, desc, schema) = GetSubagentToolSchema();
-        tools.Add(new JsonObject
+        foreach (var (name, desc, schema) in ResolveExposedSubagentSchemas())
         {
-            ["type"] = "function",
-            ["name"] = name,
-            ["description"] = desc,
-            ["parameters"] = schema
-        });
+            tools.Add(new JsonObject
+            {
+                ["type"] = "function",
+                ["name"] = name,
+                ["description"] = desc,
+                ["parameters"] = schema
+            });
+        }
     }
 
     private void AppendSubagentToolsForAnthropic(JsonArray tools)
     {
-        if (ResolveSubagentDispatcher() is null) return;
-        var (name, desc, schema) = GetSubagentToolSchema();
-        tools.Add(new JsonObject
+        foreach (var (name, desc, schema) in ResolveExposedSubagentSchemas())
         {
-            ["name"] = name,
-            ["description"] = desc,
-            ["input_schema"] = schema
-        });
+            tools.Add(new JsonObject
+            {
+                ["name"] = name,
+                ["description"] = desc,
+                ["input_schema"] = schema
+            });
+        }
     }
 
     private void AppendSubagentToolsForGemini(JsonArray declarations)
     {
-        if (ResolveSubagentDispatcher() is null) return;
-        var (name, desc, schema) = GetSubagentToolSchema(includeAdditionalProperties: false);
-        declarations.Add(new JsonObject
+        foreach (var (name, desc, schema) in ResolveExposedSubagentSchemas(includeAdditionalProperties: false))
         {
-            ["name"] = name,
-            ["description"] = desc,
-            ["parameters"] = schema
-        });
+            declarations.Add(new JsonObject
+            {
+                ["name"] = name,
+                ["description"] = desc,
+                ["parameters"] = schema
+            });
+        }
     }
 
-    private async Task<GatewayToolExecutionResult> ExecuteSubagentDispatchToolAsync(
+    private async Task<GatewayToolExecutionResult> ExecuteSubagentToolAsync(
         string toolName,
         string argumentsJson,
         string callId,
@@ -1835,8 +2003,9 @@ public sealed class DirectLlmAgentRunner
             IsMutating = false
         };
 
-        var dispatcher = ResolveSubagentDispatcher();
-        if (dispatcher is null)
+        var bridge = s_ambientSubagentBridge.Value;
+        var legacyDispatcher = ResolveSubagentDispatcher();
+        if (bridge is null && legacyDispatcher is null)
         {
             record.Status = "failed";
             record.ErrorCode = "SUBAGENT_DISPATCH_UNSUPPORTED";
@@ -1864,13 +2033,82 @@ public sealed class DirectLlmAgentRunner
             var role = root.ValueKind == JsonValueKind.Object && TryGetString(root, "role", out var r1)
                 ? r1
                 : null;
-
-            if (string.IsNullOrWhiteSpace(prompt))
+            var formationId = root.ValueKind == JsonValueKind.Object && TryGetString(root, "formationId", out var f1)
+                ? f1
+                : null;
+            var taskId = root.ValueKind == JsonValueKind.Object && TryGetString(root, "taskId", out var t1)
+                ? t1
+                : null;
+            var isAsync = root.ValueKind == JsonValueKind.Object
+                && root.TryGetProperty("async", out var asyncEl)
+                && asyncEl.ValueKind == JsonValueKind.True;
+            var dispatchId = root.ValueKind == JsonValueKind.Object && TryGetString(root, "dispatchId", out var d1)
+                ? d1
+                : null;
+            List<string>? dispatchIds = null;
+            if (root.ValueKind == JsonValueKind.Object
+                && root.TryGetProperty("dispatchIds", out var idsEl)
+                && idsEl.ValueKind == JsonValueKind.Array)
             {
-                throw new ArgumentException("prompt 不能为空");
+                dispatchIds = new List<string>();
+                foreach (var item in idsEl.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.String && item.GetString() is { Length: > 0 } idVal)
+                    {
+                        dispatchIds.Add(idVal.Trim());
+                    }
+                }
             }
 
-            var rawOutput = await dispatcher(seatId, prompt, role, cancellationToken).ConfigureAwait(false);
+            int? timeoutSeconds = root.ValueKind == JsonValueKind.Object
+                && root.TryGetProperty("timeoutSeconds", out var timeoutEl)
+                && timeoutEl.TryGetInt32(out var parsedTimeout)
+                ? parsedTimeout
+                : null;
+
+            switch (toolName)
+            {
+                case SubagentDispatchToolName when string.IsNullOrWhiteSpace(prompt):
+                    throw new ArgumentException("prompt 不能为空");
+                case SubagentStatusToolName when string.IsNullOrWhiteSpace(dispatchId):
+                    throw new ArgumentException("dispatchId 不能为空");
+                case SubagentCancelToolName when string.IsNullOrWhiteSpace(dispatchId):
+                    throw new ArgumentException("dispatchId 不能为空");
+                case SubagentWaitToolName when string.IsNullOrWhiteSpace(dispatchId) && (dispatchIds is null || dispatchIds.Count == 0):
+                    throw new ArgumentException("dispatchId 或 dispatchIds 不能为空");
+            }
+
+            string rawOutput;
+            if (bridge is not null)
+            {
+                var req = new SubagentToolRequest(
+                    toolName,
+                    seatId,
+                    prompt,
+                    role,
+                    formationId,
+                    taskId,
+                    isAsync,
+                    dispatchId,
+                    dispatchIds,
+                    timeoutSeconds);
+                rawOutput = await bridge(req, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                if (!string.Equals(toolName, SubagentDispatchToolName, StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException($"当前宿主仅配置了基础 subagent__dispatch，不支持 {toolName}。");
+                }
+
+                if (isAsync)
+                {
+                    throw new InvalidOperationException("当前宿主未启用异步子智能体桥接（async=true 仅支持 Workbench Bridge）。");
+                }
+
+                rawOutput = await legacyDispatcher!(seatId, prompt, role, cancellationToken).ConfigureAwait(false);
+            }
+
             string payload;
             var isError = false;
             try
@@ -1881,7 +2119,8 @@ public sealed class DirectLlmAgentRunner
                     : JsonSerializer.Serialize(new { status = "completed", data = new { output = rawOutput } });
                 if (resDoc.RootElement.ValueKind == JsonValueKind.Object
                     && TryGetString(resDoc.RootElement, "status", out var statusStr)
-                    && string.Equals(statusStr, "failed", StringComparison.OrdinalIgnoreCase))
+                    && (string.Equals(statusStr, "failed", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(statusStr, "not_found", StringComparison.OrdinalIgnoreCase)))
                 {
                     isError = true;
                 }

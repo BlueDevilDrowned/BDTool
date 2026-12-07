@@ -178,6 +178,32 @@ internal sealed class FormationRepository
     public string GetFormationPath(string formationId) =>
         Path.Combine(_rootPath, formationId + ".json");
 
+    public void DeleteFormationFiles(string formationId)
+    {
+        if (string.IsNullOrWhiteSpace(formationId))
+        {
+            return;
+        }
+
+        TryDeleteFile(GetFormationPath(formationId));
+        TryDeleteFile(Path.Combine(_rootPath, formationId + ".lock"));
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // 回滚清理尽力而为，忽略并发删除或锁文件占用的竞态异常。
+        }
+    }
+
     public FormationData CloneForOutput(FormationData formation, bool includeReceipts)
     {
         var clone = JsonSerializer.Deserialize<FormationData>(

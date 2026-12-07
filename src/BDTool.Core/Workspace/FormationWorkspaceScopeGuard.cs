@@ -27,6 +27,11 @@ public sealed class FormationSessionHolderTokenRecord
     public DateTimeOffset IssuedAtUtc { get; set; }
 }
 
+public readonly record struct HostDispatchCapabilities(
+    bool CanDispatchDirectly,
+    bool CanBindFormationTasks,
+    bool CanAutoSchedule);
+
 /// <summary>
 /// Stage 25 多智能体 Formation 写入与 Unity Editor 并发硬边界守卫：
 /// 当项目存在活跃 Formation 任务时，强制校验 holderId、只读席位拦截与 writePaths 范围；
@@ -41,7 +46,11 @@ public static class FormationWorkspaceScopeGuard
         WriteIndented = true
     };
 
-    private sealed record ActorScopeState(string? AgentId, string? SessionId, ActorScopeState? Previous);
+    private sealed record ActorScopeState(
+        string? AgentId,
+        string? SessionId,
+        bool IsBoundSeatTurn,
+        ActorScopeState? Previous);
     private static readonly AsyncLocal<ActorScopeState?> s_actorScope = new();
 
     private sealed class ActorScopeLease(ActorScopeState? previous) : IDisposable
@@ -60,14 +69,68 @@ public static class FormationWorkspaceScopeGuard
         }
     }
 
-    public static IDisposable PushActorScope(string? agentId, string? sessionId)
+    private sealed record HostDispatchScopeState(
+        bool CanDispatchDirectly,
+        bool CanBindFormationTasks,
+        bool CanAutoSchedule,
+        HostDispatchScopeState? Previous);
+
+    private static readonly AsyncLocal<HostDispatchScopeState?> s_hostDispatchScope = new();
+
+    private sealed class HostDispatchScopeLease(HostDispatchScopeState? previous) : IDisposable
+    {
+        private bool _disposed;
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            s_hostDispatchScope.Value = previous;
+        }
+    }
+
+    public static IDisposable PushActorScope(string? agentId, string? sessionId, bool isBoundSeatTurn = false)
     {
         var previous = s_actorScope.Value;
+        var trimmedAgent = string.IsNullOrWhiteSpace(agentId) ? null : agentId.Trim();
+        var trimmedSession = string.IsNullOrWhiteSpace(sessionId) ? null : sessionId.Trim();
+        var effectiveBoundSeatTurn = isBoundSeatTurn
+            || (previous?.IsBoundSeatTurn == true
+                && !string.IsNullOrWhiteSpace(trimmedAgent)
+                && string.Equals(trimmedAgent, previous.AgentId, StringComparison.OrdinalIgnoreCase));
         s_actorScope.Value = new ActorScopeState(
-            string.IsNullOrWhiteSpace(agentId) ? null : agentId.Trim(),
-            string.IsNullOrWhiteSpace(sessionId) ? null : sessionId.Trim(),
+            trimmedAgent,
+            trimmedSession,
+            effectiveBoundSeatTurn,
             previous);
         return new ActorScopeLease(previous);
+    }
+
+    public static (string? AgentId, string? SessionId) GetCurrentActorScope()
+    {
+        var current = s_actorScope.Value;
+        return (current?.AgentId, current?.SessionId);
+    }
+
+    public static bool IsBoundSeatTurnActive() =>
+        s_actorScope.Value?.IsBoundSeatTurn ?? false;
+
+    public static IDisposable PushHostDispatchCapabilities(
+        bool canDispatchDirectly,
+        bool canBindFormationTasks,
+        bool canAutoSchedule)
+    {
+        var previous = s_hostDispatchScope.Value;
+        s_hostDispatchScope.Value = new HostDispatchScopeState(
+            canDispatchDirectly,
+            canBindFormationTasks,
+            canAutoSchedule,
+            previous);
+        return new HostDispatchScopeLease(previous);
     }
 
     public static bool IsReadOnlyEditorAction(string operationId, string? inputJson)
@@ -326,6 +389,33 @@ public static class FormationWorkspaceScopeGuard
                             "formation-scope",
                             $"席位 {seat.Id}（formation={formation.Id}, role={seat.Role}, access={seat.Workspace.Access}）为只读席位，禁止执行工作区写入。");
                     }
+                }
+
+                if (ambientScope.IsBoundSeatTurn)
+                {
+                    var activeTasksForAgent = inProgressFormations
+                        .SelectMany(f => f.Tasks.Select(t => (Formation: f, Task: t)))
+                        .Where(item => IsTaskActivelyExecuting(item.Task))
+                        .ToList();
+                    var actorAgent = ambientScope.AgentId.Trim();
+                    if (activeTasksForAgent.Count == 0)
+                    {
+                        return ValidateCoordinatorWriteScopesIfAny(agentSeats.Select(m => m.Formation).Distinct(), normalizedPath, actorAgent);
+                    }
+
+                    var hasExecutorAgent = agentSeats.Any(ms =>
+                        string.Equals(ms.Seat.Role, SeatRoles.Executor, StringComparison.OrdinalIgnoreCase));
+                    return hasExecutorAgent
+                        ? ValidateExecutorSeatsWrite(
+                            inProgressFormations,
+                            agentSeats,
+                            activeTasksForAgent,
+                            normalizedPath,
+                            actorAgent)
+                        : ValidateActiveTaskWritePathsForFormations(
+                            agentSeats.Select(m => m.Formation).Distinct(),
+                            normalizedPath,
+                            actorAgent);
                 }
             }
         }
@@ -670,9 +760,25 @@ public static class FormationWorkspaceScopeGuard
         return null;
     }
 
+    public static HostDispatchCapabilities GetHostDispatchCapabilities()
+    {
+        var envEnabled = IsEnvFlagEnabled("BDTOOL_HOST_SUBAGENTS");
+        var autoScheduleEnv = IsEnvFlagEnabled("BDTOOL_HOST_AUTO_SCHEDULE");
+        var ambient = s_hostDispatchScope.Value;
+        return new HostDispatchCapabilities(
+            envEnabled || (ambient?.CanDispatchDirectly ?? false),
+            envEnabled || (ambient?.CanBindFormationTasks ?? false),
+            autoScheduleEnv || (ambient?.CanAutoSchedule ?? false));
+    }
+
     public static bool IsHostSubagentDispatchEnabled()
     {
-        var env = Environment.GetEnvironmentVariable("BDTOOL_HOST_SUBAGENTS");
+        return GetHostDispatchCapabilities().CanDispatchDirectly;
+    }
+
+    private static bool IsEnvFlagEnabled(string variableName)
+    {
+        var env = Environment.GetEnvironmentVariable(variableName);
         return string.Equals(env, "true", StringComparison.OrdinalIgnoreCase)
             || string.Equals(env, "1", StringComparison.Ordinal)
             || string.Equals(env, "yes", StringComparison.OrdinalIgnoreCase)
@@ -766,6 +872,96 @@ public static class FormationWorkspaceScopeGuard
         }
 
         return null;
+    }
+
+    public static bool IsHolderEquivalentForFormationLease(
+        string projectPath,
+        string? callerHolderId,
+        string leaseHolderId)
+    {
+        if (string.IsNullOrWhiteSpace(projectPath)
+            || !Directory.Exists(projectPath)
+            || string.IsNullOrWhiteSpace(leaseHolderId))
+        {
+            return false;
+        }
+
+        var trimmedLeaseHolder = leaseHolderId.Trim();
+        if (!string.IsNullOrWhiteSpace(callerHolderId)
+            && string.Equals(callerHolderId.Trim(), trimmedLeaseHolder, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var formations = LoadInProgressFormations(projectPath);
+        if (formations.Count == 0)
+        {
+            return false;
+        }
+
+        var seatOwners = FindMatchingSeats(formations, trimmedLeaseHolder);
+        if (seatOwners.Count == 0)
+        {
+            return false;
+        }
+
+        var singleSessionAllowed = !IsHostSubagentDispatchEnabled();
+        if (!string.IsNullOrWhiteSpace(callerHolderId))
+        {
+            var trimmedCaller = callerHolderId.Trim();
+            if (seatOwners.Any(owner =>
+                    string.Equals(owner.Seat.Id, trimmedCaller, StringComparison.OrdinalIgnoreCase)
+                    || (!string.IsNullOrWhiteSpace(owner.Seat.AgentId)
+                        && string.Equals(owner.Seat.AgentId, trimmedCaller, StringComparison.OrdinalIgnoreCase))
+                    || (!string.IsNullOrWhiteSpace(owner.Seat.SessionId)
+                        && string.Equals(owner.Seat.SessionId, trimmedCaller, StringComparison.OrdinalIgnoreCase))))
+            {
+                return true;
+            }
+
+            if (singleSessionAllowed)
+            {
+                var tokenFormation = FindFormationForSessionToken(projectPath, formations, trimmedCaller);
+                if (tokenFormation is not null
+                    && seatOwners.Any(owner => string.Equals(owner.Formation.Id, tokenFormation.Id, StringComparison.Ordinal)))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        var ambient = s_actorScope.Value;
+        if (!string.IsNullOrWhiteSpace(ambient?.AgentId))
+        {
+            var actorAgent = ambient.AgentId.Trim();
+            if (seatOwners.Any(owner =>
+                    string.Equals(owner.Seat.Id, actorAgent, StringComparison.OrdinalIgnoreCase)
+                    || (!string.IsNullOrWhiteSpace(owner.Seat.AgentId)
+                        && string.Equals(owner.Seat.AgentId, actorAgent, StringComparison.OrdinalIgnoreCase))
+                    || (!string.IsNullOrWhiteSpace(owner.Seat.SessionId)
+                        && string.Equals(owner.Seat.SessionId, actorAgent, StringComparison.OrdinalIgnoreCase))))
+            {
+                return true;
+            }
+        }
+
+        if (singleSessionAllowed)
+        {
+            var fallback = TryResolveSingleSessionFallback(
+                projectPath,
+                formations,
+                ambient?.SessionId,
+                requireCoordinatorOrSession: true);
+            if (fallback is not null
+                && seatOwners.Any(owner => string.Equals(owner.Formation.Id, fallback.Value.Formation.Id, StringComparison.Ordinal)))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static string GetSessionTokenFilePath(string projectPath, string formationId)
