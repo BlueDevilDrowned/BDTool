@@ -58,22 +58,189 @@ public sealed partial class LocalWorkspaceKernel
         var location = ResolvePath(projectRoot, request.RelativePath);
 
         using var fileLock = await KeyedFileLock.AcquireAsync(location.AbsolutePath, cancellationToken).ConfigureAwait(false);
+        var prepared = await PreparePatchCandidateAsync(
+            projectRoot,
+            location,
+            request.ExpectedSha256,
+            request.Edits,
+            "workspace.patch",
+            cancellationToken).ConfigureAwait(false);
 
+        if (!request.DryRun && prepared.Changed)
+        {
+            PathPolicy.EnsureNoReparsePoint(projectRoot, location.AbsolutePath);
+            await AtomicFile.WriteAsync(location.AbsolutePath, prepared.CandidateBytes, overwrite: true, cancellationToken).ConfigureAwait(false);
+        }
+
+        return new WorkspacePatchResult
+        {
+            RelativePath = location.RelativePath,
+            PreviousSha256 = prepared.PreviousSha256,
+            NewSha256 = prepared.NewSha256,
+            Changed = prepared.Changed,
+            DryRun = request.DryRun,
+            AppliedEditsCount = request.Edits.Count,
+            UnifiedDiff = prepared.UnifiedDiff,
+            Message = request.DryRun
+                ? (prepared.Changed ? "[DRY-RUN 未落盘] workspace.patch dry-run 预览通过。" : "[DRY-RUN 未落盘] workspace.patch dry-run 无内容变更。")
+                : (prepared.Changed ? "[APPLIED 已落盘] workspace.patch 已写入文件。" : "[APPLIED 已落盘] workspace.patch 无内容变更。")
+        };
+    }
+
+    public async Task<WorkspacePatchBatchResult> PatchBatchAsync(
+        WorkspacePatchBatchRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (request is null)
+        {
+            throw WorkspaceErrors.Invalid("workspace.patch-batch 请求不能为空。");
+        }
+
+        if (request.Patches is null || request.Patches.Count == 0 || request.Patches.Count > 32)
+        {
+            throw WorkspaceErrors.Invalid("workspace.patch-batch 的 patches 必须包含 1 到 32 项。");
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        var projectRoot = ResolveProjectRoot(request.ProjectPath);
+        EnsureProjectDirectory(projectRoot);
+
+        var resolvedItems = new List<(WorkspacePatchBatchItem Item, ResolvedWorkspacePath Location)>(request.Patches.Count);
+        var seenPaths = new HashSet<string>(StringComparer.FromComparison(PathPolicy.PathComparison));
+        foreach (var item in request.Patches)
+        {
+            if (item is null)
+            {
+                throw WorkspaceErrors.Invalid("workspace.patch-batch 包含空条目。");
+            }
+
+            if (string.IsNullOrWhiteSpace(item.ExpectedSha256))
+            {
+                throw WorkspaceErrors.Invalid($"workspace.patch-batch 项 {item.RelativePath} 必须提供 expectedSha256。", ("relativePath", item.RelativePath));
+            }
+
+            if (item.Edits is null || item.Edits.Count == 0 || item.Edits.Count > 64)
+            {
+                throw WorkspaceErrors.Invalid($"workspace.patch-batch 项 {item.RelativePath} 的 edits 必须包含 1 到 64 项。", ("relativePath", item.RelativePath));
+            }
+
+            var location = ResolvePath(projectRoot, item.RelativePath);
+            if (!seenPaths.Add(location.RelativePath))
+            {
+                throw WorkspaceErrors.Invalid($"workspace.patch-batch 包含重复文件路径：{location.RelativePath}。", ("relativePath", location.RelativePath));
+            }
+
+            resolvedItems.Add((item, location));
+        }
+
+        using var multiLock = await KeyedFileLock.AcquireOrderedManyAsync(
+            resolvedItems.Select(x => x.Location.AbsolutePath),
+            cancellationToken).ConfigureAwait(false);
+
+        var preparedList = new List<(WorkspacePatchBatchItem Item, ResolvedWorkspacePath Location, PreparedPatchCandidate Candidate)>(resolvedItems.Count);
+        foreach (var (item, location) in resolvedItems)
+        {
+            var prepared = await PreparePatchCandidateAsync(
+                projectRoot,
+                location,
+                item.ExpectedSha256,
+                item.Edits,
+                "workspace.patch-batch",
+                cancellationToken).ConfigureAwait(false);
+            preparedList.Add((item, location, prepared));
+        }
+
+        if (!request.DryRun)
+        {
+            foreach (var (_, location, candidate) in preparedList)
+            {
+                if (!candidate.Changed)
+                {
+                    continue;
+                }
+
+                PathPolicy.EnsureNoReparsePoint(projectRoot, location.AbsolutePath);
+                await AtomicFile.WriteAsync(location.AbsolutePath, candidate.CandidateBytes, overwrite: true, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        var files = new List<WorkspacePatchBatchFileResult>(preparedList.Count);
+        var diffParts = new List<string>();
+        var totalEdits = 0;
+        var changedFiles = 0;
+        foreach (var (item, location, candidate) in preparedList)
+        {
+            totalEdits += item.Edits.Count;
+            if (candidate.Changed)
+            {
+                changedFiles++;
+            }
+
+            if (!string.IsNullOrEmpty(candidate.UnifiedDiff))
+            {
+                diffParts.Add(candidate.UnifiedDiff);
+            }
+
+            files.Add(new WorkspacePatchBatchFileResult
+            {
+                RelativePath = location.RelativePath,
+                PreviousSha256 = candidate.PreviousSha256,
+                NewSha256 = candidate.NewSha256,
+                Changed = candidate.Changed,
+                AppliedEditsCount = item.Edits.Count,
+                UnifiedDiff = candidate.UnifiedDiff
+            });
+        }
+
+        var anyChanged = changedFiles > 0;
+        return new WorkspacePatchBatchResult
+        {
+            DryRun = request.DryRun,
+            Changed = anyChanged,
+            AppliedFilesCount = files.Count,
+            TotalEditsCount = totalEdits,
+            Files = files,
+            CombinedDiff = string.Join("\n", diffParts),
+            Message = request.DryRun
+                ? (anyChanged
+                    ? $"[DRY-RUN 未落盘] workspace.patch-batch 预览通过：{files.Count} 个文件（{changedFiles} 个有变更，{totalEdits} 处编辑）。"
+                    : $"[DRY-RUN 未落盘] workspace.patch-batch 预览无内容变更（{files.Count} 个文件）。")
+                : (anyChanged
+                    ? $"[APPLIED 已落盘] workspace.patch-batch 已原子写入 {changedFiles}/{files.Count} 个文件（共 {totalEdits} 处编辑）。"
+                    : $"[APPLIED 已落盘] workspace.patch-batch 无内容变更（{files.Count} 个文件）。")
+        };
+    }
+
+    private sealed record PreparedPatchCandidate(
+        string PreviousSha256,
+        string NewSha256,
+        bool Changed,
+        string UnifiedDiff,
+        byte[] CandidateBytes);
+
+    private async Task<PreparedPatchCandidate> PreparePatchCandidateAsync(
+        string projectRoot,
+        ResolvedWorkspacePath location,
+        string expectedSha256,
+        List<WorkspacePatchEdit> edits,
+        string opName,
+        CancellationToken cancellationToken)
+    {
         if (Directory.Exists(location.AbsolutePath))
         {
-            throw WorkspaceErrors.Invalid("workspace.patch 的目标是目录，必须指定文件。", ("relativePath", location.RelativePath));
+            throw WorkspaceErrors.Invalid($"{opName} 的目标是目录，必须指定文件。", ("relativePath", location.RelativePath));
         }
 
         if (!File.Exists(location.AbsolutePath))
         {
-            throw WorkspaceErrors.NotFound("workspace.patch 的目标文件不存在。", ("relativePath", location.RelativePath));
+            throw WorkspaceErrors.NotFound($"{opName} 的目标文件不存在。", ("relativePath", location.RelativePath));
         }
 
         PathPolicy.EnsureNoReparsePoint(projectRoot, location.AbsolutePath);
         var limited = await WorkspaceTextCodec.ReadLimitedAsync(location.AbsolutePath, _options.MaxReadBytes, cancellationToken).ConfigureAwait(false);
         if (limited.Exceeded)
         {
-            throw WorkspaceErrors.Invalid("文件超过 workspace.patch 的读取上限。", ("relativePath", location.RelativePath));
+            throw WorkspaceErrors.Invalid($"文件超过 {opName} 的读取上限。", ("relativePath", location.RelativePath));
         }
 
         if (!WorkspaceTextCodec.TryDecode(limited.Bytes, out var originalText, out var decodeReason))
@@ -82,16 +249,16 @@ public sealed partial class LocalWorkspaceKernel
         }
 
         var previousSha = WorkspaceTextCodec.ComputeSha256(limited.Bytes);
-        if (!string.Equals(previousSha, request.ExpectedSha256, StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(previousSha, expectedSha256, StringComparison.OrdinalIgnoreCase))
         {
             throw WorkspaceErrors.PreconditionFailed(
                 "文件指纹与 expectedSha256 不一致。",
                 ("relativePath", location.RelativePath),
-                ("expectedSha256", request.ExpectedSha256),
+                ("expectedSha256", expectedSha256),
                 ("actualSha256", previousSha));
         }
 
-        var patchedText = ApplyEdits(originalText, request.Edits, location.RelativePath);
+        var patchedText = ApplyEdits(originalText, edits, location.RelativePath);
         if (!WorkspaceTextCodec.TryEncode(patchedText, out var candidateBytes, out var encodeReason))
         {
             throw WorkspaceErrors.Invalid("补丁结果不是合法 UTF-8 文本。", ("reason", encodeReason));
@@ -105,26 +272,7 @@ public sealed partial class LocalWorkspaceKernel
         var newSha = WorkspaceTextCodec.ComputeSha256(candidateBytes);
         var changed = !string.Equals(previousSha, newSha, StringComparison.OrdinalIgnoreCase);
         var unifiedDiff = BuildUnifiedDiff(location.RelativePath, originalText, patchedText);
-
-        if (!request.DryRun && changed)
-        {
-            PathPolicy.EnsureNoReparsePoint(projectRoot, location.AbsolutePath);
-            await AtomicFile.WriteAsync(location.AbsolutePath, candidateBytes, overwrite: true, cancellationToken).ConfigureAwait(false);
-        }
-
-        return new WorkspacePatchResult
-        {
-            RelativePath = location.RelativePath,
-            PreviousSha256 = previousSha,
-            NewSha256 = newSha,
-            Changed = changed,
-            DryRun = request.DryRun,
-            AppliedEditsCount = request.Edits.Count,
-            UnifiedDiff = unifiedDiff,
-            Message = request.DryRun
-                ? (changed ? "workspace.patch dry-run 预览通过。" : "workspace.patch dry-run 无内容变更。")
-                : (changed ? "workspace.patch 已写入文件。" : "workspace.patch 无内容变更。")
-        };
+        return new PreparedPatchCandidate(previousSha, newSha, changed, unifiedDiff, candidateBytes);
     }
 
     public Task<WorkspaceListResult> ListAsync(

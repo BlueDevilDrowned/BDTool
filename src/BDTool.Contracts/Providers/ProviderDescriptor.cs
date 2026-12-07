@@ -44,6 +44,7 @@ namespace BDTool.Contracts.Providers
         public const string WorkspaceRead = "workspace.read";
         public const string WorkspaceWrite = "workspace.write";
         public const string WorkspacePatch = "workspace.patch";
+        public const string WorkspacePatchBatch = "workspace.patch-batch";
         public const string WorkspaceList = "workspace.list";
         public const string WorkspaceMove = "workspace.move";
         public const string WorkspaceDelete = "workspace.delete";
@@ -51,6 +52,10 @@ namespace BDTool.Contracts.Providers
         public const string WorkspaceSearch = "workspace.search";
         public const string WorkspaceFingerprint = "workspace.fingerprint";
         public const string FormationStatus = "formation.status";
+        public const string FormationSeatUpdate = "formation.seat-update";
+        public const string FormationTaskUpdate = "formation.task-update";
+        public const string FormationTaskProgress = "formation.task-progress";
+        public const string FormationRenew = "formation.renew";
         public const string FormationTaskClaim = "formation.task-claim";
         public const string FormationTaskSubmit = "formation.task-submit";
         public const string FormationTaskReview = "formation.task-review";

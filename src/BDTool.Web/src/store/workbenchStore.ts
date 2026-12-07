@@ -4,11 +4,13 @@ import type {
   WorkbenchBootstrapResponse, WorkbenchCommandReceipt, WorkbenchEventEnvelope, WorkbenchFormationsResponse, WorkbenchHistoryResponse,
   WorkbenchImageAttachment, WorkbenchThreadGroup, WorkbenchWorkspace,
   WorkbenchSeatSession, WorkbenchSendMessageRequest, WorkbenchServerWsMessage,
+  WorkbenchSeatNoticeMessage, WorkbenchSeatUpdateRequest,
   WorkbenchPermissionMode, WorkbenchPreferences,
 } from '../types/workbench'
 import { ApiError, createApi, createAuthenticationBootstrap, errorText, readToken, webSocketUrl } from '../lib/api'
 import type { WorkbenchApi } from '../lib/api'
 import { defaultPreferences, mergePreferencePatch } from '../lib/preferences'
+import { isWindowUnfocused, triggerDesktopAlert } from '../lib/notifications'
 import { createWsClient } from '../lib/wsClient'
 import type { ConnectionState } from '../lib/wsClient'
 import { emptyTranscript, mergeEvent, mergeSnapshot, upsertReceipt } from './transcript'
@@ -17,6 +19,27 @@ import type { Transcript } from './transcript'
 import { createOutgoing } from './outgoing'
 import type { OutgoingSeat } from './outgoing'
 import { createSettingsInventory } from './settingsInventory'
+
+export interface WorkbenchNotificationItem {
+  id: string
+  kind: 'completed' | 'attention' | 'error'
+  seatId: string
+  seatTitle: string
+  title: string
+  summary: string
+  timestamp: string
+  read: boolean
+}
+
+export interface WorkbenchToastItem {
+  id: string
+  kind: 'completed' | 'attention' | 'error'
+  seatId: string
+  seatTitle: string
+  title: string
+  summary: string
+  timestamp: string
+}
 
 export interface WorkbenchState extends Omit<WorkbenchBootstrapResponse, 'protocolVersion'> {
   workspaceId: string
@@ -32,6 +55,11 @@ export interface WorkbenchState extends Omit<WorkbenchBootstrapResponse, 'protoc
   formations?: WorkbenchFormationsResponse
   archivingGroupIds: string[]
   preferencesCheck?: { checking: boolean; detail: string }
+  notifications: WorkbenchNotificationItem[]
+  toasts: WorkbenchToastItem[]
+  unreadCompletedSeats: Record<string, number>
+  backgroundAttentionSeats: Record<string, number>
+  recentCompletedSeats: Record<string, number>
 }
 
 export interface DraftImage {
@@ -62,6 +90,42 @@ export function formationMemberForSeat(state: Pick<WorkbenchState, 'groups' | 'f
   return state.formations?.runs.find((run) => run.runId === runId)?.members.find((member) => member.id === seat.formationMemberId)
 }
 
+export function seatAttentionCount(
+  state: Pick<WorkbenchState, 'transcripts' | 'backgroundAttentionSeats'>,
+  seatId: string,
+): number {
+  const transcript = state.transcripts[seatId]
+  if (transcript?.ready) {
+    const pendingItems = transcript.items.filter((item) =>
+      item.status === 'pending' && (item.kind === 'userInput' || (item.kind === 'approval' && !item.approval?.resolved)),
+    ).length
+    const unknownReceipts = transcript.receipts.filter((receipt) => receipt.state === 'deliveryUnknown').length
+    return pendingItems + unknownReceipts
+  }
+  return state.backgroundAttentionSeats[seatId] ?? 0
+}
+
+export function seatUnreadCompletedCount(
+  state: Pick<WorkbenchState, 'unreadCompletedSeats'>,
+  seatId: string,
+): number {
+  return state.unreadCompletedSeats[seatId] ?? 0
+}
+
+export function totalBadgeCounts(
+  state: Pick<WorkbenchState, 'seats' | 'groups' | 'transcripts' | 'backgroundAttentionSeats' | 'unreadCompletedSeats'>,
+) {
+  const archivedGroupIds = new Set(state.groups.filter((group) => group.archived).map((group) => group.id))
+  let attentionTotal = 0
+  let completedUnreadTotal = 0
+  for (const seat of state.seats) {
+    if (seat.archived || archivedGroupIds.has(seat.groupId)) continue
+    attentionTotal += seatAttentionCount(state, seat.id)
+    completedUnreadTotal += seatUnreadCompletedCount(state, seat.id)
+  }
+  return { attentionTotal, completedUnreadTotal, total: attentionTotal + completedUnreadTotal }
+}
+
 function upsert<T extends { id: string }>(items: T[], next: T) {
   return items.some((item) => item.id === next.id) ? items.map((item) => item.id === next.id ? next : item) : [next, ...items]
 }
@@ -73,9 +137,12 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
   const store = createStore<WorkbenchState>(() => ({
     workspaces: [], groups: [], seats: [], targets: [], workspaceId: '', seatId: '', transcripts: {}, drafts: {}, outgoing: {}, legacyPermissions: {},
     connection: 'offline', bootstrapReady: false, bootstrapError: '', notice: '', archivingGroupIds: [], preferences: defaultPreferences,
+    notifications: [], toasts: [], unreadCompletedSeats: {}, backgroundAttentionSeats: {}, recentCompletedSeats: {},
   }))
   const terminalChannels = new Map<string, { onMessage: (message: TerminalMessage) => void; onAttach: () => void }>()
   const gapTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  const handledSignals = new Set<string>()
+  const flashTimers = new Map<string, ReturnType<typeof setTimeout>>()
   let bootVersion = 0
   let startupVersion = 0
   let resumeBootstrap = false
@@ -217,11 +284,131 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
     outgoing.settleDelivery(snapshot.seat.id)
   }
 
+  function recordSignal(
+    kind: 'completed' | 'attention' | 'error',
+    seatId: string,
+    dedupeToken: string,
+    summary: string,
+    timestamp: string,
+  ) {
+    const key = `${seatId}:${kind}:${dedupeToken}`
+    if (handledSignals.has(key)) return
+    handledSignals.add(key)
+    if (handledSignals.size > 400) {
+      const oldest = handledSignals.values().next().value
+      if (oldest) handledSignals.delete(oldest)
+    }
+
+    const state = store.getState()
+    const seat = state.seats.find((entry) => entry.id === seatId)
+    const seatTitle = seat?.title || seatId
+    const isActiveFocused = state.seatId === seatId && !isWindowUnfocused()
+    const title = kind === 'completed'
+      ? `${seatTitle} · 任务完成`
+      : kind === 'attention'
+        ? `${seatTitle} · 需要操作`
+        : `${seatTitle} · 执行异常`
+    const itemId = `ntf-${crypto.randomUUID()}`
+    const unreadCompleted = kind === 'completed' && !isActiveFocused
+
+    store.setState((current) => {
+      const nextUnread = unreadCompleted
+        ? { ...current.unreadCompletedSeats, [seatId]: (current.unreadCompletedSeats[seatId] ?? 0) + 1 }
+        : current.unreadCompletedSeats
+      const notification: WorkbenchNotificationItem = {
+        id: itemId,
+        kind,
+        seatId,
+        seatTitle,
+        title,
+        summary: summary || (kind === 'completed' ? '已完成本轮处理' : kind === 'attention' ? '等待你的确认或输入' : '执行出现错误'),
+        timestamp,
+        read: kind === 'completed' && isActiveFocused,
+      }
+      const toast: WorkbenchToastItem = {
+        id: itemId,
+        kind,
+        seatId,
+        seatTitle,
+        title,
+        summary: notification.summary,
+        timestamp,
+      }
+      const nextCompletedFlash = kind === 'completed'
+        ? { ...current.recentCompletedSeats, [seatId]: Date.now() }
+        : current.recentCompletedSeats
+      return {
+        unreadCompletedSeats: nextUnread,
+        recentCompletedSeats: nextCompletedFlash,
+        notifications: [notification, ...current.notifications].slice(0, 60),
+        toasts: [toast, ...current.toasts.filter((entry) => !(entry.seatId === seatId && entry.kind === kind))].slice(0, 4),
+      }
+    })
+
+    if (kind === 'completed') {
+      const existingTimer = flashTimers.get(seatId)
+      if (existingTimer) clearTimeout(existingTimer)
+      flashTimers.set(seatId, setTimeout(() => {
+        flashTimers.delete(seatId)
+        store.setState((current) => {
+          if (!current.recentCompletedSeats[seatId]) return current
+          const rest = { ...current.recentCompletedSeats }
+          delete rest[seatId]
+          return { recentCompletedSeats: rest }
+        })
+      }, 3_200))
+    }
+
+    const prefs = store.getState().preferences
+    triggerDesktopAlert(
+      kind,
+      title,
+      summary || (kind === 'completed' ? '任务已完成' : '需要你的操作'),
+      prefs,
+      () => selectSeat(seatId),
+    )
+  }
+
+  function markSeatRead(seatId: string) {
+    if (!seatId) return
+    store.setState((current) => {
+      const hasUnread = (current.unreadCompletedSeats[seatId] ?? 0) > 0
+      const hasUnreadNotes = current.notifications.some((item) => item.seatId === seatId && item.kind === 'completed' && !item.read)
+      if (!hasUnread && !hasUnreadNotes) return current
+      const nextUnread = { ...current.unreadCompletedSeats }
+      delete nextUnread[seatId]
+      return {
+        unreadCompletedSeats: nextUnread,
+        notifications: current.notifications.map((item) =>
+          item.seatId === seatId && item.kind === 'completed' ? { ...item, read: true } : item),
+      }
+    })
+  }
+
+  function markAllNotificationsRead() {
+    store.setState((current) => ({
+      unreadCompletedSeats: {},
+      notifications: current.notifications.map((item) => ({ ...item, read: true })),
+    }))
+  }
+
+  function dismissToast(id: string) {
+    store.setState((current) => ({ toasts: current.toasts.filter((item) => item.id !== id) }))
+  }
+
+  function dismissNotification(id: string) {
+    store.setState((current) => ({
+      notifications: current.notifications.filter((item) => item.id !== id),
+      toasts: current.toasts.filter((item) => item.id !== id),
+    }))
+  }
+
   function receiveEvent(event: WorkbenchEventEnvelope) {
     if (event.version !== WORKBENCH_PROTOCOL_VERSION) {
       reportError('收到不兼容的工作台事件')
       return
     }
+    const previous = store.getState().transcripts[event.seatId] ?? emptyTranscript
     updateTranscript(event.seatId, (transcript) => mergeEvent(transcript, event))
     const next = store.getState().transcripts[event.seatId]
     if (next && Object.keys(next.pending).length && !gapTimers.has(event.seatId)) {
@@ -230,6 +417,60 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
         if (!Object.keys(store.getState().transcripts[event.seatId]?.pending ?? {}).length) return
         void api.history(event.seatId).then(receiveSnapshot, reportError)
       }, 400))
+    }
+
+    if (next && next !== previous) {
+      const syncAttention = seatAttentionCount({ transcripts: { [event.seatId]: next }, backgroundAttentionSeats: {} }, event.seatId)
+      store.setState((current) => {
+        if ((current.backgroundAttentionSeats[event.seatId] ?? 0) === syncAttention) return current
+        const nextBg = { ...current.backgroundAttentionSeats }
+        if (syncAttention > 0) nextBg[event.seatId] = syncAttention
+        else delete nextBg[event.seatId]
+        return { backgroundAttentionSeats: nextBg }
+      })
+    }
+
+    if (event.eventType === 'turn.completed') {
+      const items = next?.items ?? []
+      const lastAssistant = [...items].reverse().find((item) => item.kind === 'assistantMessage' && item.text.trim())
+      const summary = lastAssistant ? lastAssistant.text.replace(/\s+/g, ' ').trim().slice(0, 80) : ''
+      recordSignal('completed', event.seatId, event.turnId || String(event.seq), summary, event.timestamp)
+    } else if (event.eventType === 'turn.failed') {
+      const msg = String(event.payload.errorMessage ?? event.payload.message ?? '执行失败')
+      recordSignal('error', event.seatId, event.turnId || String(event.seq), msg, event.timestamp)
+    } else if (event.eventType === 'approval.requested') {
+      const title = String(event.payload.description ?? event.payload.title ?? '请求执行确认')
+      recordSignal('attention', event.seatId, event.itemId || String(event.seq), title, event.timestamp)
+    } else if (event.eventType === 'item.upsert') {
+      const item = (event.payload.item ?? event.payload) as { kind?: string; status?: string; text?: string }
+      if (item.kind === 'userInput' && item.status === 'pending') {
+        recordSignal('attention', event.seatId, event.itemId || String(event.seq), item.text || '等待你的回答', event.timestamp)
+      }
+    }
+  }
+
+  function receiveSeatNotice(notice: WorkbenchSeatNoticeMessage) {
+    store.setState((current) => {
+      const seats = current.seats.map((entry) => entry.id === notice.seatId
+        ? { ...entry, running: notice.running }
+        : entry)
+      const nextBg = { ...current.backgroundAttentionSeats }
+      if (notice.attentionCount > 0) nextBg[notice.seatId] = notice.attentionCount
+      else delete nextBg[notice.seatId]
+      return { seats, backgroundAttentionSeats: nextBg }
+    })
+
+    if (notice.eventType === 'turn.completed') {
+      recordSignal('completed', notice.seatId, notice.turnId || notice.timestamp, notice.summary, notice.timestamp)
+    } else if (notice.eventType === 'turn.failed') {
+      recordSignal('error', notice.seatId, notice.turnId || notice.timestamp, notice.summary, notice.timestamp)
+    } else if (notice.eventType === 'approval.requested') {
+      recordSignal('attention', notice.seatId, notice.itemId || notice.timestamp, notice.summary, notice.timestamp)
+    } else if (notice.eventType === 'approval.resolved' && notice.attentionCount === 0) {
+      store.setState((current) => ({
+        notifications: current.notifications.map((item) =>
+          item.seatId === notice.seatId && item.kind === 'attention' ? { ...item, read: true } : item),
+      }))
     }
   }
 
@@ -245,6 +486,7 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
 
   function selectSeat(seatId: string) {
     const state = store.getState()
+    if (seatId) markSeatRead(seatId)
     if (state.seatId === seatId) return
     const seat = state.seats.find((entry) => entry.id === seatId)
     if (seatId && (!seat || seat.archived || state.groups.some((group) => group.id === seat.groupId && group.archived))) return
@@ -455,6 +697,7 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
       switch (message.type) {
         case 'seat.event': receiveEvent(message.event); break
         case 'seat.snapshot': receiveSnapshot(message); break
+        case 'seat.notice': receiveSeatNotice(message); break
         case 'targets.updated': store.setState({ targets: message.targets }); break
         case 'plugins.updated': window.dispatchEvent(new CustomEvent('bdtool:plugins-updated', { detail: message.payload })); break
         case 'terminal.output':
@@ -474,6 +717,12 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
 
   return {
     store, api, settings, outgoing, refresh, refreshFormations, syncFormationView, reportError, selectWorkspace, selectSeat, setPreferences, checkPreferences, editDraft, addImages, archiveGroup, renameEntry, deleteEntry,
+    markSeatRead, markAllNotificationsRead, dismissToast, dismissNotification,
+    async updateSeat(seatId: string, patch: WorkbenchSeatUpdateRequest) {
+      const updated = await api.updateSeat(seatId, patch)
+      patchTopology({ seats: upsert(store.getState().seats, updated) })
+      return updated
+    },
     async archiveSeat(seatId: string, archived: boolean) {
       const updated = await api.archiveSeat(seatId, archived)
       patchTopology({ seats: upsert(store.getState().seats, updated) })
@@ -529,6 +778,8 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
       formationVersion++
       for (const timer of gapTimers.values()) clearTimeout(timer)
       gapTimers.clear()
+      for (const timer of flashTimers.values()) clearTimeout(timer)
+      flashTimers.clear()
       outgoing.stop()
       ws.stop()
     },

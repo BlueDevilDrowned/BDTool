@@ -5,6 +5,7 @@ import type { BdtoolActivitySummary, BdtoolArtifactItem } from '../lib/bdtoolApi
 import { errorText } from '../lib/api'
 import { copyText } from '../lib/clipboard'
 import { relativeTime } from '../lib/time'
+import { ArtifactImagePreview } from './ArtifactImagePreview'
 import { useContextMenu } from './ContextMenu'
 import { ErrorLine } from './ui'
 
@@ -119,9 +120,11 @@ export function ActivityArtifactsPanel({
         </div>
       )}
       {previewArtifact && (
-        <div className="bdtool-artifact-preview">
-          <img src={artifactContentSrc(previewArtifact.contentUrl)} alt={previewArtifact.fileName} />
-        </div>
+        <ArtifactImagePreview
+          src={artifactContentSrc(previewArtifact.contentUrl)}
+          label={previewArtifact.fileName}
+          subtitle={`${Math.max(1, Math.round(previewArtifact.sizeBytes / 1024))} KB`}
+        />
       )}
     </section>
   </div>

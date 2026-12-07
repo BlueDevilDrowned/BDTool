@@ -12,6 +12,8 @@ namespace BDTool.Contracts.Capabilities
         public string ProviderId { get; set; } = string.Empty;
         public string ContractVersion { get; set; } = string.Empty;
         public Dictionary<string, bool> Capabilities { get; set; } = new Dictionary<string, bool>();
+        public Dictionary<string, string> CapabilityStatuses { get; set; } = new Dictionary<string, string>();
+        public List<string> UnverifiedCapabilities { get; set; } = new List<string>();
         public Dictionary<string, string> Limits { get; set; } = new Dictionary<string, string>();
     }
 

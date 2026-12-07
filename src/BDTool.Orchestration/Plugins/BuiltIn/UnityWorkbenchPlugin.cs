@@ -42,6 +42,12 @@ public sealed class UnityWorkbenchPlugin : IWorkbenchPlugin
         var host = ctx.Host;
         var query = ctx.Query;
 
+        if (ctx.SubParts is ["artifacts", "by-path", "content"] && method == "GET")
+        {
+            await ServeArtifactByPathAsync(ctx, query["relativePath"], query["workspaceId"], cancellationToken).ConfigureAwait(false);
+            return new PluginRouteResult(200, null, ResponseAlreadyWritten: true);
+        }
+
         if (ctx.SubParts is ["artifacts", var artifactId, "content"] && method == "GET")
         {
             await ServeArtifactContentAsync(ctx, artifactId, query["workspaceId"], cancellationToken).ConfigureAwait(false);
@@ -469,22 +475,136 @@ public sealed class UnityWorkbenchPlugin : IWorkbenchPlugin
 
     private static async Task ServeArtifactContentAsync(PluginHttpContext ctx, string artifactId, string? workspaceId, CancellationToken cancellationToken)
     {
-        var services = ctx.Host.ResolveWorkspaceServices(workspaceId);
-        var page = await services.ArtifactCatalog.QueryAsync(new ArtifactQuery { Limit = ArtifactQuery.MaxLimit }, cancellationToken).ConfigureAwait(false);
-        var match = page.Items.FirstOrDefault(i => string.Equals(i.Reference.ArtifactId, artifactId, StringComparison.OrdinalIgnoreCase))
-            ?? throw ctx.NotFound("产物不存在：" + artifactId);
+        var (services, match) = await FindArtifactAsync(
+            ctx,
+            workspaceId,
+            item => string.Equals(item.Reference.ArtifactId, artifactId, StringComparison.OrdinalIgnoreCase),
+            cancellationToken).ConfigureAwait(false);
 
-        var preview = await services.ArtifactCatalog.PreviewAsync(new ArtifactPreviewRequest
+        if (match is null)
         {
-            Reference = match.Reference,
-            MaxBytes = ArtifactPreviewLimits.MaxAllowedBytes
-        }, cancellationToken).ConfigureAwait(false);
+            throw ctx.NotFound("产物不存在：" + artifactId);
+        }
 
-        ctx.Http.Response.ContentType = string.IsNullOrWhiteSpace(match.Reference.ContentType)
-            ? GetMimeType(match.Reference.FileName)
-            : match.Reference.ContentType;
-        ctx.Http.Response.ContentLength64 = preview.Bytes.Length;
-        await ctx.Http.Response.OutputStream.WriteAsync(preview.Bytes.AsMemory(), cancellationToken).ConfigureAwait(false);
+        await WriteArtifactBytesAsync(ctx, services!, match.Reference, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task ServeArtifactByPathAsync(PluginHttpContext ctx, string? relativePath, string? workspaceId, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(relativePath))
+        {
+            throw ctx.BadRequest("缺少 relativePath 参数");
+        }
+
+        var normalized = relativePath.Trim().Replace('\\', '/');
+        var (services, match) = await FindArtifactAsync(
+            ctx,
+            workspaceId,
+            item => string.Equals(item.Reference.RelativePath.Replace('\\', '/'), normalized, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(item.Reference.FileName, Path.GetFileName(normalized), StringComparison.OrdinalIgnoreCase) && normalized.EndsWith(item.Reference.FileName, StringComparison.OrdinalIgnoreCase),
+            cancellationToken).ConfigureAwait(false);
+
+        if (match is null)
+        {
+            throw ctx.NotFound("产物不存在：" + normalized);
+        }
+
+        await WriteArtifactBytesAsync(ctx, services!, match.Reference, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<(WorkbenchWorkspaceServices? Services, ArtifactSummary? Match)> FindArtifactAsync(
+        PluginHttpContext ctx,
+        string? workspaceId,
+        Func<ArtifactSummary, bool> predicate,
+        CancellationToken cancellationToken)
+    {
+        var candidateWorkspaceIds = new List<string?>();
+        if (!string.IsNullOrWhiteSpace(workspaceId))
+        {
+            candidateWorkspaceIds.Add(workspaceId);
+        }
+        else
+        {
+            candidateWorkspaceIds.Add(null);
+            foreach (var ws in ctx.Host.WorkspaceStore.ListWorkspaces())
+            {
+                if (!candidateWorkspaceIds.Contains(ws.Id, StringComparer.Ordinal))
+                {
+                    candidateWorkspaceIds.Add(ws.Id);
+                }
+            }
+        }
+
+        foreach (var wsId in candidateWorkspaceIds)
+        {
+            WorkbenchWorkspaceServices services;
+            try
+            {
+                services = ctx.Host.ResolveWorkspaceServices(wsId);
+            }
+            catch
+            {
+                continue;
+            }
+
+            var offset = 0;
+            while (true)
+            {
+                var page = await services.ArtifactCatalog.QueryAsync(new ArtifactQuery
+                {
+                    Offset = offset,
+                    Limit = ArtifactQuery.MaxLimit
+                }, cancellationToken).ConfigureAwait(false);
+
+                var match = page.Items.FirstOrDefault(predicate);
+                if (match is not null)
+                {
+                    return (services, match);
+                }
+
+                offset += page.Items.Count;
+                if (page.Items.Count == 0 || offset >= page.TotalCount)
+                {
+                    break;
+                }
+            }
+        }
+
+        return (null, null);
+    }
+
+    private static async Task WriteArtifactBytesAsync(
+        PluginHttpContext ctx,
+        WorkbenchWorkspaceServices services,
+        ArtifactReference reference,
+        CancellationToken cancellationToken)
+    {
+        var contentType = string.IsNullOrWhiteSpace(reference.ContentType)
+            ? GetMimeType(reference.FileName)
+            : reference.ContentType;
+
+        byte[] bytes;
+        const long maxFullImageBytes = 16L * 1024 * 1024;
+        if (contentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase)
+            && reference.SizeBytes <= maxFullImageBytes
+            && services.ArtifactCatalog is IArtifactStore store)
+        {
+            var full = await store.ReadAsync(reference, cancellationToken).ConfigureAwait(false);
+            bytes = full.Bytes;
+        }
+        else
+        {
+            var preview = await services.ArtifactCatalog.PreviewAsync(new ArtifactPreviewRequest
+            {
+                Reference = reference,
+                MaxBytes = ArtifactPreviewLimits.MaxAllowedBytes
+            }, cancellationToken).ConfigureAwait(false);
+            bytes = preview.Bytes;
+        }
+
+        ctx.Http.Response.ContentType = contentType;
+        ctx.Http.Response.ContentLength64 = bytes.Length;
+        await ctx.Http.Response.OutputStream.WriteAsync(bytes.AsMemory(), cancellationToken).ConfigureAwait(false);
     }
 
     private static string GetMimeType(string fileName) => Path.GetExtension(fileName).ToLowerInvariant() switch

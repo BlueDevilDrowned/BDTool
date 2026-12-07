@@ -13,6 +13,7 @@ using BDTool.Contracts.Projects;
 using BDTool.Contracts.Providers;
 using BDTool.Contracts.Workspace;
 using BDTool.Core.Activity;
+using BDTool.Core.Capabilities;
 using BDTool.Core.Workspace;
 using BDTool.Operations.Diagnostics;
 using BDTool.Operations.Handlers;
@@ -131,6 +132,7 @@ public sealed class ProjectContextHandler : IOperationHandler
         try
         {
             data.Capabilities = await context.Capabilities.GetAsync(cancellationToken).ConfigureAwait(false);
+            PopulateHonestCapabilityStatuses(data);
         }
         catch (NotSupportedException)
         {
@@ -286,9 +288,10 @@ public sealed class ProjectContextHandler : IOperationHandler
                 Order = 2,
                 Id = "local-implement",
                 Title = "局部实现",
-                Summary = "代码修改优先使用 workspace.patch（CAS + Unified Diff）；Unity 资产与场景使用对应 unity.* / workflow.*。",
+                Summary = "代码修改优先使用 workspace.patch-batch（跨文件原子 CAS + Unified Diff）或 workspace.patch；Unity 资产与场景使用对应 unity.* / workflow.*。",
                 RecommendedOperations = new List<string>
                 {
+                    "workspace.patch-batch",
                     "workspace.patch",
                     "workspace.apply",
                     "git.checkpoint",
@@ -301,9 +304,10 @@ public sealed class ProjectContextHandler : IOperationHandler
                 Order = 3,
                 Id = "compile-verify",
                 Title = "编译与真实验证",
-                Summary = "核查 Console 零编译报错，并运行真实 Editor NUnit 测试、截图或 PlayMode 交互验收。",
+                Summary = "优先使用 workflow.verify-code-change 一键完成清日志、编译、诊断与测试，再补充截图或 PlayMode 交互验收。",
                 RecommendedOperations = new List<string>
                 {
+                    "workflow.verify-code-change",
                     "project.console-status",
                     "project.console-get",
                     "unity.tests.run",
@@ -340,11 +344,7 @@ public sealed class ProjectContextHandler : IOperationHandler
         string projectPath,
         CancellationToken cancellationToken)
     {
-        var hostSubagentsEnv = Environment.GetEnvironmentVariable("BDTOOL_HOST_SUBAGENTS");
-        var hostSubagentSupported = string.Equals(hostSubagentsEnv, "true", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(hostSubagentsEnv, "1", StringComparison.Ordinal)
-            || string.Equals(hostSubagentsEnv, "yes", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(hostSubagentsEnv, "enabled", StringComparison.OrdinalIgnoreCase);
+        var hostSubagentSupported = FormationWorkspaceScopeGuard.IsHostSubagentDispatchEnabled();
 
         var activeFormations = FormationWorkspaceScopeGuard.LoadInProgressFormations(projectPath);
         var activeFormationIds = activeFormations
@@ -352,13 +352,14 @@ public sealed class ProjectContextHandler : IOperationHandler
             .Where(id => !string.IsNullOrWhiteSpace(id))
             .OrderBy(id => id, StringComparer.Ordinal)
             .ToList();
+        var recommendedHolders = FormationWorkspaceScopeGuard.BuildRecommendedHolders(activeFormations);
 
         var activeLeaseCount = await CountActiveLeasesAsync(projectPath, cancellationToken).ConfigureAwait(false);
         var editorWriteLockActive = IsEditorWriteLockActive(projectPath);
 
         var guidance = hostSubagentSupported
             ? "宿主支持子智能体派发：可使用 formation.* 拆解任务并派发叶子席位，回填真实 agentId/sessionId；叶子写入需携带 holderId，Unity Editor 状态操作由协调者或单一验证席位串行执行。"
-            : "当前宿主未启用子智能体派发（fallbackMode=single-coordinator-sequential）：请直接由单协调者按 4 阶段顺序推进，或使用 dispatchMode=\"Manual\" + formation.task-claim 逐项认领验证，禁止阻塞等待或伪造 agentId/sessionId。";
+            : "当前宿主未启用子智能体派发（fallbackMode=single-coordinator-sequential）：formation 席位仅代表逻辑角色分区（Logical Role Scope），无法为席位独立切换模型；请直接由单协调者按 4 阶段顺序推进，优先使用 workspace.patch-batch 与 workflow.verify-code-change，并用 formation.task-progress 持久化断点检查点。";
 
         return new ProjectCollaborationContext
         {
@@ -369,8 +370,36 @@ public sealed class ProjectContextHandler : IOperationHandler
             ActiveLeaseCount = activeLeaseCount,
             EditorWriteLockActive = editorWriteLockActive,
             AvailableMcpProfiles = OperationProfilePolicy.SupportedProfiles.ToList(),
+            RecommendedHolders = recommendedHolders,
             Guidance = guidance
         };
+    }
+
+    private static void PopulateHonestCapabilityStatuses(ProjectContextData data)
+    {
+        if (data.Providers.Count == 0)
+        {
+            return;
+        }
+
+        var verified = ProjectVerifiedCapabilitiesStore.LoadSnapshot(data.ProjectPath);
+        var registry = CapabilityRegistryFactory.Create(data.Providers, verified);
+        var statuses = new Dictionary<string, string>(StringComparer.Ordinal);
+        var unverifiedList = new List<string>();
+        foreach (var item in registry.List(new Contracts.Capabilities.CapabilityQuery()))
+        {
+            statuses[item.Id] = item.Status;
+            if (string.Equals(item.Status, Contracts.Capabilities.CapabilityStatuses.Unverified, StringComparison.Ordinal))
+            {
+                unverifiedList.Add(item.Id);
+            }
+        }
+
+        data.Capabilities.CapabilityStatuses = statuses;
+        data.Capabilities.UnverifiedCapabilities = unverifiedList;
+        data.Capabilities.Limits["capabilities.note"] = unverifiedList.Count > 0
+            ? $"capabilities.capabilities[id]=true 仅表示 Provider 已声明；capabilityStatuses 区分了 available 与 unverified（当前 {unverifiedList.Count} 项尚未在本项目完成运行时核验，请先 capabilities.describe 或实测）。"
+            : "所有已声明能力均已通过运行时核验或属于本地 Workspace 确定性能力。";
     }
 
     private static async Task<int> CountActiveLeasesAsync(string projectPath, CancellationToken cancellationToken)

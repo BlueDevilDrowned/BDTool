@@ -1,15 +1,29 @@
 import { Plus, X } from 'lucide-react'
-import type { WorkbenchAgentTarget, WorkbenchFormationMemberRequest, WorkbenchFormationRole } from '../types/workbench'
+import type {
+  WorkbenchAgentTarget, WorkbenchFormationMemberRequest, WorkbenchFormationMemberSummary,
+  WorkbenchFormationRole, WorkbenchFormationUpdateMemberRequest, WorkbenchPermissionMode,
+} from '../types/workbench'
 import { allowedThinking, defaultThinkingForModel } from '../lib/modelThinking'
 import { formatModelSelectionLabel } from '../lib/bdtoolApi'
 import { AgentMark, IconButton } from './ui'
 import { StyledSelect } from './StyledSelect'
+import { permissionLabels } from './PermissionPicker'
 
 export const formationRoles: Record<WorkbenchFormationRole, string> = {
   coordinator: '统筹', executor: '执行', reviewer: '审核', outsider: '外援', learner: '学习',
 }
 
-export type FormationSeat = { id: string; role: WorkbenchFormationRole; targetKey: string; model: string; effort: string }
+export type FormationSeat = {
+  id: string
+  sessionId?: string
+  displayName?: string
+  role: WorkbenchFormationRole
+  targetKey: string
+  model: string
+  effort: string
+  permissionMode?: WorkbenchPermissionMode
+  running?: boolean
+}
 const roles: WorkbenchFormationRole[] = ['executor', 'reviewer', 'outsider', 'learner']
 const limits = { coordinator: 1, executor: 4, reviewer: 63, outsider: 2, learner: 1 }
 const desktopModel = (target?: WorkbenchAgentTarget) => target?.provider === 'antigravity' || (target?.provider === 'dsh' && target.instanceId !== 'direct-model')
@@ -42,8 +56,48 @@ export function formationMembers(rows: FormationSeat[], targets: WorkbenchAgentT
   })
 }
 
-export function FormationSeats({ rows, targets, update }: {
-  rows: FormationSeat[]; targets: WorkbenchAgentTarget[]; update: (rows: FormationSeat[]) => void
+export function seatsFromFormationMembers(members: WorkbenchFormationMemberSummary[], targets: WorkbenchAgentTarget[]): FormationSeat[] {
+  return members.map((member) => {
+    const matched = targets.find((entry) =>
+      entry.instanceId === member.instanceId && (!member.provider || entry.provider === member.provider))
+      ?? targets.find((entry) => entry.instanceId === member.instanceId)
+      ?? targets[0]
+    return {
+      id: member.id,
+      sessionId: member.sessionId,
+      displayName: member.displayName,
+      role: member.role,
+      targetKey: matched?.key ?? '',
+      model: member.model || '',
+      effort: member.effort || '',
+      permissionMode: member.permissionMode,
+      running: member.running,
+    }
+  })
+}
+
+export function formationUpdateMembers(rows: FormationSeat[], targets: WorkbenchAgentTarget[]): WorkbenchFormationUpdateMemberRequest[] | undefined {
+  if (!rows.length || rows.length > 64 || rows.some((row) => !targetOf(targets, row))) return undefined
+  return rows.map((row) => {
+    const target = targetOf(targets, row)!
+    const effort = effortOptions(row, rows, targets).includes(row.effort) ? row.effort : ''
+    const model = desktopModel(target) ? '' : row.model || ''
+    return {
+      id: row.id,
+      sessionId: row.sessionId,
+      role: row.role,
+      displayName: row.displayName?.trim() || undefined,
+      provider: target.provider,
+      instanceId: target.instanceId,
+      model,
+      effort,
+      permissionMode: row.permissionMode,
+    }
+  })
+}
+
+export function FormationSeats({ rows, targets, update, editableNames = false }: {
+  rows: FormationSeat[]; targets: WorkbenchAgentTarget[]; update: (rows: FormationSeat[]) => void; editableNames?: boolean
 }) {
   const count = (role: WorkbenchFormationRole) => rows.filter((row) => row.role === role).length
   const addable = roles.filter((role) => count(role) < limits[role])
@@ -91,10 +145,15 @@ export function FormationSeats({ rows, targets, update }: {
               {roles.map((role) => <option key={role} value={role} disabled={role !== row.role && (count(role) >= limits[role] ||
                 (row.role === 'executor' && count('executor') === 1))}>{formationRoles[role]}</option>)}
             </StyledSelect>}
-          {!leader && <IconButton label={`移除${name}`} disabled={row.role === 'executor' && count('executor') === 1}
+          {!leader && <IconButton label={`移除${name}`} disabled={row.running || (row.role === 'executor' && count('executor') === 1)}
             onClick={() => reconcile(rows.filter((entry) => entry.id !== row.id))}><X size={15} /></IconButton>}
         </header>
+        {editableNames && (
+          <label>席位名称<input type="text" aria-label={`${name}名称`} value={row.displayName ?? ''} placeholder={`${formationRoles[row.role]} · 席位`}
+            onChange={(event) => change(row, { displayName: event.target.value })} /></label>
+        )}
         <label>{leader ? '统筹实例' : 'Agent'}<StyledSelect aria-label={leader ? '统筹实例' : `${name} Agent`} value={row.targetKey}
+          disabled={row.running}
           onChange={(val) => changeSeat(row, { targetKey: val, model: '' })}>
           {!row.targetKey && <option value="">{leader ? '请选择已连接的 Agent' : '未发现 Agent'}</option>}
           {targets.map((entry) => <option key={entry.key} value={entry.key} disabled={leader && entry.availability !== 'ready'}>{entry.displayName}</option>)}
@@ -111,6 +170,12 @@ export function FormationSeats({ rows, targets, update }: {
             {effortList.map((effort) => <option key={effort}>{effort}</option>)}
           </StyledSelect></label>}
           {desktopModel(target) && target.defaultThinking && <div className="formation-readonly" title="沿用原生会话思考档位"><span>思考档位 · 桌面端</span><strong>{target.defaultThinking}</strong></div>}
+          {editableNames && (
+            <label>权限模式<StyledSelect aria-label={`${name}权限模式`} value={row.permissionMode ?? 'auto'}
+              onChange={(val) => change(row, { permissionMode: val as WorkbenchPermissionMode })}>
+              {Object.entries(permissionLabels).map(([mode, label]) => <option key={mode} value={mode}>{label}</option>)}
+            </StyledSelect></label>
+          )}
         </div>}
       </article>
     })}

@@ -167,7 +167,12 @@ public sealed record WorkbenchPreferencesDto(
     string MonoFontFamily,
     int FontSize,
     Dictionary<string, string> Shortcuts,
-    string WindowResolution = "1440x900");
+    string WindowResolution = "1440x900",
+    bool SoundEnabled = true,
+    bool CompletionSound = true,
+    bool AttentionSound = true,
+    int SoundVolume = 70,
+    bool DesktopNotifications = true);
 
 public sealed record WorkbenchBootstrapResponseDto(
     string ProtocolVersion,
@@ -382,7 +387,17 @@ public sealed record WorkbenchSeatSubagentCardDto(
     string? TaskTitle = null,
     string? TaskState = null,
     List<string>? HeldLeases = null,
-    List<string>? ChangedPaths = null);
+    List<string>? ChangedPaths = null,
+    string? InstanceId = null,
+    string? Model = null,
+    string? Thinking = null,
+    string? PermissionMode = null,
+    string? WorkingDirectory = null,
+    int MessageCount = 0,
+    int ToolCallCount = 0,
+    int AttentionCount = 0,
+    string? TaskDescription = null,
+    string? LastError = null);
 
 public sealed record WorkbenchSeatSubagentsResponseDto(
     string SeatId,

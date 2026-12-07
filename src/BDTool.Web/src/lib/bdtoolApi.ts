@@ -217,6 +217,120 @@ export function artifactContentSrc(url: string) {
   return parsed.pathname + parsed.search
 }
 
+export interface BdtoolArtifactImageRef {
+  key: string
+  label: string
+  src: string
+  relativePath?: string
+  artifactId?: string
+  width?: number
+  height?: number
+}
+
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|svg)$/i
+
+export function buildArtifactContentUrl(
+  ref: { artifactId?: string; relativePath?: string },
+  workspaceId?: string,
+) {
+  const wsParam = `workspaceId=${encodeURIComponent(workspaceId ?? '')}`
+  if (ref.artifactId) {
+    return artifactContentSrc(`/api/v1/bdtool/artifacts/${encodeURIComponent(ref.artifactId)}/content?${wsParam}`)
+  }
+  if (ref.relativePath) {
+    return artifactContentSrc(`/api/v1/bdtool/artifacts/by-path/content?relativePath=${encodeURIComponent(ref.relativePath)}&${wsParam}`)
+  }
+  return ''
+}
+
+export function extractImageArtifactsFromPayload(
+  payload: unknown,
+  workspaceId?: string,
+): BdtoolArtifactImageRef[] {
+  if (!payload || typeof payload !== 'object') return []
+  const obj = payload as Record<string, unknown>
+  const found: BdtoolArtifactImageRef[] = []
+  const seen = new Set<string>()
+
+  const pushRef = (
+    artifactId: string | undefined,
+    relativePath: string | undefined,
+    label: string,
+    contentType?: string,
+    width?: number,
+    height?: number,
+  ) => {
+    const isImage = (contentType && contentType.startsWith('image/'))
+      || (relativePath && IMAGE_EXT_RE.test(relativePath))
+      || (label && IMAGE_EXT_RE.test(label))
+    if (!isImage || (!artifactId && !relativePath)) return
+    const src = buildArtifactContentUrl({ artifactId, relativePath }, workspaceId)
+    if (!src) return
+    const dedupKey = artifactId || relativePath || src
+    if (seen.has(dedupKey)) return
+    seen.add(dedupKey)
+    found.push({ key: dedupKey, label, src, relativePath, artifactId, width, height })
+  }
+
+  const artifacts = obj.artifacts
+  if (Array.isArray(artifacts)) {
+    for (const item of artifacts) {
+      if (!item || typeof item !== 'object') continue
+      const art = item as Record<string, unknown>
+      const artifactId = typeof art.artifactId === 'string' ? art.artifactId : undefined
+      const relativePath = typeof art.relativePath === 'string' ? art.relativePath : undefined
+      const fileName = typeof art.fileName === 'string' ? art.fileName : undefined
+      const contentType = typeof art.contentType === 'string' ? art.contentType : undefined
+      pushRef(artifactId, relativePath, fileName || relativePath || artifactId || '截图预览', contentType)
+    }
+  }
+
+  const data = obj.data && typeof obj.data === 'object' ? (obj.data as Record<string, unknown>) : undefined
+  if (data) {
+    const width = typeof data.width === 'number' ? data.width : undefined
+    const height = typeof data.height === 'number' ? data.height : undefined
+    const nestedArtifact = data.artifact && typeof data.artifact === 'object'
+      ? (data.artifact as Record<string, unknown>)
+      : undefined
+    if (nestedArtifact) {
+      pushRef(
+        typeof nestedArtifact.artifactId === 'string' ? nestedArtifact.artifactId : undefined,
+        typeof nestedArtifact.relativePath === 'string' ? nestedArtifact.relativePath : undefined,
+        typeof nestedArtifact.fileName === 'string' ? nestedArtifact.fileName : '截图预览',
+        typeof nestedArtifact.contentType === 'string' ? nestedArtifact.contentType : undefined,
+        width,
+        height,
+      )
+    }
+    const artId = typeof data.artifactId === 'string' ? data.artifactId : undefined
+    const artPath = typeof data.artifactPath === 'string'
+      ? data.artifactPath
+      : typeof data.screenshotPath === 'string'
+        ? data.screenshotPath
+        : undefined
+    if (artId || artPath) {
+      const viewLabel = typeof data.view === 'string' && data.view ? `${data.view} 截图` : '截图预览'
+      pushRef(artId, artPath, artPath?.split('/').pop() || viewLabel, artPath ? undefined : 'image/png', width, height)
+    }
+  }
+
+  return found
+}
+
+export function extractImageArtifactsFromToolOutput(
+  outputText: string,
+  workspaceId?: string,
+): BdtoolArtifactImageRef[] {
+  if (!outputText) return []
+  const cleaned = outputText.replace(/^\[ActivityId:\s*[a-f0-9-]+\]\s*/i, '').trim()
+  if (!cleaned.startsWith('{')) return []
+  try {
+    return extractImageArtifactsFromPayload(JSON.parse(cleaned), workspaceId)
+  } catch {
+    return []
+  }
+}
+
 export function formatModelSelectionLabel(value: string, groups?: BdtoolAggregatedModelGroup[]): string {
   if (!value) return ''
   if (value.startsWith('agg::')) {

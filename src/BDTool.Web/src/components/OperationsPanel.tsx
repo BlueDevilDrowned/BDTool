@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Copy, Play, Search, Terminal } from 'lucide-react'
-import { bdtoolApi } from '../lib/bdtoolApi'
-import type { BdtoolOperationEntry } from '../lib/bdtoolApi'
+import { bdtoolApi, extractImageArtifactsFromPayload } from '../lib/bdtoolApi'
+import type { BdtoolArtifactImageRef, BdtoolOperationEntry } from '../lib/bdtoolApi'
 import { errorText } from '../lib/api'
 import { copyText } from '../lib/clipboard'
+import { ArtifactImagePreview } from './ArtifactImagePreview'
 import { useContextMenu } from './ContextMenu'
 import { ErrorLine } from './ui'
 
@@ -44,6 +45,7 @@ export function OperationsPanel({
   const [dryRun, setDryRun] = useState(true)
   const [running, setRunning] = useState(false)
   const [resultText, setResultText] = useState('')
+  const [resultImages, setResultImages] = useState<BdtoolArtifactImageRef[]>([])
   const [lastActivityId, setLastActivityId] = useState('')
   const [error, setError] = useState('')
   const { openContextMenu } = useContextMenu()
@@ -79,10 +81,12 @@ export function OperationsPanel({
     if (!target) return
     setRunning(true)
     setError('')
+    setResultImages([])
     try {
       const res = await bdtoolApi.executeOperation(workspaceId, target.id, jsonOverride ?? inputJson, dryRunOverride ?? dryRun)
       setLastActivityId(res.activityId)
       setResultText(JSON.stringify(res.result, null, 2))
+      setResultImages(extractImageArtifactsFromPayload(res.result, workspaceId))
     } catch (failure) {
       setError(errorText(failure))
     } finally {
@@ -96,7 +100,7 @@ export function OperationsPanel({
         <h3><Terminal size={14} /> Catalog 操作目录 ({operations.length})</h3>
         <span className="bdtool-badge">{providerId || 'akio'}</span>
       </header>
-      <label className="settings-search"><Search size={14} /><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索 71 项 Unity/Workspace 操作…" /></label>
+      <label className="settings-search"><Search size={14} /><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={`搜索 ${operations.length} 项 Unity/Workspace 操作…`} /></label>
       <div className="bdtool-op-list">
         {filtered.map((op) => (
           <button
@@ -107,6 +111,7 @@ export function OperationsPanel({
               setSelectedId(op.id)
               setInputJson(sampleFromSchema(op.inputSchemaJson))
               setResultText('')
+              setResultImages([])
               setError('')
             }}
             onContextMenu={(event) => openContextMenu(event, [
@@ -163,6 +168,14 @@ export function OperationsPanel({
             <button type="button" className="text-button" onClick={() => onJumpActivity(lastActivityId)}>查看审计详情</button>
           </div>
         )}
+        {resultImages.map((img) => (
+          <ArtifactImagePreview
+            key={img.key}
+            src={img.src}
+            label={img.label}
+            subtitle={img.width && img.height ? `${img.width}×${img.height}` : undefined}
+          />
+        ))}
         {resultText && <pre className="bdtool-json-output">{resultText}</pre>}
       </section>
     )}

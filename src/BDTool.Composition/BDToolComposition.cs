@@ -286,7 +286,9 @@ public static class BDToolComposition
         handlers.Register(new UnityEditorDiscoverHandler(unityEnvironment, editorSlot));
         handlers.Register(new UnityEditorLaunchHandler(unityEnvironment, editorSlot));
         handlers.Register(new UnityEditorConnectHandler(editorSlot));
-        handlers.Register(new UnityCompileDiagnoseHandler(new UnityOfflineCompileDiagnosticService()));
+        var offlineCompileDiagnose = new UnityOfflineCompileDiagnosticService();
+        handlers.Register(new UnityCompileDiagnoseHandler(offlineCompileDiagnose));
+        handlers.Register(new VerifyCodeChangeWorkflowHandler(jobStore, offlineCompileDiagnose));
         handlers.Register(new UnityPackageListHandler(unityPackages));
         handlers.Register(new UnityPackageInstallHandler(unityPackages));
         handlers.Register(new UnityPackageRemoveHandler(unityPackages));
@@ -327,6 +329,7 @@ public static class BDToolComposition
         handlers.Register(new UnityProfilerAnalyzeHandler(perfAnalysisService));
         handlers.Register(new UnityTestsParsePerformanceHandler(perfAnalysisService));
         handlers.Register(new WorkspacePatchHandler(leaseService));
+        handlers.Register(new WorkspacePatchBatchHandler(leaseService));
         handlers.Register(new WorkspaceListHandler());
         handlers.Register(new WorkspaceMoveHandler(leaseService));
         handlers.Register(new WorkspaceDeleteHandler(leaseService));
@@ -341,10 +344,14 @@ public static class BDToolComposition
         handlers.Register(new BDTool.Operations.Git.GitCheckpointHandler(gitService));
         handlers.Register(new BDTool.Operations.Git.GitRestoreHandler(gitService));
         handlers.Register(new WorkspaceLeaseHandler(leaseService));
-        handlers.Register(new BDTool.Operations.Formation.FormationStatusHandler(formationFactory, leaseService));
+        handlers.Register(new BDTool.Operations.Formation.FormationStatusHandler(formationFactory, leaseService, gitService));
         handlers.Register(new BDTool.Operations.Formation.FormationCreateHandler(formationFactory));
         handlers.Register(new BDTool.Operations.Formation.FormationSeatAssignHandler(formationFactory));
+        handlers.Register(new BDTool.Operations.Formation.FormationSeatUpdateHandler(formationFactory));
         handlers.Register(new BDTool.Operations.Formation.FormationTaskCreateHandler(formationFactory));
+        handlers.Register(new BDTool.Operations.Formation.FormationTaskUpdateHandler(formationFactory));
+        handlers.Register(new BDTool.Operations.Formation.FormationTaskProgressHandler(formationFactory));
+        handlers.Register(new BDTool.Operations.Formation.FormationRenewHandler(formationFactory));
         handlers.Register(new BDTool.Operations.Formation.FormationCloseHandler(formationFactory, leaseService));
         handlers.Register(new BDTool.Operations.Formation.FormationTaskClaimHandler(formationFactory));
         handlers.Register(new BDTool.Operations.Formation.FormationTaskSubmitHandler(formationFactory));

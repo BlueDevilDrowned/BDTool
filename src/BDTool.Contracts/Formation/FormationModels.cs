@@ -75,6 +75,9 @@ namespace BDTool.Contracts.Formation
         public string ReviewerSeatId { get; set; } = string.Empty;
         public FormationWorkspaceData Workspace { get; set; } = new FormationWorkspaceData();
         public string State { get; set; } = FormationTaskStates.Ready;
+        public string? StateBeforeTimeout { get; set; }
+        public List<string> DependsOn { get; set; } = new List<string>();
+        public List<FormationTaskCheckpointData> Checkpoints { get; set; } = new List<FormationTaskCheckpointData>();
         public int ReviewRetryMax { get; set; } = 2;
         public int ReviewFailureCount { get; set; }
         public List<FormationAttemptData> Attempts { get; set; } = new List<FormationAttemptData>();
@@ -83,6 +86,19 @@ namespace BDTool.Contracts.Formation
         public List<FormationReviewData> Reviews { get; set; } = new List<FormationReviewData>();
         public DateTimeOffset CreatedAt { get; set; }
         public DateTimeOffset UpdatedAt { get; set; }
+    }
+
+    /// <summary>任务断点检查点，用于单轮工具预算中断后的无损续接。</summary>
+    public sealed class FormationTaskCheckpointData
+    {
+        public string Id { get; set; } = string.Empty;
+        public string Step { get; set; } = string.Empty;
+        public string Status { get; set; } = "completed";
+        public string Summary { get; set; } = string.Empty;
+        public List<string> Files { get; set; } = new List<string>();
+        public string ActivityId { get; set; } = string.Empty;
+        public string ActorId { get; set; } = string.Empty;
+        public DateTimeOffset RecordedAt { get; set; }
     }
 
     /// <summary>一次派发请求。Dispatching 仅表示申请已创建，不表示 Agent 已运行。</summary>

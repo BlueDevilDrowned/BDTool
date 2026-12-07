@@ -5,6 +5,7 @@ using System.Linq;
 using System.Text.Json;
 using BDTool.Contracts.Errors;
 using BDTool.Contracts.Formation;
+using BDTool.Contracts.Projects;
 using BDTool.Core.Projects;
 
 namespace BDTool.Core.Workspace;
@@ -80,20 +81,22 @@ public static class FormationWorkspaceScopeGuard
 
         if (string.IsNullOrWhiteSpace(trimmedHolder))
         {
+            var holdersHint = FormatRecommendedHoldersSummary(inProgressFormations);
             return new FormationScopeValidationResult(
                 false,
                 ErrorCodes.PreconditionFailed,
                 "formation-scope",
-                "当前项目存在活跃 Formation 任务，workspace 写入必须传入 holderId（如 seatId / agentId）以校验权限与 writePaths 范围。");
+                $"当前项目存在活跃 Formation 任务，workspace 写入必须传入 holderId（如 seatId / agentId）以校验权限与 writePaths 范围。{holdersHint}");
         }
 
         if (matchingSeats.Count == 0)
         {
+            var holdersHint = FormatRecommendedHoldersSummary(inProgressFormations);
             return new FormationScopeValidationResult(
                 false,
                 ErrorCodes.PreconditionFailed,
                 "formation-scope",
-                $"holderId '{trimmedHolder}' 未绑定到活跃 Formation 的可执行写席位，已拦截未授权写入。");
+                $"holderId '{trimmedHolder}' 未绑定到活跃 Formation 的可执行写席位，已拦截未授权写入。{holdersHint}");
         }
 
         var seatActiveTasks = activeTasks
@@ -165,8 +168,9 @@ public static class FormationWorkspaceScopeGuard
         out string? resolvedHolderId)
     {
         var inputHolder = TryReadJsonString(inputJson, "holderId");
-        resolvedHolderId = !string.IsNullOrWhiteSpace(inputHolder)
-            ? inputHolder.Trim()
+        var holderFromInput = !string.IsNullOrWhiteSpace(inputHolder);
+        resolvedHolderId = holderFromInput
+            ? inputHolder!.Trim()
             : !string.IsNullOrWhiteSpace(actorAgentId)
                 ? actorAgentId.Trim()
                 : !string.IsNullOrWhiteSpace(actorSessionId)
@@ -185,6 +189,23 @@ public static class FormationWorkspaceScopeGuard
         }
 
         var matchingSeats = FindMatchingSeats(inProgressFormations, resolvedHolderId);
+
+        // 在单协调者顺序降级模式下（hostSubagentDispatchSupported=false 且活跃任务均为 Manual），
+        // 若调用方未显式传 holderId 且执行的是编译/测试/清空 Console 验证类操作，自动归属到协调席位（或唯一活跃执行席位）。
+        if (!holderFromInput
+            && matchingSeats.Count == 0
+            && !IsHostSubagentDispatchEnabled()
+            && IsVerificationEditorOperation(operationId)
+            && AllActiveTasksAreManual(inProgressFormations))
+        {
+            var fallbackSeat = FindSingleCoordinatorFallbackSeat(inProgressFormations);
+            if (fallbackSeat is not null)
+            {
+                resolvedHolderId = fallbackSeat.Value.Seat.Id;
+                matchingSeats = new List<(FormationData, FormationSeatData)> { fallbackSeat.Value };
+            }
+        }
+
         foreach (var (formation, seat) in matchingSeats)
         {
             // Coordinator 允许在单协调者或验证阶段驱动 Unity Editor（compile/tests/scene）；
@@ -210,20 +231,25 @@ public static class FormationWorkspaceScopeGuard
         {
             if (string.IsNullOrWhiteSpace(resolvedHolderId))
             {
+                var holdersHint = FormatRecommendedHoldersSummary(inProgressFormations);
                 return new FormationScopeValidationResult(
                     false,
                     ErrorCodes.PreconditionFailed,
                     "formation-scope",
-                    $"当前项目存在活跃 Formation 任务，Unity Editor 写操作与运行态操作（{operationId}）必须传入 holderId（如 seatId / agentId）。");
+                    $"当前项目存在活跃 Formation 任务，Unity Editor 写操作与运行态操作（{operationId}）必须传入 holderId（如 seatId / agentId）。{holdersHint}");
             }
 
             if (matchingSeats.Count == 0)
             {
+                var holdersHint = FormatRecommendedHoldersSummary(inProgressFormations);
+                var message = holderFromInput
+                    ? $"holderId '{resolvedHolderId}' 未绑定到活跃 Formation 的可执行或协调席位，已拦截未授权 Editor 操作（{operationId}）。{holdersHint}"
+                    : $"未传入 holderId 且当前会话标识未绑定到活跃 Formation 的可执行或协调席位，已拦截未授权 Editor 操作（{operationId}）。{holdersHint}";
                 return new FormationScopeValidationResult(
                     false,
                     ErrorCodes.PreconditionFailed,
                     "formation-scope",
-                    $"holderId '{resolvedHolderId}' 未绑定到活跃 Formation 的可执行或协调席位，已拦截未授权 Editor 操作（{operationId}）。");
+                    message);
             }
         }
 
@@ -373,6 +399,104 @@ public static class FormationWorkspaceScopeGuard
         }
         catch (JsonException)
         {
+        }
+
+        return null;
+    }
+
+    public static bool IsHostSubagentDispatchEnabled()
+    {
+        var env = Environment.GetEnvironmentVariable("BDTOOL_HOST_SUBAGENTS");
+        return string.Equals(env, "true", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(env, "1", StringComparison.Ordinal)
+            || string.Equals(env, "yes", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(env, "enabled", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static List<FormationRecommendedHolderData> BuildRecommendedHolders(IEnumerable<FormationData> formations)
+    {
+        var result = new List<FormationRecommendedHolderData>();
+        foreach (var formation in formations.Where(f =>
+                     string.Equals(f.Status, FormationStatuses.InProgress, StringComparison.OrdinalIgnoreCase)))
+        {
+            var coordinatorSeat = formation.Seats.FirstOrDefault(s =>
+                string.Equals(s.Role, SeatRoles.Coordinator, StringComparison.OrdinalIgnoreCase));
+            var guide = new FormationRecommendedHolderData
+            {
+                FormationId = formation.Id,
+                CoordinatorSeatId = coordinatorSeat?.Id
+            };
+            foreach (var seat in formation.Seats.Where(s =>
+                         string.Equals(s.Role, SeatRoles.Coordinator, StringComparison.OrdinalIgnoreCase)
+                         || string.Equals(s.Role, SeatRoles.Executor, StringComparison.OrdinalIgnoreCase)))
+            {
+                guide.ExecutableSeats.Add(new FormationSeatHolderGuide
+                {
+                    SeatId = seat.Id,
+                    Role = seat.Role,
+                    Access = seat.Workspace.Access,
+                    ActiveTaskId = string.IsNullOrWhiteSpace(seat.ActiveTaskId) ? null : seat.ActiveTaskId,
+                    WritePaths = new List<string>(seat.Workspace.WritePaths)
+                });
+            }
+
+            result.Add(guide);
+        }
+
+        return result;
+    }
+
+    public static string FormatRecommendedHoldersSummary(IEnumerable<FormationData> formations)
+    {
+        var guides = BuildRecommendedHolders(formations);
+        if (guides.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        var parts = new List<string>(guides.Count);
+        foreach (var guide in guides)
+        {
+            var seatLabels = guide.ExecutableSeats.Select(s =>
+                s.ActiveTaskId is not null
+                    ? $"{s.SeatId}({s.Role}/{s.Access}, task={s.ActiveTaskId})"
+                    : $"{s.SeatId}({s.Role}/{s.Access})");
+            parts.Add($"{guide.FormationId}: [{string.Join(", ", seatLabels)}]");
+        }
+
+        return " 可用编队与席位 holderId：" + string.Join("; ", parts) + "。";
+    }
+
+    private static bool IsVerificationEditorOperation(string operationId) =>
+        operationId is "project.console-clear"
+            or "unity.script.recompile"
+            or "unity.tests.run"
+            or "workflow.verify-code-change"
+            or "unity.build.validate";
+
+    private static bool AllActiveTasksAreManual(List<FormationData> formations)
+    {
+        var activeTasks = formations
+            .SelectMany(f => f.Tasks)
+            .Where(IsTaskActivelyExecuting)
+            .ToList();
+        return activeTasks.Count > 0
+            && activeTasks.All(t => !string.Equals(t.State, FormationTaskStates.Running, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static (FormationData Formation, FormationSeatData Seat)? FindSingleCoordinatorFallbackSeat(List<FormationData> formations)
+    {
+        if (formations.Count != 1)
+        {
+            return null;
+        }
+
+        var formation = formations[0];
+        var coordinator = formation.Seats.FirstOrDefault(s =>
+            string.Equals(s.Role, SeatRoles.Coordinator, StringComparison.OrdinalIgnoreCase));
+        if (coordinator is not null)
+        {
+            return (formation, coordinator);
         }
 
         return null;

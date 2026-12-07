@@ -282,7 +282,8 @@ internal sealed class FormationScopeValidator
         List<string> writePaths)
     {
         foreach (var seat in formation.Seats.Where(seat =>
-                     string.Equals(seat.Workspace.Access, WorkspaceAccesses.Write, StringComparison.Ordinal)))
+                     !string.Equals(seat.Id, newSeatId, StringComparison.Ordinal)
+                     && string.Equals(seat.Workspace.Access, WorkspaceAccesses.Write, StringComparison.Ordinal)))
         {
             foreach (var path in writePaths)
             {
@@ -305,7 +306,9 @@ internal sealed class FormationScopeValidator
             return;
         }
 
-        foreach (var task in formation.Tasks.Where(IsActiveWriteTask))
+        foreach (var task in formation.Tasks.Where(t =>
+                     !string.Equals(t.Id, newTaskId, StringComparison.Ordinal)
+                     && IsActiveWriteTask(t)))
         {
             foreach (var path in writePaths)
             {

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using BDTool.Contracts.Projects;
 using BDTool.Contracts.Workspace;
 
 namespace BDTool.Contracts.Formation
@@ -33,6 +34,9 @@ namespace BDTool.Contracts.Formation
         public List<WorkspaceLeaseEntry> ActiveLeases { get; set; } = new List<WorkspaceLeaseEntry>();
         public List<FormationCollaborationEvent> CollaborationTrace { get; set; } = new List<FormationCollaborationEvent>();
         public List<string> TimedOutFormationIds { get; set; } = new List<string>();
+        public List<FormationRecommendedHolderData> RecommendedHolders { get; set; } = new List<FormationRecommendedHolderData>();
+        public int UncommittedChangesCount { get; set; }
+        public string WorkspaceDirtySummary { get; set; } = string.Empty;
         public string Message { get; set; } = string.Empty;
     }
 

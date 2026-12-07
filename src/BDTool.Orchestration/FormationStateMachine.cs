@@ -66,6 +66,21 @@ internal static class FormationStateMachine
     {
         EnsureFormationStatus(formation, FormationStatuses.InProgress, "Formation 当前状态不允许派发。");
         var task = RequireTask(formation, taskId);
+        if (string.Equals(task.State, FormationTaskStates.Blocked, StringComparison.Ordinal)
+            && task.DependsOn.Count > 0)
+        {
+            var pendingDeps = task.DependsOn
+                .Where(depId => !IsDependencyPassed(formation, depId))
+                .ToList();
+            if (pendingDeps.Count > 0)
+            {
+                throw Conflict(
+                    $"任务 {task.Id} 依赖的前置任务尚未通过验收：{string.Join(", ", pendingDeps)}。",
+                    task.State,
+                    "dependsOn");
+            }
+        }
+
         if (!string.Equals(task.State, FormationTaskStates.Ready, StringComparison.Ordinal))
         {
             throw Conflict("只有 Ready 任务可以请求派发。", task.State, "state");
@@ -445,6 +460,7 @@ internal static class FormationStateMachine
         {
             task.State = FormationTaskStates.Passed;
             ClearActiveSeat(formation, task.ExecutorSeatId);
+            UnblockReadyDependentTasks(formation, now);
             if (formation.Tasks.Count > 0
                 && formation.Tasks.All(item =>
                     string.Equals(item.State, FormationTaskStates.Passed, StringComparison.Ordinal)))
@@ -686,6 +702,7 @@ internal static class FormationStateMachine
                          and not FormationTaskStates.Unsupported
                          and not FormationTaskStates.DeliveryUnknown))
         {
+            task.StateBeforeTimeout = task.State;
             CancelAttempts(task, reason);
             task.State = FormationTaskStates.Cancelled;
             task.UpdatedAt = now;
@@ -709,6 +726,77 @@ internal static class FormationStateMachine
         }
 
         formation.Status = FormationStatuses.Archived;
+    }
+
+    public static bool IsDependencyPassed(FormationData formation, string dependencyTaskId)
+    {
+        var dep = formation.Tasks.FirstOrDefault(t => string.Equals(t.Id, dependencyTaskId, StringComparison.Ordinal));
+        return dep is not null && string.Equals(dep.State, FormationTaskStates.Passed, StringComparison.Ordinal);
+    }
+
+    public static bool AreDependenciesSatisfied(FormationData formation, FormationTaskData task) =>
+        task.DependsOn.Count == 0 || task.DependsOn.All(depId => IsDependencyPassed(formation, depId));
+
+    public static void UnblockReadyDependentTasks(FormationData formation, DateTimeOffset now)
+    {
+        foreach (var candidate in formation.Tasks.Where(t =>
+                     string.Equals(t.State, FormationTaskStates.Blocked, StringComparison.Ordinal)
+                     && t.DependsOn.Count > 0))
+        {
+            if (AreDependenciesSatisfied(formation, candidate))
+            {
+                candidate.State = FormationTaskStates.Ready;
+                candidate.UpdatedAt = now;
+            }
+        }
+    }
+
+    public static void Renew(
+        FormationData formation,
+        int additionalMinutes,
+        int? timeoutMinutes,
+        bool reactivateTimedOut)
+    {
+        if (string.Equals(formation.Status, FormationStatuses.TimedOut, StringComparison.Ordinal))
+        {
+            if (!reactivateTimedOut)
+            {
+                throw Conflict("编队已超时，请设置 reactivateTimedOut=true 以恢复活跃状态。", formation.Status, "status");
+            }
+
+            formation.Status = FormationStatuses.InProgress;
+            formation.BlockedReason = string.Empty;
+            var now = DateTimeOffset.UtcNow;
+            foreach (var task in formation.Tasks)
+            {
+                var lastAttempt = task.Attempts.LastOrDefault();
+                if (string.Equals(task.State, FormationTaskStates.Cancelled, StringComparison.Ordinal)
+                    && (!string.IsNullOrWhiteSpace(task.StateBeforeTimeout)
+                        || (lastAttempt is not null
+                            && string.Equals(lastAttempt.FailureCode, "FORMATION_TIMEOUT_EXPIRED", StringComparison.Ordinal))))
+                {
+                    task.State = AreDependenciesSatisfied(formation, task)
+                        ? FormationTaskStates.Ready
+                        : FormationTaskStates.Blocked;
+                    task.StateBeforeTimeout = null;
+                    task.UpdatedAt = now;
+                }
+            }
+        }
+        else if (!string.Equals(formation.Status, FormationStatuses.InProgress, StringComparison.Ordinal))
+        {
+            throw Conflict("只有 InProgress 或 TimedOut Formation 可以续期。", formation.Status, "status");
+        }
+
+        var nextTimeout = timeoutMinutes.HasValue
+            ? timeoutMinutes.Value
+            : Math.Max(1, formation.Budget.TimeoutMinutes + additionalMinutes);
+        if (nextTimeout < 1 || nextTimeout > 1440)
+        {
+            throw Conflict("续期后的 timeoutMinutes 必须在 1 到 1440 之间。", nextTimeout.ToString(System.Globalization.CultureInfo.InvariantCulture), "timeoutMinutes");
+        }
+
+        formation.Budget.TimeoutMinutes = nextTimeout;
     }
 
     public static FormationAttemptData RequireActiveAttempt(
@@ -769,7 +857,7 @@ internal static class FormationStateMachine
         return task;
     }
 
-    private static void EnsureFormationStatus(
+    public static void EnsureFormationStatus(
         FormationData formation,
         string expected,
         string message)

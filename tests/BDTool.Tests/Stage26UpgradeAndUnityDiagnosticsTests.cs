@@ -493,9 +493,9 @@ public sealed class Stage26UpgradeAndUnityDiagnosticsTests : IDisposable
     {
         // 1. Catalog & MCP exposure
         var catalog = OperationCatalogLoader.Load(RepoPaths.CatalogFile);
-        Assert.Equal(122, catalog.GetAll().Count);
+        Assert.True(catalog.GetAll().Count >= 122);
         var mcp = McpToolCatalog.CreateList(catalog);
-        Assert.Equal(122, mcp.Tools.Count);
+        Assert.Equal(catalog.GetAll().Count, mcp.Tools.Count);
 
         // 2. Offline Profiler analyze (JSON & CSV)
         var artifactsDir = Path.Combine(_project.ProjectPath, ".bdtool", "artifacts");

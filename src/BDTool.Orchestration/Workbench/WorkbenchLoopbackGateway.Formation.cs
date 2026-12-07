@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using BDTool.Contracts;
 using BDTool.Contracts.Formation;
 using BDTool.Contracts.Operations;
@@ -120,11 +121,21 @@ public sealed partial class WorkbenchLoopbackGateway
                 .ToList();
             var changedPaths = CollectSeatChangedPaths(formation, matchedFormationSeat?.Id, peer.FormationMemberId, peer.Id);
             var items = _store.ListItems(peer.Id);
+            var receipts = _store.ListReceipts(peer.Id);
             var lastPreview = BuildTranscriptPreview(items);
             var state = MapMemberCardState(isRunning, matchedTask);
             var stage = BuildStageLabel(isRunning, role, matchedTask);
             var progressNow = BuildProgressSummary(isRunning, matchedTask, heldLeases);
             var detail = BuildCardDetail(role, peer.Model, matchedTask, heldLeases, changedPaths);
+            var messageCount = items.Count(i => string.Equals(i.Kind, "userMessage", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(i.Kind, "assistantMessage", StringComparison.OrdinalIgnoreCase));
+            var toolCallCount = items.Count(i => string.Equals(i.Kind, "toolCall", StringComparison.OrdinalIgnoreCase));
+            var attentionCount = CountSeatAttention(items, receipts)
+                + (string.Equals(state, "attention", StringComparison.Ordinal) || string.Equals(state, "failed", StringComparison.Ordinal) ? 1 : 0);
+            if (attentionCount > 0 && string.Equals(state, "idle", StringComparison.Ordinal))
+            {
+                state = "attention";
+            }
 
             cards.Add(new WorkbenchSeatSubagentCardDto(
                 Id: "formation:" + peer.Id,
@@ -147,7 +158,17 @@ public sealed partial class WorkbenchLoopbackGateway
                 TaskTitle: matchedTask?.Title,
                 TaskState: matchedTask?.State,
                 HeldLeases: heldLeases,
-                ChangedPaths: changedPaths));
+                ChangedPaths: changedPaths,
+                InstanceId: peer.InstanceId,
+                Model: string.IsNullOrWhiteSpace(peer.Model) ? null : peer.Model,
+                Thinking: string.IsNullOrWhiteSpace(peer.Thinking) ? null : peer.Thinking,
+                PermissionMode: peer.PermissionMode,
+                WorkingDirectory: peer.WorkingDirectory,
+                MessageCount: messageCount,
+                ToolCallCount: toolCallCount,
+                AttentionCount: attentionCount,
+                TaskDescription: BuildTaskDescription(matchedTask),
+                LastError: ExtractLastError(items, receipts)));
         }
 
         if (formation is not null)
@@ -161,16 +182,25 @@ public sealed partial class WorkbenchLoopbackGateway
 
                 var role = fSeat.Role.ToLowerInvariant();
                 var matchedTask = FindMatchingTask(formation, fSeat.Id, null, null, fSeat.ActiveTaskId);
-                var isRunning = matchedTask is not null &&
-                    matchedTask.State is FormationTaskStates.Running or FormationTaskStates.ManualInProgress;
+                var linkedSeat = FindLinkedWorkbenchSeat(groupSeats, fSeat);
+                if (linkedSeat is not null && cards.Any(c => string.Equals(c.SeatId, linkedSeat.Id, StringComparison.Ordinal)))
+                {
+                    continue;
+                }
+
+                var isRunning = (linkedSeat is not null && (activeTurnsSnapshot.ContainsKey(linkedSeat.Id) || linkedSeat.Running))
+                    || (matchedTask is not null && matchedTask.State is FormationTaskStates.Running or FormationTaskStates.ManualInProgress);
                 var heldLeases = activeLeases
-                    .Where(l => MatchesSeatIdentity(l.HolderId, fSeat.Id, null, null))
+                    .Where(l => MatchesSeatIdentity(l.HolderId, fSeat.Id, null, linkedSeat?.Id))
                     .Select(l => l.RelativePath)
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToList();
-                var changedPaths = CollectSeatChangedPaths(formation, fSeat.Id, null, null);
-                var linkedSeat = !string.IsNullOrWhiteSpace(fSeat.SessionId) ? _store.FindSeat(fSeat.SessionId) : null;
+                var changedPaths = CollectSeatChangedPaths(formation, fSeat.Id, null, linkedSeat?.Id);
+                var linkedItems = linkedSeat is not null ? _store.ListItems(linkedSeat.Id) : [];
+                var linkedReceipts = linkedSeat is not null ? _store.ListReceipts(linkedSeat.Id) : [];
                 var state = MapMemberCardState(isRunning, matchedTask);
+                var attentionCount = CountSeatAttention(linkedItems, linkedReceipts)
+                    + (string.Equals(state, "attention", StringComparison.Ordinal) || string.Equals(state, "failed", StringComparison.Ordinal) ? 1 : 0);
 
                 cards.Add(new WorkbenchSeatSubagentCardDto(
                     Id: "formation:" + fSeat.Id,
@@ -181,21 +211,34 @@ public sealed partial class WorkbenchLoopbackGateway
                     Provider: linkedSeat?.Provider,
                     AvatarUrl: null,
                     Stage: BuildStageLabel(isRunning, role, matchedTask),
-                    Detail: BuildCardDetail(role, fSeat.Model, matchedTask, heldLeases, changedPaths),
-                    OutputPreview: matchedTask?.Submissions.LastOrDefault()?.Summary,
+                    Detail: BuildCardDetail(role, !string.IsNullOrWhiteSpace(linkedSeat?.Model) ? linkedSeat.Model : fSeat.Model, matchedTask, heldLeases, changedPaths),
+                    OutputPreview: matchedTask?.Submissions.LastOrDefault()?.Summary ?? BuildTranscriptPreview(linkedItems),
                     ChildSessionId: string.IsNullOrWhiteSpace(fSeat.SessionId) ? null : fSeat.SessionId,
                     ProgressNow: BuildProgressSummary(isRunning, matchedTask, heldLeases),
                     SeatId: linkedSeat?.Id,
                     StartedAt: formation.CreatedAt,
-                    UpdatedAt: matchedTask?.UpdatedAt ?? formation.UpdatedAt,
+                    UpdatedAt: matchedTask?.UpdatedAt ?? linkedSeat?.UpdatedAt ?? formation.UpdatedAt,
                     Role: role,
                     TaskId: matchedTask?.Id,
                     TaskTitle: matchedTask?.Title,
                     TaskState: matchedTask?.State,
                     HeldLeases: heldLeases,
-                    ChangedPaths: changedPaths));
+                    ChangedPaths: changedPaths,
+                    InstanceId: linkedSeat?.InstanceId,
+                    Model: !string.IsNullOrWhiteSpace(linkedSeat?.Model) ? linkedSeat.Model : (string.IsNullOrWhiteSpace(fSeat.Model) ? null : fSeat.Model),
+                    Thinking: !string.IsNullOrWhiteSpace(linkedSeat?.Thinking) ? linkedSeat.Thinking : (string.IsNullOrWhiteSpace(fSeat.Effort) ? null : fSeat.Effort),
+                    PermissionMode: linkedSeat?.PermissionMode,
+                    WorkingDirectory: linkedSeat?.WorkingDirectory ?? workspace?.RootPath,
+                    MessageCount: linkedItems.Count(i => string.Equals(i.Kind, "userMessage", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(i.Kind, "assistantMessage", StringComparison.OrdinalIgnoreCase)),
+                    ToolCallCount: linkedItems.Count(i => string.Equals(i.Kind, "toolCall", StringComparison.OrdinalIgnoreCase)),
+                    AttentionCount: attentionCount,
+                    TaskDescription: BuildTaskDescription(matchedTask),
+                    LastError: ExtractLastError(linkedItems, linkedReceipts)));
             }
         }
+
+        AppendNativeToolSubagentCards(seatId, cards);
 
         var trace = formation is not null
             ? FormationCollaborationTraceBuilder.BuildTrace(formation)
@@ -236,16 +279,46 @@ public sealed partial class WorkbenchLoopbackGateway
             throw NotFound("子智能体或编队成员不存在");
         }
 
-        var items = !string.IsNullOrWhiteSpace(card.SeatId)
-            ? _store.ListItems(card.SeatId)
-            : [];
+        List<WorkbenchTranscriptItemDto> items;
+        if (!string.IsNullOrWhiteSpace(card.SeatId))
+        {
+            items = _store.ListItems(card.SeatId);
+        }
+        else if (string.Equals(card.Source, "native", StringComparison.Ordinal))
+        {
+            items = BuildNativeSubagentItems(seatId, card);
+        }
+        else
+        {
+            items = [];
+        }
 
         var sb = new StringBuilder();
         sb.AppendLine($"- **席位角色**: {RoleDisplayName(card.Role)}");
         sb.AppendLine($"- **当前阶段**: {card.Stage}");
+        if (!string.IsNullOrWhiteSpace(card.InstanceId))
+        {
+            sb.AppendLine($"- **执行实例**: `{card.Provider}:{card.InstanceId}`");
+        }
+        if (!string.IsNullOrWhiteSpace(card.Model))
+        {
+            sb.AppendLine($"- **模型**: `{card.Model}`");
+        }
+        if (!string.IsNullOrWhiteSpace(card.Thinking))
+        {
+            sb.AppendLine($"- **思考档位**: `{card.Thinking}`");
+        }
+        if (!string.IsNullOrWhiteSpace(card.PermissionMode))
+        {
+            sb.AppendLine($"- **权限模式**: `{card.PermissionMode}`");
+        }
         if (!string.IsNullOrWhiteSpace(card.TaskTitle))
         {
             sb.AppendLine($"- **关联任务**: {card.TaskTitle} (`{card.TaskState}`)");
+        }
+        if (!string.IsNullOrWhiteSpace(card.TaskDescription))
+        {
+            sb.AppendLine($"- **任务说明**: {card.TaskDescription}");
         }
         if (card.HeldLeases is { Count: > 0 })
         {
@@ -255,18 +328,189 @@ public sealed partial class WorkbenchLoopbackGateway
         {
             sb.AppendLine($"- **已声明改动文件**: {string.Join(", ", card.ChangedPaths.Select(p => $"`{p}`"))}");
         }
+        if (!string.IsNullOrWhiteSpace(card.LastError))
+        {
+            sb.AppendLine($"- **最近异常**: {card.LastError}");
+        }
         if (!string.IsNullOrWhiteSpace(card.Detail))
         {
             sb.AppendLine();
             sb.AppendLine(card.Detail);
         }
 
+        var sourceLabel = string.Equals(card.Source, "native", StringComparison.Ordinal)
+            ? $"原生子代理 · {card.AgentName}"
+            : $"编队成员 · {RoleDisplayName(card.Role)}";
+
         return new WorkbenchSubagentContextResponseDto(
             Card: card,
             Items: items,
             Summary: sb.ToString().Trim(),
-            SourceLabel: $"编队成员 · {RoleDisplayName(card.Role)}",
+            SourceLabel: sourceLabel,
             UpdatedAt: DateTimeOffset.UtcNow);
+    }
+
+    private async Task<object> EnsureSubagentSeatSessionAsync(
+        string seatId,
+        string subagentId,
+        CancellationToken cancellationToken)
+    {
+        var snapshot = await ReadSeatSubagentsAsync(seatId, cancellationToken).ConfigureAwait(false);
+        var card = snapshot.Cards.FirstOrDefault(c =>
+            string.Equals(c.Id, subagentId, StringComparison.Ordinal) ||
+            string.Equals(c.SeatId, subagentId, StringComparison.Ordinal));
+        if (card is null)
+        {
+            throw NotFound("子智能体或编队成员不存在");
+        }
+
+        if (!string.IsNullOrWhiteSpace(card.SeatId))
+        {
+            var existing = _store.FindSeat(card.SeatId);
+            if (existing is not null)
+            {
+                return new
+                {
+                    group = _store.FindGroup(existing.GroupId),
+                    seat = WithActiveTurn(existing),
+                    card
+                };
+            }
+        }
+
+        WorkbenchSeatSessionDto hostSeat;
+        WorkbenchThreadGroupDto? group;
+        WorkbenchWorkspaceDto workspace;
+        lock (_seatGate)
+        {
+            hostSeat = RequireSeat(seatId);
+            group = _store.FindGroup(hostSeat.GroupId);
+            workspace = RequireWorkspace(hostSeat.WorkspaceId);
+            if (group is null || !string.Equals(group.Kind, "formation", StringComparison.OrdinalIgnoreCase))
+            {
+                var runId = snapshot.FormationRunId ?? ("fmt-" + Guid.NewGuid().ToString("N")[..8]);
+                var now = DateTimeOffset.UtcNow;
+                group = new WorkbenchThreadGroupDto(
+                    "grp-" + runId,
+                    workspace.Id,
+                    "formation",
+                    snapshot.FormationObjective ?? card.Title,
+                    runId,
+                    false,
+                    now,
+                    now);
+                _store.SaveGroup(group);
+            }
+        }
+
+        var backendId = !string.IsNullOrWhiteSpace(card.InstanceId)
+            ? WorkbenchWorkspaceStore.MapWireToBackend(card.Provider ?? "dsh", card.InstanceId)
+            : WorkbenchWorkspaceStore.MapWireToBackend(hostSeat.Provider, hostSeat.InstanceId);
+        var (wireProvider, wireInstanceId) = WorkbenchWorkspaceStore.MapBackendToWire(backendId);
+        var (profId, _) = ResolveModelSelection(card.Model, null);
+        var defaultPermission = WorkbenchWorkspaceStore.MapWireToPermission(card.PermissionMode ?? _store.ReadPreferences().DefaultPermissionMode);
+        var createdSession = _agentWorkbench.CreateSession(workspace.RootPath, card.Title, backendId, profId ?? string.Empty, defaultPermission);
+        var memberId = subagentId.StartsWith("formation:", StringComparison.Ordinal)
+            ? subagentId["formation:".Length..]
+            : subagentId;
+        var tsNow = DateTimeOffset.UtcNow;
+        var newSeat = new WorkbenchSeatSessionDto(
+            createdSession.SessionId,
+            group.Id,
+            workspace.Id,
+            wireProvider,
+            wireInstanceId,
+            createdSession.SessionId,
+            card.Title,
+            card.Model ?? string.Empty,
+            card.Thinking ?? string.Empty,
+            "workbench",
+            memberId,
+            WorkbenchWorkspaceStore.MapPermissionToWire(defaultPermission),
+            false,
+            null,
+            workspace.RootPath,
+            false,
+            false,
+            0,
+            tsNow,
+            tsNow);
+
+        lock (_seatGate)
+        {
+            _store.SaveSeat(newSeat);
+        }
+
+        if (!string.IsNullOrWhiteSpace(card.TaskDescription) && !string.IsNullOrWhiteSpace(card.OutputPreview))
+        {
+            var turnId = "seed-" + Guid.NewGuid().ToString("N")[..8];
+            lock (_seatGate)
+            {
+                var events = new List<WorkbenchEventEnvelopeDto>();
+                AppendItemLocked(new WorkbenchTranscriptItemDto(
+                    turnId + ":user",
+                    newSeat.Id,
+                    turnId,
+                    "userMessage",
+                    "completed",
+                    card.TaskDescription,
+                    null,
+                    null,
+                    0,
+                    tsNow), "item.upsert", events);
+                AppendItemLocked(new WorkbenchTranscriptItemDto(
+                    turnId + ":assistant",
+                    newSeat.Id,
+                    turnId,
+                    "assistantMessage",
+                    "completed",
+                    card.OutputPreview,
+                    null,
+                    null,
+                    0,
+                    tsNow), "item.upsert", events);
+            }
+        }
+
+        var refreshed = await ReadSeatSubagentsAsync(seatId, cancellationToken).ConfigureAwait(false);
+        var updatedCard = refreshed.Cards.FirstOrDefault(c => string.Equals(c.SeatId, newSeat.Id, StringComparison.Ordinal))
+            ?? (card with { SeatId = newSeat.Id, ChildSessionId = newSeat.Id });
+
+        return new
+        {
+            group,
+            seat = WithActiveTurn(newSeat),
+            card = updatedCard
+        };
+    }
+
+    private async Task<object> SendSubagentMessageAsync(
+        string seatId,
+        string subagentId,
+        JsonElement body,
+        CancellationToken cancellationToken)
+    {
+        var snapshot = await ReadSeatSubagentsAsync(seatId, cancellationToken).ConfigureAwait(false);
+        var card = snapshot.Cards.FirstOrDefault(c =>
+            string.Equals(c.Id, subagentId, StringComparison.Ordinal) ||
+            string.Equals(c.SeatId, subagentId, StringComparison.Ordinal));
+        if (card is null)
+        {
+            throw NotFound("子智能体或编队成员不存在");
+        }
+
+        var targetSeatId = card.SeatId;
+        if (string.IsNullOrWhiteSpace(targetSeatId))
+        {
+            await EnsureSubagentSeatSessionAsync(seatId, subagentId, cancellationToken).ConfigureAwait(false);
+            var after = await ReadSeatSubagentsAsync(seatId, cancellationToken).ConfigureAwait(false);
+            targetSeatId = after.Cards.FirstOrDefault(c =>
+                string.Equals(c.Id, subagentId, StringComparison.Ordinal) ||
+                string.Equals(c.SeatId, subagentId, StringComparison.Ordinal))?.SeatId
+                ?? throw Conflict("无法为该子智能体创建对话席位");
+        }
+
+        return QueueMessage(targetSeatId, body);
     }
 
     private (int ActiveFormations, int AttentionCount, int RunningSubagents) ComputeFormationActivityCountsLocked()
@@ -276,6 +520,7 @@ public sealed partial class WorkbenchLoopbackGateway
             .ToList();
         var activeFormations = formationGroups.Count;
         var runningSubagents = 0;
+        var attentionCount = 0;
         foreach (var group in formationGroups)
         {
             foreach (var seat in _store.ListSeats(group.Id))
@@ -284,11 +529,210 @@ public sealed partial class WorkbenchLoopbackGateway
                 {
                     runningSubagents++;
                 }
+
+                attentionCount += CountSeatAttention(_store.ListItems(seat.Id), _store.ListReceipts(seat.Id));
             }
         }
 
-        return (activeFormations, 0, runningSubagents);
+        return (activeFormations, attentionCount, runningSubagents);
     }
+
+    private WorkbenchSeatSessionDto? FindLinkedWorkbenchSeat(List<WorkbenchSeatSessionDto> groupSeats, FormationSeatData fSeat)
+    {
+        if (!string.IsNullOrWhiteSpace(fSeat.SessionId))
+        {
+            var direct = _store.FindSeat(fSeat.SessionId);
+            if (direct is not null)
+            {
+                return direct;
+            }
+        }
+
+        return groupSeats.FirstOrDefault(s =>
+            MatchesSeatIdentity(s.FormationMemberId, fSeat.Id, fSeat.SessionId) ||
+            MatchesSeatIdentity(s.Id, fSeat.SessionId, fSeat.Id));
+    }
+
+    private static int CountSeatAttention(List<WorkbenchTranscriptItemDto> items, List<WorkbenchCommandReceiptDto> receipts)
+    {
+        var pendingItems = items.Count(i =>
+            string.Equals(i.Status, "pending", StringComparison.OrdinalIgnoreCase) &&
+            (string.Equals(i.Kind, "userInput", StringComparison.OrdinalIgnoreCase) ||
+             (string.Equals(i.Kind, "approval", StringComparison.OrdinalIgnoreCase) && i.Approval is { Resolved: false })));
+        var unknownReceipts = receipts.Count(r => string.Equals(r.State, "deliveryUnknown", StringComparison.OrdinalIgnoreCase));
+        return pendingItems + unknownReceipts;
+    }
+
+    private static string? BuildTaskDescription(FormationTaskData? task)
+    {
+        if (task is null) return null;
+        var parts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(task.Objective)) parts.Add(task.Objective);
+        if (!string.IsNullOrWhiteSpace(task.Instructions)) parts.Add(task.Instructions);
+        if (!string.IsNullOrWhiteSpace(task.Acceptance)) parts.Add($"验收标准：{task.Acceptance}");
+        return parts.Count > 0 ? string.Join("\n", parts) : null;
+    }
+
+    private static string? ExtractLastError(List<WorkbenchTranscriptItemDto> items, List<WorkbenchCommandReceiptDto> receipts)
+    {
+        var failedReceipt = receipts.LastOrDefault(r =>
+            string.Equals(r.State, "failed", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(r.State, "deliveryUnknown", StringComparison.OrdinalIgnoreCase));
+        if (!string.IsNullOrWhiteSpace(failedReceipt?.ErrorMessage))
+        {
+            return failedReceipt.ErrorMessage;
+        }
+
+        var failedItem = items.LastOrDefault(i =>
+            string.Equals(i.Status, "failed", StringComparison.OrdinalIgnoreCase) &&
+            !string.IsNullOrWhiteSpace(i.Text));
+        return failedItem?.Text;
+    }
+
+    private void AppendNativeToolSubagentCards(string seatId, List<WorkbenchSeatSubagentCardDto> cards)
+    {
+        var items = _store.ListItems(seatId);
+        foreach (var item in items)
+        {
+            if (!string.Equals(item.Kind, "toolCall", StringComparison.OrdinalIgnoreCase) || item.Tool is null)
+            {
+                continue;
+            }
+
+            if (!IsSubagentToolName(item.Tool.Name))
+            {
+                continue;
+            }
+
+            var (title, role, model, prompt) = ParseSubagentToolArguments(item.Tool.InputJson, item.Tool.Name);
+            var cardId = "native:" + item.Tool.CallId;
+            if (cards.Any(c => string.Equals(c.Id, cardId, StringComparison.Ordinal)))
+            {
+                continue;
+            }
+
+            var state = item.Status switch
+            {
+                "running" or "streaming" or "pending" => "running",
+                "failed" or "cancelled" => "failed",
+                _ => item.Tool.IsError ? "failed" : "completed"
+            };
+            var outputPreview = !string.IsNullOrWhiteSpace(item.Tool.OutputText)
+                ? (item.Tool.OutputText.Length > 160 ? item.Tool.OutputText[..160] + "…" : item.Tool.OutputText)
+                : null;
+
+            cards.Add(new WorkbenchSeatSubagentCardDto(
+                Id: cardId,
+                Source: "native",
+                State: state,
+                Title: title,
+                AgentName: string.IsNullOrWhiteSpace(role) ? item.Tool.Name : role,
+                Provider: null,
+                AvatarUrl: null,
+                Stage: state == "running" ? "执行中" : state == "failed" ? "失败" : "已完成",
+                Detail: $"工具调用：{item.Tool.Name}",
+                OutputPreview: outputPreview,
+                ChildSessionId: item.Tool.CallId,
+                ProgressNow: state == "running" ? (prompt ?? title) : null,
+                SeatId: null,
+                StartedAt: item.UpdatedAt,
+                UpdatedAt: item.UpdatedAt,
+                Role: role,
+                TaskTitle: title,
+                TaskState: state,
+                Model: model,
+                MessageCount: string.IsNullOrWhiteSpace(outputPreview) ? 1 : 2,
+                ToolCallCount: 1,
+                TaskDescription: prompt,
+                LastError: state == "failed" ? outputPreview : null));
+        }
+    }
+
+    private List<WorkbenchTranscriptItemDto> BuildNativeSubagentItems(string seatId, WorkbenchSeatSubagentCardDto card)
+    {
+        var toolItem = _store.ListItems(seatId).FirstOrDefault(i =>
+            string.Equals(i.Kind, "toolCall", StringComparison.OrdinalIgnoreCase) &&
+            i.Tool is not null &&
+            string.Equals("native:" + i.Tool.CallId, card.Id, StringComparison.Ordinal));
+        if (toolItem?.Tool is null)
+        {
+            return [];
+        }
+
+        var (_, _, _, prompt) = ParseSubagentToolArguments(toolItem.Tool.InputJson, toolItem.Tool.Name);
+        var result = new List<WorkbenchTranscriptItemDto>
+        {
+            new(
+                toolItem.ItemId + ":prompt",
+                seatId,
+                toolItem.TurnId,
+                "userMessage",
+                "completed",
+                !string.IsNullOrWhiteSpace(prompt) ? prompt : toolItem.Tool.InputJson,
+                null,
+                null,
+                toolItem.Seq,
+                toolItem.UpdatedAt)
+        };
+
+        if (!string.IsNullOrWhiteSpace(toolItem.Tool.OutputText))
+        {
+            result.Add(new WorkbenchTranscriptItemDto(
+                toolItem.ItemId + ":output",
+                seatId,
+                toolItem.TurnId,
+                "assistantMessage",
+                toolItem.Tool.IsError || toolItem.Status == "failed" ? "failed" : "completed",
+                toolItem.Tool.OutputText,
+                null,
+                null,
+                toolItem.Seq + 1,
+                toolItem.UpdatedAt));
+        }
+
+        return result;
+    }
+
+    private static bool IsSubagentToolName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        var lower = name.Trim().ToLowerInvariant();
+        return lower is "task" or "agent" or "invoke_subagent" or "subagent" or "spawn_agent" or "collabtoolcall" or "swarm"
+            || lower.Contains("subagent", StringComparison.Ordinal);
+    }
+
+    private static (string Title, string? Role, string? Model, string? Prompt) ParseSubagentToolArguments(string? inputJson, string fallbackName)
+    {
+        string? title = null;
+        string? role = null;
+        string? model = null;
+        string? prompt = null;
+
+        if (!string.IsNullOrWhiteSpace(inputJson))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(inputJson);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    var root = doc.RootElement;
+                    title = ReadJsonString(root, "description") ?? ReadJsonString(root, "title") ?? ReadJsonString(root, "name") ?? ReadJsonString(root, "Role");
+                    role = ReadJsonString(root, "subagent_type") ?? ReadJsonString(root, "role") ?? ReadJsonString(root, "Role") ?? ReadJsonString(root, "TypeName");
+                    model = ReadJsonString(root, "model") ?? ReadJsonString(root, "Model");
+                    prompt = ReadJsonString(root, "prompt") ?? ReadJsonString(root, "Prompt") ?? ReadJsonString(root, "instruction") ?? ReadJsonString(root, "brief");
+                }
+            }
+            catch
+            {
+                // 忽略非 JSON 工具参数。
+            }
+        }
+
+        return (string.IsNullOrWhiteSpace(title) ? (role ?? fallbackName) : title, role, model, prompt);
+    }
+
+    private static string? ReadJsonString(JsonElement obj, string key) =>
+        obj.TryGetProperty(key, out var prop) && prop.ValueKind == JsonValueKind.String ? prop.GetString() : null;
 
     private static FormationSeatData? FindMatchingFormationSeat(
         FormationData? formation,

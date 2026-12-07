@@ -300,7 +300,15 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 }
                 else
                 {
-                    if (!TokenMatches(request.Headers[WorkbenchJson.TokenHeader])) throw Unauthorized();
+                    var isMediaContentRequest = request.HttpMethod == "GET"
+                        && pathValue.StartsWith("/api/v1/bdtool/artifacts/", StringComparison.Ordinal)
+                        && pathValue.EndsWith("/content", StringComparison.Ordinal);
+                    var tokenCandidate = request.Headers[WorkbenchJson.TokenHeader];
+                    if (string.IsNullOrEmpty(tokenCandidate) && isMediaContentRequest)
+                    {
+                        tokenCandidate = request.QueryString["token"];
+                    }
+                    if (!TokenMatches(tokenCandidate)) throw Unauthorized();
                     await ServeApiAsync(context, pathValue, cancellationToken).ConfigureAwait(false);
                 }
             }
@@ -669,6 +677,16 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 result = await ReadSubagentContextAsync(seatId, subagentId, cancellationToken).ConfigureAwait(false);
                 break;
 
+            case ["seats", var seatId, "subagents", var subagentId, "session"] when method == "POST":
+                result = await EnsureSubagentSeatSessionAsync(seatId, subagentId, cancellationToken).ConfigureAwait(false);
+                break;
+
+            case ["seats", var seatId, "subagents", var subagentId, "messages"] when method == "POST":
+                var subMsgBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+                result = await SendSubagentMessageAsync(seatId, subagentId, subMsgBody, cancellationToken).ConfigureAwait(false);
+                status = 202;
+                break;
+
             case ["seats", var seatId, "messages"] when method == "POST":
                 var msgBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
                 result = QueueMessage(seatId, msgBody);
@@ -1013,17 +1031,67 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
 
     private WorkbenchSeatSessionDto UpdateSeat(string seatId, JsonElement patch)
     {
+        WorkbenchSeatSessionDto saved;
         lock (_seatGate)
         {
             var seat = _store.FindSeat(seatId) ?? throw NotFound("席位不存在");
+            var isRunning = _activeTurns.ContainsKey(seatId);
+            var nextModel = OptionalText(patch, "model");
+            var nextThinking = OptionalText(patch, "thinking");
+            var nextPermission = OptionalText(patch, "permissionMode");
+            var nextProvider = OptionalText(patch, "provider")?.Trim();
+            var nextInstanceId = OptionalText(patch, "instanceId")?.Trim();
+
+            if (isRunning && ((nextProvider is not null && !string.Equals(nextProvider, seat.Provider, StringComparison.Ordinal))
+                || (nextInstanceId is not null && !string.Equals(nextInstanceId, seat.InstanceId, StringComparison.Ordinal))))
+            {
+                throw Conflict("席位运行中，无法切换 Agent 实例");
+            }
+
+            if (nextPermission is not null && nextPermission is not ("ask" or "auto" or "full"))
+            {
+                throw BadRequest("permissionMode 仅支持 ask、auto 或 full");
+            }
+
             var updated = seat with
             {
                 Title = OptionalText(patch, "title")?.Trim() is { Length: > 0 } t ? t : seat.Title,
                 Archived = OptionalBool(patch, "archived") ?? seat.Archived,
+                Model = nextModel is not null ? nextModel.Trim() : seat.Model,
+                Thinking = nextThinking is not null ? nextThinking.Trim() : seat.Thinking,
+                PermissionMode = nextPermission ?? seat.PermissionMode,
+                Provider = !string.IsNullOrWhiteSpace(nextProvider) ? nextProvider : seat.Provider,
+                InstanceId = !string.IsNullOrWhiteSpace(nextInstanceId) ? nextInstanceId : seat.InstanceId,
                 UpdatedAt = DateTimeOffset.UtcNow
             };
-            return _store.SaveSeat(updated);
+
+            var events = new List<WorkbenchEventEnvelopeDto>();
+            saved = AppendSeatLocked(updated, events);
+            PublishEvents(events);
         }
+
+        if (!string.IsNullOrWhiteSpace(saved.WorkingDirectory))
+        {
+            var existingSession = _agentWorkbench.GetSession(saved.WorkingDirectory, saved.Id);
+            if (existingSession is not null)
+            {
+                existingSession.Title = saved.Title;
+                existingSession.BackendId = WorkbenchWorkspaceStore.MapWireToBackend(saved.Provider, saved.InstanceId);
+                var (resolvedProfile, _) = ResolveModelSelection(saved.Model, null);
+                if (!string.IsNullOrWhiteSpace(resolvedProfile))
+                {
+                    existingSession.ProfileId = resolvedProfile;
+                }
+                if (!string.IsNullOrWhiteSpace(saved.PermissionMode))
+                {
+                    existingSession.PermissionMode = WorkbenchWorkspaceStore.MapWireToPermission(saved.PermissionMode);
+                }
+                existingSession.UpdatedAtUtc = saved.UpdatedAt;
+                new AgentSessionStore().Save(existingSession);
+            }
+        }
+
+        return saved;
     }
 
     private void DeleteSeat(string seatId)
@@ -1376,7 +1444,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
 
     private void ResolveApproval(string seatId, string approvalId, string decision)
     {
-        var approved = decision is "accept" or "acceptForSession";
+        var approved = decision is "approve" or "accept" or "acceptForSession";
         if (_pendingApprovals.TryGetValue(approvalId, out var tcs))
         {
             tcs.TrySetResult(approved);
@@ -1387,7 +1455,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             var item = _store.ListItems(seatId).FirstOrDefault(i => i.Approval?.ApprovalId == approvalId);
             if (item is not null && item.Approval is not null)
             {
-                var updatedDetail = item.Approval with { Resolved = true, Decision = decision };
+                var updatedDetail = item.Approval with { Resolved = true, Decision = approved ? "approve" : "reject" };
                 var updatedItem = item with { Status = approved ? "completed" : "failed", Approval = updatedDetail };
                 var events = new List<WorkbenchEventEnvelopeDto>();
                 events.Add(_store.AppendEvent(seatId, item.TurnId, item.ItemId, "approval.resolved", (seq, ts) =>
@@ -1745,7 +1813,61 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             {
                 peer.Enqueue(payload);
             }
+
+            if (ev.EventType is "turn.started" or "turn.completed" or "turn.failed" or "turn.cancelled"
+                or "approval.requested" or "approval.resolved" or "seat.updated")
+            {
+                var seat = _store.FindSeat(ev.SeatId);
+                var items = _store.ListItems(ev.SeatId);
+                var receipts = _store.ListReceipts(ev.SeatId);
+                var attentionCount = items.Count(i =>
+                    string.Equals(i.Status, "pending", StringComparison.OrdinalIgnoreCase)
+                    && (string.Equals(i.Kind, "userInput", StringComparison.OrdinalIgnoreCase)
+                        || (string.Equals(i.Kind, "approval", StringComparison.OrdinalIgnoreCase) && i.Approval is { Resolved: false })))
+                    + receipts.Count(r => string.Equals(r.State, "deliveryUnknown", StringComparison.OrdinalIgnoreCase));
+                var running = _activeTurns.ContainsKey(ev.SeatId) || (seat?.Running ?? false);
+                var summary = ev.EventType switch
+                {
+                    "approval.requested" => seat is not null ? $"{seat.Title} 请求执行确认" : "请求执行确认",
+                    "turn.completed" => BuildNoticeSummary(items) ?? (seat is not null ? $"{seat.Title} 已完成任务" : "任务已完成"),
+                    "turn.failed" => (ev.Payload.ValueKind == JsonValueKind.Object && ev.Payload.TryGetProperty("errorMessage", out var errProp) ? errProp.GetString() : null)
+                        ?? (seat is not null ? $"{seat.Title} 执行失败" : "任务执行失败"),
+                    "turn.cancelled" => seat is not null ? $"{seat.Title} 已停止" : "任务已停止",
+                    _ => seat?.Title ?? ev.SeatId
+                };
+
+                var noticePayload = Encode(new
+                {
+                    type = "seat.notice",
+                    seatId = ev.SeatId,
+                    seatTitle = seat?.Title ?? ev.SeatId,
+                    workspaceId = seat?.WorkspaceId ?? string.Empty,
+                    groupId = seat?.GroupId ?? string.Empty,
+                    eventType = ev.EventType,
+                    turnId = ev.TurnId,
+                    itemId = ev.ItemId,
+                    running,
+                    attentionCount,
+                    summary,
+                    timestamp = ev.Timestamp
+                });
+                PublishToPeers(peers, noticePayload);
+            }
         }
+    }
+
+    private static string? BuildNoticeSummary(List<WorkbenchTranscriptItemDto> items)
+    {
+        for (var i = items.Count - 1; i >= 0; i--)
+        {
+            if (!string.Equals(items[i].Kind, "assistantMessage", StringComparison.OrdinalIgnoreCase)) continue;
+            var text = items[i].Text?.Trim();
+            if (string.IsNullOrWhiteSpace(text)) continue;
+            var singleLine = string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+            return singleLine.Length > 80 ? singleLine[..80] + "…" : singleLine;
+        }
+
+        return null;
     }
 
     private static void PublishToPeers(IEnumerable<Peer> peers, byte[] payload)

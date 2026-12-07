@@ -13,12 +13,35 @@ description: 用于用户明确要求通过 BDTool 检查或修改 Unity 项目�
 - 写入前必须获得用户对“项目 + 目标资产 + 预期变更”的明确授权；一次授权只覆盖当次目标。
 - 先读后写。本页的单 Prefab 根对象 activeSelf 流程只说明这个示例的边界，不是 BDTool 的能力上限。其他任务先查实时目录和能力，再走对应契约。
 
-## 4 阶段标准协作节奏
+## 4 阶段标准协作节奏（MCP / CLI 通用）
 
-1. **探查对齐**：`system.doctor` → `project.context` → `workspace.list` / `workspace.search` / `workspace.read` + `git.status`（依据 `data.collaboration` 判断走多代理派发还是单协调者顺序推进）
-2. **局部实现**：代码修改优先 `workspace.patch`（必要时 `workspace.apply`；存在活跃编队时必须携带 `holderId` 并限定在 `writePaths` 内）；Unity 场景/组件/资产编辑由协调者或单一验证席位串行使用对应 `unity.*` / `workflow.*`（写前先做 `dryRun: true` 与 `git.checkpoint`）
-3. **编译与真实验证**：`project.console-status` / `project.console-get` → `unity.tests.run` / `unity.screenshot.capture` / `unity.runtime.interact` → `workflow.validate-build`
-4. **审查交付**：`git.diff` + `Activity` / `Proof` / `activityIds` / `testJobIds` / `artifactPaths` 证据汇总 → 人工审批或 Reviewer 验收
+1. **探查对齐**：`system.doctor` → `project.context`（核对 `capabilities.capabilityStatuses` 中 `available` 与 `unverified`，以及 `collaboration.recommendedHolders`）→ `workspace.list` / `workspace.search` / `workspace.read` + `git.status`
+2. **局部实现（推荐批量原子修改）**：
+   - 多脚本修改优先使用 **`workspace.patch-batch`**（一次读取多个文件指纹后统一 `dryRun: true` 预览 → `dryRun: false` 原子落盘，返回值前缀 `[DRY-RUN 未落盘]` / `[APPLIED 已落盘]`）；单文件用 `workspace.patch`。
+   - 若存在活跃编队，`holderId` 取自 `recommendedHolders`；漏配 `writePaths` 时使用 `formation.seat-update` / `formation.task-update` 增量扩权。
+   - Unity 场景/组件/资产编辑由协调者或单一验证席位串行使用对应 `unity.*` / `workflow.*`（写前先做 `dryRun: true` 与 `git.checkpoint`）。
+3. **编译与真实验证（推荐一键闭环）**：
+   - 代码修改后优先调用 **`workflow.verify-code-change`**（`{"clearConsole":true,"runTests":true,"testMode":"EditMode","diagnoseOnFailure":true}`），把 `console-clear` → `script.recompile` → 失败诊断 → `tests.run` 压缩为 1 次调用；必要时再调用 `unity.screenshot.capture` / `unity.runtime.interact` / `workflow.validate-build`。
+4. **断点续接与审查交付**：
+   - 长任务跨轮中断前使用 **`formation.task-progress`** 记录检查点（下一轮先调用 `formation.status` 查看 `checkpoints[]` 与 `workspaceDirtySummary` 无损续接；编队超时可用 `formation.renew` 续期）。
+   - 交付时汇总 `git.diff` + `Activity` / `Proof` / `activityIds` / `testJobIds` / `artifactPaths` → `formation.task-review`。
+
+### 高频复合模板：多脚本修改 → 编译 → NUnit 测试（MCP）
+
+```json
+// 1. workspace.read 读取目标文件获取各自 sha256
+// 2. workspace.patch-batch 原子预览与写入（先 dryRun: true，再 dryRun: false）
+{
+  "patches": [
+    { "relativePath": "Assets/Scripts/A.cs", "expectedSha256": "<shaA>", "edits": [{ "oldText": "...", "newText": "..." }] },
+    { "relativePath": "Assets/Scripts/B.cs", "expectedSha256": "<shaB>", "edits": [{ "oldText": "...", "newText": "..." }] }
+  ],
+  "dryRun": false,
+  "holderId": "exec-1"
+}
+// 3. workflow.verify-code-change 一键清 Console、编译、跑测试（失败自动拉取错误与诊断）
+{ "clearConsole": true, "runTests": true, "testMode": "EditMode", "diagnoseOnFailure": true }
+```
 
 ## 工作流
 

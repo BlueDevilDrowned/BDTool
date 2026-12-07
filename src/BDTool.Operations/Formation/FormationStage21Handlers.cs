@@ -9,6 +9,7 @@ using BDTool.Contracts.Errors;
 using BDTool.Contracts.Formation;
 using BDTool.Contracts.Operations;
 using BDTool.Contracts.Workspace;
+using BDTool.Core.Workspace;
 using BDTool.Operations.Handlers;
 using BDTool.Operations.Input;
 
@@ -65,6 +66,9 @@ public sealed class FormationCreateHandler(IFormationServiceFactory formationFac
             return OperationResults.Failure<FormationCreateData>(ErrorCodes.InvalidArgument, "input", ex.Message);
         }
 
+        var logicalScopeOnly = !FormationWorkspaceScopeGuard.IsHostSubagentDispatchEnabled();
+        var warnings = BuildLogicalRoleWarnings(seatRequests, logicalScopeOnly);
+
         if (dryRun)
         {
             var now = DateTimeOffset.UtcNow;
@@ -72,6 +76,7 @@ public sealed class FormationCreateHandler(IFormationServiceFactory formationFac
             return new OperationResult<FormationCreateData>
             {
                 Status = OperationStatus.Completed,
+                Warnings = warnings,
                 Data = new FormationCreateData
                 {
                     FormationId = formationId,
@@ -80,6 +85,7 @@ public sealed class FormationCreateHandler(IFormationServiceFactory formationFac
                     SeatsAdded = seatRequests.Count,
                     TasksCreated = taskRequests.Count,
                     DryRun = true,
+                    LogicalRoleScopeOnly = logicalScopeOnly,
                     Message = $"dry-run：将创建编队 {formationId}（席位={seatRequests.Count}，任务={taskRequests.Count}）。"
                 }
             };
@@ -148,6 +154,7 @@ public sealed class FormationCreateHandler(IFormationServiceFactory formationFac
         return new OperationResult<FormationCreateData>
         {
             Status = OperationStatus.Completed,
+            Warnings = warnings,
             Data = new FormationCreateData
             {
                 FormationId = formationId,
@@ -156,9 +163,35 @@ public sealed class FormationCreateHandler(IFormationServiceFactory formationFac
                 SeatsAdded = seatsAdded,
                 TasksCreated = tasksCreated,
                 DryRun = false,
+                LogicalRoleScopeOnly = logicalScopeOnly,
                 Message = $"已创建编队 {formationId}（席位={seatsAdded}，任务={tasksCreated}）。"
             }
         };
+    }
+
+    internal static List<KernelWarning> BuildLogicalRoleWarnings(IEnumerable<AddSeatRequest> seats, bool logicalScopeOnly)
+    {
+        var warnings = new List<KernelWarning>();
+        if (!logicalScopeOnly)
+        {
+            return warnings;
+        }
+
+        foreach (var seat in seats)
+        {
+            if (!string.IsNullOrWhiteSpace(seat.Model)
+                || !string.IsNullOrWhiteSpace(seat.Effort)
+                || !string.Equals(seat.DispatchMode, DispatchModes.Manual, StringComparison.Ordinal))
+            {
+                warnings.Add(new KernelWarning
+                {
+                    Code = "LOGICAL_ROLE_SCOPE_ONLY",
+                    Message = $"当前宿主不支持独立子智能体派发（hostSubagentDispatchSupported=false），席位 '{seat.SeatId}' 仅为逻辑角色分区（Logical Role Scope），无法独立切换模型（model='{seat.Model}'）/effort（'{seat.Effort}'）或异步派生，实际仍由主会话顺序推进。"
+                });
+            }
+        }
+
+        return warnings;
     }
 
     private static FormationBudgetData ParseBudget(JsonElement root)
@@ -280,7 +313,62 @@ public sealed class FormationCreateHandler(IFormationServiceFactory formationFac
             result.Add(task);
         }
 
-        return result;
+        return SortTasksByDependsOn(result);
+    }
+
+    private static List<CreateFormationTaskRequest> SortTasksByDependsOn(List<CreateFormationTaskRequest> tasks)
+    {
+        if (tasks.Count == 0)
+        {
+            return tasks;
+        }
+
+        var byId = tasks.ToDictionary(t => t.TaskId, StringComparer.Ordinal);
+        foreach (var task in tasks)
+        {
+            foreach (var depId in task.DependsOn)
+            {
+                if (string.Equals(depId, task.TaskId, StringComparison.Ordinal))
+                {
+                    throw new OperationInputException($"任务 {task.TaskId} 不能依赖自身。");
+                }
+
+                if (!byId.ContainsKey(depId))
+                {
+                    throw new OperationInputException($"任务 {task.TaskId} 依赖的前置任务 {depId} 不在 tasks 列表中。");
+                }
+            }
+        }
+
+        var sorted = new List<CreateFormationTaskRequest>(tasks.Count);
+        var state = new Dictionary<string, int>(StringComparer.Ordinal); // 1=visiting, 2=visited
+        void Visit(CreateFormationTaskRequest t)
+        {
+            if (state.TryGetValue(t.TaskId, out var s))
+            {
+                if (s == 1)
+                {
+                    throw new OperationInputException($"tasks[].dependsOn 存在循环依赖：{t.TaskId}。");
+                }
+                return;
+            }
+
+            state[t.TaskId] = 1;
+            foreach (var depId in t.DependsOn)
+            {
+                Visit(byId[depId]);
+            }
+
+            state[t.TaskId] = 2;
+            sorted.Add(t);
+        }
+
+        foreach (var task in tasks)
+        {
+            Visit(task);
+        }
+
+        return sorted;
     }
 
     private static FormationData BuildPreviewFormation(
@@ -329,7 +417,8 @@ public sealed class FormationCreateHandler(IFormationServiceFactory formationFac
                     Access = t.Access,
                     WritePaths = new List<string>(t.WritePaths)
                 },
-                State = FormationTaskStates.Ready,
+                State = t.DependsOn.Count > 0 ? FormationTaskStates.Blocked : FormationTaskStates.Ready,
+                DependsOn = new List<string>(t.DependsOn),
                 ReviewRetryMax = t.ReviewRetryMax,
                 CreatedAt = now,
                 UpdatedAt = now
@@ -381,7 +470,14 @@ public sealed class FormationSeatAssignHandler(IFormationServiceFactory formatio
         }
 
         var service = _factory.Create(request.ProjectPath);
-        return await service.AddSeatAsync(seatRequest, cancellationToken).ConfigureAwait(false);
+        var res = await service.AddSeatAsync(seatRequest, cancellationToken).ConfigureAwait(false);
+        var logicalScopeOnly = !FormationWorkspaceScopeGuard.IsHostSubagentDispatchEnabled();
+        var warnings = FormationCreateHandler.BuildLogicalRoleWarnings([seatRequest], logicalScopeOnly);
+        if (warnings.Count > 0)
+        {
+            res.Warnings.AddRange(warnings);
+        }
+        return res;
     }
 }
 
@@ -393,7 +489,7 @@ public sealed class FormationTaskCreateHandler(IFormationServiceFactory formatio
     [
         "formationId", "taskId", "title", "objective", "instructions",
         "acceptance", "executorSeatId", "reviewerSeatId", "access",
-        "writePaths", "reviewRetryMax", "requestId"
+        "writePaths", "dependsOn", "reviewRetryMax", "requestId"
     ];
     private readonly IFormationServiceFactory _factory = formationFactory ?? throw new ArgumentNullException(nameof(formationFactory));
 
@@ -768,7 +864,7 @@ internal static class FormationStage21Input
     private static readonly string[] s_taskFields =
     [
         "taskId", "title", "objective", "instructions", "acceptance",
-        "executorSeatId", "reviewerSeatId", "access", "writePaths", "reviewRetryMax"
+        "executorSeatId", "reviewerSeatId", "access", "writePaths", "dependsOn", "reviewRetryMax"
     ];
 
     public static void ValidateIdentifier(string value, string field)
@@ -899,6 +995,11 @@ internal static class FormationStage21Input
         ValidateIdentifier(reviewerSeatId, "reviewerSeatId");
 
         var writePaths = ReadOptionalStringArray(element, "writePaths");
+        var dependsOn = ReadOptionalStringArray(element, "dependsOn");
+        foreach (var depId in dependsOn)
+        {
+            ValidateIdentifier(depId, "dependsOn");
+        }
         var access = NormalizeAccess(OperationInputParser.GetNullableString(element, "access"), writePaths);
         var reviewRetryMax = OperationInputParser.GetInt32(element, "reviewRetryMax", defaultReviewRetryMax);
 
@@ -919,6 +1020,7 @@ internal static class FormationStage21Input
             ReviewerSeatId = reviewerSeatId,
             Access = access,
             WritePaths = writePaths,
+            DependsOn = dependsOn,
             ReviewRetryMax = reviewRetryMax,
             RequestId = requestId
         };
@@ -997,7 +1099,7 @@ internal static class FormationStage21Input
         };
     }
 
-    private static string NormalizeAccess(string? value, List<string> writePaths)
+    internal static string NormalizeAccess(string? value, List<string> writePaths)
     {
         if (string.IsNullOrWhiteSpace(value))
         {
@@ -1012,7 +1114,7 @@ internal static class FormationStage21Input
         };
     }
 
-    private static List<string> ReadOptionalStringArray(JsonElement root, string propertyName)
+    internal static List<string> ReadOptionalStringArray(JsonElement root, string propertyName)
     {
         var list = new List<string>();
         if (!root.TryGetProperty(propertyName, out var el) || el.ValueKind == JsonValueKind.Null)

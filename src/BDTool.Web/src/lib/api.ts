@@ -7,7 +7,8 @@ import type {
   WorkbenchSendMessageRequest, WorkbenchSendMessageResponse, WorkbenchTerminalInfo,
   WorkbenchThreadGroup, WorkbenchWorkspace, WorkbenchFolderPickResult, WorkbenchWorkspaceUpdate, WorkbenchWorkspaceImportResult,
   WorkbenchCreateFormationRequest, WorkbenchCreateFormationResponse, WorkbenchFormationActionRequest,
-  WorkbenchFormationSummary, WorkbenchFormationsResponse,
+  WorkbenchFormationSummary, WorkbenchFormationsResponse, WorkbenchUpdateFormationRequest, WorkbenchFormationUpdateMemberRequest,
+  WorkbenchSeatUpdateRequest,
   WorkbenchImageAttachment, WorkbenchUploadAttachmentRequest, WorkbenchSeatSubagentsResponse, WorkbenchPreferences,
   WorkbenchEcosystemResponse, WorkbenchEcosystemSection, WorkbenchEcosystemOpenDataResult, WorkbenchSkillSyncRequest, WorkbenchSkillSyncResult,
   WorkbenchEcosystemRules, WorkbenchRuleOpenRequest, WorkbenchRuleOpenResult, WorkbenchRuleSyncRequest, WorkbenchRuleSyncResult,
@@ -129,6 +130,14 @@ export function createApi(token: string | (() => string)) {
     syncSkills: (settings: WorkbenchSkillSyncRequest) => request<WorkbenchSkillSyncResult>('/settings/skills/sync', 'POST', settings),
     formations: () => request<WorkbenchFormationsResponse>('/formations'),
     createFormation: (body: WorkbenchCreateFormationRequest) => request<WorkbenchCreateFormationResponse>('/formations', 'POST', body),
+    updateFormation: (runId: string, body: WorkbenchUpdateFormationRequest) =>
+      request<WorkbenchCreateFormationResponse>(`/formations/${id(runId)}`, 'PATCH', body),
+    addFormationMember: (runId: string, body: WorkbenchFormationUpdateMemberRequest) =>
+      request<WorkbenchCreateFormationResponse>(`/formations/${id(runId)}/seats`, 'POST', body),
+    updateFormationMember: (runId: string, memberId: string, body: Partial<WorkbenchFormationUpdateMemberRequest>) =>
+      request<WorkbenchCreateFormationResponse>(`/formations/${id(runId)}/seats/${id(memberId)}`, 'PATCH', body),
+    removeFormationMember: (runId: string, memberId: string) =>
+      request<WorkbenchCreateFormationResponse>(`/formations/${id(runId)}/seats/${id(memberId)}`, 'DELETE'),
     attachFormation: (runId: string, workspaceId: string) =>
       request<WorkbenchCreateFormationResponse>(`/formations/${id(runId)}/attach`, 'POST', { workspaceId }),
     formationAction: (runId: string, action: WorkbenchFormationActionRequest['action']) =>
@@ -145,6 +154,7 @@ export function createApi(token: string | (() => string)) {
     archiveSeat: (value: string, archived: boolean) => request<WorkbenchSeatSession>(seat(value), 'PATCH', { archived }),
     deleteGroup: (value: string) => request<void>(group(value), 'DELETE'),
     renameSeat: (value: string, title: string) => request<WorkbenchSeatSession>(seat(value), 'PATCH', { title }),
+    updateSeat: (value: string, patch: WorkbenchSeatUpdateRequest) => request<WorkbenchSeatSession>(seat(value), 'PATCH', patch),
     deleteSeat: (value: string) => request<void>(seat(value), 'DELETE'),
     history: (value: string) => request<WorkbenchHistoryResponse>(`${seat(value)}/history`),
     contextUsage: (value: string) => request<{ usage?: WorkbenchContextUsage | null }>(`${seat(value)}/context-usage`),
@@ -156,6 +166,10 @@ export function createApi(token: string | (() => string)) {
       request<void>(`${seat(value)}/outputs/reveal`, 'POST', reference),
     subagents: (value: string) => request<WorkbenchSeatSubagentsResponse>(`${seat(value)}/subagents`),
     subagentContext: (value: string, subagentId: string) => request<WorkbenchSubagentContextResponse>(`${seat(value)}/subagents/${id(subagentId)}`),
+    ensureSubagentSession: (value: string, subagentId: string) =>
+      request<{ group?: WorkbenchThreadGroup; seat: WorkbenchSeatSession; card: WorkbenchSeatSubagentsResponse['cards'][number] }>(`${seat(value)}/subagents/${id(subagentId)}/session`, 'POST'),
+    sendSubagentMessage: (value: string, subagentId: string, body: WorkbenchSendMessageRequest) =>
+      request<WorkbenchSendMessageResponse>(`${seat(value)}/subagents/${id(subagentId)}/messages`, 'POST', body),
     send: (value: string, body: WorkbenchSendMessageRequest) => request<WorkbenchSendMessageResponse>(`${seat(value)}/messages`, 'POST', body),
     steer: (value: string, body: WorkbenchSteerRequest & { expectedTurnId: string }) => request<WorkbenchSteerResponse>(`${seat(value)}/steer`, 'POST', body),
     cancel: (value: string, clientRequestId?: string) => request<void>(`${seat(value)}/cancel`, 'POST', { clientRequestId }),

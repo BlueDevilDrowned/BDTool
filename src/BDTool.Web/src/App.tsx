@@ -3,16 +3,19 @@ import type { ReactNode } from 'react'
 import { useStore } from 'zustand'
 import { useShallow } from 'zustand/react/shallow'
 import { ChevronRight, Blocks, Cpu, Folder, FolderPlus, KeyRound, Moon, Network, PanelRight, PanelLeftOpen, Plus, RefreshCw, Settings, Sun, TerminalSquare, X } from 'lucide-react'
+import { totalBadgeCounts } from './store/workbenchStore'
 import type { Workbench } from './store/workbenchStore'
 import { emptyTranscript } from './store/transcript'
 import { Sidebar } from './components/Sidebar'
 import type { SidebarModal } from './components/Sidebar'
 import { Chat } from './components/Chat'
 import { ContextMenuProvider, useContextMenu } from './components/ContextMenu'
+import { NotificationBell, NotificationToasts, RedDotBadge } from './components/NotificationCenter'
 import { PluginHostProvider, usePluginHost } from './plugins/pluginRegistry'
 import { PLUGIN_IDS } from './plugins/types'
 import { AgentMark, BrandMark, IconButton, seatTarget } from './components/ui'
 import { useWorkbenchFonts } from './lib/font'
+import { initNotificationAudioUnlock } from './lib/notifications'
 import { transitionTheme, useWorkbenchTheme } from './lib/theme'
 import { shortcutActions, shortcutFromEvent, shortcutTitle } from './lib/shortcuts'
 import { SeatActions } from './components/SeatActions'
@@ -86,11 +89,15 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
   const terminalEnabled = isEnabled(PLUGIN_IDS.terminal)
   const folderLock = useRef(false)
   const preferenceChecking = useStore(workbench.store, (state) => !!state.preferencesCheck)
-  const { workspaces, groups, seats, targets, workspaceId, seatId, bootstrapReady, bootstrapError, notice, connection, transcript, themePreference, preferences } = useStore(workbench.store,
-    useShallow(({ workspaces, groups, seats, targets, workspaceId, seatId, bootstrapReady, bootstrapError, notice, connection, transcripts, theme, preferences }) => ({
+  const { workspaces, groups, seats, targets, workspaceId, seatId, bootstrapReady, bootstrapError, notice, connection, transcript, themePreference, preferences,
+    backgroundAttentionSeats, unreadCompletedSeats, transcripts } = useStore(workbench.store,
+    useShallow(({ workspaces, groups, seats, targets, workspaceId, seatId, bootstrapReady, bootstrapError, notice, connection, transcripts, theme, preferences,
+      backgroundAttentionSeats, unreadCompletedSeats }) => ({
       workspaces, groups, seats, targets, workspaceId, seatId, bootstrapReady, bootstrapError, notice, connection, transcript: transcripts[seatId] ?? emptyTranscript,
-      themePreference: theme, preferences,
+      themePreference: theme, preferences, backgroundAttentionSeats, unreadCompletedSeats, transcripts,
     })))
+  const totalBadges = totalBadgeCounts({ seats, groups, transcripts, backgroundAttentionSeats, unreadCompletedSeats })
+  const baseTitleRef = useRef(typeof document !== 'undefined' ? document.title || 'BDTool Studio' : 'BDTool Studio')
   const theme = useWorkbenchTheme(themePreference)
   useWorkbenchFonts(preferences, bootstrapReady)
   const workspace = workspaces.find((entry) => entry.id === workspaceId)
@@ -180,13 +187,39 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
       setSettingsPage('models')
       setSettingsOpen(true)
     }
+    function onEditFormation(event: Event) {
+      const runId = (event as CustomEvent<string>).detail
+      if (runId) {
+        setSettingsOpen(false)
+        setModal({ type: 'formation', editRunId: runId })
+      }
+    }
     window.addEventListener('bdtool:inspect-activity', onInspectActivity)
     window.addEventListener('bdtool:open-models', onOpenModels)
+    window.addEventListener('bdtool:edit-formation', onEditFormation)
     return () => {
       window.removeEventListener('bdtool:inspect-activity', onInspectActivity)
       window.removeEventListener('bdtool:open-models', onOpenModels)
+      window.removeEventListener('bdtool:edit-formation', onEditFormation)
     }
   }, [openInspectorTab])
+
+  useEffect(() => {
+    initNotificationAudioUnlock()
+  }, [])
+
+  useEffect(() => {
+    const base = baseTitleRef.current
+    document.title = totalBadges.total > 0 ? `(${totalBadges.total}) ${base}` : base
+  }, [totalBadges.total])
+
+  useEffect(() => {
+    function onFocus() {
+      if (seatId) workbench.markSeatRead(seatId)
+    }
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
+  }, [workbench, seatId])
 
   useEffect(() => {
     workbench.start()
@@ -276,7 +309,12 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
     {sidebarOpen && desktop && <PaneResize pane="sidebarWidth" width={widths.sidebar} maxWidth={widths.sidebarMax} disabled={preferenceChecking} save={(sidebarWidth) => workbench.setPreferences({ sidebarWidth })} />}
     <main className="workspace-main">
       <header className="workspace-header" onMouseDown={customChrome ? startWindowDrag : undefined}>
-        {!sidebarOpen && <IconButton label="展开侧边栏" title={shortcutTitle('展开左侧栏', shortcuts.toggleSidebar)} onClick={() => showPane('sidebar', true)}><PanelLeftOpen size={17} /></IconButton>}
+        {!sidebarOpen && (
+          <IconButton className="badge-anchor" label="展开侧边栏" title={shortcutTitle('展开左侧栏', shortcuts.toggleSidebar)} onClick={() => showPane('sidebar', true)}>
+            <PanelLeftOpen size={17} />
+            <RedDotBadge count={totalBadges.total} tone={totalBadges.attentionTotal > 0 ? 'red' : 'completed'} pulse={totalBadges.attentionTotal > 0} />
+          </IconButton>
+        )}
         <div className="workspace-heading">
           <div className="workspace-crumbs">
             {workspace && <><Folder size={15} /><span className="workspace-crumb truncate" title={workspace.rootPath}>{workspace.name}</span><ChevronRight size={13} /></>}
@@ -318,6 +356,7 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
             <span>{connection === 'online' && !online ? bootstrapError ? '数据同步失败' : '正在同步' : connectionLabels[connection]}</span>
           </span>
           <span className="header-divider" />
+          <NotificationBell workbench={workbench} />
           {seat && group && <SeatActions key={seat.id} formation={group.kind === 'formation'} renameShortcut={shortcuts.renameSeat}
             rename={renameSeat}
             archive={() => void workbench.archiveGroup(group.id, true)}
@@ -364,6 +403,7 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
       </div>
     </main>
     {settingsOpen && <Suspense fallback={null}><SettingsView workbench={workbench} theme={theme} initialPage={settingsPage} workspaceId={workspace?.id} workspaceName={workspace?.name} close={() => setSettingsOpen(false)} /></Suspense>}
+    <NotificationToasts workbench={workbench} />
     </div>
   </div></WorkbenchErrorBoundary>
 }

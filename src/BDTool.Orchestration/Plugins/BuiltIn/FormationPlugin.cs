@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Text;
 using System.Text.Json;
 using BDTool.Contracts;
 using BDTool.Contracts.Activity;
@@ -18,6 +20,7 @@ namespace BDTool.Orchestration.Plugins.BuiltIn;
 public sealed class FormationPlugin : IWorkbenchPlugin
 {
     public const string PluginId = "bdtool.formation";
+    private readonly ConcurrentDictionary<string, bool> _pausedRuns = new(StringComparer.Ordinal);
 
     public PluginManifest Manifest { get; } = new()
     {
@@ -47,6 +50,21 @@ public sealed class FormationPlugin : IWorkbenchPlugin
                 var formBody = await ctx.ReadJsonAsync(cancellationToken).ConfigureAwait(false);
                 return new PluginRouteResult(201, await CreateFormationAsync(ctx, formBody, cancellationToken).ConfigureAwait(false));
 
+            case ["formations", var runId] when method == "PATCH":
+                var patchBody = await ctx.ReadJsonAsync(cancellationToken).ConfigureAwait(false);
+                return new PluginRouteResult(200, await UpdateFormationAsync(ctx, runId, patchBody, cancellationToken).ConfigureAwait(false));
+
+            case ["formations", var runId, "seats"] when method == "POST":
+                var addSeatBody = await ctx.ReadJsonAsync(cancellationToken).ConfigureAwait(false);
+                return new PluginRouteResult(201, await AddFormationMemberAsync(ctx, runId, addSeatBody, cancellationToken).ConfigureAwait(false));
+
+            case ["formations", var runId, "seats", var memberId] when method == "PATCH":
+                var editSeatBody = await ctx.ReadJsonAsync(cancellationToken).ConfigureAwait(false);
+                return new PluginRouteResult(200, await UpdateFormationMemberAsync(ctx, runId, memberId, editSeatBody, cancellationToken).ConfigureAwait(false));
+
+            case ["formations", var runId, "seats", var memberId] when method == "DELETE":
+                return new PluginRouteResult(200, RemoveFormationMember(ctx.Host, runId, memberId, ctx.NotFound, ctx.Conflict));
+
             case ["formations", var runId, "attach"] when method == "POST":
                 var attachBody = await ctx.ReadJsonAsync(cancellationToken).ConfigureAwait(false);
                 return new PluginRouteResult(200, await AttachFormationAsync(ctx.Host, runId, ctx.RequiredText(attachBody, "workspaceId"), cancellationToken).ConfigureAwait(false));
@@ -63,45 +81,41 @@ public sealed class FormationPlugin : IWorkbenchPlugin
         }
     }
 
-    private static async Task<object> ListFormationsSummaryAsync(IPluginHostContext host, CancellationToken cancellationToken)
+    private async Task<object> ListFormationsSummaryAsync(IPluginHostContext host, CancellationToken cancellationToken)
     {
         var workspaces = host.WorkspaceStore.ListWorkspaces();
-        var primaryWs = workspaces.FirstOrDefault();
-        var summaries = new List<FormationSummary>();
-        if (primaryWs is not null)
+        var seenIds = new HashSet<string>(StringComparer.Ordinal);
+        var summaries = new List<(FormationSummary Summary, string WorkspaceId)>();
+        foreach (var ws in workspaces)
         {
-            var services = host.ResolveWorkspaceServices(primaryWs.Id);
+            var services = host.ResolveWorkspaceServices(ws.Id);
             var listRes = await services.Formation.ListFormationsAsync(cancellationToken).ConfigureAwait(false);
-            summaries.AddRange(listRes.Data.Formations);
+            foreach (var item in listRes.Data.Formations)
+            {
+                if (seenIds.Add(item.Id))
+                {
+                    summaries.Add((item, ws.Id));
+                }
+            }
         }
 
         var groups = host.WorkspaceStore.ListGroups();
         var seats = host.WorkspaceStore.ListSeats();
-        var runs = summaries.Select(r =>
+        var runs = summaries.Select(entry =>
         {
+            var r = entry.Summary;
             var group = groups.FirstOrDefault(g => string.Equals(g.FormationRunId, r.Id, StringComparison.Ordinal));
             var groupSeats = group is not null ? seats.Where(s => s.GroupId == group.Id).ToList() : [];
             var archived = group?.Archived ?? string.Equals(r.Status, "Archived", StringComparison.OrdinalIgnoreCase);
-            var state = archived ? "completed" : string.Equals(r.Status, "Completed", StringComparison.OrdinalIgnoreCase) ? "completed" : "active";
+            var isPaused = _pausedRuns.ContainsKey(r.Id);
+            var state = archived ? "completed" : (string.Equals(r.Status, "Completed", StringComparison.OrdinalIgnoreCase) ? "completed" : (isPaused ? "paused" : "active"));
             var status = archived ? "archived" : string.Equals(r.Status, "Blocked", StringComparison.OrdinalIgnoreCase) ? "blocked" : "inProgress";
-            var members = groupSeats.Select(s => new
-            {
-                id = s.FormationMemberId ?? s.Id,
-                role = s.FormationMemberId?.Split(':')[0] ?? "executor",
-                displayName = s.Title,
-                instanceId = s.InstanceId,
-                provider = s.Provider,
-                model = s.Model,
-                effort = s.Thinking,
-                sessionId = s.Id,
-                dispatchMode = "session",
-                running = host.IsTurnRunning(s.Id) || s.Running
-            }).ToList();
+            var members = groupSeats.Select(s => BuildMemberSummaryObject(host, s)).ToList();
 
             return new
             {
                 runId = r.Id,
-                theme = r.Objective,
+                theme = group?.Title ?? r.Objective,
                 state,
                 status,
                 setupOnly = false,
@@ -110,6 +124,7 @@ public sealed class FormationPlugin : IWorkbenchPlugin
                 memberCount = Math.Max(r.SeatCount, members.Count),
                 runningCount = members.Count(m => m.running),
                 groupId = group?.Id,
+                workspaceId = group?.WorkspaceId ?? entry.WorkspaceId,
                 createdAt = r.CreatedAt,
                 members
             };
@@ -204,17 +219,11 @@ public sealed class FormationPlugin : IWorkbenchPlugin
             {
                 var m = members[i];
                 var (provider, instanceId) = WorkbenchWorkspaceStore.MapBackendToWire(m.InstanceId);
-                var roleLabel = m.Role switch
-                {
-                    "coordinator" => "统筹",
-                    "reviewer" => "审核",
-                    "outsider" => "外援",
-                    "learner" => "学习",
-                    _ => "执行"
-                };
+                var roleLabel = RoleLabel(m.Role);
                 var seatTitle = $"{roleLabel} · {objective}";
                 var (profId, _) = host.ResolveModelSelection(m.Model, null);
-                var session = host.AgentWorkbench.CreateSession(workspace.RootPath, seatTitle, m.InstanceId, profId ?? string.Empty);
+                var defaultPermission = WorkbenchWorkspaceStore.MapWireToPermission(host.WorkspaceStore.ReadPreferences().DefaultPermissionMode);
+                var session = host.AgentWorkbench.CreateSession(workspace.RootPath, seatTitle, m.InstanceId, profId ?? string.Empty, defaultPermission);
                 var memberId = $"{m.Role}:{i + 1}";
                 var seat = new WorkbenchSeatSessionDto(
                     session.SessionId,
@@ -228,7 +237,7 @@ public sealed class FormationPlugin : IWorkbenchPlugin
                     m.Effort,
                     "workbench",
                     memberId,
-                    WorkbenchWorkspaceStore.MapPermissionToWire(host.AgentWorkbench.GetSession(workspace.RootPath, session.SessionId)?.PermissionMode ?? AgentPermissionMode.ConfirmWrites),
+                    WorkbenchWorkspaceStore.MapPermissionToWire(defaultPermission),
                     false,
                     null,
                     workspace.RootPath,
@@ -255,6 +264,39 @@ public sealed class FormationPlugin : IWorkbenchPlugin
             }
         }
 
+        for (var i = 0; i < seats.Count; i++)
+        {
+            var seat = seats[i];
+            var role = members[i].Role;
+            var coreRole = MapToCoreSeatRole(role);
+            await services.Formation.AddSeatAsync(new AddSeatRequest
+            {
+                FormationId = formationId,
+                SeatId = $"{role}-{i + 1}",
+                Role = coreRole,
+                DisplayName = seat.Title,
+                Model = seat.Model,
+                Effort = seat.Thinking,
+                DispatchMode = coreRole == SeatRoles.Coordinator ? DispatchModes.Manual : DispatchModes.Session,
+                Access = WorkspaceAccesses.Read,
+                SubagentMax = 0,
+                SessionId = seat.Id,
+                RequestId = $"req-seat-{i + 1}-{Guid.NewGuid().ToString("N")[..8]}"
+            }, cancellationToken).ConfigureAwait(false);
+        }
+
+        string? startupError = null;
+        if (!string.IsNullOrWhiteSpace(requirement))
+        {
+            var coordinatorSeat = seats.FirstOrDefault(s =>
+                string.Equals(s.FormationMemberId?.Split(':')[0], "coordinator", StringComparison.OrdinalIgnoreCase));
+            if (coordinatorSeat is not null)
+            {
+                var prompt = BuildCoordinatorStartupPrompt(objective, formationId, requirement, seats);
+                host.TryStartSeatTurn(coordinatorSeat.Id, prompt, out startupError);
+            }
+        }
+
         return new
         {
             formation = new
@@ -267,16 +309,347 @@ public sealed class FormationPlugin : IWorkbenchPlugin
                 archived = false,
                 maxParallel = 4,
                 memberCount = seats.Count,
-                runningCount = 0,
+                runningCount = seats.Count(s => host.IsTurnRunning(s.Id)),
                 groupId,
+                workspaceId = workspace.Id,
                 createdAt = now,
                 members = memberSummaries,
                 requirement
             },
             group,
             seats,
-            startupError = (string?)null
+            startupError
         };
+    }
+
+    private async Task<object> UpdateFormationAsync(
+        PluginHttpContext ctx,
+        string runId,
+        JsonElement body,
+        CancellationToken cancellationToken)
+    {
+        var host = ctx.Host;
+        var theme = PluginHttpContext.OptionalText(body, "theme")?.Trim();
+        var membersProp = PluginHttpContext.Field(body, "members");
+
+        WorkbenchThreadGroupDto? group;
+        List<WorkbenchSeatSessionDto> existingSeats;
+        lock (host.SeatGate)
+        {
+            group = host.WorkspaceStore.ListGroups().FirstOrDefault(g => string.Equals(g.FormationRunId, runId, StringComparison.Ordinal));
+            if (group is null)
+            {
+                throw ctx.NotFound("编队不存在");
+            }
+
+            if (!string.IsNullOrWhiteSpace(theme))
+            {
+                group = group with { Title = theme, UpdatedAt = DateTimeOffset.UtcNow };
+                host.WorkspaceStore.SaveGroup(group);
+            }
+
+            existingSeats = host.WorkspaceStore.ListSeats(group.Id);
+        }
+
+        var workspace = host.RequireWorkspace(group.WorkspaceId);
+        var services = host.ResolveWorkspaceServices(workspace.Id);
+        var effectiveTitle = group.Title;
+
+        if (membersProp.ValueKind == JsonValueKind.Array)
+        {
+            var keptSeatIds = new HashSet<string>(StringComparer.Ordinal);
+            var index = 0;
+            foreach (var item in membersProp.EnumerateArray())
+            {
+                index++;
+                var memberId = PluginHttpContext.OptionalText(item, "id")?.Trim();
+                var sessionId = PluginHttpContext.OptionalText(item, "sessionId")?.Trim();
+                var role = (PluginHttpContext.OptionalText(item, "role")?.Trim() ?? "executor").ToLowerInvariant();
+                var displayName = PluginHttpContext.OptionalText(item, "displayName")?.Trim();
+                var instInput = PluginHttpContext.OptionalText(item, "instanceId")?.Trim();
+                var providerInput = PluginHttpContext.OptionalText(item, "provider")?.Trim();
+                var model = PluginHttpContext.OptionalText(item, "model")?.Trim();
+                var effort = PluginHttpContext.OptionalText(item, "effort")?.Trim();
+                var permissionMode = PluginHttpContext.OptionalText(item, "permissionMode")?.Trim();
+
+                var existing = existingSeats.FirstOrDefault(s =>
+                    (!string.IsNullOrWhiteSpace(sessionId) && string.Equals(s.Id, sessionId, StringComparison.Ordinal)) ||
+                    (!string.IsNullOrWhiteSpace(memberId) && string.Equals(s.FormationMemberId, memberId, StringComparison.Ordinal)));
+
+                if (existing is not null)
+                {
+                    keptSeatIds.Add(existing.Id);
+                    var nextBackend = ResolveWireProviderAndInstance(providerInput, instInput, existing.Provider, existing.InstanceId);
+                    var rolePrefix = existing.FormationMemberId?.Split(':')[0] ?? role;
+                    var nextMemberId = string.Equals(rolePrefix, role, StringComparison.OrdinalIgnoreCase)
+                        ? (existing.FormationMemberId ?? $"{role}:{index}")
+                        : $"{role}:{index}";
+                    var nextTitle = !string.IsNullOrWhiteSpace(displayName) ? displayName : $"{RoleLabel(role)} · {effectiveTitle}";
+                    var isRunning = host.IsTurnRunning(existing.Id);
+                    if (isRunning && (nextBackend.Provider != existing.Provider || nextBackend.InstanceId != existing.InstanceId))
+                    {
+                        throw ctx.Conflict($"成员「{existing.Title}」正在运行中，无法更换 Agent 实例");
+                    }
+
+                    var updatedSeat = existing with
+                    {
+                        Title = nextTitle,
+                        FormationMemberId = nextMemberId,
+                        Provider = nextBackend.Provider,
+                        InstanceId = nextBackend.InstanceId,
+                        Model = model ?? existing.Model,
+                        Thinking = effort ?? existing.Thinking,
+                        PermissionMode = permissionMode is "ask" or "auto" or "full" ? permissionMode : existing.PermissionMode,
+                        UpdatedAt = DateTimeOffset.UtcNow
+                    };
+                    lock (host.SeatGate)
+                    {
+                        host.WorkspaceStore.SaveSeat(updatedSeat);
+                    }
+                    host.PublishSeatUpdate(updatedSeat);
+                }
+                else
+                {
+                    var backendId = !string.IsNullOrWhiteSpace(instInput)
+                        ? WorkbenchWorkspaceStore.MapWireToBackend(providerInput ?? "dsh", instInput)
+                        : AgentWorkbenchService.DirectModelBackendId;
+                    var (provider, instanceId) = WorkbenchWorkspaceStore.MapBackendToWire(backendId);
+                    var seatTitle = !string.IsNullOrWhiteSpace(displayName) ? displayName : $"{RoleLabel(role)} · {effectiveTitle}";
+                    var (profId, _) = host.ResolveModelSelection(model, null);
+                    var defaultPerm = WorkbenchWorkspaceStore.MapWireToPermission(permissionMode ?? host.WorkspaceStore.ReadPreferences().DefaultPermissionMode);
+                    var createdSession = host.AgentWorkbench.CreateSession(workspace.RootPath, seatTitle, backendId, profId ?? string.Empty, defaultPerm);
+                    var newMemberId = $"{role}:{Guid.NewGuid().ToString("N")[..4]}";
+                    var now = DateTimeOffset.UtcNow;
+                    var newSeat = new WorkbenchSeatSessionDto(
+                        createdSession.SessionId,
+                        group.Id,
+                        workspace.Id,
+                        provider,
+                        instanceId,
+                        createdSession.SessionId,
+                        seatTitle,
+                        model ?? string.Empty,
+                        effort ?? string.Empty,
+                        "workbench",
+                        newMemberId,
+                        WorkbenchWorkspaceStore.MapPermissionToWire(defaultPerm),
+                        false,
+                        null,
+                        workspace.RootPath,
+                        false,
+                        false,
+                        0,
+                        now,
+                        now);
+                    lock (host.SeatGate)
+                    {
+                        host.WorkspaceStore.SaveSeat(newSeat);
+                    }
+                    keptSeatIds.Add(newSeat.Id);
+
+                    var coreRole = MapToCoreSeatRole(role);
+                    await services.Formation.AddSeatAsync(new AddSeatRequest
+                    {
+                        FormationId = runId,
+                        SeatId = $"{role}-{Guid.NewGuid().ToString("N")[..6]}",
+                        Role = coreRole,
+                        DisplayName = seatTitle,
+                        Model = newSeat.Model,
+                        Effort = newSeat.Thinking,
+                        DispatchMode = coreRole == SeatRoles.Coordinator ? DispatchModes.Manual : DispatchModes.Session,
+                        Access = WorkspaceAccesses.Read,
+                        SubagentMax = 0,
+                        SessionId = newSeat.Id,
+                        RequestId = "req-edit-add-" + Guid.NewGuid().ToString("N")[..8]
+                    }, cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            foreach (var removed in existingSeats.Where(s => !keptSeatIds.Contains(s.Id)))
+            {
+                if (host.IsTurnRunning(removed.Id))
+                {
+                    throw ctx.Conflict($"成员「{removed.Title}」正在运行中，无法移除");
+                }
+                lock (host.SeatGate)
+                {
+                    host.WorkspaceStore.DeleteSeat(removed.Id);
+                }
+            }
+        }
+
+        return BuildFormationResponsePayload(host, runId, group);
+    }
+
+    private async Task<object> AddFormationMemberAsync(
+        PluginHttpContext ctx,
+        string runId,
+        JsonElement body,
+        CancellationToken cancellationToken)
+    {
+        var host = ctx.Host;
+        WorkbenchThreadGroupDto? group;
+        lock (host.SeatGate)
+        {
+            group = host.WorkspaceStore.ListGroups().FirstOrDefault(g => string.Equals(g.FormationRunId, runId, StringComparison.Ordinal))
+                ?? throw ctx.NotFound("编队不存在");
+        }
+
+        var workspace = host.RequireWorkspace(group.WorkspaceId);
+        var services = host.ResolveWorkspaceServices(workspace.Id);
+        var role = (PluginHttpContext.OptionalText(body, "role")?.Trim() ?? "executor").ToLowerInvariant();
+        var instInput = PluginHttpContext.OptionalText(body, "instanceId")?.Trim() ?? AgentWorkbenchService.DirectModelBackendId;
+        var model = PluginHttpContext.OptionalText(body, "model")?.Trim() ?? string.Empty;
+        var effort = PluginHttpContext.OptionalText(body, "effort")?.Trim() ?? string.Empty;
+        var permissionMode = PluginHttpContext.OptionalText(body, "permissionMode")?.Trim();
+        var displayName = PluginHttpContext.OptionalText(body, "displayName")?.Trim();
+
+        var (provider, instanceId) = WorkbenchWorkspaceStore.MapBackendToWire(instInput);
+        var seatTitle = !string.IsNullOrWhiteSpace(displayName) ? displayName : $"{RoleLabel(role)} · {group.Title}";
+        var (profId, _) = host.ResolveModelSelection(model, null);
+        var defaultPerm = WorkbenchWorkspaceStore.MapWireToPermission(permissionMode ?? host.WorkspaceStore.ReadPreferences().DefaultPermissionMode);
+        var session = host.AgentWorkbench.CreateSession(workspace.RootPath, seatTitle, instInput, profId ?? string.Empty, defaultPerm);
+        var memberId = $"{role}:{Guid.NewGuid().ToString("N")[..4]}";
+        var now = DateTimeOffset.UtcNow;
+        var seat = new WorkbenchSeatSessionDto(
+            session.SessionId,
+            group.Id,
+            workspace.Id,
+            provider,
+            instanceId,
+            session.SessionId,
+            seatTitle,
+            model,
+            effort,
+            "workbench",
+            memberId,
+            WorkbenchWorkspaceStore.MapPermissionToWire(defaultPerm),
+            false,
+            null,
+            workspace.RootPath,
+            false,
+            false,
+            0,
+            now,
+            now);
+
+        lock (host.SeatGate)
+        {
+            host.WorkspaceStore.SaveSeat(seat);
+        }
+
+        var coreRole = MapToCoreSeatRole(role);
+        await services.Formation.AddSeatAsync(new AddSeatRequest
+        {
+            FormationId = runId,
+            SeatId = $"{role}-{Guid.NewGuid().ToString("N")[..6]}",
+            Role = coreRole,
+            DisplayName = seatTitle,
+            Model = model,
+            Effort = effort,
+            DispatchMode = coreRole == SeatRoles.Coordinator ? DispatchModes.Manual : DispatchModes.Session,
+            Access = WorkspaceAccesses.Read,
+            SubagentMax = 0,
+            SessionId = seat.Id,
+            RequestId = "req-add-member-" + Guid.NewGuid().ToString("N")[..8]
+        }, cancellationToken).ConfigureAwait(false);
+
+        return BuildFormationResponsePayload(host, runId, group);
+    }
+
+    private Task<object> UpdateFormationMemberAsync(
+        PluginHttpContext ctx,
+        string runId,
+        string memberId,
+        JsonElement body,
+        CancellationToken cancellationToken)
+    {
+        var host = ctx.Host;
+        WorkbenchThreadGroupDto? group;
+        WorkbenchSeatSessionDto updatedSeat;
+        lock (host.SeatGate)
+        {
+            group = host.WorkspaceStore.ListGroups().FirstOrDefault(g => string.Equals(g.FormationRunId, runId, StringComparison.Ordinal))
+                ?? throw ctx.NotFound("编队不存在");
+            var seats = host.WorkspaceStore.ListSeats(group.Id);
+            var target = seats.FirstOrDefault(s =>
+                string.Equals(s.Id, memberId, StringComparison.Ordinal) ||
+                string.Equals(s.FormationMemberId, memberId, StringComparison.Ordinal) ||
+                string.Equals("formation:" + s.Id, memberId, StringComparison.Ordinal))
+                ?? throw ctx.NotFound("编队成员不存在");
+
+            var role = PluginHttpContext.OptionalText(body, "role")?.Trim()?.ToLowerInvariant();
+            var displayName = PluginHttpContext.OptionalText(body, "displayName")?.Trim()
+                ?? PluginHttpContext.OptionalText(body, "title")?.Trim();
+            var instInput = PluginHttpContext.OptionalText(body, "instanceId")?.Trim();
+            var providerInput = PluginHttpContext.OptionalText(body, "provider")?.Trim();
+            var model = PluginHttpContext.OptionalText(body, "model");
+            var effort = PluginHttpContext.OptionalText(body, "effort") ?? PluginHttpContext.OptionalText(body, "thinking");
+            var permissionMode = PluginHttpContext.OptionalText(body, "permissionMode")?.Trim();
+
+            var nextBackend = ResolveWireProviderAndInstance(providerInput, instInput, target.Provider, target.InstanceId);
+            if (host.IsTurnRunning(target.Id) && (nextBackend.Provider != target.Provider || nextBackend.InstanceId != target.InstanceId))
+            {
+                throw ctx.Conflict("成员运行中，无法切换 Agent 实例");
+            }
+
+            var currentRole = target.FormationMemberId?.Split(':')[0] ?? "executor";
+            var nextRole = !string.IsNullOrWhiteSpace(role) ? role : currentRole;
+            var nextMemberId = string.Equals(nextRole, currentRole, StringComparison.OrdinalIgnoreCase)
+                ? (target.FormationMemberId ?? $"{nextRole}:1")
+                : $"{nextRole}:{Guid.NewGuid().ToString("N")[..4]}";
+
+            updatedSeat = target with
+            {
+                Title = !string.IsNullOrWhiteSpace(displayName) ? displayName : target.Title,
+                FormationMemberId = nextMemberId,
+                Provider = nextBackend.Provider,
+                InstanceId = nextBackend.InstanceId,
+                Model = model is not null ? model.Trim() : target.Model,
+                Thinking = effort is not null ? effort.Trim() : target.Thinking,
+                PermissionMode = permissionMode is "ask" or "auto" or "full" ? permissionMode : target.PermissionMode,
+                UpdatedAt = DateTimeOffset.UtcNow
+            };
+            host.WorkspaceStore.SaveSeat(updatedSeat);
+        }
+
+        host.PublishSeatUpdate(updatedSeat);
+        return Task.FromResult(BuildFormationResponsePayload(host, runId, group));
+    }
+
+    private object RemoveFormationMember(
+        IPluginHostContext host,
+        string runId,
+        string memberId,
+        Func<string, Exception> notFound,
+        Func<string, Exception> conflict)
+    {
+        WorkbenchThreadGroupDto? group;
+        lock (host.SeatGate)
+        {
+            group = host.WorkspaceStore.ListGroups().FirstOrDefault(g => string.Equals(g.FormationRunId, runId, StringComparison.Ordinal))
+                ?? throw notFound("编队不存在");
+            var seats = host.WorkspaceStore.ListSeats(group.Id);
+            var target = seats.FirstOrDefault(s =>
+                string.Equals(s.Id, memberId, StringComparison.Ordinal) ||
+                string.Equals(s.FormationMemberId, memberId, StringComparison.Ordinal) ||
+                string.Equals("formation:" + s.Id, memberId, StringComparison.Ordinal))
+                ?? throw notFound("编队成员不存在");
+
+            if (host.IsTurnRunning(target.Id))
+            {
+                throw conflict("成员运行中，无法移除");
+            }
+
+            if (seats.Count <= 1)
+            {
+                throw conflict("编队至少需要保留一位成员");
+            }
+
+            host.WorkspaceStore.DeleteSeat(target.Id);
+        }
+
+        return BuildFormationResponsePayload(host, runId, group);
     }
 
     private static async Task<object> AttachFormationAsync(IPluginHostContext host, string runId, string workspaceId, CancellationToken cancellationToken)
@@ -329,11 +702,13 @@ public sealed class FormationPlugin : IWorkbenchPlugin
         };
     }
 
-    private static async Task<object> ApplyFormationActionAsync(IPluginHostContext host, string runId, string action, CancellationToken cancellationToken)
+    private async Task<object> ApplyFormationActionAsync(IPluginHostContext host, string runId, string action, CancellationToken cancellationToken)
     {
         var group = host.WorkspaceStore.ListGroups().FirstOrDefault(g => string.Equals(g.FormationRunId, runId, StringComparison.Ordinal));
         var archived = action == "archive" ? true : (action == "unarchive" ? false : (group?.Archived ?? false));
-        var paused = action == "pause";
+        if (action == "pause") _pausedRuns[runId] = true;
+        else if (action is "resume" or "archive" or "unarchive") _pausedRuns.TryRemove(runId, out _);
+        var paused = _pausedRuns.ContainsKey(runId);
 
         if (group is not null)
         {
@@ -352,19 +727,7 @@ public sealed class FormationPlugin : IWorkbenchPlugin
         }
 
         var seats = group is not null ? host.WorkspaceStore.ListSeats(group.Id) : [];
-        var members = seats.Select(s => new
-        {
-            id = s.FormationMemberId ?? s.Id,
-            role = s.FormationMemberId?.Split(':')[0] ?? "executor",
-            displayName = s.Title,
-            instanceId = s.InstanceId,
-            provider = s.Provider,
-            model = s.Model,
-            effort = s.Thinking,
-            sessionId = s.Id,
-            dispatchMode = "session",
-            running = host.IsTurnRunning(s.Id) || s.Running
-        }).ToList();
+        var members = seats.Select(s => BuildMemberSummaryObject(host, s)).ToList();
         return new
         {
             runId,
@@ -377,9 +740,117 @@ public sealed class FormationPlugin : IWorkbenchPlugin
             memberCount = seats.Count,
             runningCount = members.Count(m => m.running),
             groupId = group?.Id,
+            workspaceId = group?.WorkspaceId,
             createdAt = group?.CreatedAt ?? DateTimeOffset.UtcNow,
             members
         };
+    }
+
+    private object BuildFormationResponsePayload(IPluginHostContext host, string runId, WorkbenchThreadGroupDto group)
+    {
+        var seats = host.WorkspaceStore.ListSeats(group.Id);
+        var members = seats.Select(s => BuildMemberSummaryObject(host, s)).ToList();
+        var paused = _pausedRuns.ContainsKey(runId);
+        return new
+        {
+            formation = new
+            {
+                runId,
+                theme = group.Title,
+                state = group.Archived ? "completed" : (paused ? "paused" : "active"),
+                status = group.Archived ? "archived" : "inProgress",
+                setupOnly = false,
+                archived = group.Archived,
+                maxParallel = 4,
+                memberCount = seats.Count,
+                runningCount = members.Count(m => m.running),
+                groupId = group.Id,
+                workspaceId = group.WorkspaceId,
+                createdAt = group.CreatedAt,
+                members
+            },
+            group,
+            seats
+        };
+    }
+
+    private static dynamic BuildMemberSummaryObject(IPluginHostContext host, WorkbenchSeatSessionDto s) => new
+    {
+        id = s.FormationMemberId ?? s.Id,
+        role = s.FormationMemberId?.Split(':')[0] ?? "executor",
+        displayName = s.Title,
+        instanceId = s.InstanceId,
+        provider = s.Provider,
+        model = s.Model,
+        effort = s.Thinking,
+        permissionMode = s.PermissionMode,
+        sessionId = s.Id,
+        dispatchMode = "session",
+        running = host.IsTurnRunning(s.Id) || s.Running
+    };
+
+    private static string RoleLabel(string role) => role.ToLowerInvariant() switch
+    {
+        "coordinator" => "统筹",
+        "reviewer" => "审核",
+        "outsider" => "外援",
+        "learner" => "学习",
+        _ => "执行"
+    };
+
+    private static string MapToCoreSeatRole(string role) => role.ToLowerInvariant() switch
+    {
+        "coordinator" => SeatRoles.Coordinator,
+        "reviewer" => SeatRoles.Reviewer,
+        _ => SeatRoles.Executor
+    };
+
+    private static (string Provider, string InstanceId) ResolveWireProviderAndInstance(
+        string? providerInput,
+        string? instanceInput,
+        string fallbackProvider,
+        string fallbackInstanceId)
+    {
+        if (!string.IsNullOrWhiteSpace(instanceInput))
+        {
+            if (instanceInput.Contains(':') && string.IsNullOrWhiteSpace(providerInput))
+            {
+                var split = instanceInput.Split(':', 2);
+                return (split[0], split[1]);
+            }
+
+            if (!string.IsNullOrWhiteSpace(providerInput))
+            {
+                return (providerInput, instanceInput);
+            }
+
+            return WorkbenchWorkspaceStore.MapBackendToWire(instanceInput);
+        }
+
+        return (!string.IsNullOrWhiteSpace(providerInput) ? providerInput : fallbackProvider, fallbackInstanceId);
+    }
+
+    private static string BuildCoordinatorStartupPrompt(
+        string objective,
+        string formationId,
+        string requirement,
+        List<WorkbenchSeatSessionDto> seats)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"你现在是编队「{objective}」（formationId: `{formationId}`）的统筹（Coordinator）。");
+        sb.AppendLine();
+        sb.AppendLine("当前编队席位列表：");
+        foreach (var s in seats)
+        {
+            var role = s.FormationMemberId?.Split(':')[0] ?? "executor";
+            sb.AppendLine($"- {s.Title} (role={role}, seatId=`{s.Id}`, model=`{s.Model}`)");
+        }
+        sb.AppendLine();
+        sb.AppendLine("用户需求：");
+        sb.AppendLine(requirement);
+        sb.AppendLine();
+        sb.AppendLine("请拆解任务、通过 formation 工具创建任务并分派执行与审核，最终汇总验证结果。");
+        return sb.ToString();
     }
 
     private static async Task<object> ReadReviewBundleAsync(

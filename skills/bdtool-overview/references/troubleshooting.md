@@ -28,7 +28,7 @@ bdtool context --json
 
 - 仍不匹配时停止；不要尝试切换后端或手工修改 Editor 状态。
 
-## 能力缺失或操作不可用
+## 能力缺失、未核验或操作不可用
 
 ```powershell
 bdtool operations list --json
@@ -36,8 +36,14 @@ bdtool operations describe workspace.fingerprint --json
 bdtool run capabilities.list --input-json '{"providerId":"local"}'
 ```
 
-- 上例的操作 ID 和 Provider ID 只是示范。按当前请求调整查询；目录中的 `availability=available` 不是执行保证，还需检查上下文里的实际能力与操作所需环境。
+- 在 MCP 会话中直接调用同名工具 `operations.list`、`operations.describe`、`capabilities.list`、`capabilities.describe`。
+- `project.context` 中的 `capabilities.capabilities[id]=true` 仅代表 Provider 静态声明；请以 `capabilities.capabilityStatuses[id]` 为准（区分 `available` 与 `unverified`）。`unverified` 能力在未运行实测前可能因缺少对应 Unity 插件包而返回 `CAPABILITY_UNSUPPORTED`。
 - 退出码 `3` 表示能力不支持；向用户说明限制，不尝试底层替代。
+
+## 编队权限拦截与断轮续接
+
+- 遇到 `formation-scope` 拦截时，先调用 `formation.status` 查看 `recommendedHolders` 获取合法 `seatId`，必要时通过 `formation.seat-update` / `formation.task-update` 补充 `writePaths`。
+- 遇到单轮工具调用上限中断或编队超时（`TimedOut`）：下一轮先调用 `formation.status` 查看 `checkpoints[]` 与 `workspaceDirtySummary`，需要恢复已超时编队时调用 `formation.renew`。
 
 ## 前置条件失败、超时或结果不确定
 

@@ -485,6 +485,16 @@ export interface WorkbenchSeatSubagentCard {
   taskState?: string | null;
   heldLeases?: string[];
   changedPaths?: string[];
+  instanceId?: string | null;
+  model?: string | null;
+  thinking?: string | null;
+  permissionMode?: WorkbenchPermissionMode | null;
+  workingDirectory?: string | null;
+  messageCount?: number;
+  toolCallCount?: number;
+  attentionCount?: number;
+  taskDescription?: string | null;
+  lastError?: string | null;
 }
 
 export interface WorkbenchSeatSubagentsResponse {
@@ -529,6 +539,7 @@ export interface WorkbenchFormationMemberSummary {
   provider?: WorkbenchProviderKind;
   model: string;
   effort: string;
+  permissionMode?: WorkbenchPermissionMode;
   sessionId?: string;
   dispatchMode: WorkbenchFormationDispatchMode;
   running?: boolean;
@@ -546,6 +557,7 @@ export interface WorkbenchFormationSummary {
   memberCount: number;
   runningCount: number;
   groupId?: string;
+  workspaceId?: string;
   createdAt: string;
   members: WorkbenchFormationMemberSummary[];
   requirement?: string;
@@ -613,6 +625,33 @@ export interface WorkbenchFormationActionRequest {
   action: "pause" | "resume" | "archive" | "unarchive";
 }
 
+export interface WorkbenchFormationUpdateMemberRequest {
+  id?: string;
+  sessionId?: string;
+  role: WorkbenchFormationRole;
+  displayName?: string;
+  provider?: WorkbenchProviderKind;
+  instanceId?: string;
+  model?: string;
+  effort?: string;
+  permissionMode?: WorkbenchPermissionMode;
+}
+
+export interface WorkbenchUpdateFormationRequest {
+  theme?: string;
+  members?: WorkbenchFormationUpdateMemberRequest[];
+}
+
+export interface WorkbenchSeatUpdateRequest {
+  title?: string;
+  archived?: boolean;
+  model?: string;
+  thinking?: string;
+  permissionMode?: WorkbenchPermissionMode;
+  provider?: WorkbenchProviderKind;
+  instanceId?: string;
+}
+
 export interface WorkbenchPreferences {
   theme: "dark" | "light";
   defaultPermissionMode: WorkbenchPermissionMode;
@@ -626,6 +665,11 @@ export interface WorkbenchPreferences {
   fontSize: number;
   shortcuts: Record<string, string>;
   windowResolution?: string;
+  soundEnabled?: boolean;
+  completionSound?: boolean;
+  attentionSound?: boolean;
+  soundVolume?: number;
+  desktopNotifications?: boolean;
 }
 
 export type WorkbenchUpdatePreferencesRequest = Partial<WorkbenchPreferences>;
@@ -743,9 +787,25 @@ export interface WorkbenchStorageMigrateResult {
   restarting: boolean;
 }
 
+export interface WorkbenchSeatNoticeMessage {
+  type: "seat.notice";
+  seatId: string;
+  seatTitle: string;
+  workspaceId?: string;
+  groupId?: string;
+  eventType: WorkbenchEventType;
+  turnId?: string;
+  itemId?: string;
+  running: boolean;
+  attentionCount: number;
+  summary: string;
+  timestamp: string;
+}
+
 export type WorkbenchServerWsMessage =
   | { type: "seat.event"; event: WorkbenchEventEnvelope }
   | ({ type: "seat.snapshot" } & WorkbenchHistoryResponse)
+  | WorkbenchSeatNoticeMessage
   | { type: "terminal.output"; terminalId: string; data: string }
   | { type: "terminal.exit"; terminalId: string; exitCode: number }
   | { type: "targets.updated"; targets: WorkbenchAgentTarget[] }

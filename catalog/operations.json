@@ -15156,6 +15156,13 @@
                     "type": "string"
                   }
                 },
+                "dependsOn": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
                 "reviewRetryMax": {
                   "type": "integer",
                   "minimum": 0
@@ -15345,7 +15352,29 @@
             "type": "string"
           },
           "data": {
-            "type": "object"
+            "type": "object",
+            "required": [
+              "requestId",
+              "formation",
+              "replayed"
+            ],
+            "properties": {
+              "requestId": {
+                "type": "string"
+              },
+              "formation": {
+                "type": "object"
+              },
+              "spawnRequest": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "replayed": {
+                "type": "boolean"
+              }
+            }
           },
           "changedAssets": {
             "type": "array"
@@ -15439,6 +15468,13 @@
               "type": "string"
             }
           },
+          "dependsOn": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
           "reviewRetryMax": {
             "type": "integer",
             "minimum": 0
@@ -15465,7 +15501,29 @@
             "type": "string"
           },
           "data": {
-            "type": "object"
+            "type": "object",
+            "required": [
+              "requestId",
+              "formation",
+              "replayed"
+            ],
+            "properties": {
+              "requestId": {
+                "type": "string"
+              },
+              "formation": {
+                "type": "object"
+              },
+              "spawnRequest": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "replayed": {
+                "type": "boolean"
+              }
+            }
           },
           "changedAssets": {
             "type": "array"
@@ -17055,6 +17113,998 @@
       "artifacts": [],
       "implemented": true,
       "milestone": "S26",
+      "availability": "available"
+    },
+    {
+      "id": "workspace.patch-batch",
+      "description": "跨文件原子 CAS 批量补丁（1~32 个文件），全量校验 expectedSha256 与 Unified Diff 预览后一次性写入，显著减少多文件修改轮次并避免半成品编译破损。",
+      "effect": "workspace-write",
+      "environment": [
+        "workspace"
+      ],
+      "requiredCapabilities": [
+        "workspace.write"
+      ],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "patches"
+        ],
+        "properties": {
+          "patches": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 32,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "relativePath",
+                "expectedSha256",
+                "edits"
+              ],
+              "properties": {
+                "relativePath": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "expectedSha256": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "edits": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 64,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "newText"
+                    ],
+                    "properties": {
+                      "oldText": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "newText": {
+                        "type": "string"
+                      },
+                      "startLine": {
+                        "type": [
+                          "integer",
+                          "null"
+                        ],
+                        "minimum": 1
+                      },
+                      "endLine": {
+                        "type": [
+                          "integer",
+                          "null"
+                        ],
+                        "minimum": 1
+                      },
+                      "replaceAll": {
+                        "type": "boolean",
+                        "default": false
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "dryRun": {
+            "type": "boolean",
+            "default": true
+          },
+          "holderId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": [
+          "status",
+          "data",
+          "changedAssets",
+          "warnings",
+          "errors",
+          "artifacts",
+          "proof",
+          "next"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "data": {
+            "type": "object",
+            "required": [
+              "dryRun",
+              "changed",
+              "appliedFilesCount",
+              "totalEditsCount",
+              "files",
+              "combinedDiff"
+            ],
+            "properties": {
+              "dryRun": {
+                "type": "boolean"
+              },
+              "changed": {
+                "type": "boolean"
+              },
+              "appliedFilesCount": {
+                "type": "integer"
+              },
+              "totalEditsCount": {
+                "type": "integer"
+              },
+              "files": {
+                "type": "array"
+              },
+              "combinedDiff": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            }
+          },
+          "changedAssets": {
+            "type": "array"
+          },
+          "warnings": {
+            "type": "array"
+          },
+          "errors": {
+            "type": "array"
+          },
+          "artifacts": {
+            "type": "array"
+          },
+          "proof": {
+            "type": "object"
+          },
+          "next": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S27",
+      "availability": "available"
+    },
+    {
+      "id": "workflow.verify-code-change",
+      "description": "代码改动后一键验证闭环：清空 Console → 触发 Unity 脚本编译 → 失败时自动读取 Console 错误与离线编译诊断 → 成功时按需执行指定 Test Runner 测试。",
+      "effect": "editor-write",
+      "environment": [
+        "workspace",
+        "editor"
+      ],
+      "requiredCapabilities": [
+        "editor.status",
+        "unity.script.recompile"
+      ],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "clearConsole": {
+            "type": "boolean",
+            "default": true
+          },
+          "focus": {
+            "type": "boolean",
+            "default": false
+          },
+          "diagnoseOnFailure": {
+            "type": "boolean",
+            "default": true
+          },
+          "diagnoseMode": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "editor-log",
+              "dotnet"
+            ],
+            "default": "auto"
+          },
+          "editorLogPath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "runTests": {
+            "type": "boolean",
+            "default": false
+          },
+          "testMode": {
+            "type": "string",
+            "enum": [
+              "EditMode",
+              "PlayMode",
+              "All"
+            ],
+            "default": "EditMode"
+          },
+          "testFilter": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "testFilterType": {
+            "type": "string",
+            "enum": [
+              "testName",
+              "category",
+              "group",
+              "assembly"
+            ],
+            "default": "testName"
+          },
+          "includeExplicit": {
+            "type": "boolean",
+            "default": false
+          },
+          "timeoutSeconds": {
+            "type": "integer",
+            "minimum": 5,
+            "maximum": 600,
+            "default": 120
+          },
+          "holderId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": [
+          "status",
+          "data",
+          "changedAssets",
+          "warnings",
+          "errors",
+          "artifacts",
+          "proof",
+          "next"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "data": {
+            "type": "object",
+            "required": [
+              "consoleCleared",
+              "compiled",
+              "compilationFailed",
+              "summary",
+              "steps"
+            ],
+            "properties": {
+              "consoleCleared": {
+                "type": "boolean"
+              },
+              "compiled": {
+                "type": "boolean"
+              },
+              "compilationFailed": {
+                "type": "boolean"
+              },
+              "testsPassed": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "testJobId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "testTotalCount": {
+                "type": "integer"
+              },
+              "testPassedCount": {
+                "type": "integer"
+              },
+              "testFailedCount": {
+                "type": "integer"
+              },
+              "failedStage": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "summary": {
+                "type": "string"
+              },
+              "steps": {
+                "type": "array"
+              },
+              "consoleErrors": {
+                "type": "array"
+              },
+              "compileDiagnose": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            }
+          },
+          "changedAssets": {
+            "type": "array"
+          },
+          "warnings": {
+            "type": "array"
+          },
+          "errors": {
+            "type": "array"
+          },
+          "artifacts": {
+            "type": "array"
+          },
+          "proof": {
+            "type": "object"
+          },
+          "next": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        }
+      },
+      "timeoutSeconds": 600,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S27",
+      "availability": "available"
+    },
+    {
+      "id": "formation.seat-update",
+      "description": "增量修改已有编队席位的显示名、模型元数据、访问模式或扩充 writePaths（addWritePaths）。",
+      "effect": "workspace-write",
+      "environment": [
+        "workspace"
+      ],
+      "requiredCapabilities": [
+        "workspace.write"
+      ],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "formationId",
+          "seatId"
+        ],
+        "properties": {
+          "formationId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "seatId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "displayName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "agentProfile": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "effort": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "access": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "read",
+              "write",
+              null
+            ]
+          },
+          "writePaths": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "addWritePaths": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "requestId": {
+            "type": "string"
+          }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": [
+          "status",
+          "data",
+          "changedAssets",
+          "warnings",
+          "errors",
+          "artifacts",
+          "proof",
+          "next"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "data": {
+            "type": "object",
+            "required": [
+              "requestId",
+              "formation",
+              "replayed"
+            ],
+            "properties": {
+              "requestId": {
+                "type": "string"
+              },
+              "formation": {
+                "type": "object"
+              },
+              "spawnRequest": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "replayed": {
+                "type": "boolean"
+              }
+            }
+          },
+          "changedAssets": {
+            "type": "array"
+          },
+          "warnings": {
+            "type": "array"
+          },
+          "errors": {
+            "type": "array"
+          },
+          "artifacts": {
+            "type": "array"
+          },
+          "proof": {
+            "type": "object"
+          },
+          "next": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S27",
+      "availability": "available"
+    },
+    {
+      "id": "formation.task-update",
+      "description": "在任务完结前增量调整编队任务的标题、指令、验收标准、席位绑定、依赖关系（dependsOn）或扩充 writePaths（addWritePaths）。",
+      "effect": "workspace-write",
+      "environment": [
+        "workspace"
+      ],
+      "requiredCapabilities": [
+        "workspace.write"
+      ],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "formationId",
+          "taskId"
+        ],
+        "properties": {
+          "formationId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "taskId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "objective": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "instructions": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "acceptance": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "executorSeatId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reviewerSeatId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "access": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "read",
+              "write",
+              null
+            ]
+          },
+          "writePaths": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "addWritePaths": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "dependsOn": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "reviewRetryMax": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "requestId": {
+            "type": "string"
+          }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": [
+          "status",
+          "data",
+          "changedAssets",
+          "warnings",
+          "errors",
+          "artifacts",
+          "proof",
+          "next"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "data": {
+            "type": "object",
+            "required": [
+              "requestId",
+              "formation",
+              "replayed"
+            ],
+            "properties": {
+              "requestId": {
+                "type": "string"
+              },
+              "formation": {
+                "type": "object"
+              },
+              "spawnRequest": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "replayed": {
+                "type": "boolean"
+              }
+            }
+          },
+          "changedAssets": {
+            "type": "array"
+          },
+          "warnings": {
+            "type": "array"
+          },
+          "errors": {
+            "type": "array"
+          },
+          "artifacts": {
+            "type": "array"
+          },
+          "proof": {
+            "type": "object"
+          },
+          "next": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S27",
+      "availability": "available"
+    },
+    {
+      "id": "formation.task-progress",
+      "description": "持久化任务中间检查点（checkpoints[]），记录已修改文件、编译或测试状态，支持单轮工具上限中断后无损续接。",
+      "effect": "workspace-write",
+      "environment": [
+        "workspace"
+      ],
+      "requiredCapabilities": [
+        "workspace.write"
+      ],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "formationId",
+          "taskId",
+          "step"
+        ],
+        "properties": {
+          "formationId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "taskId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "seatId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "actorId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "step": {
+            "type": "string",
+            "minLength": 1
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "completed",
+              "in_progress",
+              "failed",
+              "skipped"
+            ],
+            "default": "completed"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "activityId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "dryRun": {
+            "type": "boolean",
+            "default": false
+          }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": [
+          "status",
+          "data",
+          "changedAssets",
+          "warnings",
+          "errors",
+          "artifacts",
+          "proof",
+          "next"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "data": {
+            "type": "object",
+            "required": [
+              "formationId",
+              "taskId",
+              "checkpoint",
+              "totalCheckpoints",
+              "dryRun"
+            ],
+            "properties": {
+              "formationId": {
+                "type": "string"
+              },
+              "taskId": {
+                "type": "string"
+              },
+              "taskState": {
+                "type": "string"
+              },
+              "checkpoint": {
+                "type": "object"
+              },
+              "totalCheckpoints": {
+                "type": "integer"
+              },
+              "dryRun": {
+                "type": "boolean"
+              },
+              "message": {
+                "type": "string"
+              }
+            }
+          },
+          "changedAssets": {
+            "type": "array"
+          },
+          "warnings": {
+            "type": "array"
+          },
+          "errors": {
+            "type": "array"
+          },
+          "artifacts": {
+            "type": "array"
+          },
+          "proof": {
+            "type": "object"
+          },
+          "next": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S27",
+      "availability": "available"
+    },
+    {
+      "id": "formation.renew",
+      "description": "延长活跃编队超时时间（timeoutMinutes），或重新激活因超时收敛为 TimedOut 的编队以继续长任务。",
+      "effect": "workspace-write",
+      "environment": [
+        "workspace"
+      ],
+      "requiredCapabilities": [
+        "workspace.write"
+      ],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "formationId"
+        ],
+        "properties": {
+          "formationId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "additionalMinutes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1440,
+            "default": 60
+          },
+          "timeoutMinutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 1440
+          },
+          "reactivateTimedOut": {
+            "type": "boolean",
+            "default": true
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "dryRun": {
+            "type": "boolean",
+            "default": false
+          }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": [
+          "status",
+          "data",
+          "changedAssets",
+          "warnings",
+          "errors",
+          "artifacts",
+          "proof",
+          "next"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "data": {
+            "type": "object",
+            "required": [
+              "formationId",
+              "status",
+              "previousTimeoutMinutes",
+              "timeoutMinutes",
+              "reactivated",
+              "dryRun"
+            ],
+            "properties": {
+              "formationId": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              },
+              "previousTimeoutMinutes": {
+                "type": "integer"
+              },
+              "timeoutMinutes": {
+                "type": "integer"
+              },
+              "reactivated": {
+                "type": "boolean"
+              },
+              "dryRun": {
+                "type": "boolean"
+              },
+              "message": {
+                "type": "string"
+              },
+              "formation": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            }
+          },
+          "changedAssets": {
+            "type": "array"
+          },
+          "warnings": {
+            "type": "array"
+          },
+          "errors": {
+            "type": "array"
+          },
+          "artifacts": {
+            "type": "array"
+          },
+          "proof": {
+            "type": "object"
+          },
+          "next": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S27",
       "availability": "available"
     }
   ]

@@ -13,9 +13,10 @@ description: 仅在用户明确提到 BDTool，或当前请求很可能需要通
 - 不触发：用户只问通用编程或通用 Unity 用法，且没有 BDTool 参与。
 - 不凭经验假设项目已连接、Editor 已就绪或某个操作一定可用；以命令返回为准。
 
-## 进入顺序
+## 进入顺序（CLI 与 MCP 双范式）
 
-在项目根目录依次执行，先读真实结果再决定下一步：
+- **MCP 会话**：直接按工具名调用对应操作（工具名即 `operationId`，如 `system.doctor`、`project.context`、`workspace.patch-batch`、`workflow.verify-code-change`、`formation.status`），**不要**构造 PowerShell CLI 命令。
+- **CLI 会话**：在项目根目录依次执行，先读真实结果再决定下一步：
 
 ```powershell
 bdtool discover --json
@@ -23,7 +24,7 @@ bdtool doctor --json
 bdtool context --json
 ```
 
-若新项目尚未配置插件、Skills 或 MCP（或 `system.doctor` 的 `integration.drift` 检查提示配置/版本漂移），可先 dry-run 预览并执行一键初始化同步：
+若新项目尚未配置插件、Skills 或 MCP（或 `system.doctor` 的 `integration.drift` 检查提示配置/版本漂移），可先 dry-run 预览并执行一键初始化同步（MCP 对应 `project.bootstrap`）：
 
 ```powershell
 bdtool init --dry-run --json
@@ -34,11 +35,11 @@ bdtool init --dry-run --json
 通过 BDTool / `bdtool-mcp` 推进工程任务时，按以下 4 个阶段依次执行：
 
 1. **探查对齐**：`system.doctor` + `project.context` + `workspace.list` / `workspace.search` / `workspace.read` / `workspace.symbols`（支持 `mode="semantic"`）+ `git.status`
-   - 读取 `project.context` 的 `data.collaboration`：若 `hostSubagentDispatchSupported=false`，立即以 `single-coordinator-sequential` 单协调者顺序推进（或 `dispatchMode="Manual"` + `formation.task-claim`），禁止阻塞或伪造 `agentId`/`sessionId`。
-   - 若启用多智能体编队，请按角色绑定 `.mcp.json` / `.codex/config.toml` 中注册的 `bdtool_implementer` / `bdtool_reviewer` / `bdtool_coordinator` Profile；所有 `workspace.*` 与 Unity `editor-write` / `runtime` 写操作必须传入 `holderId`（对应 `seatId`）并遵循 `writePaths` 与 `workspace.lease`。
-2. **局部实现**：代码优先使用 `workspace.patch`（配合 `expectedSha256` CAS 与 `dryRun` Diff 预览，必要时 `workspace.apply` 或 `workspace.rename-symbol` 语义模式）；Unity 资产与场景使用对应 `unity.*` / `workflow.*`
-3. **编译与真实验证**：`project.console-clear`（清理历史残留）→ `project.console-status` / `project.console-get` / `unity.compile.diagnose` → `unity.tests.run` / `unity.tests.parse-performance` / `unity.profiler.analyze` / `unity.screenshot.capture` / `unity.runtime.interact` → `workflow.validate-build`
-4. **审查交付**：`git.diff` + `Activity` / `Proof` / `activityIds` / `testJobIds` / `artifactPaths` 审计汇总 → `formation.task-review`（默认开启 `requireVerifiedEvidence=true`）人工审批或 Reviewer 验收（高风险改动前建议 `git.checkpoint` 建立还原点）
+   - 读取 `project.context` 的 `data.collaboration`：若 `hostSubagentDispatchSupported=false`，立即以 `single-coordinator-sequential` 单协调者顺序推进（`formation` 席位仅作逻辑角色分区 Logical Role Scope，无法为席位独立切换模型），直接使用 `data.collaboration.recommendedHolders` 提供的 `holderId`，禁止阻塞或伪造 `agentId`/`sessionId`。
+   - **区分声明能力与已核验能力**：`data.capabilities.capabilities[id] = true` 仅代表 Provider 声明支持；规划前务必查看 `data.capabilities.capabilityStatuses[id]` 与 `unverifiedCapabilities[]`，未核验（`unverified`）的 Editor 能力应先调用 `capabilities.describe` 或实测后再纳入计划。
+2. **局部实现**：多文件代码修改优先使用 **`workspace.patch-batch`**（1~32 文件原子 CAS + Unified Diff 预览后一次性落盘，避免断在半途不可编译），单文件使用 `workspace.patch`（注意 `dryRun` 默认 `true`，查看返回 `message` 前缀 `[DRY-RUN 未落盘]` / `[APPLIED 已落盘]` 确认是否落盘）。若存在活跃编队，按 `formation.task-create` / `formation.task-update` / `formation.seat-update` 维护 `writePaths` 与 `dependsOn` 依赖。
+3. **编译与真实验证**：代码改动后优先调用 **`workflow.verify-code-change`**（一键完成 `project.console-clear` → `unity.script.recompile` → 失败自动 `compile.diagnose` + `console-get` → 成功按需 `unity.tests.run`）；再补充 `unity.screenshot.capture` / `unity.runtime.interact` / `workflow.validate-build`。
+4. **长任务断点与审查交付**：若长任务临近单轮工具预算上限，调用 **`formation.task-progress`** 持久化 `checkpoints[]`（下一轮只需 1 次 `formation.status` + `git.diff` 即可无损续接；超时可调用 **`formation.renew`** 续期）；最终通过 `git.diff` + `Activity` / `Proof` / `formation.review-bundle` 汇总交付 `formation.task-review`。
 
 需要选择操作时，查询当前 CLI 的公开操作目录与能力注册表：
 

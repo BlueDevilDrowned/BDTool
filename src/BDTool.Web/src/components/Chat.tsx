@@ -1,4 +1,4 @@
-import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useStore } from 'zustand'
 import { ArrowDown, ArrowUp, Brain, Check, ChevronDown, CircleAlert, CircleCheck, ClipboardPaste, Copy, Eraser, Inbox, KeyRound, LoaderCircle, Monitor, Paperclip, Pencil, Quote, Sparkles, Square, TerminalSquare, Wrench, X } from 'lucide-react'
 import type { WorkbenchAgentTarget, WorkbenchApprovalDecision, WorkbenchCommandReceipt, WorkbenchPermissionMode, WorkbenchSeatSession, WorkbenchSendMessageRequest, WorkbenchTranscriptItem } from '../types/workbench'
@@ -6,10 +6,11 @@ import type { ComposerDraft, Workbench } from '../store/workbenchStore'
 import { formationMemberForSeat } from '../store/workbenchStore'
 import type { Transcript } from '../store/transcript'
 import { ApiError, errorText } from '../lib/api'
-import { bdtoolApi, formatModelSelectionLabel } from '../lib/bdtoolApi'
+import { bdtoolApi, extractImageArtifactsFromToolOutput, formatModelSelectionLabel } from '../lib/bdtoolApi'
 import type { BdtoolAggregatedModelGroup } from '../lib/bdtoolApi'
 import { allowedThinking, baseModelSelection, defaultThinkingForModel } from '../lib/modelThinking'
 import { imageMimeTypes } from '../lib/attachment'
+import { ArtifactImagePreview } from './ArtifactImagePreview'
 import { DraftImages, MessageImages } from './ChatImages'
 import { ChatOutputContext, OutputMedia } from './ChatOutput'
 import { Markdown } from './Markdown'
@@ -156,6 +157,7 @@ export const TranscriptRow = memo(function TranscriptRow({ item, workbench, targ
   copyReply?: boolean; userActions?: boolean; resend?: (text: string) => boolean
 }) {
   const { openContextMenu } = useContextMenu()
+  const outputContext = useContext(ChatOutputContext)
   const status = itemLabels[item.status]
   switch (item.kind) {
     case 'userMessage':
@@ -188,9 +190,20 @@ export const TranscriptRow = memo(function TranscriptRow({ item, workbench, targ
       const output = item.tool?.outputText ?? ''
       const activityMatch = /^\[ActivityId:\s*([a-f0-9-]+)\]/i.exec(output)
       const activityId = activityMatch?.[1]
+      const imageArtifacts = !item.tool?.isError
+        ? extractImageArtifactsFromToolOutput(output, outputContext?.workspaceId)
+        : []
       return <details className={`event-card event-${item.status} ${item.tool?.isError || item.status === 'failed' ? 'event-error' : ''}`}>
         <summary><Wrench size={15} /><strong className="truncate">{item.tool?.name || item.text || '工具调用'}</strong><span className="event-status">{status}</span><ChevronDown size={14} /></summary>
         <div className="event-content">
+          {imageArtifacts.map((img) => (
+            <ArtifactImagePreview
+              key={img.key}
+              src={img.src}
+              label={img.label}
+              subtitle={img.width && img.height ? `${img.width}×${img.height}` : undefined}
+            />
+          ))}
           {item.tool?.inputJson && <><h3>入参</h3><pre>{item.tool.inputJson}</pre></>}
           {output && <><h3>{item.tool?.isError ? '错误输出' : '输出'}</h3><pre>{output}</pre></>}
           {activityId && (
@@ -397,12 +410,17 @@ function turnProcess(entries: TimelineEntry[]) {
 }
 
 const TimelineTurn = memo(function TimelineTurn({ entries, seatId, workbench, target, online, collapse, typewriter, active, revealThrough, historical, editableItemId, detachProcess }: TurnProps) {
+  const outputContext = useContext(ChatOutputContext)
   const { answer, process } = turnProcess(entries)
   const processEntries = new Set(process)
   const processAnchor = answer ?? process[0]
   const generated = target?.provider && target.provider !== 'codex' ? [] : process.filter(({ item }) =>
     item.kind === 'toolCall' && item.status === 'completed' && item.tool?.name === 'imageGeneration' && !item.tool.isError &&
     !answer?.item.text.includes(item.itemId))
+  const capturedImages = process.flatMap(({ item }) =>
+    item.kind === 'toolCall' && item.status === 'completed' && !item.tool?.isError && item.tool?.outputText
+      ? extractImageArtifactsFromToolOutput(item.tool.outputText, outputContext?.workspaceId)
+      : [])
   return <div className={`timeline-turn ${historical ? 'timeline-history' : ''}`}>
     {entries.flatMap((entry) => {
       const { item, receipts } = entry
@@ -419,8 +437,16 @@ const TimelineTurn = memo(function TimelineTurn({ entries, seatId, workbench, ta
           {receipts.map((receipt) => <Receipt key={`${receipt.seatId}:${receipt.clientRequestId}`}
             receipt={receipt} routeSeatId={seatId} workbench={workbench} online={online} />)}
         </div>)
-      if (entry === processAnchor && generated.length) rows.push(<div className="timeline-entry generated-outputs" key="generated">
+      if (entry === processAnchor && (generated.length || capturedImages.length)) rows.push(<div className="timeline-entry generated-outputs" key="generated">
         {generated.map(({ item }) => <OutputMedia key={item.itemId} kind="image" itemId={item.itemId} label="生成的图片" />)}
+        {capturedImages.map((img) => (
+          <ArtifactImagePreview
+            key={img.key}
+            src={img.src}
+            label={img.label}
+            subtitle={img.width && img.height ? `${img.width}×${img.height}` : undefined}
+          />
+        ))}
       </div>)
       return rows
     })}
@@ -474,7 +500,7 @@ export const Chat = memo(function Chat({ workbench, seat, title, target, transcr
   // 有计划且本轮仍在执行工具时 过程步骤移到计划卡片下方 轮次出现最终回复后归位
   const detachProcess = !!plan?.steps.length && !!activeTurn && lastTurn?.[0].item.turnId === activeTurn && !lastProcess?.answer && !!lastProcess?.process.length
   const hasContent = turns.length > 0 || unboundFailures.length > 0 || !!plan?.steps.length
-  const outputContext = useMemo(() => ({ seatId: seat.id, api: workbench.api }), [seat.id, workbench.api])
+  const outputContext = useMemo(() => ({ seatId: seat.id, workspaceId: seat.workspaceId, api: workbench.api }), [seat.id, seat.workspaceId, workbench.api])
 
   useLayoutEffect(() => {
     const list = scroller.current

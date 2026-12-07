@@ -104,7 +104,11 @@ namespace BDTool.Contracts.Formation
     {
         public const string Create = "formation.create";
         public const string AddSeat = "formation.seat.add";
+        public const string UpdateSeat = "formation.seat.update";
         public const string CreateTask = "formation.task.create";
+        public const string UpdateTask = "formation.task.update";
+        public const string RecordTaskProgress = "formation.task.progress";
+        public const string RenewFormation = "formation.renew";
         public const string DispatchTask = "formation.task.dispatch";
         public const string StartTask = "formation.task.start";
         public const string SubmitTask = "formation.task.submit";

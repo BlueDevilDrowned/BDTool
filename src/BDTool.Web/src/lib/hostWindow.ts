@@ -6,7 +6,7 @@ export type HostResizeEdge = 'left' | 'right' | 'top' | 'bottom' | 'topLeft' | '
 
 type HostMessage = { type: 'windowState'; maximized: boolean; appAvatarUrl?: string }
 type HostWebView = {
-  postMessage: (message: { type: 'window'; action: HostWindowAction | 'resize' | 'setResolution'; edge?: HostResizeEdge; resolution?: string } | WorkbenchUpdateRequest) => void
+  postMessage: (message: { type: 'window'; action: HostWindowAction | 'resize' | 'setResolution' | 'flashTaskbar'; edge?: HostResizeEdge; resolution?: string } | WorkbenchUpdateRequest) => void
   addEventListener: (type: 'message', listener: (event: { data: unknown }) => void) => void
   removeEventListener: (type: 'message', listener: (event: { data: unknown }) => void) => void
 }
@@ -30,6 +30,10 @@ export function sendWindowResize(edge: HostResizeEdge) {
 
 export function sendWindowResolution(resolution: string) {
   hostWebView()?.postMessage({ type: 'window', action: 'setResolution', resolution })
+}
+
+export function flashHostTaskbar() {
+  hostWebView()?.postMessage({ type: 'window', action: 'flashTaskbar' })
 }
 
 function detectResizeEdge(x: number, y: number, width: number, height: number): { edge: HostResizeEdge; cursor: string } | null {

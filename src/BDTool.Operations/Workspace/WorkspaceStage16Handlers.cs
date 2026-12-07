@@ -42,73 +42,7 @@ public sealed class WorkspacePatchHandler(IWorkspaceLeaseService? leaseService =
             var relPath = OperationInputParser.RequireString(root, "relativePath");
             var expectedSha = OperationInputParser.RequireString(root, "expectedSha256");
             var dryRun = OperationInputParser.GetBoolean(root, "dryRun", true) || request.DryRun;
-
-            if (!root.TryGetProperty("edits", out var editsEl) || editsEl.ValueKind != JsonValueKind.Array)
-            {
-                throw new OperationInputException("edits 必须是数组。");
-            }
-
-            var edits = new List<WorkspacePatchEdit>();
-            foreach (var item in editsEl.EnumerateArray())
-            {
-                if (item.ValueKind != JsonValueKind.Object)
-                {
-                    throw new OperationInputException("edits 每项必须是 JSON 对象。");
-                }
-
-                foreach (var prop in item.EnumerateObject())
-                {
-                    if (!Array.Exists(s_editAllowed, allowedName => string.Equals(allowedName, prop.Name, StringComparison.Ordinal)))
-                    {
-                        throw new OperationInputException("edits 项包含未知字段：" + prop.Name);
-                    }
-                }
-                var oldText = OperationInputParser.GetNullableString(item, "oldText");
-                if (!item.TryGetProperty("newText", out var newTextEl) || newTextEl.ValueKind != JsonValueKind.String)
-                {
-                    throw new OperationInputException("edits 每项必须提供字符串类型的 newText。");
-                }
-
-                int? startLine = null;
-                if (item.TryGetProperty("startLine", out var startEl) && startEl.ValueKind != JsonValueKind.Null)
-                {
-                    if (startEl.ValueKind != JsonValueKind.Number || !startEl.TryGetInt32(out var s) || s < 1)
-                    {
-                        throw new OperationInputException("startLine 必须是 >= 1 的整数。");
-                    }
-                    startLine = s;
-                }
-
-                int? endLine = null;
-                if (item.TryGetProperty("endLine", out var endEl) && endEl.ValueKind != JsonValueKind.Null)
-                {
-                    if (endEl.ValueKind != JsonValueKind.Number || !endEl.TryGetInt32(out var e) || e < 1)
-                    {
-                        throw new OperationInputException("endLine 必须是 >= 1 的整数。");
-                    }
-                    endLine = e;
-                }
-
-                var replaceAll = OperationInputParser.GetBoolean(item, "replaceAll", false);
-                if (string.IsNullOrEmpty(oldText) && !startLine.HasValue)
-                {
-                    throw new OperationInputException("edits 每项必须提供 oldText 或 startLine。");
-                }
-
-                edits.Add(new WorkspacePatchEdit
-                {
-                    OldText = oldText,
-                    NewText = newTextEl.GetString() ?? string.Empty,
-                    StartLine = startLine,
-                    EndLine = endLine,
-                    ReplaceAll = replaceAll
-                });
-            }
-
-            if (edits.Count == 0 || edits.Count > 64)
-            {
-                throw new OperationInputException("edits 数量必须在 1 到 64 之间。");
-            }
+            var edits = ParseEdits(root);
 
             patchRequest = new WorkspacePatchRequest
             {
@@ -158,6 +92,201 @@ public sealed class WorkspacePatchHandler(IWorkspaceLeaseService? leaseService =
         catch (WorkspaceException ex)
         {
             return OperationResults.FromWorkspaceException<WorkspacePatchResult>(ex);
+        }
+    }
+
+    internal static List<WorkspacePatchEdit> ParseEdits(JsonElement container)
+    {
+        if (!container.TryGetProperty("edits", out var editsEl) || editsEl.ValueKind != JsonValueKind.Array)
+        {
+            throw new OperationInputException("edits 必须是数组。");
+        }
+
+        var edits = new List<WorkspacePatchEdit>();
+        foreach (var item in editsEl.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object)
+            {
+                throw new OperationInputException("edits 每项必须是 JSON 对象。");
+            }
+
+            foreach (var prop in item.EnumerateObject())
+            {
+                if (!Array.Exists(s_editAllowed, allowedName => string.Equals(allowedName, prop.Name, StringComparison.Ordinal)))
+                {
+                    throw new OperationInputException("edits 项包含未知字段：" + prop.Name);
+                }
+            }
+
+            var oldText = OperationInputParser.GetNullableString(item, "oldText");
+            if (!item.TryGetProperty("newText", out var newTextEl) || newTextEl.ValueKind != JsonValueKind.String)
+            {
+                throw new OperationInputException("edits 每项必须提供字符串类型的 newText。");
+            }
+
+            int? startLine = null;
+            if (item.TryGetProperty("startLine", out var startEl) && startEl.ValueKind != JsonValueKind.Null)
+            {
+                if (startEl.ValueKind != JsonValueKind.Number || !startEl.TryGetInt32(out var s) || s < 1)
+                {
+                    throw new OperationInputException("startLine 必须是 >= 1 的整数。");
+                }
+                startLine = s;
+            }
+
+            int? endLine = null;
+            if (item.TryGetProperty("endLine", out var endEl) && endEl.ValueKind != JsonValueKind.Null)
+            {
+                if (endEl.ValueKind != JsonValueKind.Number || !endEl.TryGetInt32(out var e) || e < 1)
+                {
+                    throw new OperationInputException("endLine 必须是 >= 1 的整数。");
+                }
+                endLine = e;
+            }
+
+            var replaceAll = OperationInputParser.GetBoolean(item, "replaceAll", false);
+            if (string.IsNullOrEmpty(oldText) && !startLine.HasValue)
+            {
+                throw new OperationInputException("edits 每项必须提供 oldText 或 startLine。");
+            }
+
+            edits.Add(new WorkspacePatchEdit
+            {
+                OldText = oldText,
+                NewText = newTextEl.GetString() ?? string.Empty,
+                StartLine = startLine,
+                EndLine = endLine,
+                ReplaceAll = replaceAll
+            });
+        }
+
+        if (edits.Count == 0 || edits.Count > 64)
+        {
+            throw new OperationInputException("edits 数量必须在 1 到 64 之间。");
+        }
+
+        return edits;
+    }
+}
+
+/// <summary>workspace.patch-batch：跨文件原子 CAS 批量补丁（全量校验通过后一次性落盘）。</summary>
+public sealed class WorkspacePatchBatchHandler(IWorkspaceLeaseService? leaseService = null) : IOperationHandler
+{
+    public const string StableOperationId = CapabilityIds.WorkspacePatchBatch;
+    private static readonly string[] s_allowed = ["patches", "dryRun", "holderId"];
+    private static readonly string[] s_itemAllowed = ["relativePath", "expectedSha256", "edits"];
+    private readonly IWorkspaceLeaseService? _leaseService = leaseService;
+
+    public string OperationId => StableOperationId;
+
+    public async Task<OperationResult> ExecuteAsync(OperationRequest request, IOperationContext context, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(context);
+
+        if (context.Workspace is not IWorkspaceExtendedKernel extended)
+        {
+            return OperationResults.Failure<WorkspacePatchBatchResult>(ErrorCodes.CapabilityUnsupported, "workspace", "当前 Workspace Provider 不支持 workspace.patch-batch。");
+        }
+
+        WorkspacePatchBatchRequest batchRequest;
+        try
+        {
+            using var doc = OperationInputParser.ParseObject(request.InputJson, s_allowed);
+            var root = doc.RootElement;
+            var dryRun = OperationInputParser.GetBoolean(root, "dryRun", true) || request.DryRun;
+            var holderId = WorkspaceLeaseGuard.NormalizeHolderId(OperationInputParser.GetNullableString(root, "holderId"));
+
+            if (!root.TryGetProperty("patches", out var patchesEl) || patchesEl.ValueKind != JsonValueKind.Array)
+            {
+                throw new OperationInputException("patches 必须是数组。");
+            }
+
+            var items = new List<WorkspacePatchBatchItem>();
+            foreach (var item in patchesEl.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object)
+                {
+                    throw new OperationInputException("patches 每项必须是 JSON 对象。");
+                }
+
+                foreach (var prop in item.EnumerateObject())
+                {
+                    if (!Array.Exists(s_itemAllowed, allowedName => string.Equals(allowedName, prop.Name, StringComparison.Ordinal)))
+                    {
+                        throw new OperationInputException("patches 项包含未知字段：" + prop.Name);
+                    }
+                }
+
+                items.Add(new WorkspacePatchBatchItem
+                {
+                    RelativePath = OperationInputParser.RequireString(item, "relativePath"),
+                    ExpectedSha256 = OperationInputParser.RequireString(item, "expectedSha256"),
+                    Edits = WorkspacePatchHandler.ParseEdits(item)
+                });
+            }
+
+            if (items.Count == 0 || items.Count > 32)
+            {
+                throw new OperationInputException("patches 数量必须在 1 到 32 之间。");
+            }
+
+            batchRequest = new WorkspacePatchBatchRequest
+            {
+                ProjectPath = request.ProjectPath,
+                Patches = items,
+                DryRun = dryRun,
+                HolderId = holderId
+            };
+        }
+        catch (OperationInputException ex)
+        {
+            return OperationResults.Failure<WorkspacePatchBatchResult>(ErrorCodes.InvalidArgument, "input", ex.Message);
+        }
+
+        try
+        {
+            foreach (var item in batchRequest.Patches)
+            {
+                var conflict = await WorkspaceLeaseGuard.CheckAsync<WorkspacePatchBatchResult>(
+                    _leaseService,
+                    batchRequest.ProjectPath,
+                    item.RelativePath,
+                    batchRequest.HolderId,
+                    cancellationToken).ConfigureAwait(false);
+                if (conflict is not null)
+                {
+                    return conflict;
+                }
+            }
+
+            var data = await extended.PatchBatchAsync(batchRequest, cancellationToken).ConfigureAwait(false);
+            var proof = new ProofData { Algorithm = "sha256" };
+            proof.Evidence["dryRun"] = data.DryRun ? "true" : "false";
+            proof.Evidence["appliedFilesCount"] = data.AppliedFilesCount.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            proof.Evidence["totalEditsCount"] = data.TotalEditsCount.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            foreach (var file in data.Files)
+            {
+                proof.Evidence["file:" + file.RelativePath] = $"{file.PreviousSha256}->{file.NewSha256}";
+            }
+
+            return new OperationResult<WorkspacePatchBatchResult>
+            {
+                Status = OperationStatus.Completed,
+                Data = data,
+                ChangedAssets = data.DryRun
+                    ? new List<string>()
+                    : data.Files.Where(f => f.Changed).Select(f => f.RelativePath).ToList(),
+                Proof = proof
+            };
+        }
+        catch (OperationCanceledException)
+        {
+            return OperationResults.Failure<WorkspacePatchBatchResult>(ErrorCodes.Cancelled, "workspace", "调用已取消。", OperationStatus.Cancelled);
+        }
+        catch (WorkspaceException ex)
+        {
+            return OperationResults.FromWorkspaceException<WorkspacePatchBatchResult>(ex);
         }
     }
 }

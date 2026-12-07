@@ -21,12 +21,14 @@ namespace BDTool.Operations.Formation;
 /// <summary>formation.status：查询活跃编队、席位任务状态、写租约与协作轨迹。</summary>
 public sealed class FormationStatusHandler(
     IFormationServiceFactory formationFactory,
-    IWorkspaceLeaseService leaseService) : IOperationHandler
+    IWorkspaceLeaseService leaseService,
+    IGitWorkspaceService? gitService = null) : IOperationHandler
 {
     public const string StableOperationId = CapabilityIds.FormationStatus;
     private static readonly string[] s_allowed = ["formationId", "includeTraces", "autoConvergeTimeouts"];
     private readonly IFormationServiceFactory _factory = formationFactory ?? throw new ArgumentNullException(nameof(formationFactory));
     private readonly IWorkspaceLeaseService _leases = leaseService ?? throw new ArgumentNullException(nameof(leaseService));
+    private readonly IGitWorkspaceService? _git = gitService;
 
     public string OperationId => StableOperationId;
 
@@ -118,6 +120,21 @@ public sealed class FormationStatusHandler(
             ? formations.SelectMany(FormationCollaborationTraceBuilder.BuildTrace).OrderBy(e => e.Timestamp).ToList()
             : new List<FormationCollaborationEvent>();
 
+        var recommendedHolders = FormationWorkspaceScopeGuard.BuildRecommendedHolders(formations);
+        var (uncommittedCount, dirtySummary) = await InspectGitDirtySummaryAsync(request.ProjectPath, cancellationToken).ConfigureAwait(false);
+        var staleTimedOutIds = formations
+            .Where(f => string.Equals(f.Status, FormationStatuses.TimedOut, StringComparison.OrdinalIgnoreCase))
+            .Select(f => f.Id)
+            .ToList();
+        if (staleTimedOutIds.Count > 0)
+        {
+            warnings.Add(new KernelWarning
+            {
+                Code = "FORMATION_TIMED_OUT_HISTORY",
+                Message = $"存在 {staleTimedOutIds.Count} 个 TimedOut 编队（{string.Join(", ", staleTimedOutIds)}）：如需继续请调用 formation.renew，不再需要可调用 formation.close 归档清理。"
+            });
+        }
+
         return new OperationResult<FormationStatusOperationData>
         {
             Status = OperationStatus.Completed,
@@ -130,11 +147,45 @@ public sealed class FormationStatusHandler(
                 ActiveLeases = leasesRes.Leases,
                 CollaborationTrace = traces,
                 TimedOutFormationIds = timedOutFormationIds,
+                RecommendedHolders = recommendedHolders,
+                UncommittedChangesCount = uncommittedCount,
+                WorkspaceDirtySummary = dirtySummary,
                 Message = timedOutFormationIds.Count > 0
                     ? $"共查询到 {formations.Count} 个编队（已自动超时收敛 {timedOutFormationIds.Count} 个），{leasesRes.Leases.Count} 条活跃写租约。"
                     : $"共查询到 {formations.Count} 个编队，{leasesRes.Leases.Count} 条活跃写租约。"
             }
         };
+    }
+
+    private async Task<(int Count, string Summary)> InspectGitDirtySummaryAsync(string projectPath, CancellationToken cancellationToken)
+    {
+        if (_git is null || string.IsNullOrWhiteSpace(projectPath))
+        {
+            return (0, string.Empty);
+        }
+
+        try
+        {
+            var gitRes = await _git.GetStatusAsync(projectPath, includeUntracked: true, cancellationToken).ConfigureAwait(false);
+            if (!gitRes.IsGitRepository)
+            {
+                return (0, string.Empty);
+            }
+
+            var total = gitRes.Files.Count;
+            if (total == 0)
+            {
+                return (0, "工作区干净（无未提交变更）。");
+            }
+
+            var untracked = gitRes.Files.Count(f => f.Untracked);
+            var tracked = total - untracked;
+            return (total, $"工作区存在 {total} 项未提交变更（已跟踪={tracked}, 未跟踪={untracked}）。");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return (0, string.Empty);
+        }
     }
 
     private async Task ReleaseTimedOutLeasesAsync(

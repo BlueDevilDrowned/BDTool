@@ -1,13 +1,16 @@
 import { memo, useEffect, useId, useState } from 'react'
 import { useStore } from 'zustand'
-import { PanelRightClose } from 'lucide-react'
+import { PanelRightClose, Pencil, RefreshCw } from 'lucide-react'
 import type {
   WorkbenchAgentTarget, WorkbenchSeatSession, WorkbenchSeatSubagentCard, WorkbenchSeatSubagentsResponse, WorkbenchWorkspace,
 } from '../types/workbench'
+import { formatModelSelectionLabel } from '../lib/bdtoolApi'
+import { totalBadgeCounts } from '../store/workbenchStore'
 import type { Workbench } from '../store/workbenchStore'
 import { errorText } from '../lib/api'
 import { relativeTime } from '../lib/time'
 import { AgentMark, IconButton } from './ui'
+import { RedDotBadge } from './NotificationCenter'
 import { paneStyle } from './PaneResize'
 import { SubagentContextDrawer } from './SubagentContextDrawer'
 import { permissionLabels } from './PermissionPicker'
@@ -36,16 +39,22 @@ function Elapsed({ startedAt }: { startedAt: string }) {
 const SubagentCard = memo(function SubagentCard({ card, open }: { card: WorkbenchSeatSubagentCard; open: (card: WorkbenchSeatSubagentCard) => void }) {
   const leaseCount = card.heldLeases?.length ?? 0
   const changedCount = card.changedPaths?.length ?? 0
+  const metaBits = [
+    card.model ? formatModelSelectionLabel(card.model) : '',
+    card.stage,
+    leaseCount > 0 ? `租约 ${leaseCount}` : '',
+    changedCount > 0 ? `改动 ${changedCount}` : '',
+    (card.messageCount ?? 0) > 0 ? `${card.messageCount} 消息` : '',
+  ].filter(Boolean)
   return <button type="button" className={`subagent-header subagent-${card.state}`} aria-label={card.title} aria-haspopup="dialog" onClick={() => open(card)}>
     <AgentMark avatarUrl={card.avatarUrl} provider={card.provider} name={card.agentName} />
     <strong className="truncate" title={card.title}>{card.title}
       {card.progressNow && (card.state === 'running' || card.state === 'attention') &&
         <small className="subagent-action truncate" title={card.progressNow}>{card.progressNow}</small>}
-      {(leaseCount > 0 || changedCount > 0) &&
-        <small className="subagent-action truncate">
-          {[card.stage, leaseCount > 0 ? `租约 ${leaseCount}` : '', changedCount > 0 ? `改动 ${changedCount}` : ''].filter(Boolean).join(' · ')}
-        </small>}
+      {metaBits.length > 0 && (leaseCount > 0 || changedCount > 0 || !!card.model || (card.messageCount ?? 0) > 0) &&
+        <small className="subagent-action truncate">{metaBits.join(' · ')}</small>}
     </strong>
+    <RedDotBadge count={card.attentionCount ?? (card.state === 'attention' ? 1 : 0)} tone="red" pulse={card.state === 'attention'} />
     {card.state === 'running' ? <Elapsed startedAt={card.startedAt} /> :
       <time dateTime={card.updatedAt} title={card.updatedAt}>{relativeTime(card.updatedAt)}</time>}
   </button>
@@ -68,6 +77,7 @@ function SeatSubagents({ workbench, seatId, active, revision, onJumpActivity }: 
   const [result, setResult] = useState<WorkbenchSeatSubagentsResponse>()
   const [failure, setFailure] = useState<{ seatId: string; detail: string }>()
   const [selected, setSelected] = useState<WorkbenchSeatSubagentCard>()
+  const [refreshTick, setRefreshTick] = useState(0)
   useEffect(() => {
     if (!seatId || !active) return
     let live = true
@@ -87,7 +97,7 @@ function SeatSubagents({ workbench, seatId, active, revision, onJumpActivity }: 
     void load()
     const timer = setInterval(() => void load(), 4_000)
     return () => { live = false; clearInterval(timer) }
-  }, [workbench, seatId, active, revision])
+  }, [workbench, seatId, active, revision, refreshTick])
   const visible = active && result?.seatId === seatId ? result : undefined
   const error = active && failure?.seatId === seatId ? failure.detail : undefined
   const trace = visible?.collaborationTrace ?? []
@@ -109,7 +119,15 @@ function SeatSubagents({ workbench, seatId, active, revision, onJumpActivity }: 
     <section className="inspector-card" aria-label="子智能体">
       <header className="inspector-section-header">
         <h3>子智能体{visible?.formationObjective ? ` · ${visible.formationObjective}` : ''}</h3>
-        {visible && <span className="count">{visible.totalCount}</span>}
+        <div className="workspace-toolbar">
+          {visible && <span className="count">{visible.totalCount}</span>}
+          {visible?.formationRunId && (
+            <IconButton label="编辑编队与席位" onClick={() => window.dispatchEvent(new CustomEvent('bdtool:edit-formation', { detail: visible.formationRunId }))}>
+              <Pencil size={13} />
+            </IconButton>
+          )}
+          <IconButton label="刷新子智能体" onClick={() => setRefreshTick((value) => value + 1)}><RefreshCw size={13} /></IconButton>
+        </div>
       </header>
       {visible ? <>
         <SubagentGroup open={setSelected} label="已开启" empty="没有已开启的子代理" cards={visible.cards.filter((card) => card.state === 'running')} />
@@ -118,6 +136,8 @@ function SeatSubagents({ workbench, seatId, active, revision, onJumpActivity }: 
         <SubagentGroup open={setSelected} label="异常与待核对" cards={visible.cards.filter((card) => card.state === 'failed' || card.state === 'attention')} />
       </> : <p className="panel-empty" title={error}>{!seatId ? '选择会话后查看子智能体' : !active ? '等待网关连接' : error ? '暂时无法读取子智能体' : '正在读取会话活动…'}</p>}
       {selected && active && <SubagentContextDrawer key={selected.id} workbench={workbench} seatId={seatId}
+        formationRunId={visible?.formationRunId}
+        onUpdated={() => setRefreshTick((value) => value + 1)}
         card={visible?.cards.find(card => card.id === selected.id) ?? selected} close={() => setSelected(undefined)} />}
     </section>
 
@@ -238,6 +258,7 @@ export default function Inspector({ workbench, workspace, seat, target, visible,
   const { isEnabled, externalInspectorTabs } = usePluginHost()
   const gitEnabled = isEnabled(PLUGIN_IDS.git)
   const unityEnabled = isEnabled(PLUGIN_IDS.unity)
+  const attentionTotal = useStore(workbench.store, (state) => totalBadgeCounts(state).attentionTotal)
 
   const visibleTabs: Array<{ id: InspectorTab; label: string }> = [
     ...(gitEnabled ? [{ id: 'changes' as const, label: '变更' }] : []),
@@ -268,7 +289,10 @@ export default function Inspector({ workbench, workspace, seat, target, visible,
         document.getElementById(`${id}-${next}-tab`)?.focus()
       }}>
         {visibleTabs.map(({ id: key, label }) => <button type="button" role="tab" key={key} id={`${id}-${key}-tab`}
-          aria-selected={currentTab === key} aria-controls={`${id}-${key}`} tabIndex={currentTab === key ? 0 : -1} onClick={() => setTab(key)}>{label}</button>)}
+          aria-selected={currentTab === key} aria-controls={`${id}-${key}`} tabIndex={currentTab === key ? 0 : -1} onClick={() => setTab(key)}>
+          {label}
+          {key === 'subagents' && attentionTotal > 0 && <RedDotBadge count={attentionTotal} tone="red" />}
+        </button>)}
       </div>
       <IconButton label="关闭检视面板" onClick={close}><PanelRightClose size={16} /></IconButton>
     </header>

@@ -115,6 +115,31 @@ public sealed class WorkbenchWorkspaceStore
                 next = next with { WindowResolution = NormalizeWindowResolution(wr.GetString()) };
             }
 
+            if (patch.TryGetProperty("soundEnabled", out var se) && se.ValueKind is JsonValueKind.True or JsonValueKind.False)
+            {
+                next = next with { SoundEnabled = se.GetBoolean() };
+            }
+
+            if (patch.TryGetProperty("completionSound", out var cs) && cs.ValueKind is JsonValueKind.True or JsonValueKind.False)
+            {
+                next = next with { CompletionSound = cs.GetBoolean() };
+            }
+
+            if (patch.TryGetProperty("attentionSound", out var ats) && ats.ValueKind is JsonValueKind.True or JsonValueKind.False)
+            {
+                next = next with { AttentionSound = ats.GetBoolean() };
+            }
+
+            if (patch.TryGetProperty("soundVolume", out var sv) && sv.TryGetInt32(out var soundVolume))
+            {
+                next = next with { SoundVolume = Math.Clamp(soundVolume, 0, 100) };
+            }
+
+            if (patch.TryGetProperty("desktopNotifications", out var dn) && dn.ValueKind is JsonValueKind.True or JsonValueKind.False)
+            {
+                next = next with { DesktopNotifications = dn.GetBoolean() };
+            }
+
             if (patch.TryGetProperty("shortcuts", out var sc) && sc.ValueKind == JsonValueKind.Object)
             {
                 var merged = new Dictionary<string, string>(next.Shortcuts, StringComparer.Ordinal);
@@ -817,7 +842,12 @@ public sealed class WorkbenchWorkspaceStore
         string.Empty,
         14,
         new Dictionary<string, string>(DefaultShortcuts, StringComparer.Ordinal),
-        DefaultWindowResolution);
+        DefaultWindowResolution,
+        true,
+        true,
+        true,
+        70,
+        true);
 
     public static string NormalizeWindowResolution(string? value)
     {

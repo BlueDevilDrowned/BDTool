@@ -36,6 +36,8 @@ public interface IPluginHostContext
 
     void BroadcastEvent(string type, object payload);
     void BroadcastTargetsUpdated();
+    bool TryStartSeatTurn(string seatId, string prompt, out string? error);
+    void PublishSeatUpdate(WorkbenchSeatSessionDto seat);
 }
 
 /// <summary>插件 HTTP 子路由请求上下文。</summary>

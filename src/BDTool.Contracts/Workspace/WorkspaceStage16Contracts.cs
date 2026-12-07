@@ -11,9 +11,46 @@ namespace BDTool.Contracts.Workspace
     public interface IWorkspaceExtendedKernel
     {
         Task<WorkspacePatchResult> PatchAsync(WorkspacePatchRequest request, CancellationToken cancellationToken);
+        Task<WorkspacePatchBatchResult> PatchBatchAsync(WorkspacePatchBatchRequest request, CancellationToken cancellationToken);
         Task<WorkspaceListResult> ListAsync(WorkspaceListRequest request, CancellationToken cancellationToken);
         Task<WorkspaceMoveResult> MoveAsync(WorkspaceMoveRequest request, CancellationToken cancellationToken);
         Task<WorkspaceDeleteResult> DeleteAsync(WorkspaceDeleteRequest request, CancellationToken cancellationToken);
+    }
+
+    public sealed class WorkspacePatchBatchItem
+    {
+        public string RelativePath { get; set; } = string.Empty;
+        public string ExpectedSha256 { get; set; } = string.Empty;
+        public List<WorkspacePatchEdit> Edits { get; set; } = new List<WorkspacePatchEdit>();
+    }
+
+    public sealed class WorkspacePatchBatchRequest
+    {
+        public string ProjectPath { get; set; } = string.Empty;
+        public List<WorkspacePatchBatchItem> Patches { get; set; } = new List<WorkspacePatchBatchItem>();
+        public bool DryRun { get; set; } = true;
+        public string? HolderId { get; set; }
+    }
+
+    public sealed class WorkspacePatchBatchFileResult
+    {
+        public string RelativePath { get; set; } = string.Empty;
+        public string PreviousSha256 { get; set; } = string.Empty;
+        public string NewSha256 { get; set; } = string.Empty;
+        public bool Changed { get; set; }
+        public int AppliedEditsCount { get; set; }
+        public string UnifiedDiff { get; set; } = string.Empty;
+    }
+
+    public sealed class WorkspacePatchBatchResult
+    {
+        public bool DryRun { get; set; }
+        public bool Changed { get; set; }
+        public int AppliedFilesCount { get; set; }
+        public int TotalEditsCount { get; set; }
+        public List<WorkspacePatchBatchFileResult> Files { get; set; } = new List<WorkspacePatchBatchFileResult>();
+        public string CombinedDiff { get; set; } = string.Empty;
+        public string Message { get; set; } = string.Empty;
     }
 
     public sealed class WorkspacePatchEdit

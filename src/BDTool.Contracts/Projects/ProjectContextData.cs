@@ -34,7 +34,24 @@ namespace BDTool.Contracts.Projects
         public int ActiveLeaseCount { get; set; }
         public bool EditorWriteLockActive { get; set; }
         public List<string> AvailableMcpProfiles { get; set; } = new List<string>();
+        public List<FormationRecommendedHolderData> RecommendedHolders { get; set; } = new List<FormationRecommendedHolderData>();
         public string Guidance { get; set; } = string.Empty;
+    }
+
+    public sealed class FormationRecommendedHolderData
+    {
+        public string FormationId { get; set; } = string.Empty;
+        public string? CoordinatorSeatId { get; set; }
+        public List<FormationSeatHolderGuide> ExecutableSeats { get; set; } = new List<FormationSeatHolderGuide>();
+    }
+
+    public sealed class FormationSeatHolderGuide
+    {
+        public string SeatId { get; set; } = string.Empty;
+        public string Role { get; set; } = string.Empty;
+        public string Access { get; set; } = string.Empty;
+        public string? ActiveTaskId { get; set; }
+        public List<string> WritePaths { get; set; } = new List<string>();
     }
 
     /// <summary>Stage 17 标准 4 阶段 AI 协作工作流指引。</summary>

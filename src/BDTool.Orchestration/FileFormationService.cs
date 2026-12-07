@@ -297,7 +297,64 @@ public sealed class FileFormationService : IFormationService
             formation => FormationStateMachine.TimeoutFormation(formation),
             cancellationToken);
 
-    public async Task<OperationResult<FormationTimeoutConvergenceData>> ConvergeTimedOutFormationsAsync(
+    public Task<OperationResult<FormationTimeoutConvergenceData>> ConvergeTimedOutFormationsAsync(
+        string? formationId,
+        CancellationToken cancellationToken) =>
+        ConvergeTimedOutFormationsCoreAsync(formationId, cancellationToken);
+
+    public Task<OperationResult<FormationCommandData>> UpdateSeatAsync(
+        UpdateSeatRequest request,
+        CancellationToken cancellationToken) =>
+        MutateAsync(
+            request.FormationId,
+            request.RequestId,
+            FormationRequestCommands.UpdateSeat,
+            BuildEntityId(request.FormationId, "seat", request.SeatId),
+            request,
+            formation => UpdateSeat(formation, request),
+            cancellationToken);
+
+    public Task<OperationResult<FormationCommandData>> UpdateTaskAsync(
+        UpdateFormationTaskRequest request,
+        CancellationToken cancellationToken) =>
+        MutateAsync(
+            request.FormationId,
+            request.RequestId,
+            FormationRequestCommands.UpdateTask,
+            BuildEntityId(request.FormationId, "task", request.TaskId),
+            request,
+            formation => UpdateTask(formation, request),
+            cancellationToken);
+
+    public Task<OperationResult<FormationCommandData>> RecordTaskProgressAsync(
+        RecordTaskProgressRequest request,
+        CancellationToken cancellationToken) =>
+        MutateAsync(
+            request.FormationId,
+            request.RequestId,
+            FormationRequestCommands.RecordTaskProgress,
+            BuildEntityId(request.FormationId, "task", request.TaskId),
+            request,
+            formation => RecordTaskProgress(formation, request),
+            cancellationToken);
+
+    public Task<OperationResult<FormationCommandData>> RenewFormationAsync(
+        RenewFormationRequest request,
+        CancellationToken cancellationToken) =>
+        MutateAsync(
+            request.FormationId,
+            request.RequestId,
+            FormationRequestCommands.RenewFormation,
+            request.FormationId,
+            request,
+            formation => FormationStateMachine.Renew(
+                formation,
+                request.AdditionalMinutes,
+                request.TimeoutMinutes,
+                request.ReactivateTimedOut),
+            cancellationToken);
+
+    private async Task<OperationResult<FormationTimeoutConvergenceData>> ConvergeTimedOutFormationsCoreAsync(
         string? formationId,
         CancellationToken cancellationToken)
     {
@@ -728,6 +785,11 @@ public sealed class FileFormationService : IFormationService
                 "reviewRetryMax");
         }
 
+        var dependsOn = ValidateDependsOn(formation, request.TaskId, request.DependsOn);
+        var initialState = dependsOn.All(depId => FormationStateMachine.IsDependencyPassed(formation, depId))
+            ? FormationTaskStates.Ready
+            : FormationTaskStates.Blocked;
+
         var now = DateTimeOffset.UtcNow;
         formation.Tasks.Add(new FormationTaskData
         {
@@ -743,10 +805,321 @@ public sealed class FileFormationService : IFormationService
                 Access = request.Access,
                 WritePaths = writePaths
             },
+            State = initialState,
+            DependsOn = dependsOn,
             ReviewRetryMax = request.ReviewRetryMax,
             CreatedAt = now,
             UpdatedAt = now
         });
+    }
+
+    private void UpdateSeat(FormationData formation, UpdateSeatRequest request)
+    {
+        FormationStateMachine.EnsureStructureMutable(formation);
+        _validator.ValidateIdentifier(request.SeatId, "seatId");
+        var seat = formation.Seats.FirstOrDefault(item =>
+            string.Equals(item.Id, request.SeatId, StringComparison.Ordinal))
+            ?? throw new FormationServiceException(
+                ErrorCodes.PreconditionFailed,
+                $"Seat {request.SeatId} 不存在。",
+                new Dictionary<string, string>(StringComparer.Ordinal) { ["seatId"] = request.SeatId });
+
+        if (request.DisplayName is not null)
+        {
+            seat.DisplayName = _validator.RequireText(request.DisplayName, "displayName");
+        }
+
+        if (request.AgentProfile is not null)
+        {
+            seat.AgentProfile = request.AgentProfile.Trim();
+        }
+
+        if (request.Model is not null)
+        {
+            seat.Model = request.Model.Trim();
+        }
+
+        if (request.Effort is not null)
+        {
+            seat.Effort = request.Effort.Trim();
+        }
+
+        var nextAccess = request.Access is not null ? request.Access.Trim() : seat.Workspace.Access;
+        _validator.ValidateChoice(nextAccess, WorkspaceAccesses.All, "access");
+        if (!string.Equals(seat.Role, SeatRoles.Executor, StringComparison.Ordinal)
+            && string.Equals(nextAccess, WorkspaceAccesses.Write, StringComparison.Ordinal))
+        {
+            throw Invalid("只有 Executor 席位可以声明写访问。", "access");
+        }
+
+        List<string> nextWritePaths;
+        if (request.WritePaths is not null)
+        {
+            nextWritePaths = _validator.NormalizeWorkspace(nextAccess, request.WritePaths, "seat workspace");
+        }
+        else if (string.Equals(nextAccess, WorkspaceAccesses.Read, StringComparison.Ordinal))
+        {
+            if (request.AddWritePaths is { Count: > 0 })
+            {
+                throw Invalid("只读席位不能追加 writePaths，请同时将 access 设为 write。", "addWritePaths");
+            }
+            nextWritePaths = new List<string>();
+        }
+        else
+        {
+            nextWritePaths = new List<string>(seat.Workspace.WritePaths);
+        }
+
+        if (request.AddWritePaths is { Count: > 0 })
+        {
+            var added = _validator.NormalizeWorkspace(WorkspaceAccesses.Write, request.AddWritePaths, "addWritePaths");
+            foreach (var path in added)
+            {
+                if (!nextWritePaths.Contains(path, StringComparer.FromComparison(BDTool.Core.Workspace.PathPolicy.PathComparison)))
+                {
+                    nextWritePaths.Add(path);
+                }
+            }
+        }
+
+        if (string.Equals(nextAccess, WorkspaceAccesses.Write, StringComparison.Ordinal) && nextWritePaths.Count == 0)
+        {
+            throw Invalid("write 席位必须至少声明一个 writePath。", "writePaths");
+        }
+
+        _validator.EnsureNoSeatWriteOverlap(formation, seat.Id, nextWritePaths);
+        seat.Workspace.Access = nextAccess;
+        seat.Workspace.WritePaths = nextWritePaths;
+
+        foreach (var boundTask in formation.Tasks.Where(t =>
+                     string.Equals(t.ExecutorSeatId, seat.Id, StringComparison.Ordinal)
+                     && string.Equals(t.Workspace.Access, WorkspaceAccesses.Write, StringComparison.Ordinal)
+                     && t.State is not FormationTaskStates.Passed and not FormationTaskStates.Cancelled))
+        {
+            _validator.EnsureWritePathsWithinSeat(seat, boundTask.Workspace.Access, boundTask.Workspace.WritePaths);
+        }
+    }
+
+    private void UpdateTask(FormationData formation, UpdateFormationTaskRequest request)
+    {
+        FormationStateMachine.EnsureStructureMutable(formation);
+        _validator.ValidateIdentifier(request.TaskId, "taskId");
+        var task = FormationStateMachine.RequireTask(formation, request.TaskId);
+        if (task.State is FormationTaskStates.Passed
+            or FormationTaskStates.Cancelled
+            or FormationTaskStates.Unsupported
+            or FormationTaskStates.DeliveryUnknown)
+        {
+            throw Conflict("终态任务不允许修改。", task.State, "state");
+        }
+
+        if (request.Title is not null)
+        {
+            task.Title = _validator.RequireText(request.Title, "title");
+        }
+
+        if (request.Objective is not null)
+        {
+            task.Objective = _validator.RequireText(request.Objective, "objective");
+        }
+
+        if (request.Instructions is not null)
+        {
+            task.Instructions = _validator.RequireText(request.Instructions, "instructions");
+        }
+
+        if (request.Acceptance is not null)
+        {
+            task.Acceptance = _validator.RequireText(request.Acceptance, "acceptance");
+        }
+
+        var nextExecutorSeatId = request.ExecutorSeatId is not null ? request.ExecutorSeatId.Trim() : task.ExecutorSeatId;
+        var nextReviewerSeatId = request.ReviewerSeatId is not null ? request.ReviewerSeatId.Trim() : task.ReviewerSeatId;
+        _validator.ValidateIdentifier(nextExecutorSeatId, "executorSeatId");
+        _validator.ValidateIdentifier(nextReviewerSeatId, "reviewerSeatId");
+        var executor = FormationStateMachine.RequireSeat(formation, nextExecutorSeatId, SeatRoles.Executor);
+        var reviewer = FormationStateMachine.RequireSeat(formation, nextReviewerSeatId, SeatRoles.Reviewer);
+
+        if (!string.Equals(nextExecutorSeatId, task.ExecutorSeatId, StringComparison.Ordinal)
+            && task.State is not FormationTaskStates.Ready and not FormationTaskStates.Blocked and not FormationTaskStates.NeedsRework)
+        {
+            throw Conflict("任务执行中或已提交，不能更换 executorSeatId。", task.State, "executorSeatId");
+        }
+
+        var nextAccess = request.Access is not null ? request.Access.Trim() : task.Workspace.Access;
+        _validator.ValidateChoice(nextAccess, WorkspaceAccesses.All, "access");
+        List<string> nextWritePaths;
+        if (request.WritePaths is not null)
+        {
+            nextWritePaths = _validator.NormalizeWorkspace(nextAccess, request.WritePaths, "task workspace");
+        }
+        else if (string.Equals(nextAccess, WorkspaceAccesses.Read, StringComparison.Ordinal))
+        {
+            if (request.AddWritePaths is { Count: > 0 })
+            {
+                throw Invalid("只读任务不能追加 writePaths，请同时将 access 设为 write。", "addWritePaths");
+            }
+            nextWritePaths = new List<string>();
+        }
+        else
+        {
+            nextWritePaths = new List<string>(task.Workspace.WritePaths);
+        }
+
+        if (request.AddWritePaths is { Count: > 0 })
+        {
+            var added = _validator.NormalizeWorkspace(WorkspaceAccesses.Write, request.AddWritePaths, "addWritePaths");
+            foreach (var path in added)
+            {
+                if (!nextWritePaths.Contains(path, StringComparer.FromComparison(BDTool.Core.Workspace.PathPolicy.PathComparison)))
+                {
+                    nextWritePaths.Add(path);
+                }
+            }
+        }
+
+        _validator.EnsureWritePathsWithinSeat(executor, nextAccess, nextWritePaths);
+        _validator.EnsureNoTaskWriteOverlap(formation, task.Id, nextAccess, nextWritePaths);
+
+        if (request.ReviewRetryMax.HasValue)
+        {
+            if (request.ReviewRetryMax.Value < 0 || request.ReviewRetryMax.Value > formation.Budget.ReviewRetryMax)
+            {
+                throw Invalid("task reviewRetryMax 必须在 0 到 formation.reviewRetryMax 之间。", "reviewRetryMax");
+            }
+            task.ReviewRetryMax = request.ReviewRetryMax.Value;
+        }
+
+        if (request.DependsOn is not null)
+        {
+            task.DependsOn = ValidateDependsOn(formation, task.Id, request.DependsOn);
+            if (task.State is FormationTaskStates.Ready or FormationTaskStates.Blocked)
+            {
+                task.State = FormationStateMachine.AreDependenciesSatisfied(formation, task)
+                    ? FormationTaskStates.Ready
+                    : FormationTaskStates.Blocked;
+            }
+        }
+
+        task.ExecutorSeatId = executor.Id;
+        task.ReviewerSeatId = reviewer.Id;
+        task.Workspace.Access = nextAccess;
+        task.Workspace.WritePaths = nextWritePaths;
+        task.UpdatedAt = DateTimeOffset.UtcNow;
+    }
+
+    private void RecordTaskProgress(FormationData formation, RecordTaskProgressRequest request)
+    {
+        FormationStateMachine.EnsureFormationStatus(formation, FormationStatuses.InProgress, "Formation 当前状态不允许记录检查点。");
+        _validator.ValidateIdentifier(request.TaskId, "taskId");
+        var task = FormationStateMachine.RequireTask(formation, request.TaskId);
+        if (task.State is FormationTaskStates.Passed or FormationTaskStates.Cancelled)
+        {
+            throw Conflict("终态任务不能追加检查点。", task.State, "state");
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.SeatId))
+        {
+            _validator.ValidateIdentifier(request.SeatId, "seatId");
+            var seat = formation.Seats.FirstOrDefault(s => string.Equals(s.Id, request.SeatId, StringComparison.Ordinal))
+                ?? throw new FormationServiceException(
+                    ErrorCodes.PreconditionFailed,
+                    $"Seat {request.SeatId} 不存在。",
+                    new Dictionary<string, string>(StringComparer.Ordinal) { ["seatId"] = request.SeatId });
+            if (!string.Equals(seat.Id, task.ExecutorSeatId, StringComparison.Ordinal)
+                && !string.Equals(seat.Role, SeatRoles.Coordinator, StringComparison.Ordinal))
+            {
+                throw Conflict("只有任务 Executor 或 Coordinator 席位可以记录任务进度。", request.SeatId, "seatId");
+            }
+        }
+
+        var step = _validator.RequireText(request.Step, "step");
+        var status = string.IsNullOrWhiteSpace(request.Status) ? "completed" : request.Status.Trim().ToLowerInvariant();
+        _validator.ValidateChoice(status, new[] { "completed", "in_progress", "failed", "skipped" }, "status");
+        var actorId = _validator.RequireActorId(request.ActorId);
+
+        var files = new List<string>();
+        foreach (var raw in _validator.CleanStrings(request.Files))
+        {
+            try
+            {
+                var norm = BDTool.Core.Workspace.PathPolicy.NormalizeRelativePath(raw);
+                if (!files.Contains(norm, StringComparer.FromComparison(BDTool.Core.Workspace.PathPolicy.PathComparison)))
+                {
+                    files.Add(norm);
+                }
+            }
+            catch (BDTool.Core.Workspace.PathPolicyException)
+            {
+                throw Invalid("files 包含非法路径：" + raw, "files");
+            }
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        task.Checkpoints.Add(new FormationTaskCheckpointData
+        {
+            Id = FormationRepository.NextId("ckpt"),
+            Step = step,
+            Status = status,
+            Summary = request.Summary?.Trim() ?? string.Empty,
+            Files = files,
+            ActivityId = request.ActivityId?.Trim() ?? string.Empty,
+            ActorId = actorId,
+            RecordedAt = now
+        });
+        task.UpdatedAt = now;
+    }
+
+    private List<string> ValidateDependsOn(FormationData formation, string taskId, List<string>? rawDependsOn)
+    {
+        var deps = _validator.CleanStrings(rawDependsOn);
+        var result = new List<string>(deps.Count);
+        foreach (var depId in deps)
+        {
+            _validator.ValidateIdentifier(depId, "dependsOn");
+            if (string.Equals(depId, taskId, StringComparison.Ordinal))
+            {
+                throw Invalid($"任务 {taskId} 不能依赖自身。", "dependsOn");
+            }
+
+            if (!formation.Tasks.Any(t => string.Equals(t.Id, depId, StringComparison.Ordinal)))
+            {
+                throw Invalid($"依赖的前置任务 {depId} 不存在。", "dependsOn");
+            }
+
+            if (!result.Contains(depId, StringComparer.Ordinal))
+            {
+                result.Add(depId);
+            }
+        }
+
+        // Cycle check via BFS from dependencies -> their DependsOn
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        var queue = new Queue<string>(result);
+        while (queue.Count > 0)
+        {
+            var current = queue.Dequeue();
+            if (string.Equals(current, taskId, StringComparison.Ordinal))
+            {
+                throw Invalid($"任务 {taskId} 的 dependsOn 存在循环依赖。", "dependsOn");
+            }
+
+            if (!visited.Add(current))
+            {
+                continue;
+            }
+
+            var depTask = formation.Tasks.FirstOrDefault(t => string.Equals(t.Id, current, StringComparison.Ordinal));
+            if (depTask is not null)
+            {
+                foreach (var next in depTask.DependsOn)
+                {
+                    queue.Enqueue(next);
+                }
+            }
+        }
+
+        return result;
     }
 
     private void DispatchTask(FormationData formation, TaskCommandRequest request)

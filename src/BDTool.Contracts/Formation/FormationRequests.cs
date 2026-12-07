@@ -40,6 +40,7 @@ namespace BDTool.Contracts.Formation
         public string ReviewerSeatId { get; set; } = string.Empty;
         public string Access { get; set; } = WorkspaceAccesses.Read;
         public List<string> WritePaths { get; set; } = new List<string>();
+        public List<string> DependsOn { get; set; } = new List<string>();
         public int ReviewRetryMax { get; set; } = 2;
         public string RequestId { get; set; } = string.Empty;
     }
@@ -161,5 +162,60 @@ namespace BDTool.Contracts.Formation
         public string RequestId { get; set; } = string.Empty;
         public string ActorId { get; set; } = "coordinator";
         public string CancellationEvidence { get; set; } = string.Empty;
+    }
+
+    public sealed class UpdateSeatRequest
+    {
+        public string FormationId { get; set; } = string.Empty;
+        public string SeatId { get; set; } = string.Empty;
+        public string? DisplayName { get; set; }
+        public string? AgentProfile { get; set; }
+        public string? Model { get; set; }
+        public string? Effort { get; set; }
+        public string? Access { get; set; }
+        public List<string>? WritePaths { get; set; }
+        public List<string>? AddWritePaths { get; set; }
+        public string RequestId { get; set; } = string.Empty;
+    }
+
+    public sealed class UpdateFormationTaskRequest
+    {
+        public string FormationId { get; set; } = string.Empty;
+        public string TaskId { get; set; } = string.Empty;
+        public string? Title { get; set; }
+        public string? Objective { get; set; }
+        public string? Instructions { get; set; }
+        public string? Acceptance { get; set; }
+        public string? ExecutorSeatId { get; set; }
+        public string? ReviewerSeatId { get; set; }
+        public string? Access { get; set; }
+        public List<string>? WritePaths { get; set; }
+        public List<string>? AddWritePaths { get; set; }
+        public List<string>? DependsOn { get; set; }
+        public int? ReviewRetryMax { get; set; }
+        public string RequestId { get; set; } = string.Empty;
+    }
+
+    public sealed class RecordTaskProgressRequest
+    {
+        public string FormationId { get; set; } = string.Empty;
+        public string TaskId { get; set; } = string.Empty;
+        public string SeatId { get; set; } = string.Empty;
+        public string ActorId { get; set; } = "manual-user";
+        public string Step { get; set; } = string.Empty;
+        public string Status { get; set; } = "completed";
+        public string Summary { get; set; } = string.Empty;
+        public List<string> Files { get; set; } = new List<string>();
+        public string ActivityId { get; set; } = string.Empty;
+        public string RequestId { get; set; } = string.Empty;
+    }
+
+    public sealed class RenewFormationRequest
+    {
+        public string FormationId { get; set; } = string.Empty;
+        public int AdditionalMinutes { get; set; } = 60;
+        public int? TimeoutMinutes { get; set; }
+        public bool ReactivateTimedOut { get; set; } = true;
+        public string RequestId { get; set; } = string.Empty;
     }
 }

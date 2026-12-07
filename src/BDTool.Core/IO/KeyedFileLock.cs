@@ -77,6 +77,38 @@ public static class KeyedFileLock
         }
     }
 
+    public static async Task<IDisposable> AcquireOrderedManyAsync(
+        IEnumerable<string> paths,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(paths);
+        var orderedKeys = paths
+            .Select(NormalizeKey)
+            .Distinct(s_comparer)
+            .OrderBy(k => k, s_comparer)
+            .ToArray();
+
+        var acquired = new List<IDisposable>(orderedKeys.Length);
+        try
+        {
+            foreach (var key in orderedKeys)
+            {
+                acquired.Add(await AcquireAsync(key, cancellationToken).ConfigureAwait(false));
+            }
+
+            return new MultiReleaser(acquired);
+        }
+        catch
+        {
+            for (var i = acquired.Count - 1; i >= 0; i--)
+            {
+                try { acquired[i].Dispose(); } catch { }
+            }
+
+            throw;
+        }
+    }
+
     private static string NormalizeKey(string path) =>
         Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
 
@@ -129,6 +161,22 @@ public static class KeyedFileLock
                 finally
                 {
                     first.Dispose();
+                }
+            }
+        }
+    }
+
+    private sealed class MultiReleaser(List<IDisposable> locks) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                for (var i = locks.Count - 1; i >= 0; i--)
+                {
+                    try { locks[i].Dispose(); } catch { }
                 }
             }
         }

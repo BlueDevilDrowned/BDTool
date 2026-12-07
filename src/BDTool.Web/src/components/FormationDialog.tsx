@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import { useStore } from 'zustand'
-import { Archive, ArchiveRestore, FolderOpen, Network, Pause, Play, Users } from 'lucide-react'
+import { Archive, ArchiveRestore, ArrowLeft, FolderOpen, Network, Pause, Pencil, Play, Users } from 'lucide-react'
 import type {
   WorkbenchAgentTarget, WorkbenchCreateFormationResponse, WorkbenchFormationActionRequest,
   WorkbenchFormationSummary, WorkbenchWorkspace,
@@ -10,7 +10,9 @@ import { errorText } from '../lib/api'
 import type { Workbench } from '../store/workbenchStore'
 import { AgentMark, Dialog, ErrorLine } from './ui'
 import { StyledSelect } from './StyledSelect'
-import { FormationSeats, formationMembers, formationRoles, newFormationSeat } from './FormationSeats'
+import {
+  FormationSeats, formationMembers, formationRoles, formationUpdateMembers, newFormationSeat, seatsFromFormationMembers,
+} from './FormationSeats'
 import type { FormationSeat } from './FormationSeats'
 
 type FormationAction = WorkbenchFormationActionRequest['action']
@@ -23,16 +25,20 @@ function runLabel(run: WorkbenchFormationSummary) {
   return run.setupOnly ? '待启动' : '进行中'
 }
 
-export function FormationDialog({ workbench, workspaceId, workspaces, targets, close }: {
-  workbench: Workbench; workspaceId: string; workspaces: WorkbenchWorkspace[]; targets: WorkbenchAgentTarget[]; close: () => void
+export function FormationDialog({ workbench, workspaceId, workspaces, targets, close, initialEditRunId }: {
+  workbench: Workbench; workspaceId: string; workspaces: WorkbenchWorkspace[]; targets: WorkbenchAgentTarget[]; close: () => void; initialEditRunId?: string
 }) {
   const formations = useStore(workbench.store, (state) => state.formations)
   const groups = useStore(workbench.store, (state) => state.groups)
-  const [mode, setMode] = useState<'new' | 'existing'>('new')
+  const [mode, setMode] = useState<'new' | 'existing'>(initialEditRunId ? 'existing' : 'new')
   const [project, setProject] = useState(workspaceId || workspaces[0]?.id || '')
   const [templateId, setTemplateId] = useState('')
   const [presetId, setPresetId] = useState('')
   const [configured, setConfigured] = useState<{ presetId: string; rows: FormationSeat[] }>()
+  const [editingRunId, setEditingRunId] = useState(initialEditRunId || '')
+  const [editTheme, setEditTheme] = useState('')
+  const [editRows, setEditRows] = useState<FormationSeat[]>([])
+  const [editLoadedRunId, setEditLoadedRunId] = useState('')
   const [busy, setBusy] = useState(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -55,6 +61,43 @@ export function FormationDialog({ workbench, workspaceId, workspaces, targets, c
       .finally(() => { if (live) setLoading(false) })
     return () => { live = false }
   }, [workbench])
+
+  useEffect(() => {
+    if (!editingRunId || editLoadedRunId === editingRunId) return
+    const targetRun = runs.find((entry) => entry.runId === editingRunId)
+    if (!targetRun) return
+    setEditTheme(targetRun.theme || '')
+    setEditRows(seatsFromFormationMembers(targetRun.members ?? [], targets))
+    setEditLoadedRunId(editingRunId)
+  }, [editingRunId, editLoadedRunId, runs, targets])
+
+  function startEditing(run: WorkbenchFormationSummary) {
+    setError('')
+    setConfirmArchive('')
+    setEditingRunId(run.runId)
+    setEditTheme(run.theme || '')
+    setEditRows(seatsFromFormationMembers(run.members ?? [], targets))
+    setEditLoadedRunId(run.runId)
+  }
+
+  function saveEdit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!editingRunId) return
+    const updatedMembers = formationUpdateMembers(editRows, targets)
+    if (!updatedMembers) {
+      setError('请确保每个席位都选择了有效的 Agent')
+      return
+    }
+    void runOperation(async () => {
+      await workbench.api.updateFormation(editingRunId, {
+        theme: editTheme.trim() || undefined,
+        members: updatedMembers,
+      })
+      await workbench.refresh(undefined, undefined, true)
+      setEditingRunId('')
+      setEditLoadedRunId('')
+    })
+  }
 
   async function runOperation(operation: () => Promise<void>) {
     if (busy) return
@@ -140,7 +183,24 @@ export function FormationDialog({ workbench, workspaceId, workspaces, targets, c
           </fieldset>
           <div className="dialog-footer"><button className="primary-button" disabled={busy || !project || (!templateId && !members)}>{busy ? '创建中…' : '创建编队'}</button></div>
         </form>}
-        {mode === 'existing' && <div className="formation-runs">
+        {mode === 'existing' && (editingRunId ? (
+          <form className="formation-edit-form" onSubmit={saveEdit}>
+            <div className="formation-edit-bar">
+              <button type="button" className="text-button" disabled={busy} onClick={() => { setEditingRunId(''); setEditLoadedRunId(''); setError('') }}>
+                <ArrowLeft size={14} />返回编队列表
+              </button>
+              <span className="muted">编辑编队与成员配置</span>
+            </div>
+            <fieldset disabled={busy}>
+              <label>编队主题<input type="text" aria-label="编队主题" value={editTheme} onChange={(event) => setEditTheme(event.target.value)} required /></label>
+              <FormationSeats rows={editRows} targets={targets} update={setEditRows} editableNames />
+            </fieldset>
+            <div className="dialog-footer">
+              <button type="button" className="secondary-button" disabled={busy} onClick={() => { setEditingRunId(''); setEditLoadedRunId('') }}>取消</button>
+              <button type="submit" className="primary-button" disabled={busy || !editRows.length}>{busy ? '保存中…' : '保存编队配置'}</button>
+            </div>
+          </form>
+        ) : <div className="formation-runs">
           {formations && !runs.length && !linkedArchives.length && <p className="muted">暂无可挂载编队</p>}
           {runs.map((run) => <article className="formation-run" key={run.runId}>
             <header><span className="formation-run-icon"><Network size={17} /></span><h3>{run.theme || '未命名编队'}</h3>
@@ -156,6 +216,9 @@ export function FormationDialog({ workbench, workspaceId, workspaces, targets, c
               <button type="button" className="secondary-button" disabled={busy || run.archived || !project} onClick={() => void runOperation(async () => enter(await workbench.api.attachFormation(run.runId, project)))}>
                 <FolderOpen size={14} />{run.groupId ? '打开编队' : '挂载到工作区'}
               </button>
+              {!run.archived && <button type="button" className="secondary-button" disabled={busy} onClick={() => startEditing(run)}>
+                <Pencil size={14} />编辑
+              </button>}
               {run.state !== 'completed' && !run.archived && <button type="button" className="secondary-button" disabled={busy} onClick={() => changeRun(run.runId, run.state === 'paused' ? 'resume' : 'pause')}>
                 {run.state === 'paused' ? <><Play size={14} />恢复</> : <><Pause size={14} />暂停</>}
               </button>}
@@ -169,7 +232,7 @@ export function FormationDialog({ workbench, workspaceId, workspaces, targets, c
               <ArchiveRestore size={14} />取消归档
             </button></div>
           </article>)}
-        </div>}
+        </div>)}
       </div>
     </div>
   </Dialog>

@@ -93,5 +93,21 @@ namespace BDTool.Contracts.Formation
         Task<OperationResult<FormationTimeoutConvergenceData>> ConvergeTimedOutFormationsAsync(
             string? formationId,
             CancellationToken cancellationToken);
+
+        Task<OperationResult<FormationCommandData>> UpdateSeatAsync(
+            UpdateSeatRequest request,
+            CancellationToken cancellationToken);
+
+        Task<OperationResult<FormationCommandData>> UpdateTaskAsync(
+            UpdateFormationTaskRequest request,
+            CancellationToken cancellationToken);
+
+        Task<OperationResult<FormationCommandData>> RecordTaskProgressAsync(
+            RecordTaskProgressRequest request,
+            CancellationToken cancellationToken);
+
+        Task<OperationResult<FormationCommandData>> RenewFormationAsync(
+            RenewFormationRequest request,
+            CancellationToken cancellationToken);
     }
 }

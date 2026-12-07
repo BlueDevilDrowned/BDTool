@@ -33,5 +33,7 @@ bdtool operations describe workspace.fingerprint --json
 - 真实写入前先校验 `expectedSha256`；不匹配返回 `PRECONDITION_FAILED`，且不会创建写入任务。
 - 真实写入要求 `changed=true`、`saved=true`、`verified=true`，且 `newSha256` 与 `previousSha256` 不同。
 - 提交后超时、取消或无法确认结果返回 `EXECUTION_UNCERTAIN`；先回读，禁止盲目重试。
+- **`workspace.patch` 与 `workspace.patch-batch`**：`dryRun` 默认均为 `true`（不传 `dryRun: false` 不会修改磁盘文件）；请检查返回 `data.message` 前缀 `[DRY-RUN 未落盘]` 与 `[APPLIED 已落盘]` 明确状态。
+- **`formation.*` 依赖与检查点**：`formation.task-create` 与 `formation.task-update` 支持 `dependsOn`（前置任务未 `Passed` 时自动保持 `Blocked`，通过 `task-review` 后自动解锁为 `Ready`）；长任务可通过 `formation.task-progress` 持久化 `checkpoints[]` 供下一轮 `formation.status` 无损续接。
 
 本示例不提供其他操作的参数，也不允许绕过操作目录调用底层编辑器。

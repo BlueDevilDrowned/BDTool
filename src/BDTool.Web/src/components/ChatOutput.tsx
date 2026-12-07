@@ -10,7 +10,7 @@ import { openWebOutput } from '../lib/outputLinks'
 import type { MediaKind, OutputLink } from '../lib/outputLinks'
 import { Dialog } from './ui'
 
-export const ChatOutputContext = createContext<{ seatId: string; api: WorkbenchApi } | undefined>(undefined)
+export const ChatOutputContext = createContext<{ seatId: string; workspaceId?: string; api: WorkbenchApi } | undefined>(undefined)
 
 type MenuAction = { label: string; icon: typeof Copy; run: () => void | Promise<void> }
 export type OutputMenuState = { x: number; y: number; anchor: HTMLElement; actions: MenuAction[] }

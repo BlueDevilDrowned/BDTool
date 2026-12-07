@@ -1,3 +1,4 @@
+using System.Text.Json;
 using BDTool.Contracts.Plugins;
 using BDTool.Contracts.Workbench;
 using BDTool.Orchestration.Plugins;
@@ -52,6 +53,42 @@ public sealed partial class WorkbenchLoopbackGateway
 
     void IPluginHostContext.BroadcastEvent(string type, object payload) =>
         PublishToPeers(_peers.ToList(), Encode(new { type, payload }));
+
+    bool IPluginHostContext.TryStartSeatTurn(string seatId, string prompt, out string? error)
+    {
+        error = null;
+        if (string.IsNullOrWhiteSpace(prompt))
+        {
+            error = "消息内容不能为空";
+            return false;
+        }
+
+        try
+        {
+            var body = JsonSerializer.SerializeToElement(new
+            {
+                clientRequestId = "fmt-" + Guid.NewGuid().ToString("N")[..12],
+                prompt
+            });
+            QueueMessage(seatId, body);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            return false;
+        }
+    }
+
+    void IPluginHostContext.PublishSeatUpdate(WorkbenchSeatSessionDto seat)
+    {
+        lock (_seatGate)
+        {
+            var events = new List<WorkbenchEventEnvelopeDto>();
+            AppendSeatLocked(seat, events);
+            PublishEvents(events);
+        }
+    }
 
     private static List<string> ReadSystemFontList()
     {

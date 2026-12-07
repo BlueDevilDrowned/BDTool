@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react'
 import { useStore } from 'zustand'
 import { useShallow } from 'zustand/react/shallow'
-import { Archive, Blocks, Bot, Cable, Download, FileText, FolderOpen, KeyRound, Keyboard, Network, RefreshCw, RotateCcw, Search, Settings2, Sparkles, Trash2 } from 'lucide-react'
+import { Archive, Blocks, Bot, Cable, Download, FileText, FolderOpen, KeyRound, Keyboard, Network, RefreshCw, RotateCcw, Search, Settings2, Sparkles, Trash2, Volume2 } from 'lucide-react'
 import type { WorkbenchPreferences, WorkbenchEcosystemSection, WorkbenchEcosystemResponse as EcosystemResponse, WorkbenchSkillSyncRequest as SkillSyncRequest, WorkbenchSkillSyncResult as SkillSyncResult, WorkbenchStorageStatus } from '../types/workbench'
 import { errorText } from '../lib/api'
 import { recommendedMonoFonts, recommendedSansFonts } from '../lib/font'
+import { playNotificationSound } from '../lib/notifications'
 import { transitionTheme } from '../lib/theme'
 import { fontSizeLimits, paneLimits, defaultWindowResolution, windowResolutionPresets } from '../lib/preferences'
 import { applyHostUpdate, checkHostUpdate, sendWindowResolution, useHostUpdateStatus } from '../lib/hostWindow'
@@ -162,6 +163,47 @@ function General({ workbench, theme }: { workbench: Workbench; theme: WorkbenchP
           sidebarWidth: paneLimits.sidebarWidth.initial, inspectorWidth: paneLimits.inspectorWidth.initial,
         })}><RotateCcw size={14} />重置宽度</button>
       </div>
+    </fieldset>
+    <fieldset className="settings-card" disabled={checking} aria-label="提示与音效">
+      <h3>提示与音效</h3>
+      <label className="settings-row"><span><strong>启用提示音效</strong><small>任务完成或需要审批/输入时播放柔和提示音</small></span>
+        <input className="settings-switch" type="checkbox" role="switch" aria-label="启用提示音效" checked={preferences.soundEnabled !== false}
+          onChange={(event) => workbench.setPreferences({ soundEnabled: event.target.checked })} />
+      </label>
+      <label className="settings-row"><span><strong>任务完成提示音</strong><small>后台或当前任务回复完成时响铃提醒</small></span>
+        <span className="settings-inline-control">
+          <button type="button" className="secondary-button" disabled={preferences.soundEnabled === false}
+            onClick={() => playNotificationSound('completed', preferences.soundVolume ?? 70)}>
+            <Volume2 size={13} />试听
+          </button>
+          <input className="settings-switch" type="checkbox" role="switch" aria-label="任务完成提示音"
+            disabled={preferences.soundEnabled === false}
+            checked={preferences.completionSound !== false}
+            onChange={(event) => workbench.setPreferences({ completionSound: event.target.checked })} />
+        </span>
+      </label>
+      <label className="settings-row"><span><strong>需要操作提示音</strong><small>遇到写操作审批、等待用户输入或异常时提醒</small></span>
+        <span className="settings-inline-control">
+          <button type="button" className="secondary-button" disabled={preferences.soundEnabled === false}
+            onClick={() => playNotificationSound('attention', preferences.soundVolume ?? 70)}>
+            <Volume2 size={13} />试听
+          </button>
+          <input className="settings-switch" type="checkbox" role="switch" aria-label="需要操作提示音"
+            disabled={preferences.soundEnabled === false}
+            checked={preferences.attentionSound !== false}
+            onChange={(event) => workbench.setPreferences({ attentionSound: event.target.checked })} />
+        </span>
+      </label>
+      <label className="settings-row"><span><strong>提示音量</strong><small>当前 {preferences.soundVolume ?? 70}%</small></span>
+        <input type="range" min={0} max={100} step={5} aria-label="提示音量"
+          disabled={preferences.soundEnabled === false}
+          value={preferences.soundVolume ?? 70}
+          onChange={(event) => workbench.setPreferences({ soundVolume: Number(event.target.value) })} />
+      </label>
+      <label className="settings-row"><span><strong>后台窗口提醒</strong><small>窗口最小化或切到后台时闪烁任务栏并推送桌面提醒</small></span>
+        <input className="settings-switch" type="checkbox" role="switch" aria-label="后台窗口提醒" checked={preferences.desktopNotifications !== false}
+          onChange={(event) => workbench.setPreferences({ desktopNotifications: event.target.checked })} />
+      </label>
     </fieldset>
     <fieldset className="settings-card settings-font-card" disabled={checking} aria-label="字体与排版">
       <h3>字体与排版</h3>

@@ -453,7 +453,26 @@ public partial class MainWindow : Window
             case "resize":
                 BeginWindowResize(edge);
                 break;
+            case "flashTaskbar":
+                FlashTaskbarIfUnfocused();
+                break;
         }
+    }
+
+    private void FlashTaskbarIfUnfocused()
+    {
+        if (IsActive && WindowState != WindowState.Minimized) return;
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd == IntPtr.Zero) return;
+        var info = new FlashWInfo
+        {
+            cbSize = (uint)Marshal.SizeOf<FlashWInfo>(),
+            hwnd = hwnd,
+            dwFlags = FlashwAll | FlashwTimerNoFg,
+            uCount = 4,
+            dwTimeout = 0
+        };
+        _ = FlashWindowEx(ref info);
     }
 
     private void BeginWindowResize(string? edge)
@@ -680,4 +699,20 @@ public partial class MainWindow : Window
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    private const uint FlashwAll = 0x00000003;
+    private const uint FlashwTimerNoFg = 0x0000000C;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FlashWInfo
+    {
+        public uint cbSize;
+        public IntPtr hwnd;
+        public uint dwFlags;
+        public uint uCount;
+        public uint dwTimeout;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool FlashWindowEx(ref FlashWInfo pwfi);
 }

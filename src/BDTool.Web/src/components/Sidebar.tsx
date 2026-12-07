@@ -9,7 +9,9 @@ import {
 import type {
   WorkbenchAgentTarget, WorkbenchExternalSession, WorkbenchSeatSession, WorkbenchThreadGroup, WorkbenchWorkspace,
 } from '../types/workbench'
-import { formationMemberForSeat } from '../store/workbenchStore'
+import {
+  formationMemberForSeat, seatAttentionCount, seatUnreadCompletedCount, totalBadgeCounts,
+} from '../store/workbenchStore'
 import type { Workbench } from '../store/workbenchStore'
 import { errorText } from '../lib/api'
 import { copyText } from '../lib/clipboard'
@@ -28,6 +30,7 @@ import { EditWorkspace, ImportWorkspaces } from './WorkspaceDialogs'
 import { FormationDialog } from './FormationDialog'
 import { formationRoles } from './FormationSeats'
 import { AgentMark, BrandMark, Dialog, ErrorLine, IconButton, seatTarget } from './ui'
+import { RedDotBadge } from './NotificationCenter'
 import { paneStyle } from './PaneResize'
 import type { SettingsPage } from './SettingsView'
 
@@ -36,7 +39,7 @@ const recentLimit = 30
 type Filter = keyof typeof filters
 
 type EditTarget = { kind: 'workspace' | 'group' | 'seat'; id: string; title: string }
-type Modal = { type: 'workspace' } | { type: 'session'; workspaceId?: string } | { type: 'formation' }
+type Modal = { type: 'workspace' } | { type: 'session'; workspaceId?: string } | { type: 'formation'; editRunId?: string }
   | { type: 'workspace-import' } | { type: 'workspace-edit' | 'workspace-archive'; workspaceId: string }
   | { type: 'rename' | 'delete'; entry: EditTarget }
 
@@ -47,9 +50,12 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
   shortcuts: Record<string, string>
 }) {
   const state = useStore(workbench.store, useShallow(({ workspaces, workspaceId, seatId, seats, groups, targets, bootstrapReady,
-    transcripts, formations, archivingGroupIds }) => ({ workspaces, workspaceId, seatId, seats, groups, targets,
-    bootstrapReady, transcripts, formations, archivingGroupIds })))
+    transcripts, formations, archivingGroupIds, backgroundAttentionSeats, unreadCompletedSeats, recentCompletedSeats }) => ({
+    workspaces, workspaceId, seatId, seats, groups, targets,
+    bootstrapReady, transcripts, formations, archivingGroupIds, backgroundAttentionSeats, unreadCompletedSeats, recentCompletedSeats,
+  })))
   const { workspaces, workspaceId, seatId, seats, groups, targets, bootstrapReady, formations, archivingGroupIds } = state
+  const { attentionTotal } = totalBadgeCounts(state)
   const preferenceChecking = useStore(workbench.store, (state) => !!state.preferencesCheck)
   const [launching, setLaunching] = useState<string[]>([])
   const [refreshing, setRefreshing] = useState(false)
@@ -98,9 +104,7 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
   }, [agentTrayOpen])
 
   function seatAttention(seat: WorkbenchSeatSession) {
-    const transcript = state.transcripts[seat.id]
-    return !!(transcript?.items.some((item) => item.status === 'pending' && (item.kind === 'userInput' || item.kind === 'approval' && !item.approval?.resolved))
-      || transcript?.receipts.some((receipt) => receipt.state === 'deliveryUnknown'))
+    return seatAttentionCount(state, seat.id) > 0
   }
 
   function visibleMembers(group: WorkbenchThreadGroup, projectName: string) {
@@ -129,8 +133,10 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
   function seatRow(seat: WorkbenchSeatSession, group: WorkbenchThreadGroup, subtitle?: string) {
     const member = formationMemberForSeat(state, seat)
     const running = seat.running || member?.running
-    const attention = seatAttention(seat)
-    return <div className={`tree-row seat-row ${seat.id === seatId ? 'selected' : ''}`} key={seat.id}
+    const attentionCount = seatAttentionCount(state, seat.id)
+    const unreadCompleted = seatUnreadCompletedCount(state, seat.id)
+    const justCompleted = !!state.recentCompletedSeats[seat.id]
+    return <div className={`tree-row seat-row ${seat.id === seatId ? 'selected' : ''} ${justCompleted ? 'seat-just-completed' : ''} ${attentionCount > 0 ? 'seat-needs-action' : ''}`} key={seat.id}
       onContextMenu={(event) => openContextMenu(event, [
         { id: 'open', label: '切换到此会话', icon: <MessagesSquare size={13} />, onSelect: () => workbench.selectSeat(seat.id) },
         { id: 'rename', label: '重命名会话', icon: <Pencil size={13} />, onSelect: () => setModal({ type: 'rename', entry: { kind: 'seat', id: seat.id, title: seat.title } }) },
@@ -155,7 +161,12 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
           {member && <span className="member-role">{formationRoles[member.role]}</span>}
           {subtitle && <span className="member-role truncate">{subtitle}</span>}
         </span>
-        {attention ? <span className="state-dot attention" title="待处理" /> : running && <span className="activity-dot" title="运行中" />}
+        {attentionCount > 0 ? <>
+          <span className="state-dot attention" title="待处理" />
+          <RedDotBadge count={attentionCount} tone="red" pulse title={`${attentionCount} 项待处理`} />
+        </> : unreadCompleted > 0 ? (
+          <RedDotBadge count={unreadCompleted} tone="completed" title={`${unreadCompleted} 条已完成未读`} />
+        ) : running && <span className="activity-dot" title="运行中" />}
       </button>
       <time className="row-time" dateTime={seat.updatedAt} aria-hidden="true">{relativeTime(seat.updatedAt)}</time>
       <div className="tree-actions">
@@ -171,6 +182,9 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
   function groupRow(group: WorkbenchThreadGroup, members: WorkbenchSeatSession[]) {
     if (group.kind === 'single' && members.length === 1) return seatRow(members[0], group)
     const run = formations?.runs.find((entry) => entry.runId === group.formationRunId)
+    const groupAttention = members.reduce((sum, m) => sum + seatAttentionCount(state, m.id), 0)
+    const groupUnread = members.reduce((sum, m) => sum + seatUnreadCompletedCount(state, m.id), 0)
+    const groupBadge = groupAttention + groupUnread
     return <div className="tree-branch" key={group.id}>
       <details className="tree-group" open>
         <summary className="tree-row group-heading"
@@ -182,12 +196,19 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
               disabled: !!pendingAction,
               onSelect: () => void mutate(group.id, () => workbench.api.formationAction(run.runId, run.state === 'paused' ? 'resume' : 'pause')),
             }] : []),
+            ...(group.formationRunId ? [{
+              id: 'edit-formation',
+              label: '编辑编队与成员',
+              icon: <Pencil size={13} />,
+              onSelect: () => setModal({ type: 'formation', editRunId: group.formationRunId ?? undefined }),
+            }] : []),
             { id: 'rename-group', label: '重命名编队', icon: <Pencil size={13} />, onSelect: () => setModal({ type: 'rename', entry: { kind: 'group', id: group.id, title: group.title } }) },
             { id: 'archive-group', label: '归档编队', icon: <Archive size={13} />, disabled: archivingGroupIds.includes(group.id), onSelect: () => groupArchive(group, true) },
           ])}><ChevronDown className="group-chevron" size={13} /><Network size={15} />
           <span className="truncate" title={group.title}>{group.title}</span>
           {run?.state === 'paused' && <Pause size={12} aria-label="已暂停" />}
           {run?.status === 'blocked' && <span className="state-dot attention" title="待处理" />}
+          {groupBadge > 0 && <RedDotBadge count={groupBadge} tone={groupAttention > 0 ? 'red' : 'completed'} pulse={groupAttention > 0} />}
           {!!run?.runningCount && <span className="activity-dot" title={`${run.runningCount} 位成员运行中`} />}
           <span className="count">{members.length}</span>
         </summary>
@@ -254,7 +275,12 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
         </nav>
         <label className="sidebar-search"><Search size={14} /><input id="workbench-search" type="search" aria-label="搜索项目与会话" title={shortcutTitle('搜索项目与会话', shortcuts.focusSearch)} value={query} placeholder="搜索项目与会话" onChange={(event) => setQuery(event.target.value)} /></label>
         <div className="sidebar-filters" aria-label="会话筛选">
-          {(Object.keys(filters) as Filter[]).map((value) => <button type="button" key={value} aria-pressed={filter === value} onClick={() => setFilter(value)}>{filters[value]}</button>)}
+          {(Object.keys(filters) as Filter[]).map((value) => (
+            <button type="button" key={value} aria-pressed={filter === value} onClick={() => setFilter(value)}>
+              {filters[value]}
+              {value === 'attention' && attentionTotal > 0 && <RedDotBadge count={attentionTotal} tone="red" pulse />}
+            </button>
+          ))}
         </div>
       </div>
 
@@ -333,7 +359,7 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
     </aside>
     {modal?.type === 'workspace' && <WorkspaceDialog workbench={workbench} close={close} />}
     {modal?.type === 'session' && sessionWorkspace && <NewSession workbench={workbench} workspace={sessionWorkspace} targets={targets} close={close} />}
-    {modal?.type === 'formation' && <FormationDialog workbench={workbench} workspaceId={workspaceId} workspaces={workspaces} targets={targets} close={close} />}
+    {modal?.type === 'formation' && <FormationDialog workbench={workbench} workspaceId={workspaceId} workspaces={workspaces} targets={targets} initialEditRunId={modal.editRunId} close={close} />}
     {modal?.type === 'workspace-import' && <ImportWorkspaces workbench={workbench} sources={sources} close={close} />}
     {modal?.type === 'workspace-edit' && editedWorkspace && <EditWorkspace workbench={workbench} project={editedWorkspace} close={close}
       remove={() => setModal({ type: 'delete', entry: { kind: 'workspace', id: editedWorkspace.id, title: editedWorkspace.name } })} />}
