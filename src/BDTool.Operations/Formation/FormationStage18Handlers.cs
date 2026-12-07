@@ -614,7 +614,7 @@ public sealed class FormationTaskReviewHandler(IFormationServiceFactory formatio
                 }
             }
             missingEvidence = FormationTaskSubmitHandler.ReadStringArray(root, "missingEvidence");
-            requireVerifiedEvidence = OperationInputParser.GetBoolean(root, "requireVerifiedEvidence", false);
+            requireVerifiedEvidence = OperationInputParser.GetBoolean(root, "requireVerifiedEvidence", true);
             reqId = OperationInputParser.GetNullableString(root, "requestId")?.Trim() ?? ("review-" + Guid.NewGuid().ToString("N")[..10]);
             dryRun = OperationInputParser.GetBoolean(root, "dryRun", true) || request.DryRun;
         }

@@ -9,7 +9,12 @@ namespace BDTool.Core.Capabilities;
 /// </summary>
 public static class CapabilityRegistryFactory
 {
-    public static ICapabilityRegistry Create(IReadOnlyList<ProviderDescriptor> providers)
+    public static ICapabilityRegistry Create(IReadOnlyList<ProviderDescriptor> providers) =>
+        Create(providers, verifiedEntries: null);
+
+    public static ICapabilityRegistry Create(
+        IReadOnlyList<ProviderDescriptor> providers,
+        IReadOnlyDictionary<string, VerifiedCapabilityRecord>? verifiedEntries)
     {
         ArgumentNullException.ThrowIfNull(providers);
 
@@ -47,23 +52,52 @@ public static class CapabilityRegistryFactory
                     var declarations = new[] { definition.ProviderCapabilityId! }.Concat(definition.AdditionalRequirements)
                         .Select(id => (Id: id, Supported: provider.Capabilities.TryGetValue(id, out var enabled) && enabled))
                         .ToArray();
+                    var allDeclared = declarations.All(item => item.Supported);
+
+                    VerifiedCapabilityRecord? verifiedMatch = null;
+                    var allRuntimeVerified = false;
+                    if (allDeclared && verifiedEntries is not null && verifiedEntries.Count > 0)
+                    {
+                        allRuntimeVerified = declarations.All(item =>
+                            verifiedEntries.TryGetValue(
+                                ProjectVerifiedCapabilitiesStore.BuildKey(provider.Id, item.Id),
+                                out verifiedMatch));
+                    }
+
+                    var evidence = declarations.Select(item => new CapabilityEvidence
+                    {
+                        Kind = CapabilityEvidenceKinds.ProviderDeclaration,
+                        Reference = provider.Id + ":" + item.Id,
+                        Summary = item.Supported
+                            ? (allRuntimeVerified
+                                ? "Provider 声明支持该能力，且已在当前项目完成真实验证。"
+                                : "Provider 声明支持该能力；仍需按当前项目完成真实验证。")
+                            : "Provider 未声明该能力，不能进入执行路径。"
+                    }).ToList();
+
+                    if (allRuntimeVerified && verifiedMatch is not null)
+                    {
+                        evidence.Add(new CapabilityEvidence
+                        {
+                            Kind = CapabilityEvidenceKinds.RuntimeExecution,
+                            Reference = string.IsNullOrWhiteSpace(verifiedMatch.ActivityId)
+                                ? verifiedMatch.OperationId
+                                : "activity:" + verifiedMatch.ActivityId,
+                            Summary = $"已在当前项目成功执行操作 {verifiedMatch.OperationId} 并完成运行时核验。",
+                            VerifiedAtUtc = verifiedMatch.VerifiedAtUtc
+                        });
+                    }
+
                     var binding = new CapabilityBinding
                     {
                         ProviderId = provider.Id,
-                        Status = GetBindingStatus(provider, declarations.All(item => item.Supported)),
+                        Status = GetBindingStatus(provider, allDeclared, allRuntimeVerified),
                         ContractVersion = provider.ContractVersion,
                         ImplementationVersion = provider.ImplementationVersion,
                         UnityRange = provider.UnityRange,
                         Preconditions = new List<string>(definition.Preconditions),
                         Limits = new Dictionary<string, string>(provider.Limits, StringComparer.Ordinal),
-                        Evidence = declarations.Select(item => new CapabilityEvidence
-                        {
-                            Kind = CapabilityEvidenceKinds.ProviderDeclaration,
-                            Reference = provider.Id + ":" + item.Id,
-                            Summary = item.Supported
-                                ? "Provider 声明支持该能力；仍需按当前项目完成真实验证。"
-                                : "Provider 未声明该能力，不能进入执行路径。"
-                        }).ToList()
+                        Evidence = evidence
                     };
                     descriptor.Bindings.Add(binding);
                 }
@@ -77,18 +111,19 @@ public static class CapabilityRegistryFactory
         return new CapabilityRegistry(descriptors);
     }
 
-    private static string GetBindingStatus(ProviderDescriptor provider, bool declared)
+    private static string GetBindingStatus(ProviderDescriptor provider, bool declared, bool runtimeVerified)
     {
         if (!declared)
         {
             return CapabilityStatuses.Unsupported;
         }
 
-        // Workspace 能力的本地实现和契约测试在当前构建内闭环；Editor Provider
-        // 的声明仍需结合实际 Unity 项目验证，因此只报告 unverified。
-        return string.Equals(provider.Kind, ProviderKinds.Workspace, StringComparison.Ordinal)
-            ? CapabilityStatuses.Available
-            : CapabilityStatuses.Unverified;
+        if (runtimeVerified || string.Equals(provider.Kind, ProviderKinds.Workspace, StringComparison.Ordinal))
+        {
+            return CapabilityStatuses.Available;
+        }
+
+        return CapabilityStatuses.Unverified;
     }
 
     private static string AggregateStatus(IReadOnlyList<CapabilityBinding> bindings)
@@ -229,7 +264,17 @@ public static class CapabilityRegistryFactory
         Definition("formation.task-create", "Create task in Formation", "formation", "create", "在指定编队中创建新任务并绑定执行与审查席位。", CapabilityEffects.Write, CapabilityRiskLevels.R1, ProviderKinds.Workspace, CapabilityIds.WorkspaceWrite),
         Definition("formation.close", "Close Formation and release leases", "formation", "close", "归档或取消编队，并自动释放编队相关的工作区写租约。", CapabilityEffects.Write, CapabilityRiskLevels.R1, ProviderKinds.Workspace, CapabilityIds.WorkspaceWrite, supportsDryRun: true),
         Definition("workspace.symbols", "Query workspace C# symbols", "workspace", "symbols", "检索工作区 C# 类型、成员与符号定义。", CapabilityEffects.Read, CapabilityRiskLevels.R0, ProviderKinds.Workspace, CapabilityIds.WorkspaceRead),
-        Definition("workspace.rename-symbol", "Rename workspace C# symbol", "workspace", "refactor", "安全预览并重命名工作区 C# 符号引用。", CapabilityEffects.Write, CapabilityRiskLevels.R2, ProviderKinds.Workspace, CapabilityIds.WorkspaceWrite, supportsDryRun: true)
+        Definition("workspace.rename-symbol", "Rename workspace C# symbol", "workspace", "refactor", "安全预览并重命名工作区 C# 符号引用。", CapabilityEffects.Write, CapabilityRiskLevels.R2, ProviderKinds.Workspace, CapabilityIds.WorkspaceWrite, supportsDryRun: true),
+        Definition("project.console-clear", "Clear Unity Console", "diagnostics", "modify", "清空 Unity Editor Console 日志缓冲并可选重置增量游标。", CapabilityEffects.Write, CapabilityRiskLevels.R1, ProviderKinds.Editor, CapabilityIds.EditorConsoleClear, requiresEditor: true, supportsDryRun: true),
+        Definition(CapabilityIds.UnityEditorControl, "Control Unity Editor lifecycle", "unity", "control", "控制运行中的 Unity Editor 执行同步刷新、保存退出或受控重启。", CapabilityEffects.Write, CapabilityRiskLevels.R2, ProviderKinds.Editor, CapabilityIds.UnityEditorControl, requiresEditor: true, supportsDryRun: true),
+        Definition(CapabilityIds.UnityShaderManage, "Inspect and manage Unity Shaders", "asset", "shader", "查找 Shader、检视属性与编译诊断，以及切换材质/全局关键字。", CapabilityEffects.Write, CapabilityRiskLevels.R2, ProviderKinds.Editor, CapabilityIds.UnityShaderManage, requiresEditor: true, supportsDryRun: true),
+        Definition(CapabilityIds.UnityRenderSettings, "Inspect and update Render/Quality/Physics settings", "settings", "render", "读取与配置 Graphics/RenderPipeline、Quality、Lighting、Physics 与 Time 全局设置。", CapabilityEffects.Write, CapabilityRiskLevels.R2, ProviderKinds.Editor, CapabilityIds.UnityRenderSettings, requiresEditor: true, supportsDryRun: true),
+        Definition(CapabilityIds.UnityAssetCreate, "Create typed Unity assets", "asset", "create", "创建 RenderTexture、PhysicsMaterial、PhysicsMaterial2D、AnimationClip、AvatarMask 与 Cubemap 等核心资产。", CapabilityEffects.Write, CapabilityRiskLevels.R2, ProviderKinds.Editor, CapabilityIds.UnityAssetCreate, requiresEditor: true, supportsDryRun: true),
+        Definition(CapabilityIds.UnityPrefabVariant, "Create and inspect Prefab Variants", "prefab", "variant", "基于基础 Prefab 创建 Prefab Variant，或检视继承链与属性覆盖清单。", CapabilityEffects.Write, CapabilityRiskLevels.R2, ProviderKinds.Editor, CapabilityIds.UnityPrefabVariant, requiresEditor: true, supportsDryRun: true),
+        Definition(CapabilityIds.UnityBurstInspect, "Inspect Unity Burst configuration and jobs", "diagnostics", "burst", "反射扫描 Burst 编译选项与 [BurstCompile] Job（未安装时安全降级）。", CapabilityEffects.Read, CapabilityRiskLevels.R0, ProviderKinds.Editor, CapabilityIds.UnityBurstInspect, requiresEditor: true),
+        Definition(CapabilityIds.UnityEcsInspect, "Inspect Unity Entities Worlds and SubScenes", "diagnostics", "ecs", "反射扫描 Entities World、System 与 SubScene 状态（未安装时安全降级）。", CapabilityEffects.Read, CapabilityRiskLevels.R0, ProviderKinds.Editor, CapabilityIds.UnityEcsInspect, requiresEditor: true),
+        Definition(CapabilityIds.UnityProfilerAnalyze, "Analyze Unity Profiler frames and thresholds", "diagnostics", "profile", "在线采集或离线解析 Profiler 快照并计算 P50/P95/P99 与 GC 阈值。", CapabilityEffects.Read, CapabilityRiskLevels.R0, ProviderKinds.Workspace, CapabilityIds.WorkspaceRead),
+        Definition(CapabilityIds.UnityTestsParsePerformance, "Parse Unity Test Runner performance metrics", "tests", "analyze", "解析 NUnit XML / Performance Testing 报告并对比基线回归。", CapabilityEffects.Read, CapabilityRiskLevels.R0, ProviderKinds.Workspace, CapabilityIds.WorkspaceRead)
     };
 
     private static CapabilityDefinition Definition(

@@ -101,5 +101,41 @@ namespace BDTool.UnityAdapter.Akio
                 return CoreErrorMapper.ToEnvelope(exception);
             }
         }
+
+        [UnityCliTool(
+            "bdtool_core_console_clear",
+            Description = "Clear Unity Editor console logs and optionally reset incremental log cursor.",
+            Mutating = true)]
+        public static object ClearLogs(
+            [UnityCliArg("是否同时重置增量读取游标。")] bool resetCursor = true,
+            [UnityCliArg("是否仅预览而不实际清空。")] bool dryRun = false)
+        {
+            try
+            {
+                ConsoleClearResult result = new ConsoleDiagnosticService().ClearLogs(resetCursor, dryRun);
+                return new
+                {
+                    ok = true,
+                    data = new
+                    {
+                        cleared = result.Cleared,
+                        dryRun = result.DryRun,
+                        cursorReset = result.CursorReset,
+                        session = result.Session,
+                        beforeErrors = result.BeforeErrors,
+                        beforeWarnings = result.BeforeWarnings,
+                        beforeLogs = result.BeforeLogs,
+                        afterErrors = result.AfterErrors,
+                        afterWarnings = result.AfterWarnings,
+                        afterLogs = result.AfterLogs,
+                        message = result.Message
+                    }
+                };
+            }
+            catch (UnityCoreException exception)
+            {
+                return CoreErrorMapper.ToEnvelope(exception);
+            }
+        }
     }
 }

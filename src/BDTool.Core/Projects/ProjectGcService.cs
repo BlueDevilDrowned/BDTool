@@ -124,7 +124,7 @@ public sealed class ProjectGcService : IProjectGcService
             () => data.BackupsRemoved++,
             cancellationToken);
 
-        // 3. 清理过期 jobs
+        // 3. 清理过期 jobs 与历史非异步噪音 job
         var jobsDir = PathPolicy.ResolveRelativePath(projectRoot, ".bdtool/state/jobs");
         var jobCutoff = now - TimeSpan.FromDays(request.JobRetentionDays);
         CleanExpiredFiles(
@@ -137,6 +137,8 @@ public sealed class ProjectGcService : IProjectGcService
             errors,
             () => data.JobsRemoved++,
             cancellationToken);
+        await CleanNonAsyncNoiseJobsAsync(projectRoot, jobsDir, request.DryRun, data, errors, cancellationToken)
+            .ConfigureAwait(false);
 
         // 4. 归档空转僵尸 Formation
         if (request.ArchiveZombieFormations)
@@ -230,6 +232,88 @@ public sealed class ProjectGcService : IProjectGcService
         if (!dryRun && pruneEmptySubdirs)
         {
             PruneEmptySubdirectories(rootDir);
+        }
+    }
+
+    private static async Task CleanNonAsyncNoiseJobsAsync(
+        string projectRoot,
+        string jobsDir,
+        bool dryRun,
+        ProjectGcData data,
+        List<KernelError> errors,
+        CancellationToken cancellationToken)
+    {
+        if (!Directory.Exists(jobsDir) || PathPolicy.IsReparsePoint(jobsDir))
+        {
+            return;
+        }
+
+        var alreadyRemoved = new HashSet<string>(data.RemovedPaths, StringComparer.OrdinalIgnoreCase);
+        foreach (var file in EnumerateFilesSafely(jobsDir, cancellationToken))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!string.Equals(file.Extension, ".json", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var relPath = ToRelativePosixPath(projectRoot, file.FullName);
+            if (alreadyRemoved.Contains(relPath))
+            {
+                continue;
+            }
+
+            try
+            {
+                PathPolicy.EnsureNoReparsePoint(projectRoot, file.FullName);
+                var json = await ReadSharedTextAsync(file.FullName, cancellationToken).ConfigureAwait(false);
+                var node = JsonNode.Parse(json) as JsonObject;
+                if (node is null)
+                {
+                    continue;
+                }
+
+                var operationId = node["operationId"]?.GetValue<string>() ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(operationId) || BDTool.Contracts.Jobs.JobRecordingRules.IsJobBearingOperationId(operationId))
+                {
+                    continue;
+                }
+
+                // 仅清理已进入终态的非异步/只读噪音 Job；排队或运行中的任务绝不误删。
+                var statusRaw = node["status"]?.ToString() ?? string.Empty;
+                var isActive = string.Equals(statusRaw, "queued", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(statusRaw, "running", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(statusRaw, "0", StringComparison.Ordinal)
+                    || string.Equals(statusRaw, "1", StringComparison.Ordinal);
+                if (isActive)
+                {
+                    continue;
+                }
+
+                var length = file.Length;
+                if (!dryRun)
+                {
+                    file.Delete();
+                }
+
+                data.JobsRemoved++;
+                data.BytesReclaimed += length;
+                data.RemovedPaths.Add(relPath);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PathPolicyException or JsonException)
+            {
+                errors.Add(new KernelError
+                {
+                    Code = ErrorCodes.ExecutionFailed,
+                    Stage = "project.gc",
+                    Message = $"清理历史非异步 Job 失败 ({relPath})：{ex.Message}",
+                    Retryable = false
+                });
+            }
         }
     }
 

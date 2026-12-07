@@ -116,8 +116,8 @@ public sealed class DoctorHandler : IOperationHandler
         {
             result.Next = new NextAction
             {
-                Command = "bdtool run project.bootstrap --input-json '{\"dryRun\":false}'",
-                Description = "检测到项目接入配置或 Skills/Agents 存在漂移，建议运行 project.bootstrap 一键同步。"
+                Command = "bdtool run project.bootstrap --input-json '{\"installPlugins\":false,\"dryRun\":false}'",
+                Description = "检测到项目接入配置或 Skills/Agents 存在漂移，建议仅同步接入配置与 Skills/Agents（不改动 UPM 插件依赖）。"
             };
         }
         else if (currentEditor is null && _editorSlot is not null)

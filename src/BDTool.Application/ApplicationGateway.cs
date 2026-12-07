@@ -162,6 +162,7 @@ public sealed class ApplicationGateway : IApplicationGateway
 
         await TryRecordActivityAsync(record, dispatch.Result, dispatch.ProviderId, inputSummary).ConfigureAwait(false);
         await TryRecordJobAsync(record, dispatch.Result, dispatch.ProviderId).ConfigureAwait(false);
+        await TryRecordVerifiedCapabilitiesAsync(request, activity, dispatch.Result, dispatch.ProviderId).ConfigureAwait(false);
 
         return dispatch.Result;
     }
@@ -323,7 +324,8 @@ public sealed class ApplicationGateway : IApplicationGateway
                 }
             }
 
-            var result = await handler.ExecuteAsync(request, context, executionCts.Token).ConfigureAwait(false);
+            var handlerRequest = StripHolderIdForEditorHandlers(descriptor, request);
+            var result = await handler.ExecuteAsync(handlerRequest, context, executionCts.Token).ConfigureAwait(false);
             result ??= Failure(ErrorCodes.InternalError, "execution", "Handler 返回了空结果。");
 
             // Handler 会统一捕获 OperationCanceledException；这里根据令牌来源纠正为真实超时。
@@ -393,6 +395,69 @@ public sealed class ApplicationGateway : IApplicationGateway
                 await editorWriteLease.DisposeAsync().ConfigureAwait(false);
             }
         }
+    }
+
+    private static OperationRequest StripHolderIdForEditorHandlers(OperationDescriptor descriptor, OperationRequest request)
+    {
+        if (string.IsNullOrWhiteSpace(request.InputJson)
+            || !(string.Equals(descriptor.Effect, OperationEffects.EditorWrite, StringComparison.Ordinal)
+                 || string.Equals(descriptor.Effect, OperationEffects.Runtime, StringComparison.Ordinal))
+            || !request.InputJson.Contains("\"holderId\"", StringComparison.Ordinal))
+        {
+            return request;
+        }
+
+        try
+        {
+            var node = System.Text.Json.Nodes.JsonNode.Parse(request.InputJson) as System.Text.Json.Nodes.JsonObject;
+            if (node is null || !node.Remove("holderId"))
+            {
+                return request;
+            }
+
+            return new OperationRequest
+            {
+                OperationId = request.OperationId,
+                ProjectPath = request.ProjectPath,
+                InputJson = node.ToJsonString(),
+                TimeoutSeconds = request.TimeoutSeconds,
+                DryRun = request.DryRun
+            };
+        }
+        catch
+        {
+            return request;
+        }
+    }
+
+    private async Task TryRecordVerifiedCapabilitiesAsync(
+        OperationRequest request,
+        ActivityContext activity,
+        OperationResult result,
+        string providerId)
+    {
+        if (result.Status != OperationStatus.Completed
+            || IsEffectiveDryRun(request)
+            || _projectPath.Length == 0
+            || !Directory.Exists(_projectPath)
+            || string.IsNullOrWhiteSpace(providerId))
+        {
+            return;
+        }
+
+        var descriptor = _catalog.Find(request.OperationId);
+        if (descriptor is null || descriptor.RequiredCapabilities.Count == 0)
+        {
+            return;
+        }
+
+        await BDTool.Core.Capabilities.ProjectVerifiedCapabilitiesStore.TryRecordVerifiedAsync(
+            _projectPath,
+            providerId,
+            descriptor.RequiredCapabilities,
+            request.OperationId,
+            activity.ActivityId,
+            CancellationToken.None).ConfigureAwait(false);
     }
 
     private static bool RequiresEditorWriteLock(OperationDescriptor descriptor, OperationRequest request)

@@ -253,8 +253,19 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
         var diagnostics = ParseDiagnostics(combinedLines, projectRoot, "dotnet", maxDiagnostics, out var errorCount, out var warningCount);
         var exitCode = firstRun.ExitCode;
 
-        // Unity 生成的 .csproj 默认缺少 Temp/obj/*/project.assets.json；遇到 NETSDK1004 时先尝试离线/快速 restore，再回退 csc 直检。
-        if (exitCode != 0 && errorCount == 0 && combinedText.Contains("NETSDK1004", StringComparison.OrdinalIgnoreCase))
+        // Unity 生成的 .csproj 默认缺少 Temp/obj/*/project.assets.json；
+        // 注意 NETSDK1004 本身会被 ParseDiagnostics 计入 errorCount，因此只要存在 NETSDK1004 或仅有恢复类错误，就必须走 restore + csc 兜底。
+        var hasOnlyRestoreOrMsbuildErrors = diagnostics.Count > 0
+            && diagnostics.All(d =>
+                d.Code.StartsWith("NETSDK", StringComparison.OrdinalIgnoreCase)
+                || d.Code.StartsWith("MSB", StringComparison.OrdinalIgnoreCase)
+                || d.Code.StartsWith("NU", StringComparison.OrdinalIgnoreCase));
+        var needsRestoreFallback = exitCode != 0
+            && (combinedText.Contains("NETSDK1004", StringComparison.OrdinalIgnoreCase)
+                || errorCount == 0
+                || hasOnlyRestoreOrMsbuildErrors);
+
+        if (needsRestoreFallback)
         {
             var restoreRun = await RunDotnetCommandAsync(
                 projectRoot,
@@ -276,7 +287,13 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
                 }
             }
 
-            if (errorCount == 0 && exitCode != 0)
+            var stillNeedsCscFallback = exitCode != 0
+                && (errorCount == 0
+                    || diagnostics.All(d =>
+                        d.Code.StartsWith("NETSDK", StringComparison.OrdinalIgnoreCase)
+                        || d.Code.StartsWith("MSB", StringComparison.OrdinalIgnoreCase)
+                        || d.Code.StartsWith("NU", StringComparison.OrdinalIgnoreCase)));
+            if (stillNeedsCscFallback)
             {
                 var cscFallback = await TryDiagnoseViaDirectCscAsync(projectRoot, targetPath, maxDiagnostics, cancellationToken)
                     .ConfigureAwait(false);
@@ -391,8 +408,8 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
         int maxDiagnostics,
         CancellationToken cancellationToken)
     {
-        var csprojPath = ResolvePrimaryCsproj(projectRoot, targetPath);
-        if (csprojPath is null || !File.Exists(csprojPath))
+        var primaryCsproj = ResolvePrimaryCsproj(projectRoot, targetPath);
+        if (primaryCsproj is null || !File.Exists(primaryCsproj))
         {
             return null;
         }
@@ -403,102 +420,62 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
             return null;
         }
 
-        XDocument csproj;
-        try
-        {
-            csproj = XDocument.Parse(await File.ReadAllTextAsync(csprojPath, cancellationToken).ConfigureAwait(false));
-        }
-        catch
+        var orderedProjects = ResolveProjectGraph(projectRoot, primaryCsproj);
+        if (orderedProjects.Count == 0)
         {
             return null;
         }
-
-        var compileFiles = csproj.Descendants()
-            .Where(e => e.Name.LocalName == "Compile")
-            .Select(e => e.Attribute("Include")?.Value)
-            .Where(v => !string.IsNullOrWhiteSpace(v))
-            .Select(v => Path.GetFullPath(Path.Combine(projectRoot, v!)))
-            .Where(File.Exists)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        if (compileFiles.Count == 0)
-        {
-            return null;
-        }
-
-        var references = csproj.Descendants()
-            .Where(e => e.Name.LocalName == "Reference")
-            .Select(e => e.Elements().FirstOrDefault(c => c.Name.LocalName == "HintPath")?.Value)
-            .Where(v => !string.IsNullOrWhiteSpace(v) && File.Exists(v))
-            .Select(v => v!)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        var defineConstants = csproj.Descendants()
-            .Where(e => e.Name.LocalName == "DefineConstants")
-            .Select(e => e.Value)
-            .FirstOrDefault() ?? string.Empty;
-
-        var allowUnsafe = csproj.Descendants()
-            .Where(e => e.Name.LocalName == "AllowUnsafeBlocks")
-            .Any(e => string.Equals(e.Value.Trim(), "true", StringComparison.OrdinalIgnoreCase));
 
         var tempDir = Path.Combine(Path.GetTempPath(), "bdtool-csc-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempDir);
         try
         {
-            var rspPath = Path.Combine(tempDir, "compile.rsp");
-            var outDll = Path.Combine(tempDir, "probe.dll");
-            var rspLines = new List<string>
-            {
-                "-nologo",
-                "-noconfig",
-                "-nostdlib+",
-                "-t:library",
-                $"-out:\"{outDll}\""
-            };
-            if (allowUnsafe)
-            {
-                rspLines.Add("-unsafe+");
-            }
+            var builtProjectOutputs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var aggregatedDiagnostics = new List<UnityCompileDiagnosticItem>();
+            var totalErrors = 0;
+            var totalWarnings = 0;
+            var lastExitCode = 0;
+            string? lastRspName = null;
 
-            foreach (var def in defineConstants.Split([';', ',', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            foreach (var csprojPath in orderedProjects)
             {
-                if (!def.StartsWith('$'))
+                cancellationToken.ThrowIfCancellationRequested();
+                var outcome = await CompileSingleCsprojWithCscAsync(
+                    projectRoot,
+                    csprojPath,
+                    cscDllPath,
+                    tempDir,
+                    builtProjectOutputs,
+                    maxDiagnostics,
+                    cancellationToken).ConfigureAwait(false);
+                if (outcome is null)
                 {
-                    rspLines.Add($"-define:{def}");
+                    continue;
+                }
+
+                lastRspName = outcome.RspFileName;
+                if (outcome.ExitCode != 0)
+                {
+                    lastExitCode = outcome.ExitCode;
+                }
+
+                totalErrors += outcome.ErrorCount;
+                totalWarnings += outcome.WarningCount;
+                foreach (var item in outcome.Diagnostics)
+                {
+                    if (aggregatedDiagnostics.Count < maxDiagnostics)
+                    {
+                        aggregatedDiagnostics.Add(item);
+                    }
                 }
             }
 
-            // 尝试附带 Unity 或 .NET SDK 的 netstandard.dll / mscorlib 基础引用。
-            foreach (var baseRef in FindNetStandardFallbackRefs(references))
-            {
-                rspLines.Add($"-r:\"{baseRef}\"");
-            }
-
-            foreach (var r in references)
-            {
-                rspLines.Add($"-r:\"{r}\"");
-            }
-
-            foreach (var f in compileFiles)
-            {
-                rspLines.Add($"\"{f}\"");
-            }
-
-            await File.WriteAllLinesAsync(rspPath, rspLines, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
-            var cscRun = await RunDotnetCommandAsync(
-                projectRoot,
-                [cscDllPath, $"@{rspPath}"],
-                cancellationToken).ConfigureAwait(false);
-            if (cscRun.ErrorResult is not null)
+            if (lastRspName is null)
             {
                 return null;
             }
 
-            var cscLines = SplitLines(cscRun.Stdout).Concat(SplitLines(cscRun.Stderr));
-            var diagnostics = ParseDiagnostics(cscLines, projectRoot, "csc-fallback", maxDiagnostics, out var errorCount, out var warningCount);
-            if (errorCount == 0 && cscRun.ExitCode != 0)
+            if (totalErrors == 0 && lastExitCode != 0)
             {
                 return null;
             }
@@ -510,21 +487,328 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
                 {
                     ProjectPath = projectRoot,
                     ModeUsed = "dotnet-csc",
-                    HasErrors = errorCount > 0 || cscRun.ExitCode != 0,
-                    ErrorCount = errorCount,
-                    WarningCount = warningCount,
-                    BuildCommandRan = $"dotnet \"{Path.GetFileName(cscDllPath)}\" @{Path.GetFileName(rspPath)}",
-                    ExitCode = cscRun.ExitCode,
-                    Diagnostics = diagnostics,
-                    Summary = errorCount > 0
-                        ? $"离线 csc 兜底检测到 {errorCount} 个编译错误、{warningCount} 个警告（返回 {diagnostics.Count} 条明细）。"
-                        : $"离线 csc 兜底编译通过（警告={warningCount}）。"
+                    HasErrors = totalErrors > 0 || lastExitCode != 0,
+                    ErrorCount = totalErrors,
+                    WarningCount = totalWarnings,
+                    BuildCommandRan = $"dotnet \"{Path.GetFileName(cscDllPath)}\" @{lastRspName}",
+                    ExitCode = lastExitCode,
+                    Diagnostics = aggregatedDiagnostics,
+                    Summary = totalErrors > 0
+                        ? $"离线 csc 兜底检测到 {totalErrors} 个编译错误、{totalWarnings} 个警告（返回 {aggregatedDiagnostics.Count} 条明细）。"
+                        : $"离线 csc 兜底编译通过（警告={totalWarnings}）。"
                 }
             };
         }
         finally
         {
             try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    private sealed record SingleCscOutcome(
+        string RspFileName,
+        int ExitCode,
+        int ErrorCount,
+        int WarningCount,
+        List<UnityCompileDiagnosticItem> Diagnostics);
+
+    private async Task<SingleCscOutcome?> CompileSingleCsprojWithCscAsync(
+        string projectRoot,
+        string csprojPath,
+        string cscDllPath,
+        string tempDir,
+        Dictionary<string, string> builtProjectOutputs,
+        int maxDiagnostics,
+        CancellationToken cancellationToken)
+    {
+        XDocument csproj;
+        try
+        {
+            csproj = XDocument.Parse(await File.ReadAllTextAsync(csprojPath, cancellationToken).ConfigureAwait(false));
+        }
+        catch
+        {
+            return null;
+        }
+
+        var csprojDir = Path.GetDirectoryName(csprojPath) ?? projectRoot;
+        var compileFiles = ResolveCompileFiles(csproj, csprojDir, projectRoot);
+        if (compileFiles.Count == 0)
+        {
+            return null;
+        }
+
+        var references = new List<string>();
+        var seenFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddReference(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+            {
+                return;
+            }
+
+            var fileName = Path.GetFileName(path);
+            if (seenFileNames.Add(fileName))
+            {
+                references.Add(path);
+            }
+        }
+
+        foreach (var refEl in csproj.Descendants().Where(e => e.Name.LocalName == "ProjectReference"))
+        {
+            var inc = refEl.Attribute("Include")?.Value;
+            if (string.IsNullOrWhiteSpace(inc))
+            {
+                continue;
+            }
+
+            var refCsproj = Path.GetFullPath(Path.Combine(csprojDir, inc.Replace('\\', Path.DirectorySeparatorChar)));
+            if (builtProjectOutputs.TryGetValue(refCsproj, out var builtDll))
+            {
+                AddReference(builtDll);
+            }
+        }
+
+        foreach (var refEl in csproj.Descendants().Where(e => e.Name.LocalName == "Reference"))
+        {
+            var hint = refEl.Elements().FirstOrDefault(c => c.Name.LocalName == "HintPath")?.Value;
+            if (string.IsNullOrWhiteSpace(hint))
+            {
+                continue;
+            }
+
+            var resolved = Path.IsPathRooted(hint)
+                ? hint
+                : Path.GetFullPath(Path.Combine(csprojDir, hint.Replace('\\', Path.DirectorySeparatorChar)));
+            AddReference(resolved);
+        }
+
+        foreach (var baseRef in FindNetStandardFallbackRefs(references))
+        {
+            AddReference(baseRef);
+        }
+
+        var defineConstants = csproj.Descendants()
+            .Where(e => e.Name.LocalName == "DefineConstants")
+            .Select(e => e.Value)
+            .FirstOrDefault() ?? string.Empty;
+
+        var allowUnsafe = csproj.Descendants()
+            .Where(e => e.Name.LocalName == "AllowUnsafeBlocks")
+            .Any(e => string.Equals(e.Value.Trim(), "true", StringComparison.OrdinalIgnoreCase));
+
+        var langVersion = csproj.Descendants()
+            .Where(e => e.Name.LocalName == "LangVersion")
+            .Select(e => e.Value.Trim())
+            .FirstOrDefault(v => !string.IsNullOrWhiteSpace(v) && !v.StartsWith('$'));
+
+        var nullableMode = csproj.Descendants()
+            .Where(e => e.Name.LocalName == "Nullable")
+            .Select(e => e.Value.Trim().ToLowerInvariant())
+            .FirstOrDefault(v => v is "enable" or "warnings" or "annotations");
+
+        var asmName = csproj.Descendants()
+            .Where(e => e.Name.LocalName == "AssemblyName")
+            .Select(e => e.Value.Trim())
+            .FirstOrDefault(v => !string.IsNullOrWhiteSpace(v))
+            ?? Path.GetFileNameWithoutExtension(csprojPath);
+        var safeAsmName = string.Concat(asmName.Select(ch => char.IsLetterOrDigit(ch) || ch is '_' or '.' or '-' ? ch : '_'));
+        var rspName = $"{safeAsmName}.rsp";
+        var rspPath = Path.Combine(tempDir, rspName);
+        var outDll = Path.Combine(tempDir, $"{safeAsmName}.dll");
+
+        var rspLines = new List<string>
+        {
+            "-nologo",
+            "-noconfig",
+            "-nostdlib+",
+            "-t:library",
+            $"-out:\"{outDll}\""
+        };
+        if (allowUnsafe)
+        {
+            rspLines.Add("-unsafe+");
+        }
+
+        if (!string.IsNullOrWhiteSpace(langVersion))
+        {
+            rspLines.Add($"-langversion:{langVersion}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(nullableMode))
+        {
+            rspLines.Add("-nullable+");
+        }
+
+        foreach (var def in defineConstants.Split([';', ',', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (!def.StartsWith('$'))
+            {
+                rspLines.Add($"-define:{def}");
+            }
+        }
+
+        foreach (var r in references)
+        {
+            rspLines.Add($"-r:\"{r}\"");
+        }
+
+        foreach (var f in compileFiles)
+        {
+            rspLines.Add($"\"{f}\"");
+        }
+
+        await File.WriteAllLinesAsync(rspPath, rspLines, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+        var cscRun = await RunDotnetCommandAsync(
+            projectRoot,
+            [cscDllPath, $"@{rspPath}"],
+            cancellationToken).ConfigureAwait(false);
+        if (cscRun.ErrorResult is not null)
+        {
+            return null;
+        }
+
+        if (cscRun.ExitCode == 0 && File.Exists(outDll))
+        {
+            builtProjectOutputs[Path.GetFullPath(csprojPath)] = outDll;
+        }
+
+        var cscLines = SplitLines(cscRun.Stdout).Concat(SplitLines(cscRun.Stderr));
+        var diagnostics = ParseDiagnostics(cscLines, projectRoot, "csc-fallback", maxDiagnostics, out var errorCount, out var warningCount);
+        return new SingleCscOutcome(rspName, cscRun.ExitCode, errorCount, warningCount, diagnostics);
+    }
+
+    private static List<string> ResolveProjectGraph(string projectRoot, string rootCsproj)
+    {
+        var ordered = new List<string>();
+        var visiting = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void Visit(string csprojPath)
+        {
+            var full = Path.GetFullPath(csprojPath);
+            if (visited.Contains(full) || visiting.Contains(full) || !File.Exists(full))
+            {
+                return;
+            }
+
+            visiting.Add(full);
+            try
+            {
+                var doc = XDocument.Load(full);
+                var dir = Path.GetDirectoryName(full) ?? projectRoot;
+                foreach (var refEl in doc.Descendants().Where(e => e.Name.LocalName == "ProjectReference"))
+                {
+                    var inc = refEl.Attribute("Include")?.Value;
+                    if (string.IsNullOrWhiteSpace(inc))
+                    {
+                        continue;
+                    }
+
+                    var target = Path.GetFullPath(Path.Combine(dir, inc.Replace('\\', Path.DirectorySeparatorChar)));
+                    Visit(target);
+                }
+            }
+            catch
+            {
+            }
+
+            visiting.Remove(full);
+            visited.Add(full);
+            ordered.Add(full);
+        }
+
+        Visit(rootCsproj);
+        return ordered;
+    }
+
+    private static List<string> ResolveCompileFiles(XDocument csproj, string csprojDir, string projectRoot)
+    {
+        var files = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var explicitIncludes = csproj.Descendants()
+            .Where(e => e.Name.LocalName == "Compile")
+            .Select(e => e.Attribute("Include")?.Value)
+            .Where(v => !string.IsNullOrWhiteSpace(v))
+            .ToList();
+
+        foreach (var raw in explicitIncludes)
+        {
+            var spec = raw!.Replace('\\', Path.DirectorySeparatorChar);
+            if (spec.Contains('*') || spec.Contains('?'))
+            {
+                foreach (var matched in ExpandSimpleWildcard(csprojDir, spec))
+                {
+                    files.Add(matched);
+                }
+            }
+            else
+            {
+                var abs = Path.GetFullPath(Path.Combine(csprojDir, spec));
+                if (!File.Exists(abs) && !string.Equals(csprojDir, projectRoot, StringComparison.OrdinalIgnoreCase))
+                {
+                    abs = Path.GetFullPath(Path.Combine(projectRoot, spec));
+                }
+
+                if (File.Exists(abs))
+                {
+                    files.Add(abs);
+                }
+            }
+        }
+
+        var isSdkStyle = csproj.Root?.Attribute("Sdk") is not null;
+        var enableDefaultItems = !csproj.Descendants()
+            .Where(e => e.Name.LocalName == "EnableDefaultCompileItems")
+            .Any(e => string.Equals(e.Value.Trim(), "false", StringComparison.OrdinalIgnoreCase));
+
+        if (explicitIncludes.Count == 0 && isSdkStyle && enableDefaultItems && Directory.Exists(csprojDir))
+        {
+            foreach (var cs in Directory.EnumerateFiles(csprojDir, "*.cs", SearchOption.AllDirectories))
+            {
+                var rel = Path.GetRelativePath(csprojDir, cs);
+                if (!rel.StartsWith("obj" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+                    && !rel.StartsWith("bin" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                {
+                    files.Add(Path.GetFullPath(cs));
+                }
+            }
+        }
+
+        foreach (var rem in csproj.Descendants()
+                     .Where(e => e.Name.LocalName == "Compile")
+                     .Select(e => e.Attribute("Remove")?.Value)
+                     .Where(v => !string.IsNullOrWhiteSpace(v)))
+        {
+            var abs = Path.GetFullPath(Path.Combine(csprojDir, rem!.Replace('\\', Path.DirectorySeparatorChar)));
+            files.Remove(abs);
+        }
+
+        return files.OrderBy(f => f, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    private static IEnumerable<string> ExpandSimpleWildcard(string baseDir, string pattern)
+    {
+        if (!Directory.Exists(baseDir))
+        {
+            yield break;
+        }
+
+        var normalized = pattern.Replace('\\', '/');
+        if (normalized.EndsWith("/**/*.cs", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalized, "**/*.cs", StringComparison.OrdinalIgnoreCase))
+        {
+            var prefix = normalized.EndsWith("/**/*.cs", StringComparison.OrdinalIgnoreCase)
+                ? normalized[..^"/**/*.cs".Length]
+                : string.Empty;
+            var root = string.IsNullOrWhiteSpace(prefix) ? baseDir : Path.Combine(baseDir, prefix.Replace('/', Path.DirectorySeparatorChar));
+            if (Directory.Exists(root))
+            {
+                foreach (var f in Directory.EnumerateFiles(root, "*.cs", SearchOption.AllDirectories))
+                {
+                    yield return Path.GetFullPath(f);
+                }
+            }
         }
     }
 

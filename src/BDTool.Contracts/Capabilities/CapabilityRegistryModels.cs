@@ -47,6 +47,7 @@ namespace BDTool.Contracts.Capabilities
         public const string ProviderDeclaration = "provider-declaration";
         public const string AutomatedTest = "automated-test";
         public const string IsolatedUnity = "isolated-unity";
+        public const string RuntimeExecution = "runtime-execution";
     }
 
     /// <summary>能力的单条可审查证据。</summary>

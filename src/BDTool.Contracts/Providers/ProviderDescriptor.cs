@@ -66,6 +66,7 @@ namespace BDTool.Contracts.Providers
         public const string EditorToolWrite = "editor.tool.write";
         public const string EditorConsoleStatus = "editor.console.status";
         public const string EditorConsoleGet = "editor.console.get";
+        public const string EditorConsoleClear = "editor.console.clear";
         public const string UnityAssetDependencies = "unity.asset.dependencies";
         public const string UnitySceneInspect = "unity.scene.inspect";
         public const string UnitySceneOpen = "unity.scene.open";
@@ -123,6 +124,15 @@ namespace BDTool.Contracts.Providers
         public const string UnityAssetImporter = "unity.asset.importer";
         public const string UnityAssetUsages = "unity.asset.usages";
         public const string UnityAssetRefactor = "unity.asset.refactor";
+        public const string UnityEditorControl = "unity.editor.control";
+        public const string UnityShaderManage = "unity.shader.manage";
+        public const string UnityRenderSettings = "unity.render.settings";
+        public const string UnityAssetCreate = "unity.asset.create";
+        public const string UnityPrefabVariant = "unity.prefab.variant";
+        public const string UnityBurstInspect = "unity.burst.inspect";
+        public const string UnityEcsInspect = "unity.ecs.inspect";
+        public const string UnityProfilerAnalyze = "unity.profiler.analyze";
+        public const string UnityTestsParsePerformance = "unity.tests.parse-performance";
         public const string EditorJob = "editor.job";
         public const string EditorCancel = "editor.cancel";
     }

@@ -21,6 +21,14 @@ public sealed class FileMcpJsonRegistration
     public const string ConfigRelativePath = ".mcp.json";
     private const string ServerKey = "bdtool";
 
+    private static readonly (string Key, string? Profile)[] ManagedProfiles =
+    [
+        (ServerKey, null),
+        ("bdtool_implementer", "implementer"),
+        ("bdtool_reviewer", "reviewer"),
+        ("bdtool_coordinator", "coordinator")
+    ];
+
     private static readonly JsonSerializerOptions WriteOptions = new() { WriteIndented = true };
 
     private readonly string _projectRoot;
@@ -145,12 +153,15 @@ public sealed class FileMcpJsonRegistration
 
             var servers = docObj["mcpServers"]?.AsObject() ?? new JsonObject();
             docObj["mcpServers"] = servers;
-            servers[ServerKey] = new JsonObject
+            foreach (var (key, profile) in ManagedProfiles)
             {
-                ["command"] = "dotnet",
-                ["args"] = CreateDesiredArgs(),
-                ["cwd"] = _projectRoot
-            };
+                servers[key] = new JsonObject
+                {
+                    ["command"] = "dotnet",
+                    ["args"] = CreateDesiredArgs(profile),
+                    ["cwd"] = _projectRoot
+                };
+            }
 
             var bytes = Encoding.UTF8.GetBytes(docObj.ToJsonString(WriteOptions) + "\n");
             var expectedSha = ComputeSha256(bytes);
@@ -219,22 +230,27 @@ public sealed class FileMcpJsonRegistration
         PathPolicy.EnsureNoReparsePoint(_projectRoot, _configPath);
         var rev = ComputeSha256(bytes);
         var doc = ParseJsonObject(bytes);
-        var bdtool = doc["mcpServers"]?[ServerKey]?.AsObject();
-        var currentCommand = bdtool?["command"]?.ToString() ?? string.Empty;
-        var currentCwd = bdtool?["cwd"]?.ToString() ?? string.Empty;
-        var desiredArgsJson = CreateDesiredArgs().ToJsonString();
-        var currentArgsJson = bdtool?["args"]?.ToJsonString() ?? string.Empty;
-
-        var hasChanges = !string.Equals(currentCommand, "dotnet", StringComparison.Ordinal)
-                         || !string.Equals(currentCwd, _projectRoot, StringComparison.OrdinalIgnoreCase)
-                         || !string.Equals(currentArgsJson, desiredArgsJson, StringComparison.Ordinal);
-
-        if (hasChanges)
+        var servers = doc["mcpServers"]?.AsObject();
+        var hasChanges = false;
+        foreach (var (key, profile) in ManagedProfiles)
         {
-            changes.Add(new CodexMcpFieldChange(
-                "mcpServers.bdtool",
-                string.IsNullOrWhiteSpace(currentCwd) ? "(missing)" : currentCwd,
-                _projectRoot));
+            var entry = servers?[key]?.AsObject();
+            var currentCommand = entry?["command"]?.ToString() ?? string.Empty;
+            var currentCwd = entry?["cwd"]?.ToString() ?? string.Empty;
+            var desiredArgsJson = CreateDesiredArgs(profile).ToJsonString();
+            var currentArgsJson = entry?["args"]?.ToJsonString() ?? string.Empty;
+
+            var entryChanged = !string.Equals(currentCommand, "dotnet", StringComparison.Ordinal)
+                               || !string.Equals(currentCwd, _projectRoot, StringComparison.OrdinalIgnoreCase)
+                               || !string.Equals(currentArgsJson, desiredArgsJson, StringComparison.Ordinal);
+            if (entryChanged)
+            {
+                hasChanges = true;
+                changes.Add(new CodexMcpFieldChange(
+                    "mcpServers." + key,
+                    string.IsNullOrWhiteSpace(currentCwd) ? "(missing)" : currentCwd,
+                    _projectRoot));
+            }
         }
 
         return (rev, hasChanges, changes, doc);
@@ -261,20 +277,34 @@ public sealed class FileMcpJsonRegistration
         try
         {
             var doc = ParseJsonObject(readBackBytes);
-            var bdtool = doc["mcpServers"]?[ServerKey]?.AsObject();
-            if (bdtool is null)
+            var servers = doc["mcpServers"]?.AsObject();
+            if (servers is null)
             {
                 return false;
             }
 
-            var command = bdtool["command"]?.ToString() ?? string.Empty;
-            var cwd = bdtool["cwd"]?.ToString() ?? string.Empty;
-            var desiredArgsJson = CreateDesiredArgs().ToJsonString();
-            var argsJson = bdtool["args"]?.ToJsonString() ?? string.Empty;
+            foreach (var (key, profile) in ManagedProfiles)
+            {
+                var entry = servers[key]?.AsObject();
+                if (entry is null)
+                {
+                    return false;
+                }
 
-            return string.Equals(command, "dotnet", StringComparison.Ordinal)
-                   && string.Equals(cwd, _projectRoot, StringComparison.Ordinal)
-                   && string.Equals(argsJson, desiredArgsJson, StringComparison.Ordinal);
+                var command = entry["command"]?.ToString() ?? string.Empty;
+                var cwd = entry["cwd"]?.ToString() ?? string.Empty;
+                var desiredArgsJson = CreateDesiredArgs(profile).ToJsonString();
+                var argsJson = entry["args"]?.ToJsonString() ?? string.Empty;
+
+                if (!string.Equals(command, "dotnet", StringComparison.Ordinal)
+                    || !string.Equals(cwd, _projectRoot, StringComparison.Ordinal)
+                    || !string.Equals(argsJson, desiredArgsJson, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException)
         {
@@ -282,8 +312,10 @@ public sealed class FileMcpJsonRegistration
         }
     }
 
-    private JsonArray CreateDesiredArgs() =>
-        new(_serverAssemblyPath, "--project", _projectRoot, "--editor-provider", _editorProvider);
+    private JsonArray CreateDesiredArgs(string? profile = null) =>
+        string.IsNullOrWhiteSpace(profile)
+            ? new JsonArray(_serverAssemblyPath, "--project", _projectRoot, "--editor-provider", _editorProvider)
+            : new JsonArray(_serverAssemblyPath, "--project", _projectRoot, "--editor-provider", _editorProvider, "--profile", profile);
 
     private static JsonObject ParseJsonObject(byte[] bytes)
     {

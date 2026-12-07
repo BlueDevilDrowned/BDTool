@@ -33,12 +33,12 @@ bdtool init --dry-run --json
 
 通过 BDTool / `bdtool-mcp` 推进工程任务时，按以下 4 个阶段依次执行：
 
-1. **探查对齐**：`system.doctor` + `project.context` + `workspace.list` / `workspace.search` / `workspace.read` + `git.status`
+1. **探查对齐**：`system.doctor` + `project.context` + `workspace.list` / `workspace.search` / `workspace.read` / `workspace.symbols`（支持 `mode="semantic"`）+ `git.status`
    - 读取 `project.context` 的 `data.collaboration`：若 `hostSubagentDispatchSupported=false`，立即以 `single-coordinator-sequential` 单协调者顺序推进（或 `dispatchMode="Manual"` + `formation.task-claim`），禁止阻塞或伪造 `agentId`/`sessionId`。
-   - 若启用多智能体编队，叶子写入操作必须传入 `holderId`（对应 `seatId`）并遵循 `writePaths` 与 `workspace.lease`；Unity Editor 写操作与测试运行由协调者或单一验证席位串行执行。
-2. **局部实现**：代码优先使用 `workspace.patch`（配合 `expectedSha256` CAS 与 `dryRun` Diff 预览，必要时 `workspace.apply`）；Unity 资产与场景使用对应 `unity.*` / `workflow.*`
-3. **编译与真实验证**：`project.console-status` / `project.console-get` → `unity.tests.run` / `unity.screenshot.capture` / `unity.runtime.interact` → `workflow.validate-build`
-4. **审查交付**：`git.diff` + `Activity` / `Proof` / `activityIds` / `testJobIds` / `artifactPaths` 审计汇总 → 人工审批或 Reviewer 验收（高风险改动前建议 `git.checkpoint` 建立还原点）
+   - 若启用多智能体编队，请按角色绑定 `.mcp.json` / `.codex/config.toml` 中注册的 `bdtool_implementer` / `bdtool_reviewer` / `bdtool_coordinator` Profile；所有 `workspace.*` 与 Unity `editor-write` / `runtime` 写操作必须传入 `holderId`（对应 `seatId`）并遵循 `writePaths` 与 `workspace.lease`。
+2. **局部实现**：代码优先使用 `workspace.patch`（配合 `expectedSha256` CAS 与 `dryRun` Diff 预览，必要时 `workspace.apply` 或 `workspace.rename-symbol` 语义模式）；Unity 资产与场景使用对应 `unity.*` / `workflow.*`
+3. **编译与真实验证**：`project.console-clear`（清理历史残留）→ `project.console-status` / `project.console-get` / `unity.compile.diagnose` → `unity.tests.run` / `unity.tests.parse-performance` / `unity.profiler.analyze` / `unity.screenshot.capture` / `unity.runtime.interact` → `workflow.validate-build`
+4. **审查交付**：`git.diff` + `Activity` / `Proof` / `activityIds` / `testJobIds` / `artifactPaths` 审计汇总 → `formation.task-review`（默认开启 `requireVerifiedEvidence=true`）人工审批或 Reviewer 验收（高风险改动前建议 `git.checkpoint` 建立还原点）
 
 需要选择操作时，查询当前 CLI 的公开操作目录与能力注册表：
 

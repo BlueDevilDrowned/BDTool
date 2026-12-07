@@ -16,6 +16,7 @@ internal static class AkioConsoleProtocol
 {
     internal const string StatusToolName = "bdtool_core_console_status";
     internal const string GetToolName = "bdtool_core_console_get";
+    internal const string ClearToolName = "bdtool_core_console_clear";
 
     public static void ValidateStatusInput(string inputJson)
     {
@@ -54,6 +55,36 @@ internal static class AkioConsoleProtocol
 
         return root.GetRawText();
     }
+
+    public static string NormalizeClearInput(string inputJson, out bool dryRun)
+    {
+        using var document = JsonDocument.Parse(string.IsNullOrWhiteSpace(inputJson) ? "{}" : inputJson);
+        var root = document.RootElement;
+        if (root.ValueKind != JsonValueKind.Object)
+        {
+            throw new EditorException(
+                ErrorCodes.InvalidArgument,
+                "Console 清理参数必须是 JSON 对象。",
+                new Dictionary<string, string>(StringComparer.Ordinal) { ["stage"] = "input" });
+        }
+
+        foreach (var prop in root.EnumerateObject())
+        {
+            if (prop.Name is not ("resetCursor" or "dryRun"))
+            {
+                throw new EditorException(
+                    ErrorCodes.InvalidArgument,
+                    "Console 清理参数包含未知字段：" + prop.Name,
+                    new Dictionary<string, string>(StringComparer.Ordinal) { ["stage"] = "input" });
+            }
+        }
+
+        dryRun = root.TryGetProperty("dryRun", out var dryEl) && dryEl.ValueKind == JsonValueKind.True;
+        return root.GetRawText();
+    }
+
+    public static string UnwrapClear(JsonElement root, string stage) =>
+        AkioCoreEnvelopeProtocol.UnwrapDataRawText(root, stage, ClearToolName);
 
     public static string UnwrapStatus(JsonElement root, string stage)
     {

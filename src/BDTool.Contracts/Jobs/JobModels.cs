@@ -82,4 +82,48 @@ namespace BDTool.Contracts.Jobs
         public bool IsTerminal { get; set; }
         public string Message { get; set; } = string.Empty;
     }
+
+    /// <summary>
+    /// 共享的 Job 持久化判定规则（供网关录制与 project.gc 历史噪音清理共用）。
+    /// </summary>
+    public static class JobRecordingRules
+    {
+        private static readonly HashSet<string> s_jobBearingOperationIds = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "unity.tests.run",
+            "unity.build.validate",
+            "unity.screenshot.capture",
+            "unity.trace.session",
+            "unity.addressables.build",
+            "unity.editor.control",
+            "workflow.validate-build",
+            "workflow.author-script",
+            "workflow.verify-animator",
+            "workflow.profile-performance",
+            "workflow.runtime-debug",
+            "workflow.safe-edit-prefab",
+            "workflow.modify-component"
+        };
+
+        public static bool IsExcludedOperationId(string? operationId)
+        {
+            if (string.IsNullOrEmpty(operationId))
+            {
+                return true;
+            }
+
+            return operationId.StartsWith("job.", StringComparison.Ordinal)
+                || operationId.EndsWith(".status", StringComparison.Ordinal);
+        }
+
+        public static bool IsJobBearingOperationId(string? operationId)
+        {
+            if (string.IsNullOrEmpty(operationId) || IsExcludedOperationId(operationId))
+            {
+                return false;
+            }
+
+            return s_jobBearingOperationIds.Contains(operationId);
+        }
+    }
 }

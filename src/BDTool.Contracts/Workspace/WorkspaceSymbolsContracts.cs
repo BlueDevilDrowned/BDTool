@@ -20,6 +20,9 @@ namespace BDTool.Contracts.Workspace
         public string Query { get; set; } = string.Empty;
         public string Glob { get; set; } = "**/*.cs";
         public int MaxResults { get; set; } = 200;
+        public string Mode { get; set; } = "lexical";
+        public string? TargetType { get; set; }
+        public int? Arity { get; set; }
     }
 
     public sealed class WorkspaceSymbolDefinition
@@ -45,6 +48,7 @@ namespace BDTool.Contracts.Workspace
     {
         public string Action { get; set; } = string.Empty;
         public string Query { get; set; } = string.Empty;
+        public string ModeUsed { get; set; } = "lexical";
         public List<WorkspaceSymbolDefinition> Definitions { get; set; } = new List<WorkspaceSymbolDefinition>();
         public List<WorkspaceSymbolReference> References { get; set; } = new List<WorkspaceSymbolReference>();
         public bool Truncated { get; set; }
@@ -60,6 +64,9 @@ namespace BDTool.Contracts.Workspace
         public bool DryRun { get; set; } = true;
         public string? HolderId { get; set; }
         public Dictionary<string, string>? ExpectedFileSha256s { get; set; }
+        public string Mode { get; set; } = "lexical";
+        public string? TargetType { get; set; }
+        public int? Arity { get; set; }
     }
 
     public sealed class WorkspaceRenameFileDiff
@@ -75,6 +82,7 @@ namespace BDTool.Contracts.Workspace
     {
         public string OldName { get; set; } = string.Empty;
         public string NewName { get; set; } = string.Empty;
+        public string ModeUsed { get; set; } = "lexical";
         public bool DryRun { get; set; }
         public int FilesChanged { get; set; }
         public int TotalReplacements { get; set; }

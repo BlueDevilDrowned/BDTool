@@ -26,6 +26,22 @@ namespace BDTool.Contracts.Projects
         public bool? CompilationFailed { get; set; }
     }
 
+    /// <summary>project.console-clear 清空 Unity Console 返回数据。</summary>
+    public sealed class ProjectConsoleClearData
+    {
+        public bool Cleared { get; set; }
+        public bool DryRun { get; set; }
+        public bool CursorReset { get; set; }
+        public string Session { get; set; } = string.Empty;
+        public int BeforeErrors { get; set; }
+        public int BeforeWarnings { get; set; }
+        public int BeforeLogs { get; set; }
+        public int AfterErrors { get; set; }
+        public int AfterWarnings { get; set; }
+        public int AfterLogs { get; set; }
+        public string Message { get; set; } = string.Empty;
+    }
+
     /// <summary>脱敏后的 Console 条目；不暴露上游堆栈正文、机器绝对路径或原始响应字段。</summary>
     public sealed class ProjectConsoleLogEntry
     {

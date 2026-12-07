@@ -46,6 +46,10 @@ namespace BDTool.Contracts.Operations
             "unity.compile.diagnose",
             "unity.editor.discover",
             "unity.editor.connect",
+            "unity.burst.inspect",
+            "unity.ecs.inspect",
+            "unity.profiler.analyze",
+            "unity.tests.parse-performance",
             "workflow.validate-build"
         };
 
@@ -65,6 +69,9 @@ namespace BDTool.Contracts.Operations
             "unity.compile.diagnose",
             "unity.editor.discover",
             "unity.editor.connect",
+            "unity.burst.inspect",
+            "unity.ecs.inspect",
+            "unity.profiler.analyze",
             "job.list",
             "job.status",
             "formation.status",

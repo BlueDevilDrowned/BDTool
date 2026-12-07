@@ -101,6 +101,6 @@ bdtool run workspace.fingerprint --input-json '{"relativePaths":["Assets/Prefabs
 
 ## 高频工程与配置能力索引（经 `operations describe <id>` 查看实时 Schema）
 
-- **Unity 关联与插件/项目配置**：`unity.editor.discover`、`unity.editor.launch`、`unity.package.list`/`install`/`remove`、`unity.plugin.setup`、`unity.project.settings`、`project.bootstrap`
-- **脚本编译、资产与组件**：`unity.script.create`、`unity.script.recompile`、`unity.script.attach`、`workflow.author-script`、`unity.asset.find`、`unity.gameobject.component-remove`
-- **场景/Prefab/测试/构建/Trace**：`unity.scene.*`、`unity.gameobject.*`、`unity.prefab.*`、`unity.tests.*`、`unity.build.*`、`unity.trace.*`、`unity.animator.controller`、`unity.profiler.snapshot`、`unity.runtime.playmode`
+- **Unity 关联与插件/项目配置**：`unity.editor.discover`、`unity.editor.launch`、`unity.editor.control`（refresh/save_and_quit/restart）、`unity.package.list`/`install`/`remove`、`unity.plugin.setup`、`unity.project.settings`、`unity.render.settings`、`project.bootstrap`
+- **脚本编译、资产与组件**：`unity.script.create`、`unity.script.recompile`、`unity.script.attach`、`workflow.author-script`、`unity.asset.find`/`create`、`unity.shader.manage`、`unity.gameobject.component-remove`、`project.console-clear`
+- **场景/Prefab/DOTS/性能/测试/Trace**：`unity.scene.*`、`unity.gameobject.*`、`unity.prefab.*`（含 `unity.prefab.variant`）、`unity.burst.inspect`、`unity.ecs.inspect`、`unity.profiler.analyze`、`unity.tests.*`（含 `unity.tests.parse-performance`）、`unity.build.*`、`unity.trace.*`、`unity.animator.controller`、`unity.profiler.snapshot`、`unity.runtime.playmode`

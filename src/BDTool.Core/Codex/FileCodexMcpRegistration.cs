@@ -25,11 +25,21 @@ public sealed class FileCodexMcpRegistration : ICodexMcpRegistration
     private const string ServerAssemblyFileName = "bdtool-mcp.dll";
     private const string MissingChangeValue = "(missing)";
     private const string PresentChangeValue = "(present)";
-    private const string CommandField = "mcp_servers.bdtool.command";
-    private const string ArgsField = "mcp_servers.bdtool.args";
-    private const string CwdField = "mcp_servers.bdtool.cwd";
     private const string TargetSection = "mcp_servers.bdtool";
     private const int MaxConfigBytes = 1024 * 1024;
+
+    private static readonly (string SectionName, string? Profile)[] ManagedSections =
+    [
+        (TargetSection, null),
+        ("mcp_servers.bdtool_implementer", "implementer"),
+        ("mcp_servers.bdtool_reviewer", "reviewer"),
+        ("mcp_servers.bdtool_coordinator", "coordinator")
+    ];
+
+    private sealed record ManagedSectionDesired(
+        string SectionName,
+        string RawArgs,
+        IReadOnlyDictionary<string, string> Values);
 
     private const string ProjectNotFoundMessage = "项目目录不存在。";
     private const string InvalidServerAssemblyMessage = "BDTool MCP 程序集路径无效。";
@@ -46,8 +56,7 @@ public sealed class FileCodexMcpRegistration : ICodexMcpRegistration
     private readonly string _configPath;
     private readonly string _serverAssemblyPath;
     private readonly bool _serverAssemblyPathValid;
-    private readonly string _desiredArgs;
-    private readonly IReadOnlyDictionary<string, string> _desiredValues;
+    private readonly IReadOnlyList<ManagedSectionDesired> _managedSections;
 
     /// <summary>
     /// 绑定项目根和组合层提供的 MCP 程序集绝对路径。程序集存在性在每次操作前检查，
@@ -70,19 +79,31 @@ public sealed class FileCodexMcpRegistration : ICodexMcpRegistration
         var normalizedProvider = string.IsNullOrWhiteSpace(editorProvider)
             ? "auto"
             : editorProvider.Trim().ToLowerInvariant();
-        _desiredArgs = "["
-            + QuoteTomlString(_serverAssemblyPath)
-            + ", \"--project\", "
-            + QuoteTomlString(_projectRoot)
-            + ", \"--editor-provider\", "
-            + QuoteTomlString(normalizedProvider)
-            + "]";
-        _desiredValues = new Dictionary<string, string>(StringComparer.Ordinal)
+        var specs = new List<ManagedSectionDesired>(ManagedSections.Length);
+        foreach (var (sectionName, profile) in ManagedSections)
         {
-            ["command"] = "\"dotnet\"",
-            ["args"] = _desiredArgs,
-            ["cwd"] = QuoteTomlString(_projectRoot)
-        };
+            var rawArgs = "["
+                + QuoteTomlString(_serverAssemblyPath)
+                + ", \"--project\", "
+                + QuoteTomlString(_projectRoot)
+                + ", \"--editor-provider\", "
+                + QuoteTomlString(normalizedProvider)
+                + (string.IsNullOrWhiteSpace(profile)
+                    ? string.Empty
+                    : ", \"--profile\", " + QuoteTomlString(profile))
+                + "]";
+            specs.Add(new ManagedSectionDesired(
+                sectionName,
+                rawArgs,
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["command"] = "\"dotnet\"",
+                    ["args"] = rawArgs,
+                    ["cwd"] = QuoteTomlString(_projectRoot)
+                }));
+        }
+
+        _managedSections = specs;
     }
 
     public async Task<OperationResult<CodexMcpRegistrationPreview>> PreviewAsync(
@@ -318,11 +339,7 @@ public sealed class FileCodexMcpRegistration : ICodexMcpRegistration
         var revision = HashHex(bytes);
         var text = DecodeUtf8(bytes, out var hasBom);
         var document = ParseToml(text, hasBom);
-        var kind = document.HasAllManagedKeys
-            && _desiredValues.All(pair => string.Equals(
-                document.Values.GetValueOrDefault(pair.Key),
-                pair.Value,
-                StringComparison.Ordinal))
+        var kind = IsFullyManaged(document)
             ? ConfigKind.Managed
             : ConfigKind.Existing;
         return new ConfigState(kind, revision, bytes, document);
@@ -382,26 +399,51 @@ public sealed class FileCodexMcpRegistration : ICodexMcpRegistration
             : null;
     }
 
-    private IReadOnlyList<CodexMcpFieldChange> BuildChanges(TomlDocument? document)
+    private bool IsFullyManaged(TomlDocument document)
     {
-        var changes = new List<CodexMcpFieldChange>(3);
-        foreach (var key in new[] { "command", "args", "cwd" })
+        foreach (var spec in _managedSections)
         {
-            if (document?.Values.TryGetValue(key, out var current) == true
-                && string.Equals(current, _desiredValues[key], StringComparison.Ordinal))
+            if (!document.Sections.TryGetValue(spec.SectionName, out var sectionDoc)
+                || !sectionDoc.HasAllManagedKeys)
             {
-                continue;
+                return false;
             }
 
-            changes.Add(new CodexMcpFieldChange(
-                key switch
+            foreach (var pair in spec.Values)
+            {
+                if (!string.Equals(
+                        sectionDoc.Values.GetValueOrDefault(pair.Key),
+                        pair.Value,
+                        StringComparison.Ordinal))
                 {
-                    "command" => CommandField,
-                    "args" => ArgsField,
-                    _ => CwdField
-                },
-                document?.Values.ContainsKey(key) == true ? PresentChangeValue : MissingChangeValue,
-                key == "command" ? "dotnet" : key == "args" ? _desiredArgs : _projectRoot));
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private IReadOnlyList<CodexMcpFieldChange> BuildChanges(TomlDocument? document)
+    {
+        var changes = new List<CodexMcpFieldChange>(_managedSections.Count * 3);
+        foreach (var spec in _managedSections)
+        {
+            TomlSectionDocument? sectionDoc = null;
+            document?.Sections.TryGetValue(spec.SectionName, out sectionDoc);
+            foreach (var key in new[] { "command", "args", "cwd" })
+            {
+                if (sectionDoc?.Values.TryGetValue(key, out var current) == true
+                    && string.Equals(current, spec.Values[key], StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                changes.Add(new CodexMcpFieldChange(
+                    spec.SectionName + "." + key,
+                    sectionDoc?.Values.ContainsKey(key) == true ? PresentChangeValue : MissingChangeValue,
+                    key == "command" ? "dotnet" : key == "args" ? spec.RawArgs : _projectRoot));
+            }
         }
 
         return changes;
@@ -417,60 +459,84 @@ public sealed class FileCodexMcpRegistration : ICodexMcpRegistration
         var document = state.Document ?? throw new TomlConfigurationException();
         var lines = document.Lines.Select(line => new TomlLine(line.Content, line.Ending)).ToList();
         var newline = document.Newline;
-        if (!document.HasTargetSection)
+
+        var existingSpecs = _managedSections
+            .Where(spec => document.Sections.ContainsKey(spec.SectionName))
+            .Select(spec => (Spec: spec, Section: document.Sections[spec.SectionName]))
+            .OrderByDescending(item => item.Section.SectionEndIndex)
+            .ToList();
+
+        foreach (var (spec, sectionDoc) in existingSpecs)
         {
-            var existing = string.Concat(lines.Select(line => line.Content + line.Ending));
-            if (existing.Length > 0 && !existing.EndsWith("\n", StringComparison.Ordinal))
+            foreach (var pair in sectionDoc.KeyLines)
             {
-                existing += newline;
+                var line = lines[pair.Value];
+                line.Content = pair.Key switch
+                {
+                    "command" => "command = " + spec.Values["command"],
+                    "args" => "args = " + spec.Values["args"],
+                    "cwd" => "cwd = " + spec.Values["cwd"],
+                    _ => line.Content
+                };
             }
 
-            var section = "[" + TargetSection + "]" + newline
-                + "command = " + _desiredValues["command"] + newline
-                + "args = " + _desiredValues["args"] + newline
-                + "cwd = " + _desiredValues["cwd"] + newline;
-            return EncodeUtf8(existing + section, document.HasBom);
-        }
-
-        foreach (var pair in document.KeyLines)
-        {
-            var line = lines[pair.Value];
-            line.Content = pair.Key switch
+            var missing = new[] { "command", "args", "cwd" }
+                .Where(key => !sectionDoc.KeyLines.ContainsKey(key))
+                .ToArray();
+            if (missing.Length > 0)
             {
-                "command" => "command = " + _desiredValues["command"],
-                "args" => "args = " + _desiredValues["args"],
-                "cwd" => "cwd = " + _desiredValues["cwd"],
-                _ => line.Content
-            };
-        }
+                var insertion = sectionDoc.SectionEndIndex;
+                if (insertion > 0 && insertion <= lines.Count && lines[insertion - 1].Ending.Length == 0)
+                {
+                    lines[insertion - 1].Ending = newline;
+                }
 
-        var missing = new[] { "command", "args", "cwd" }
-            .Where(key => !document.KeyLines.ContainsKey(key))
-            .ToArray();
-        if (missing.Length > 0)
-        {
-            var insertion = document.SectionEndIndex;
-            if (insertion > 0 && insertion <= lines.Count && lines[insertion - 1].Ending.Length == 0)
-            {
-                lines[insertion - 1].Ending = newline;
+                var additions = missing.Select(key => new TomlLine(
+                    key + " = " + spec.Values[key], newline));
+                lines.InsertRange(insertion, additions);
             }
-
-            var additions = missing.Select(key => new TomlLine(
-                key + " = " + _desiredValues[key], newline));
-            lines.InsertRange(insertion, additions);
         }
 
         var result = string.Concat(lines.Select(line => line.Content + line.Ending));
+        foreach (var spec in _managedSections)
+        {
+            if (document.Sections.ContainsKey(spec.SectionName))
+            {
+                continue;
+            }
+
+            if (result.Length > 0 && !result.EndsWith("\n", StringComparison.Ordinal))
+            {
+                result += newline;
+            }
+
+            result += "[" + spec.SectionName + "]" + newline
+                + "command = " + spec.Values["command"] + newline
+                + "args = " + spec.Values["args"] + newline
+                + "cwd = " + spec.Values["cwd"] + newline;
+        }
+
         return EncodeUtf8(result, document.HasBom);
     }
 
     private byte[] BuildNewConfigBytes()
     {
-        var text = "[" + TargetSection + "]\n"
-            + "command = " + _desiredValues["command"] + "\n"
-            + "args = " + _desiredValues["args"] + "\n"
-            + "cwd = " + _desiredValues["cwd"] + "\n";
-        return EncodeUtf8(text, hasBom: false);
+        var sb = new StringBuilder();
+        for (var i = 0; i < _managedSections.Count; i++)
+        {
+            if (i > 0)
+            {
+                sb.Append('\n');
+            }
+
+            var spec = _managedSections[i];
+            sb.Append('[').Append(spec.SectionName).Append("]\n")
+              .Append("command = ").Append(spec.Values["command"]).Append('\n')
+              .Append("args = ").Append(spec.Values["args"]).Append('\n')
+              .Append("cwd = ").Append(spec.Values["cwd"]).Append('\n');
+        }
+
+        return EncodeUtf8(sb.ToString(), hasBom: false);
     }
 
     private async Task<string> CreateBackupAsync(
@@ -529,38 +595,43 @@ public sealed class FileCodexMcpRegistration : ICodexMcpRegistration
     private static TomlDocument ParseToml(string text, bool hasBom)
     {
         var lines = SplitLines(text);
-        var targetSections = new List<int>();
-        var keyLines = new Dictionary<string, int>(StringComparer.Ordinal);
-        var values = new Dictionary<string, string>(StringComparer.Ordinal);
-        var targetStart = -1;
-        var targetEnd = lines.Count;
-        var currentSection = string.Empty;
+        var managedSectionNames = new HashSet<string>(
+            ManagedSections.Select(s => s.SectionName),
+            StringComparer.Ordinal);
+        var sections = new Dictionary<string, MutableSection>(StringComparer.Ordinal);
+        string? activeManagedSection = null;
 
         for (var index = 0; index < lines.Count; index++)
         {
             var content = lines[index].Content;
             if (TryReadSection(content, out var section))
             {
-                if (string.Equals(section, TargetSection, StringComparison.Ordinal))
+                if (activeManagedSection is not null
+                    && sections.TryGetValue(activeManagedSection, out var prevSec)
+                    && prevSec.EndIndex == lines.Count)
                 {
-                    targetSections.Add(index);
-                    if (targetSections.Count > 1)
+                    prevSec.EndIndex = index;
+                }
+
+                if (managedSectionNames.Contains(section))
+                {
+                    if (sections.ContainsKey(section))
                     {
                         throw new TomlConfigurationException();
                     }
 
-                    targetStart = index;
+                    sections[section] = new MutableSection(lines.Count);
+                    activeManagedSection = section;
                 }
-                else if (targetStart >= 0 && targetEnd == lines.Count)
+                else
                 {
-                    targetEnd = index;
+                    activeManagedSection = null;
                 }
 
-                currentSection = section;
                 continue;
             }
 
-            if (!string.Equals(currentSection, TargetSection, StringComparison.Ordinal))
+            if (activeManagedSection is null)
             {
                 continue;
             }
@@ -583,25 +654,23 @@ public sealed class FileCodexMcpRegistration : ICodexMcpRegistration
                 continue;
             }
 
-            if (!keyLines.TryAdd(key, index))
+            var sec = sections[activeManagedSection];
+            if (!sec.KeyLines.TryAdd(key, index))
             {
                 throw new TomlConfigurationException();
             }
 
-            values[key] = value;
+            sec.Values[key] = value;
         }
 
-        if (targetStart >= 0 && targetEnd == lines.Count)
-        {
-            targetEnd = lines.Count;
-        }
+        var immutableSections = sections.ToDictionary(
+            pair => pair.Key,
+            pair => new TomlSectionDocument(pair.Value.KeyLines, pair.Value.Values, pair.Value.EndIndex),
+            StringComparer.Ordinal);
 
         return new TomlDocument(
             lines,
-            keyLines,
-            values,
-            targetStart >= 0,
-            targetEnd,
+            immutableSections,
             hasBom,
             FindNewline(lines));
     }
@@ -839,20 +908,29 @@ public sealed class FileCodexMcpRegistration : ICodexMcpRegistration
         public string Ending { get; set; }
     }
 
-    private sealed record TomlDocument(
-        IReadOnlyList<TomlLine> Lines,
+    private sealed class MutableSection(int endIndex)
+    {
+        public Dictionary<string, int> KeyLines { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, string> Values { get; } = new(StringComparer.Ordinal);
+        public int EndIndex { get; set; } = endIndex;
+    }
+
+    private sealed record TomlSectionDocument(
         IReadOnlyDictionary<string, int> KeyLines,
         IReadOnlyDictionary<string, string> Values,
-        bool HasTargetSection,
-        int SectionEndIndex,
-        bool HasBom,
-        string Newline)
+        int SectionEndIndex)
     {
-        public bool HasAllManagedKeys => HasTargetSection
-            && KeyLines.ContainsKey("command")
+        public bool HasAllManagedKeys =>
+            KeyLines.ContainsKey("command")
             && KeyLines.ContainsKey("args")
             && KeyLines.ContainsKey("cwd");
     }
+
+    private sealed record TomlDocument(
+        IReadOnlyList<TomlLine> Lines,
+        IReadOnlyDictionary<string, TomlSectionDocument> Sections,
+        bool HasBom,
+        string Newline);
 
     private sealed record ConfigState(
         ConfigKind Kind,

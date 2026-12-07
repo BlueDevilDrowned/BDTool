@@ -19,7 +19,7 @@ namespace BDTool.Operations.Workspace;
 public sealed class WorkspaceSymbolsHandler(IWorkspaceCSharpSymbolService? symbolService = null) : IOperationHandler
 {
     public const string StableOperationId = "workspace.symbols";
-    private static readonly string[] s_allowed = ["action", "query", "glob", "maxResults"];
+    private static readonly string[] s_allowed = ["action", "query", "glob", "maxResults", "mode", "targetType", "arity"];
     private readonly IWorkspaceCSharpSymbolService _symbolService = symbolService ?? new CSharpSymbolService();
 
     public string OperationId => StableOperationId;
@@ -53,13 +53,35 @@ public sealed class WorkspaceSymbolsHandler(IWorkspaceCSharpSymbolService? symbo
                 throw new OperationInputException("maxResults 必须在 1 到 2000 之间。");
             }
 
+            var modeRaw = OperationInputParser.GetNullableString(root, "mode")?.Trim();
+            var mode = string.IsNullOrEmpty(modeRaw) ? "lexical" : modeRaw.ToLowerInvariant();
+            if (mode is not ("lexical" or "semantic"))
+            {
+                throw new OperationInputException("mode 仅支持 lexical 或 semantic。");
+            }
+
+            var targetType = OperationInputParser.GetNullableString(root, "targetType")?.Trim();
+            int? arity = null;
+            if (root.TryGetProperty("arity", out var arityEl) && arityEl.ValueKind != JsonValueKind.Null)
+            {
+                if (arityEl.ValueKind != JsonValueKind.Number || !arityEl.TryGetInt32(out var arityVal) || arityVal < 0)
+                {
+                    throw new OperationInputException("arity 必须是非负整数。");
+                }
+
+                arity = arityVal;
+            }
+
             symbolsRequest = new WorkspaceSymbolsRequest
             {
                 ProjectPath = request.ProjectPath,
                 Action = action,
                 Query = query,
                 Glob = glob,
-                MaxResults = maxResults
+                MaxResults = maxResults,
+                Mode = mode,
+                TargetType = string.IsNullOrWhiteSpace(targetType) ? null : targetType,
+                Arity = arity
             };
         }
         catch (OperationInputException ex)
@@ -104,7 +126,10 @@ public sealed class WorkspaceRenameSymbolHandler(
         "glob",
         "holderId",
         "expectedFileSha256s",
-        "dryRun"
+        "dryRun",
+        "mode",
+        "targetType",
+        "arity"
     ];
 
     private readonly IWorkspaceCSharpSymbolService _symbolService = symbolService ?? new CSharpSymbolService();
@@ -133,6 +158,24 @@ public sealed class WorkspaceRenameSymbolHandler(
                 OperationInputParser.GetNullableString(root, "holderId"));
             var expectedShaMap = ParseExpectedShaMap(root);
             var dryRun = OperationInputParser.GetBoolean(root, "dryRun", true) || request.DryRun;
+            var modeRaw = OperationInputParser.GetNullableString(root, "mode")?.Trim();
+            var mode = string.IsNullOrEmpty(modeRaw) ? "lexical" : modeRaw.ToLowerInvariant();
+            if (mode is not ("lexical" or "semantic"))
+            {
+                throw new OperationInputException("mode 仅支持 lexical 或 semantic。");
+            }
+
+            var targetType = OperationInputParser.GetNullableString(root, "targetType")?.Trim();
+            int? arity = null;
+            if (root.TryGetProperty("arity", out var arityEl) && arityEl.ValueKind != JsonValueKind.Null)
+            {
+                if (arityEl.ValueKind != JsonValueKind.Number || !arityEl.TryGetInt32(out var arityVal) || arityVal < 0)
+                {
+                    throw new OperationInputException("arity 必须是非负整数。");
+                }
+
+                arity = arityVal;
+            }
 
             renameRequest = new WorkspaceRenameSymbolRequest
             {
@@ -142,7 +185,10 @@ public sealed class WorkspaceRenameSymbolHandler(
                 Glob = glob,
                 DryRun = dryRun,
                 HolderId = holderId,
-                ExpectedFileSha256s = expectedShaMap
+                ExpectedFileSha256s = expectedShaMap,
+                Mode = mode,
+                TargetType = string.IsNullOrWhiteSpace(targetType) ? null : targetType,
+                Arity = arity
             };
         }
         catch (OperationInputException ex)
@@ -165,7 +211,10 @@ public sealed class WorkspaceRenameSymbolHandler(
                         Glob = renameRequest.Glob,
                         DryRun = true,
                         HolderId = renameRequest.HolderId,
-                        ExpectedFileSha256s = renameRequest.ExpectedFileSha256s
+                        ExpectedFileSha256s = renameRequest.ExpectedFileSha256s,
+                        Mode = renameRequest.Mode,
+                        TargetType = renameRequest.TargetType,
+                        Arity = renameRequest.Arity
                     };
 
                 var preview = await _symbolService.RenameSymbolAsync(previewRequest, cancellationToken)

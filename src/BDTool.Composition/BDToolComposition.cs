@@ -210,8 +210,8 @@ public static class BDToolComposition
             editor,
             initialEditorDescriptor);
 
-        // 能力注册表只读取公开 Provider 描述；它不触发 Provider 调用，也不把底层工具数量当作 available。
-        var capabilityRegistry = new DynamicCapabilityRegistry(() => editorSlot.CurrentProviders);
+        // 能力注册表只读取公开 Provider 描述与项目已核验能力快照；它不触发 Provider 调用，也不把底层工具数量当作 available。
+        var capabilityRegistry = new DynamicCapabilityRegistry(() => editorSlot.CurrentProviders, projectPath);
 
         // 一致性校验保证目录不会谎报可用，也不会遗漏已注册 Handler。
         var handlers = new OperationHandlerRegistry();
@@ -231,6 +231,7 @@ public static class BDToolComposition
         handlers.Register(new ProjectInspectHandler());
         handlers.Register(new ProjectConsoleStatusHandler());
         handlers.Register(new ProjectConsoleGetHandler());
+        handlers.Register(new ProjectConsoleClearHandler());
         handlers.Register(new UnityAssetDependenciesHandler());
         handlers.Register(new UnitySceneInspectHandler());
         handlers.Register(new UnitySceneOpenHandler());
@@ -315,6 +316,16 @@ public static class BDToolComposition
         handlers.Register(new UnitySceneModifyHandler());
         handlers.Register(new UnityRuntimeInteractHandler());
         handlers.Register(new UnityEditorMenuHandler());
+        handlers.Register(new UnityEditorControlHandler(unityEnvironment, editorSlot));
+        handlers.Register(new UnityShaderManageHandler());
+        handlers.Register(new UnityRenderSettingsHandler());
+        handlers.Register(new UnityAssetCreateHandler());
+        handlers.Register(new UnityPrefabVariantHandler());
+        handlers.Register(new UnityBurstInspectHandler());
+        handlers.Register(new UnityEcsInspectHandler());
+        var perfAnalysisService = new UnityPerformanceAnalysisService();
+        handlers.Register(new UnityProfilerAnalyzeHandler(perfAnalysisService));
+        handlers.Register(new UnityTestsParsePerformanceHandler(perfAnalysisService));
         handlers.Register(new WorkspacePatchHandler(leaseService));
         handlers.Register(new WorkspaceListHandler());
         handlers.Register(new WorkspaceMoveHandler(leaseService));
@@ -1374,13 +1385,16 @@ public static class BDToolComposition
     private sealed class DynamicCapabilityRegistry : ICapabilityRegistry
     {
         private readonly Func<IReadOnlyList<ProviderDescriptor>> _providerSource;
+        private readonly string _projectPath;
         private readonly object _lock = new();
         private IReadOnlyList<ProviderDescriptor>? _cachedProviders;
+        private long _cachedVerifiedStamp = -1;
         private ICapabilityRegistry? _cachedRegistry;
 
-        public DynamicCapabilityRegistry(Func<IReadOnlyList<ProviderDescriptor>> providerSource)
+        public DynamicCapabilityRegistry(Func<IReadOnlyList<ProviderDescriptor>> providerSource, string projectPath = "")
         {
             _providerSource = providerSource;
+            _projectPath = projectPath ?? string.Empty;
         }
 
         public IReadOnlyList<CapabilityDescriptor> List(Contracts.Capabilities.CapabilityQuery query) =>
@@ -1392,12 +1406,17 @@ public static class BDToolComposition
         private ICapabilityRegistry GetRegistry()
         {
             var current = _providerSource();
+            var verifiedStamp = ProjectVerifiedCapabilitiesStore.GetVersionStamp(_projectPath);
             lock (_lock)
             {
-                if (_cachedRegistry is null || !ReferenceEquals(_cachedProviders, current))
+                if (_cachedRegistry is null
+                    || !ReferenceEquals(_cachedProviders, current)
+                    || _cachedVerifiedStamp != verifiedStamp)
                 {
                     _cachedProviders = current;
-                    _cachedRegistry = CapabilityRegistryFactory.Create(current);
+                    _cachedVerifiedStamp = verifiedStamp;
+                    var verifiedSnapshot = ProjectVerifiedCapabilitiesStore.LoadSnapshot(_projectPath);
+                    _cachedRegistry = CapabilityRegistryFactory.Create(current, verifiedSnapshot);
                 }
 
                 return _cachedRegistry;

@@ -41,4 +41,19 @@ namespace BDTool.UnityCore
         public bool HasStackTrace { get; set; }
         public bool Seeded { get; set; }
     }
+
+    public sealed class ConsoleClearResult
+    {
+        public bool Cleared { get; set; }
+        public bool DryRun { get; set; }
+        public bool CursorReset { get; set; }
+        public string Session { get; set; } = string.Empty;
+        public int BeforeErrors { get; set; }
+        public int BeforeWarnings { get; set; }
+        public int BeforeLogs { get; set; }
+        public int AfterErrors { get; set; }
+        public int AfterWarnings { get; set; }
+        public int AfterLogs { get; set; }
+        public string Message { get; set; } = string.Empty;
+    }
 }

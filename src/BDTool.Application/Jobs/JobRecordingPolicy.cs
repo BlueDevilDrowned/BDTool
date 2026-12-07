@@ -1,6 +1,7 @@
 using System;
 using BDTool.Contracts;
 using BDTool.Contracts.Activity;
+using BDTool.Contracts.Jobs;
 using BDTool.Contracts.Operations;
 using BDTool.Contracts.Unity;
 
@@ -12,22 +13,6 @@ namespace BDTool.Application.Jobs;
 /// </summary>
 public static class JobRecordingPolicy
 {
-    private static readonly HashSet<string> s_jobBearingOperationIds = new(StringComparer.Ordinal)
-    {
-        "unity.tests.run",
-        "unity.build.validate",
-        "unity.screenshot.capture",
-        "unity.trace.session",
-        "unity.addressables.build",
-        "workflow.validate-build",
-        "workflow.author-script",
-        "workflow.verify-animator",
-        "workflow.profile-performance",
-        "workflow.runtime-debug",
-        "workflow.safe-edit-prefab",
-        "workflow.modify-component"
-    };
-
     public static bool ShouldRecordJob(
         ActivityRecord activity,
         OperationResult result,
@@ -37,8 +22,7 @@ public static class JobRecordingPolicy
         ArgumentNullException.ThrowIfNull(result);
 
         var operationId = activity.OperationId ?? string.Empty;
-        if (operationId.StartsWith("job.", StringComparison.Ordinal)
-            || operationId.EndsWith(".status", StringComparison.Ordinal))
+        if (JobRecordingRules.IsExcludedOperationId(operationId))
         {
             return false;
         }
@@ -54,6 +38,6 @@ public static class JobRecordingPolicy
             return true;
         }
 
-        return s_jobBearingOperationIds.Contains(operationId);
+        return JobRecordingRules.IsJobBearingOperationId(operationId);
     }
 }

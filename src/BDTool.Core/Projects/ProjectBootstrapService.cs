@@ -514,6 +514,13 @@ public sealed class ProjectBootstrapService : IProjectBootstrapService
                 var codexBackupDir = PathPolicy.ResolveRelativePath(projectRoot, ".bdtool/backups/codex");
                 foreach (var legacy in Directory.EnumerateFiles(codexDir, "config.toml.bak.*", SearchOption.TopDirectoryOnly))
                 {
+                    var info = new FileInfo(legacy);
+                    if (info.Exists && info.Length == 0)
+                    {
+                        File.Delete(legacy);
+                        continue;
+                    }
+
                     Directory.CreateDirectory(codexBackupDir);
                     var dest = Path.Combine(codexBackupDir, Path.GetFileName(legacy));
                     if (!File.Exists(dest))
@@ -530,6 +537,13 @@ public sealed class ProjectBootstrapService : IProjectBootstrapService
             var mcpBackupDir = PathPolicy.ResolveRelativePath(projectRoot, ".bdtool/backups/mcp");
             foreach (var legacy in Directory.EnumerateFiles(projectRoot, ".mcp.json.bak.*", SearchOption.TopDirectoryOnly))
             {
+                var info = new FileInfo(legacy);
+                if (info.Exists && info.Length == 0)
+                {
+                    File.Delete(legacy);
+                    continue;
+                }
+
                 Directory.CreateDirectory(mcpBackupDir);
                 var dest = Path.Combine(mcpBackupDir, Path.GetFileName(legacy));
                 if (!File.Exists(dest))

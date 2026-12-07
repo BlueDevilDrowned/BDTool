@@ -105,6 +105,14 @@ public sealed class CSharpSymbolService : IWorkspaceCSharpSymbolService
         }
 
         var query = request.Query.Trim();
+        var mode = NormalizeSemanticMode(request.Mode, request.TargetType, request.Arity);
+        var targetType = string.IsNullOrWhiteSpace(request.TargetType) ? null : request.TargetType.Trim();
+        var arity = request.Arity;
+        if (arity is < 0)
+        {
+            throw new WorkspaceException(ErrorCodes.InvalidArgument, "arity 必须是非负整数。");
+        }
+
         var glob = GlobMatcher.Parse(string.IsNullOrEmpty(request.Glob) ? "**/*.cs" : request.Glob);
         var projectRoot = ResolveExistingProjectRoot(request.ProjectPath);
         var files = WalkCSharpFiles(projectRoot, glob, cancellationToken);
@@ -115,6 +123,7 @@ public sealed class CSharpSymbolService : IWorkspaceCSharpSymbolService
         var truncated = false;
         var maxResults = request.MaxResults;
 
+        var fileSnapshots = new List<(WalkedCSharpFile File, SafeFileRead Read, List<CsToken> Tokens)>();
         foreach (var file in files)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -127,33 +136,43 @@ public sealed class CSharpSymbolService : IWorkspaceCSharpSymbolService
             }
 
             scannedFiles++;
-            var lines = SplitLines(read.Text);
             var tokens = CSharpLexer.Tokenize(read.Text);
+            fileSnapshots.Add((file, read, tokens));
+        }
+
+        SemanticIndex? semanticIndex = string.Equals(mode, "semantic", StringComparison.Ordinal)
+            ? CSharpSemanticMatcher.BuildIndex(fileSnapshots.Select(s => (s.Read.Text, s.File.RelativePath, s.Tokens)))
+            : null;
+
+        foreach (var (file, read, tokens) in fileSnapshots)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var lines = SplitLines(read.Text);
 
             if (action == "references")
             {
-                foreach (var token in tokens)
-                {
-                    if (token.Kind == CsTokenKind.Identifier &&
-                        string.Equals(token.Text, query, StringComparison.Ordinal))
-                    {
-                        if (references.Count >= maxResults)
-                        {
-                            truncated = true;
-                            break;
-                        }
+                IEnumerable<CsToken> matchedTokens = semanticIndex is not null
+                    ? CSharpSemanticMatcher.FindMatchingTokens(tokens, query, targetType, arity, semanticIndex)
+                    : tokens.Where(t => t.Kind == CsTokenKind.Identifier && string.Equals(t.Text, query, StringComparison.Ordinal));
 
-                        var lineText = token.LineNumber >= 1 && token.LineNumber <= lines.Length
-                            ? lines[token.LineNumber - 1]
-                            : string.Empty;
-                        references.Add(new WorkspaceSymbolReference
-                        {
-                            RelativePath = file.RelativePath,
-                            LineNumber = token.LineNumber,
-                            Column = token.Column,
-                            Line = lineText
-                        });
+                foreach (var token in matchedTokens)
+                {
+                    if (references.Count >= maxResults)
+                    {
+                        truncated = true;
+                        break;
                     }
+
+                    var lineText = token.LineNumber >= 1 && token.LineNumber <= lines.Length
+                        ? lines[token.LineNumber - 1]
+                        : string.Empty;
+                    references.Add(new WorkspaceSymbolReference
+                    {
+                        RelativePath = file.RelativePath,
+                        LineNumber = token.LineNumber,
+                        Column = token.Column,
+                        Line = lineText
+                    });
                 }
 
                 if (truncated)
@@ -179,6 +198,11 @@ public sealed class CSharpSymbolService : IWorkspaceCSharpSymbolService
                         continue;
                     }
 
+                    if (semanticIndex is not null && !CSharpSemanticMatcher.MatchesDefinitionFilter(def, targetType, arity))
+                    {
+                        continue;
+                    }
+
                     if (definitions.Count >= maxResults)
                     {
                         truncated = true;
@@ -199,6 +223,7 @@ public sealed class CSharpSymbolService : IWorkspaceCSharpSymbolService
         {
             Action = action,
             Query = query,
+            ModeUsed = mode,
             Definitions = definitions,
             References = references,
             Truncated = truncated,
@@ -237,6 +262,14 @@ public sealed class CSharpSymbolService : IWorkspaceCSharpSymbolService
                 "newName 不能与 oldName 相同。");
         }
 
+        var mode = NormalizeSemanticMode(request.Mode, request.TargetType, request.Arity);
+        var targetType = string.IsNullOrWhiteSpace(request.TargetType) ? null : request.TargetType.Trim();
+        var arity = request.Arity;
+        if (arity is < 0)
+        {
+            throw new WorkspaceException(ErrorCodes.InvalidArgument, "arity 必须是非负整数。");
+        }
+
         var glob = GlobMatcher.Parse(string.IsNullOrEmpty(request.Glob) ? "**/*.cs" : request.Glob);
         var projectRoot = ResolveExistingProjectRoot(request.ProjectPath);
         var expectedMap = NormalizeExpectedShaMap(request.ExpectedFileSha256s);
@@ -248,6 +281,7 @@ public sealed class CSharpSymbolService : IWorkspaceCSharpSymbolService
             : StringComparer.Ordinal);
         var totalReplacements = 0;
 
+        var loadedFiles = new List<(WalkedCSharpFile File, SafeFileRead Read, List<CsToken>? Tokens)>(files.Count);
         foreach (var file in files)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -291,17 +325,22 @@ public sealed class CSharpSymbolService : IWorkspaceCSharpSymbolService
                 continue;
             }
 
-            var tokens = CSharpLexer.Tokenize(read.Text);
-            var matches = new List<CsToken>();
-            foreach (var token in tokens)
-            {
-                if (token.Kind == CsTokenKind.Identifier &&
-                    !token.IsVerbatim &&
-                    string.Equals(token.Text, oldName, StringComparison.Ordinal))
-                {
-                    matches.Add(token);
-                }
-            }
+            loadedFiles.Add((file, read, CSharpLexer.Tokenize(read.Text)));
+        }
+
+        SemanticIndex? semanticIndex = string.Equals(mode, "semantic", StringComparison.Ordinal)
+            ? CSharpSemanticMatcher.BuildIndex(loadedFiles.Select(f => (f.Read.Text, f.File.RelativePath, f.Tokens!)))
+            : null;
+
+        foreach (var (file, read, tokens) in loadedFiles)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var matches = semanticIndex is not null
+                ? CSharpSemanticMatcher.FindMatchingTokens(tokens!, oldName, targetType, arity, semanticIndex)
+                : tokens!.Where(t =>
+                    t.Kind == CsTokenKind.Identifier
+                    && !t.IsVerbatim
+                    && string.Equals(t.Text, oldName, StringComparison.Ordinal)).ToList();
 
             if (matches.Count == 0)
             {
@@ -447,6 +486,7 @@ public sealed class CSharpSymbolService : IWorkspaceCSharpSymbolService
         {
             OldName = oldName,
             NewName = newName,
+            ModeUsed = mode,
             DryRun = request.DryRun,
             FilesChanged = fileDiffs.Count,
             TotalReplacements = totalReplacements,
@@ -454,6 +494,661 @@ public sealed class CSharpSymbolService : IWorkspaceCSharpSymbolService
             FileDiffs = fileDiffs,
             Message = message
         };
+    }
+
+    private static string NormalizeSemanticMode(string? mode, string? targetType, int? arity)
+    {
+        if (string.IsNullOrWhiteSpace(mode))
+        {
+            return !string.IsNullOrWhiteSpace(targetType) || arity.HasValue
+                ? "semantic"
+                : "lexical";
+        }
+
+        var normalized = mode.Trim().ToLowerInvariant();
+        if (normalized is not ("lexical" or "semantic"))
+        {
+            throw new WorkspaceException(ErrorCodes.InvalidArgument, "mode 仅支持 lexical 或 semantic。");
+        }
+
+        return normalized;
+    }
+
+    private sealed class SemanticIndex
+    {
+        public HashSet<string> KnownTypes { get; } = new(StringComparer.Ordinal);
+        public Dictionary<(string TypeName, string MemberName), string> MemberTypes { get; } = new();
+    }
+
+    private static class CSharpSemanticMatcher
+    {
+        public static SemanticIndex BuildIndex(IEnumerable<(string Text, string RelativePath, List<CsToken> Tokens)> files)
+        {
+            var index = new SemanticIndex();
+            foreach (var (text, relativePath, tokens) in files)
+            {
+                var defs = CSharpDeclarationParser.ExtractDeclarations(text, relativePath, tokens);
+                foreach (var def in defs)
+                {
+                    if (def.Kind is "class" or "struct" or "interface" or "record" or "enum")
+                    {
+                        index.KnownTypes.Add(def.Name);
+                        if (!string.IsNullOrEmpty(def.ContainingType))
+                        {
+                            index.KnownTypes.Add(def.ContainingType + "." + def.Name);
+                        }
+                    }
+                    else if (!string.IsNullOrEmpty(def.ContainingType) && (def.Kind is "field" or "property"))
+                    {
+                        var simpleType = ExtractDeclaredMemberType(def.Signature);
+                        if (!string.IsNullOrEmpty(simpleType))
+                        {
+                            index.MemberTypes[(SimpleTypeName(def.ContainingType), def.Name)] = simpleType;
+                        }
+                    }
+                }
+            }
+
+            return index;
+        }
+
+        public static bool MatchesDefinitionFilter(WorkspaceSymbolDefinition def, string? targetType, int? arity)
+        {
+            if (!string.IsNullOrWhiteSpace(targetType))
+            {
+                var isTypeItself = def.Kind is "class" or "struct" or "interface" or "record" or "enum"
+                    && IsTypeMatch(def.Name, targetType);
+                var isMemberOfTarget = !string.IsNullOrEmpty(def.ContainingType)
+                    && IsTypeMatch(def.ContainingType, targetType);
+                if (!isTypeItself && !isMemberOfTarget)
+                {
+                    return false;
+                }
+            }
+
+            if (arity.HasValue && def.Kind == "method")
+            {
+                var (minArity, maxArity) = ParseParameterArityRange(def.Signature);
+                if (arity.Value < minArity || arity.Value > maxArity)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        public static List<CsToken> FindMatchingTokens(
+            List<CsToken> tokens,
+            string symbolName,
+            string? targetType,
+            int? arity,
+            SemanticIndex index)
+        {
+            var results = new List<CsToken>();
+            var braceDepth = 0;
+            var typeScopes = new List<(string Name, int OpenDepth)>();
+            var methodScopes = new List<int>();
+            var locals = new List<(string Name, string TypeName, int Depth)>();
+
+            for (var i = 0; i < tokens.Count; i++)
+            {
+                var tok = tokens[i];
+                if (tok.Is("{"))
+                {
+                    braceDepth++;
+                    continue;
+                }
+
+                if (tok.Is("}"))
+                {
+                    locals.RemoveAll(l => l.Depth >= braceDepth);
+                    typeScopes.RemoveAll(t => t.OpenDepth == braceDepth);
+                    methodScopes.RemoveAll(m => m == braceDepth);
+                    braceDepth = Math.Max(0, braceDepth - 1);
+                    continue;
+                }
+
+                // Track type declarations
+                if (tok.Kind == CsTokenKind.Identifier && !tok.IsVerbatim && s_typeKeywords.Contains(tok.Text))
+                {
+                    var nameIdx = i + 1;
+                    if (tok.Text == "record" && nameIdx < tokens.Count &&
+                        (tokens[nameIdx].IsKeyword("class") || tokens[nameIdx].IsKeyword("struct")))
+                    {
+                        nameIdx++;
+                    }
+
+                    if (nameIdx < tokens.Count && tokens[nameIdx].Kind == CsTokenKind.Identifier)
+                    {
+                        var openIdx = FindNextBraceBeforeSemicolon(tokens, nameIdx + 1);
+                        if (openIdx >= 0)
+                        {
+                            typeScopes.Add((tokens[nameIdx].Text, braceDepth + 1));
+                        }
+                    }
+                }
+
+                var currentType = typeScopes.Count > 0 ? typeScopes[^1].Name : string.Empty;
+                var inMethodBody = methodScopes.Count > 0;
+
+                // Detect method/constructor header opening a body and register parameters at braceDepth + 1
+                if (!string.IsNullOrEmpty(currentType) && !inMethodBody
+                    && tok.Kind == CsTokenKind.Identifier
+                    && i + 1 < tokens.Count
+                    && IsMethodHeaderOpen(tokens, i, braceDepth, out var paramOpenIdx, out var paramCloseIdx, out var bodyOpenDepth))
+                {
+                    foreach (var (paramName, paramType) in ExtractParameters(tokens, paramOpenIdx + 1, paramCloseIdx))
+                    {
+                        locals.Add((paramName, paramType, bodyOpenDepth));
+                    }
+
+                    methodScopes.Add(bodyOpenDepth);
+                }
+
+                // Track local variable declarations inside method bodies
+                if (inMethodBody)
+                {
+                    TryTrackLocalDeclaration(tokens, i, braceDepth, locals);
+                }
+
+                if (tok.Kind != CsTokenKind.Identifier
+                    || tok.IsVerbatim
+                    || !string.Equals(tok.Text, symbolName, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (arity.HasValue && !MatchesCallOrDeclArity(tokens, i, arity.Value))
+                {
+                    continue;
+                }
+
+                var isMemberAccess = i > 0 && tokens[i - 1].Is(".");
+                if (isMemberAccess)
+                {
+                    if (!string.IsNullOrWhiteSpace(targetType))
+                    {
+                        var receiverType = ResolveReceiverType(tokens, i - 2, currentType, locals, index);
+                        if (string.IsNullOrEmpty(receiverType) || !IsTypeMatch(receiverType, targetType))
+                        {
+                            continue;
+                        }
+                    }
+
+                    results.Add(tok);
+                    continue;
+                }
+
+                // Unqualified identifier: check shadowing by local/parameter inside method bodies
+                if (inMethodBody && !string.IsNullOrWhiteSpace(targetType))
+                {
+                    var isShadowed = locals.Any(l => string.Equals(l.Name, symbolName, StringComparison.Ordinal));
+                    if (isShadowed && !IsTypeMatch(symbolName, targetType))
+                    {
+                        continue;
+                    }
+                }
+
+                if (!string.IsNullOrWhiteSpace(targetType))
+                {
+                    var isTypeRef = IsTypeMatch(symbolName, targetType);
+                    var inTargetType = !string.IsNullOrEmpty(currentType) && IsTypeMatch(currentType, targetType);
+                    if (!isTypeRef && !inTargetType)
+                    {
+                        continue;
+                    }
+                }
+
+                results.Add(tok);
+            }
+
+            return results;
+        }
+
+        private static bool IsMethodHeaderOpen(
+            List<CsToken> tokens,
+            int identIdx,
+            int currentBraceDepth,
+            out int openParenIdx,
+            out int closeParenIdx,
+            out int bodyOpenDepth)
+        {
+            openParenIdx = -1;
+            closeParenIdx = -1;
+            bodyOpenDepth = -1;
+
+            if (identIdx > 0 && (tokens[identIdx - 1].Is(".")
+                || tokens[identIdx - 1].IsKeyword("new")
+                || tokens[identIdx - 1].IsKeyword("return")
+                || tokens[identIdx - 1].IsKeyword("if")
+                || tokens[identIdx - 1].IsKeyword("while")
+                || tokens[identIdx - 1].IsKeyword("for")
+                || tokens[identIdx - 1].IsKeyword("foreach")))
+            {
+                return false;
+            }
+
+            var openIdx = identIdx + 1;
+            if (openIdx < tokens.Count && tokens[openIdx].Is("<"))
+            {
+                var depth = 0;
+                while (openIdx < tokens.Count)
+                {
+                    if (tokens[openIdx].Is("<")) depth++;
+                    else if (tokens[openIdx].Is(">"))
+                    {
+                        depth--;
+                        if (depth == 0) { openIdx++; break; }
+                    }
+                    openIdx++;
+                }
+            }
+
+            if (openIdx >= tokens.Count || !tokens[openIdx].Is("("))
+            {
+                return false;
+            }
+
+            openParenIdx = openIdx;
+            var pDepth = 0;
+            for (var k = openIdx; k < tokens.Count; k++)
+            {
+                if (tokens[k].Is("(")) pDepth++;
+                else if (tokens[k].Is(")"))
+                {
+                    pDepth--;
+                    if (pDepth == 0)
+                    {
+                        closeParenIdx = k;
+                        break;
+                    }
+                }
+            }
+
+            if (closeParenIdx < 0)
+            {
+                return false;
+            }
+
+            for (var k = closeParenIdx + 1; k < Math.Min(tokens.Count, closeParenIdx + 16); k++)
+            {
+                if (tokens[k].Is(";") || tokens[k].Is("}"))
+                {
+                    return false;
+                }
+
+                if (tokens[k].Is("{"))
+                {
+                    bodyOpenDepth = currentBraceDepth + 1;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static List<(string Name, string TypeName)> ExtractParameters(List<CsToken> tokens, int start, int closeParenIdx)
+        {
+            var result = new List<(string Name, string TypeName)>();
+            if (start >= closeParenIdx)
+            {
+                return result;
+            }
+
+            var depth = 0;
+            var segStart = start;
+            for (var i = start; i <= closeParenIdx; i++)
+            {
+                var isEnd = i == closeParenIdx;
+                if (!isEnd)
+                {
+                    if (tokens[i].Is("(") || tokens[i].Is("[") || tokens[i].Is("<")) depth++;
+                    else if ((tokens[i].Is(")") || tokens[i].Is("]") || tokens[i].Is(">")) && depth > 0) depth--;
+                }
+
+                if (isEnd || (depth == 0 && tokens[i].Is(",")))
+                {
+                    // Segment segStart..i-1: strip default value (= ...), then last identifier is name, preceding identifier is type
+                    var eqIdx = i;
+                    for (var k = segStart; k < i; k++)
+                    {
+                        if (tokens[k].Is("="))
+                        {
+                            eqIdx = k;
+                            break;
+                        }
+                    }
+
+                    string? paramName = null;
+                    string? paramType = null;
+                    for (var k = eqIdx - 1; k >= segStart; k--)
+                    {
+                        if (tokens[k].Kind == CsTokenKind.Identifier)
+                        {
+                            if (paramName is null)
+                            {
+                                paramName = tokens[k].Text;
+                            }
+                            else if (!s_modifierKeywords.Contains(tokens[k].Text) && tokens[k].Text is not ("this" or "params" or "in" or "out" or "ref"))
+                            {
+                                paramType = tokens[k].Text;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (!string.IsNullOrEmpty(paramName))
+                    {
+                        result.Add((paramName, paramType ?? string.Empty));
+                    }
+
+                    segStart = i + 1;
+                }
+            }
+
+            return result;
+        }
+
+        private static void TryTrackLocalDeclaration(
+            List<CsToken> tokens,
+            int idx,
+            int braceDepth,
+            List<(string Name, string TypeName, int Depth)> locals)
+        {
+            // Pattern 1: `var x = new Type(...)` or `var x = ...`
+            // Pattern 2: `TypeName x = ...` or `TypeName x;`
+            // Pattern 3: `out var x` / `out TypeName x` / `foreach (TypeName x in ...)` / `catch (TypeName x)`
+            if (idx + 1 >= tokens.Count)
+            {
+                return;
+            }
+
+            var cur = tokens[idx];
+            var next = tokens[idx + 1];
+            if (cur.Kind != CsTokenKind.Identifier || next.Kind != CsTokenKind.Identifier)
+            {
+                return;
+            }
+
+            if (s_csharpKeywords.Contains(next.Text) && !next.IsVerbatim)
+            {
+                return;
+            }
+
+            // Exclude expressions like `return x;`, `throw x;`, `new Foo(...)`, `await x`
+            if (cur.IsKeyword("return") || cur.IsKeyword("throw") || cur.IsKeyword("new")
+                || cur.IsKeyword("await") || cur.IsKeyword("yield") || cur.IsKeyword("else")
+                || cur.IsKeyword("case") || cur.IsKeyword("in") || cur.IsKeyword("is") || cur.IsKeyword("as"))
+            {
+                return;
+            }
+
+            // Must be preceded by statement/block boundary: `;`, `{`, `}`, `(`, `out`, or modifier
+            var isBoundaryBefore = idx == 0
+                || tokens[idx - 1].Is(";")
+                || tokens[idx - 1].Is("{")
+                || tokens[idx - 1].Is("}")
+                || tokens[idx - 1].Is("(")
+                || tokens[idx - 1].IsKeyword("out")
+                || tokens[idx - 1].IsKeyword("using");
+            if (!isBoundaryBefore)
+            {
+                return;
+            }
+
+            // Check token after `next`: should be `=`, `;`, `,`, `)`, `in`
+            var afterNext = idx + 2 < tokens.Count ? tokens[idx + 2] : default;
+            var validAfter = afterNext.Is("=") || afterNext.Is(";") || afterNext.Is(",")
+                || afterNext.Is(")") || afterNext.IsKeyword("in");
+            if (!validAfter)
+            {
+                return;
+            }
+
+            var declaredType = cur.Text;
+            if (string.Equals(declaredType, "var", StringComparison.Ordinal)
+                && afterNext.Is("=")
+                && idx + 4 < tokens.Count
+                && tokens[idx + 3].IsKeyword("new")
+                && tokens[idx + 4].Kind == CsTokenKind.Identifier)
+            {
+                declaredType = tokens[idx + 4].Text;
+            }
+
+            locals.Add((next.Text, declaredType == "var" ? string.Empty : declaredType, braceDepth));
+        }
+
+        private static string ResolveReceiverType(
+            List<CsToken> tokens,
+            int receiverIdx,
+            string currentType,
+            List<(string Name, string TypeName, int Depth)> locals,
+            SemanticIndex index)
+        {
+            if (receiverIdx < 0 || receiverIdx >= tokens.Count)
+            {
+                return string.Empty;
+            }
+
+            var tok = tokens[receiverIdx];
+            if (tok.Is(")"))
+            {
+                // e.g. `new Foo().Bar`
+                var depth = 0;
+                var k = receiverIdx;
+                while (k >= 0)
+                {
+                    if (tokens[k].Is(")")) depth++;
+                    else if (tokens[k].Is("("))
+                    {
+                        depth--;
+                        if (depth == 0) break;
+                    }
+                    k--;
+                }
+
+                if (k >= 2 && tokens[k - 1].Kind == CsTokenKind.Identifier && tokens[k - 2].IsKeyword("new"))
+                {
+                    return tokens[k - 1].Text;
+                }
+
+                return string.Empty;
+            }
+
+            if (tok.IsKeyword("this") || tok.IsKeyword("base"))
+            {
+                return currentType;
+            }
+
+            if (tok.Kind != CsTokenKind.Identifier)
+            {
+                return string.Empty;
+            }
+
+            for (var i = locals.Count - 1; i >= 0; i--)
+            {
+                if (string.Equals(locals[i].Name, tok.Text, StringComparison.Ordinal))
+                {
+                    return locals[i].TypeName;
+                }
+            }
+
+            if (!string.IsNullOrEmpty(currentType)
+                && index.MemberTypes.TryGetValue((SimpleTypeName(currentType), tok.Text), out var memberType))
+            {
+                return memberType;
+            }
+
+            if (index.KnownTypes.Contains(tok.Text))
+            {
+                return tok.Text;
+            }
+
+            return string.Empty;
+        }
+
+        private static bool MatchesCallOrDeclArity(List<CsToken> tokens, int identIdx, int expectedArity)
+        {
+            var openIdx = identIdx + 1;
+            if (openIdx < tokens.Count && tokens[openIdx].Is("<"))
+            {
+                var depth = 0;
+                while (openIdx < tokens.Count)
+                {
+                    if (tokens[openIdx].Is("<")) depth++;
+                    else if (tokens[openIdx].Is(">"))
+                    {
+                        depth--;
+                        if (depth == 0) { openIdx++; break; }
+                    }
+                    openIdx++;
+                }
+            }
+
+            if (openIdx >= tokens.Count || !tokens[openIdx].Is("("))
+            {
+                return false;
+            }
+
+            var closeIdx = -1;
+            var pDepth = 0;
+            for (var k = openIdx; k < tokens.Count; k++)
+            {
+                if (tokens[k].Is("(")) pDepth++;
+                else if (tokens[k].Is(")"))
+                {
+                    pDepth--;
+                    if (pDepth == 0)
+                    {
+                        closeIdx = k;
+                        break;
+                    }
+                }
+            }
+
+            if (closeIdx < 0)
+            {
+                return false;
+            }
+
+            if (closeIdx == openIdx + 1)
+            {
+                return expectedArity == 0;
+            }
+
+            var count = 1;
+            var d = 0;
+            for (var k = openIdx + 1; k < closeIdx; k++)
+            {
+                var t = tokens[k];
+                if (t.Is("(") || t.Is("[") || t.Is("{") || t.Is("<")) d++;
+                else if ((t.Is(")") || t.Is("]") || t.Is("}") || t.Is(">")) && d > 0) d--;
+                else if (d == 0 && t.Is(",")) count++;
+            }
+
+            return count == expectedArity;
+        }
+
+        private static (int Min, int Max) ParseParameterArityRange(string signature)
+        {
+            var open = signature.IndexOf('(');
+            var close = signature.LastIndexOf(')');
+            if (open < 0 || close <= open)
+            {
+                return (0, 0);
+            }
+
+            var inner = signature.Substring(open + 1, close - open - 1).Trim();
+            if (inner.Length == 0)
+            {
+                return (0, 0);
+            }
+
+            var total = 0;
+            var required = 0;
+            var depth = 0;
+            var start = 0;
+            for (var i = 0; i <= inner.Length; i++)
+            {
+                var atEnd = i == inner.Length;
+                if (!atEnd)
+                {
+                    var ch = inner[i];
+                    if (ch is '(' or '[' or '<') depth++;
+                    else if ((ch is ')' or ']' or '>') && depth > 0) depth--;
+                }
+
+                if (atEnd || (depth == 0 && inner[i] == ','))
+                {
+                    var part = inner.Substring(start, i - start).Trim();
+                    if (part.Length > 0)
+                    {
+                        total++;
+                        if (!part.Contains('=', StringComparison.Ordinal))
+                        {
+                            required++;
+                        }
+                    }
+
+                    start = i + 1;
+                }
+            }
+
+            return (required, total);
+        }
+
+        private static string ExtractDeclaredMemberType(string signature)
+        {
+            if (string.IsNullOrWhiteSpace(signature))
+            {
+                return string.Empty;
+            }
+
+            var beforeEq = signature.Split('=', 2)[0].Trim();
+            var parts = beforeEq.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            for (var i = parts.Length - 2; i >= 0; i--)
+            {
+                var candidate = parts[i].TrimEnd('?');
+                if (!s_modifierKeywords.Contains(candidate))
+                {
+                    var angleIdx = candidate.IndexOf('<');
+                    if (angleIdx > 0) candidate = candidate[..angleIdx];
+                    return SimpleTypeName(candidate);
+                }
+            }
+
+            return string.Empty;
+        }
+
+        private static int FindNextBraceBeforeSemicolon(List<CsToken> tokens, int start)
+        {
+            for (var i = start; i < tokens.Count; i++)
+            {
+                if (tokens[i].Is(";")) return -1;
+                if (tokens[i].Is("{")) return i;
+            }
+            return -1;
+        }
+
+        private static bool IsTypeMatch(string actualType, string targetType)
+        {
+            if (string.IsNullOrWhiteSpace(actualType) || string.IsNullOrWhiteSpace(targetType))
+            {
+                return false;
+            }
+
+            var cleanActual = SimpleTypeName(actualType.TrimEnd('?'));
+            var cleanTarget = SimpleTypeName(targetType.TrimEnd('?'));
+            return string.Equals(actualType, targetType, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(cleanActual, cleanTarget, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string SimpleTypeName(string typeName)
+        {
+            var dot = typeName.LastIndexOf('.');
+            return dot >= 0 ? typeName[(dot + 1)..] : typeName;
+        }
     }
 
     private static string ResolveExistingProjectRoot(string projectPath)

@@ -53,6 +53,7 @@ namespace BDTool.UnityCore
         private static MethodInfo s_endGettingEntriesMethod;
         private static MethodInfo s_getCountMethod;
         private static MethodInfo s_getEntryMethod;
+        private static MethodInfo s_clearMethod;
         private static Type s_logEntryType;
         private static FieldInfo s_modeField;
         private static FieldInfo s_messageField;
@@ -171,6 +172,67 @@ namespace BDTool.UnityCore
                     Compiling = status.Compiling
                 };
             }
+        }
+
+        public ConsoleClearResult ClearLogs(bool resetCursor = true, bool dryRun = false)
+        {
+            EnsureReflection();
+            ConsoleStatusResult before = GetStatus();
+
+            if (dryRun)
+            {
+                return new ConsoleClearResult
+                {
+                    Cleared = false,
+                    DryRun = true,
+                    CursorReset = resetCursor,
+                    Session = s_sessionId,
+                    BeforeErrors = before.Errors,
+                    BeforeWarnings = before.Warnings,
+                    BeforeLogs = before.Logs,
+                    AfterErrors = before.Errors,
+                    AfterWarnings = before.Warnings,
+                    AfterLogs = before.Logs,
+                    Message = $"dry-run：将清空 Console（errors={before.Errors}, warnings={before.Warnings}, logs={before.Logs}）。"
+                };
+            }
+
+            if (s_clearMethod == null)
+            {
+                throw new UnityCoreException(UnityCoreErrorCode.Unsupported, "当前 Unity 版本未找到 LogEntries.Clear 方法。");
+            }
+
+            s_clearMethod.Invoke(null, null);
+
+            string currentSession;
+            lock (s_sync)
+            {
+                if (resetCursor)
+                {
+                    s_sessionId = Guid.NewGuid().ToString("N");
+                    s_trackedEntries.Clear();
+                    s_nextSequence = 1;
+                    s_everDropped = false;
+                }
+
+                currentSession = s_sessionId;
+            }
+
+            ConsoleStatusResult after = GetStatus();
+            return new ConsoleClearResult
+            {
+                Cleared = true,
+                DryRun = false,
+                CursorReset = resetCursor,
+                Session = currentSession,
+                BeforeErrors = before.Errors,
+                BeforeWarnings = before.Warnings,
+                BeforeLogs = before.Logs,
+                AfterErrors = after.Errors,
+                AfterWarnings = after.Warnings,
+                AfterLogs = after.Logs,
+                Message = $"已清空 Console（清理前 errors={before.Errors}, warnings={before.Warnings}, logs={before.Logs}）。"
+            };
         }
 
         internal static bool MatchesMinLevel(string entryLevel, string minLevel)
@@ -572,6 +634,7 @@ namespace BDTool.UnityCore
             s_endGettingEntriesMethod = logEntriesType.GetMethod("EndGettingEntries", StaticFlags);
             s_getCountMethod = logEntriesType.GetMethod("GetCount", StaticFlags);
             s_getEntryMethod = logEntriesType.GetMethod("GetEntryInternal", StaticFlags);
+            s_clearMethod = logEntriesType.GetMethod("Clear", StaticFlags);
 
             s_modeField = s_logEntryType.GetField("mode", InstanceFlags);
             s_messageField = s_logEntryType.GetField("message", InstanceFlags);

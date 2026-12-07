@@ -173,7 +173,7 @@ public static class FormationWorkspaceScopeGuard
                     ? actorSessionId.Trim()
                     : null;
 
-        if (string.IsNullOrWhiteSpace(projectPath) || !Directory.Exists(projectPath) || string.IsNullOrWhiteSpace(resolvedHolderId))
+        if (string.IsNullOrWhiteSpace(projectPath) || !Directory.Exists(projectPath))
         {
             return new FormationScopeValidationResult(true);
         }
@@ -198,6 +198,32 @@ public static class FormationWorkspaceScopeGuard
                     ErrorCodes.PreconditionFailed,
                     "formation-scope",
                     $"席位 {seat.Id}（formation={formation.Id}, role={seat.Role}, access={seat.Workspace.Access}）禁止执行 Unity Editor 写入或运行态变更操作（{operationId}）。");
+            }
+        }
+
+        var activeTasks = inProgressFormations
+            .SelectMany(f => f.Tasks.Select(t => (Formation: f, Task: t)))
+            .Where(item => IsTaskActivelyExecuting(item.Task))
+            .ToList();
+
+        if (activeTasks.Count > 0)
+        {
+            if (string.IsNullOrWhiteSpace(resolvedHolderId))
+            {
+                return new FormationScopeValidationResult(
+                    false,
+                    ErrorCodes.PreconditionFailed,
+                    "formation-scope",
+                    $"当前项目存在活跃 Formation 任务，Unity Editor 写操作与运行态操作（{operationId}）必须传入 holderId（如 seatId / agentId）。");
+            }
+
+            if (matchingSeats.Count == 0)
+            {
+                return new FormationScopeValidationResult(
+                    false,
+                    ErrorCodes.PreconditionFailed,
+                    "formation-scope",
+                    $"holderId '{resolvedHolderId}' 未绑定到活跃 Formation 的可执行或协调席位，已拦截未授权 Editor 操作（{operationId}）。");
             }
         }
 

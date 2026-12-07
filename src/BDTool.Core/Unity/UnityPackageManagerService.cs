@@ -521,6 +521,7 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
 
         var deps = manifestObj["dependencies"]?.AsObject() ?? new JsonObject();
         manifestObj["dependencies"] = deps;
+        var lockVersions = ReadLockfileVersions(projectRoot);
 
         var effectiveProvider = provider;
         if (effectiveProvider == "auto")
@@ -574,17 +575,35 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
         foreach (var pkg in targets)
         {
             var existingRef = deps[pkg]?.ToString() ?? string.Empty;
-            if (pkg == TestFrameworkPackage && !string.IsNullOrWhiteSpace(existingRef))
+            if (pkg == TestFrameworkPackage)
             {
-                items.Add(new UnityPluginSetupItem
+                if (!string.IsNullOrWhiteSpace(existingRef))
                 {
-                    PackageName = pkg,
-                    Status = "already-installed",
-                    SourceMode = ClassifyReferenceSource(existingRef),
-                    Reference = existingRef,
-                    Changed = false
-                });
-                continue;
+                    items.Add(new UnityPluginSetupItem
+                    {
+                        PackageName = pkg,
+                        Status = "already-installed",
+                        SourceMode = ClassifyReferenceSource(existingRef),
+                        Reference = existingRef,
+                        Changed = false
+                    });
+                    continue;
+                }
+
+                // Unity 6 / Unity 7000 常将 com.unity.test-framework 作为内置或传递依赖解析至 packages-lock.json / Library/PackageCache，
+                // 此时不应强行篡改 Packages/manifest.json 注入旧版本。
+                if (IsPackageResolvedInLockOrCache(projectRoot, pkg, lockVersions, out var resolvedBuiltinRef))
+                {
+                    items.Add(new UnityPluginSetupItem
+                    {
+                        PackageName = pkg,
+                        Status = "already-installed",
+                        SourceMode = "builtin",
+                        Reference = resolvedBuiltinRef,
+                        Changed = false
+                    });
+                    continue;
+                }
             }
 
             if (!TryResolveInstallTarget(
@@ -720,9 +739,10 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
         var readBackDeps = ParseManifestJsonObject(readBackBytes)["dependencies"]?.AsObject();
         var verified = items
             .Where(i => i.Status is "installed" or "up-to-date" or "already-installed")
-            .All(i => readBackDeps is not null
-                      && readBackDeps.ContainsKey(i.PackageName)
-                      && string.Equals(readBackDeps[i.PackageName]?.ToString(), i.Reference, StringComparison.Ordinal));
+            .All(i => string.Equals(i.SourceMode, "builtin", StringComparison.Ordinal)
+                      || (readBackDeps is not null
+                          && readBackDeps.ContainsKey(i.PackageName)
+                          && string.Equals(readBackDeps[i.PackageName]?.ToString(), i.Reference, StringComparison.Ordinal)));
 
         return new OperationResult<UnityPluginSetupData>
         {
@@ -820,6 +840,9 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
 
     private List<UnityPluginHealthItem> BuildPluginHealth(JsonObject deps, string? projectRoot = null)
     {
+        var lockVersions = !string.IsNullOrWhiteSpace(projectRoot)
+            ? ReadLockfileVersions(projectRoot!)
+            : new Dictionary<string, string>(StringComparer.Ordinal);
         var specs = new (string Name, string Role)[]
         {
             (OfficialPipelinePackage, "Official Unity Pipeline Provider"),
@@ -833,12 +856,22 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
         foreach (var (name, role) in specs)
         {
             var refVal = deps[name]?.ToString() ?? string.Empty;
+            var installed = !string.IsNullOrWhiteSpace(refVal);
+            if (!installed
+                && name == TestFrameworkPackage
+                && !string.IsNullOrWhiteSpace(projectRoot)
+                && IsPackageResolvedInLockOrCache(projectRoot!, name, lockVersions, out var lockRef))
+            {
+                installed = true;
+                refVal = lockRef;
+            }
+
             var localDir = FindLocalPackageDirectory(name, projectRoot, refVal);
             items.Add(new UnityPluginHealthItem
             {
                 PackageName = name,
                 Role = role,
-                Installed = !string.IsNullOrWhiteSpace(refVal),
+                Installed = installed,
                 DeclaredReference = refVal,
                 LocalSourceAvailable = localDir is not null,
                 LocalSourcePath = localDir ?? string.Empty
@@ -846,6 +879,40 @@ public sealed class UnityPackageManagerService : IUnityPackageManagerService
         }
 
         return items;
+    }
+
+    private static bool IsPackageResolvedInLockOrCache(
+        string projectRoot,
+        string packageName,
+        IReadOnlyDictionary<string, string> lockVersions,
+        out string resolvedReference)
+    {
+        if (lockVersions.TryGetValue(packageName, out var lockVer) && !string.IsNullOrWhiteSpace(lockVer))
+        {
+            resolvedReference = "lockfile:" + lockVer;
+            return true;
+        }
+
+        try
+        {
+            var cacheDir = PathPolicy.ResolveRelativePath(projectRoot, "Library/PackageCache");
+            if (Directory.Exists(cacheDir) && !PathPolicy.IsReparsePoint(cacheDir))
+            {
+                var match = Directory.EnumerateDirectories(cacheDir, packageName + "@*", SearchOption.TopDirectoryOnly)
+                    .FirstOrDefault();
+                if (!string.IsNullOrWhiteSpace(match))
+                {
+                    resolvedReference = "cache:" + Path.GetFileName(match);
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        resolvedReference = string.Empty;
+        return false;
     }
 
     public string? FindLocalPackageDirectory(
