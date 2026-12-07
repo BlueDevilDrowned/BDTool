@@ -10,7 +10,15 @@ namespace BDTool.Orchestration.Workbench;
 public sealed class WorkbenchWorkspaceStore
 {
     public const string DefaultWindowResolution = "1440x900";
+    public const string GeneralWorkspaceId = "ws-general";
     private const int MaxStoredEventsPerSeat = 1000;
+    private const int MaxPreviewChars = 24_000;
+    private const int MaxReadContentBytes = 512 * 1024;
+    private const int MaxLinkedTreeEntries = 300;
+    private static readonly HashSet<string> IgnoredDirectoryNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".git", ".svn", ".hg", "node_modules", "Library", "Temp", "Logs", "obj", "bin", ".vs", ".idea", "dist", "build"
+    };
     private static readonly Dictionary<string, string> DefaultShortcuts = new(StringComparer.Ordinal)
     {
         ["toggleSidebar"] = "Ctrl+B",
@@ -27,11 +35,14 @@ public sealed class WorkbenchWorkspaceStore
     private readonly string _stateFile;
     private readonly string _transcriptsDir;
     private readonly string _attachmentsDir;
+    private readonly string _contextsDir;
+    private readonly string _generalWorkspaceDir;
     private readonly Dictionary<string, WorkbenchWorkspaceDto> _workspaces = new(StringComparer.Ordinal);
     private readonly Dictionary<string, WorkbenchThreadGroupDto> _groups = new(StringComparer.Ordinal);
     private readonly Dictionary<string, WorkbenchSeatSessionDto> _seats = new(StringComparer.Ordinal);
     private readonly Dictionary<string, SeatTranscriptState> _transcripts = new(StringComparer.Ordinal);
     private readonly Dictionary<string, AttachmentRecord> _attachments = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ContextRecord> _contexts = new(StringComparer.Ordinal);
     private WorkbenchPreferencesDto _preferences;
 
     public WorkbenchWorkspaceStore(string? storageRoot = null)
@@ -40,9 +51,13 @@ public sealed class WorkbenchWorkspaceStore
         _stateFile = Path.Combine(_rootDir, "topology.json");
         _transcriptsDir = Path.Combine(_rootDir, "transcripts");
         _attachmentsDir = Path.Combine(_rootDir, "attachments");
+        _contextsDir = Path.Combine(_rootDir, "contexts");
+        _generalWorkspaceDir = Path.Combine(_rootDir, "general-workspace");
         Directory.CreateDirectory(_rootDir);
         Directory.CreateDirectory(_transcriptsDir);
         Directory.CreateDirectory(_attachmentsDir);
+        Directory.CreateDirectory(_contextsDir);
+        Directory.CreateDirectory(_generalWorkspaceDir);
         _preferences = CreateDefaultPreferences();
         LoadFromDisk();
     }
@@ -179,9 +194,52 @@ public sealed class WorkbenchWorkspaceStore
         lock (_gate)
         {
             return _workspaces.Values
-                .OrderByDescending(w => w.Pinned)
+                .OrderByDescending(w => w.IsGeneral)
+                .ThenByDescending(w => w.Pinned)
                 .ThenBy(w => w.CreatedAt)
                 .ToList();
+        }
+    }
+
+    public bool IsGeneralWorkspace(string? workspaceId)
+    {
+        if (string.Equals(workspaceId, GeneralWorkspaceId, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        lock (_gate)
+        {
+            return workspaceId is not null
+                && _workspaces.TryGetValue(workspaceId, out var ws)
+                && ws.IsGeneral;
+        }
+    }
+
+    public WorkbenchWorkspaceDto EnsureGeneralWorkspace()
+    {
+        lock (_gate)
+        {
+            Directory.CreateDirectory(_generalWorkspaceDir);
+            if (_workspaces.TryGetValue(GeneralWorkspaceId, out var existing))
+            {
+                return existing;
+            }
+
+            var now = DateTimeOffset.UtcNow;
+            var created = new WorkbenchWorkspaceDto(
+                GeneralWorkspaceId,
+                "自由对话",
+                _generalWorkspaceDir,
+                false,
+                null,
+                true,
+                now,
+                now,
+                IsGeneral: true);
+            _workspaces[GeneralWorkspaceId] = created;
+            SaveTopologyLocked();
+            return created;
         }
     }
 
@@ -659,6 +717,293 @@ public sealed class WorkbenchWorkspaceStore
         return dto;
     }
 
+    public bool TryGetAttachment(string attachmentId, out WorkbenchImageAttachmentDto metadata, out string filePath)
+    {
+        lock (_gate)
+        {
+            if (_attachments.TryGetValue(attachmentId, out var found) && File.Exists(found.FilePath))
+            {
+                metadata = found.Metadata;
+                filePath = found.FilePath;
+                return true;
+            }
+        }
+
+        // 进程重启后从 attachments/{seatId}/{attachmentId}.* 兜底恢复
+        if (Directory.Exists(_attachmentsDir))
+        {
+            var safeId = SanitizeId(attachmentId);
+            foreach (var seatDir in Directory.EnumerateDirectories(_attachmentsDir))
+            {
+                var match = Directory.EnumerateFiles(seatDir, safeId + ".*").FirstOrDefault();
+                if (match is not null)
+                {
+                    var ext = Path.GetExtension(match).ToLowerInvariant();
+                    var mime = ext switch
+                    {
+                        ".png" => "image/png",
+                        ".jpg" or ".jpeg" => "image/jpeg",
+                        ".webp" => "image/webp",
+                        ".gif" => "image/gif",
+                        _ => "application/octet-stream"
+                    };
+                    var seatFolder = Path.GetFileName(seatDir);
+                    var fileName = Path.GetFileName(match);
+                    var info = new FileInfo(match);
+                    metadata = new WorkbenchImageAttachmentDto(
+                        attachmentId,
+                        fileName,
+                        mime,
+                        info.Length,
+                        $"/attachments/{Uri.EscapeDataString(seatFolder)}/{Uri.EscapeDataString(fileName)}");
+                    filePath = match;
+                    lock (_gate)
+                    {
+                        _attachments[attachmentId] = new AttachmentRecord(metadata, filePath);
+                    }
+                    return true;
+                }
+            }
+        }
+
+        metadata = default!;
+        filePath = string.Empty;
+        return false;
+    }
+
+    public WorkbenchContextAttachmentDto SaveContextFile(string seatId, string fileName, string? mimeType, byte[] bytes)
+    {
+        var id = "ctx-" + Guid.NewGuid().ToString("N")[..14];
+        var safeSeat = SanitizeId(seatId);
+        var safeFileName = SanitizeFileName(fileName, id + ".bin");
+        var ctxDir = Path.Combine(_contextsDir, safeSeat, id);
+        Directory.CreateDirectory(ctxDir);
+        var fullPath = Path.Combine(ctxDir, safeFileName);
+        File.WriteAllBytes(fullPath, bytes);
+
+        var effectiveMime = string.IsNullOrWhiteSpace(mimeType) ? GuessMimeType(safeFileName) : mimeType.Trim();
+        var (isText, lineCount, truncated, preview) = ExtractFilePreview(bytes, safeFileName);
+        var url = $"/api/v1/seats/{Uri.EscapeDataString(seatId)}/contexts/{Uri.EscapeDataString(id)}/content";
+        var dto = new WorkbenchContextAttachmentDto(
+            id,
+            "file",
+            safeFileName,
+            "upload",
+            fullPath,
+            effectiveMime,
+            bytes.LongLength,
+            1,
+            lineCount,
+            isText,
+            truncated,
+            preview,
+            url);
+        RegisterContext(dto, fullPath);
+        return dto;
+    }
+
+    public WorkbenchContextAttachmentDto SaveContextFolderUpload(
+        string seatId,
+        string folderName,
+        IReadOnlyList<(string RelativePath, byte[] Bytes, string? MimeType)> entries)
+    {
+        var id = "ctx-" + Guid.NewGuid().ToString("N")[..14];
+        var safeSeat = SanitizeId(seatId);
+        var safeFolder = SanitizeFileName(folderName, "folder");
+        var folderRoot = Path.Combine(_contextsDir, safeSeat, id, safeFolder);
+        Directory.CreateDirectory(folderRoot);
+
+        long totalBytes = 0;
+        var savedEntries = new List<(string RelPath, long Size, bool IsText, string TextSample)>();
+        foreach (var (rawRel, bytes, _) in entries)
+        {
+            var rel = NormalizeRelativeEntryPath(rawRel);
+            if (rel is null) continue;
+            var targetPath = Path.GetFullPath(Path.Combine(folderRoot, rel));
+            var rootWithSep = Path.GetFullPath(folderRoot) + Path.DirectorySeparatorChar;
+            if (!targetPath.StartsWith(rootWithSep, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var parent = Path.GetDirectoryName(targetPath);
+            if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+            File.WriteAllBytes(targetPath, bytes);
+            totalBytes += bytes.LongLength;
+
+            var (isText, _, _, preview) = ExtractFilePreview(bytes, rel, maxChars: 1600);
+            savedEntries.Add((rel.Replace('\\', '/'), bytes.LongLength, isText, preview));
+        }
+
+        var summary = BuildFolderPreviewSummary(safeFolder, folderRoot, savedEntries, out var truncated);
+        var url = $"/api/v1/seats/{Uri.EscapeDataString(seatId)}/contexts/{Uri.EscapeDataString(id)}/content";
+        var dto = new WorkbenchContextAttachmentDto(
+            id,
+            "folder",
+            safeFolder,
+            "upload",
+            folderRoot,
+            "inode/directory",
+            totalBytes,
+            savedEntries.Count,
+            0,
+            true,
+            truncated,
+            summary,
+            url);
+        RegisterContext(dto, folderRoot);
+        return dto;
+    }
+
+    public WorkbenchContextAttachmentDto LinkLocalPath(string seatId, string localPath)
+    {
+        if (string.IsNullOrWhiteSpace(localPath))
+        {
+            throw new ArgumentException("路径不能为空", nameof(localPath));
+        }
+
+        var fullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(localPath.Trim()));
+        var id = "ctx-" + Guid.NewGuid().ToString("N")[..14];
+        var url = $"/api/v1/seats/{Uri.EscapeDataString(seatId)}/contexts/{Uri.EscapeDataString(id)}/content";
+
+        if (File.Exists(fullPath))
+        {
+            var info = new FileInfo(fullPath);
+            var fileName = Path.GetFileName(fullPath);
+            var bytes = ReadUpToBytes(fullPath, MaxReadContentBytes, out var readTruncated);
+            var (isText, lineCount, previewTruncated, preview) = ExtractFilePreview(bytes, fileName);
+            var dto = new WorkbenchContextAttachmentDto(
+                id,
+                "file",
+                fileName,
+                "linked",
+                fullPath,
+                GuessMimeType(fileName),
+                info.Length,
+                1,
+                lineCount,
+                isText,
+                readTruncated || previewTruncated,
+                preview,
+                url);
+            RegisterContext(dto, fullPath);
+            return dto;
+        }
+
+        if (Directory.Exists(fullPath))
+        {
+            var folderName = Path.GetFileName(fullPath) is { Length: > 0 } leaf ? leaf : fullPath;
+            var scanned = ScanDirectory(fullPath, out var totalBytes, out var scanTruncated);
+            var summary = BuildFolderPreviewSummary(folderName, fullPath, scanned, out var previewTruncated);
+            var dto = new WorkbenchContextAttachmentDto(
+                id,
+                "folder",
+                folderName,
+                "linked",
+                fullPath,
+                "inode/directory",
+                totalBytes,
+                scanned.Count,
+                0,
+                true,
+                scanTruncated || previewTruncated,
+                summary,
+                url);
+            RegisterContext(dto, fullPath);
+            return dto;
+        }
+
+        throw new FileNotFoundException("本地文件或文件夹不存在：" + fullPath);
+    }
+
+    public bool TryGetContext(string contextId, out WorkbenchContextAttachmentDto metadata, out string fullPath, out string? fullText)
+    {
+        ContextRecord? record;
+        lock (_gate)
+        {
+            if (!_contexts.TryGetValue(contextId, out record))
+            {
+                record = TryLoadContextMetadataLocked(contextId);
+            }
+        }
+
+        if (record is null)
+        {
+            metadata = default!;
+            fullPath = string.Empty;
+            fullText = null;
+            return false;
+        }
+
+        metadata = record.Metadata;
+        fullPath = record.FullPath;
+        if (string.Equals(metadata.Kind, "file", StringComparison.Ordinal))
+        {
+            if (File.Exists(fullPath))
+            {
+                var bytes = ReadUpToBytes(fullPath, MaxReadContentBytes, out _);
+                var (isText, _, _, text) = ExtractFilePreview(bytes, metadata.Name, MaxReadContentBytes);
+                fullText = isText ? text : metadata.PreviewText;
+            }
+            else
+            {
+                fullText = metadata.PreviewText;
+            }
+        }
+        else
+        {
+            if (Directory.Exists(fullPath))
+            {
+                var scanned = ScanDirectory(fullPath, out _, out _);
+                fullText = BuildFolderPreviewSummary(metadata.Name, fullPath, scanned, out _);
+            }
+            else
+            {
+                fullText = metadata.PreviewText;
+            }
+        }
+
+        return true;
+    }
+
+    public WorkbenchSeatSessionDto AttachSeatContext(string seatId, WorkbenchContextAttachmentDto item)
+    {
+        lock (_gate)
+        {
+            if (!_seats.TryGetValue(seatId, out var seat))
+            {
+                throw new KeyNotFoundException("席位不存在");
+            }
+
+            var current = (seat.LinkedContexts ?? []).ToList();
+            current.RemoveAll(c =>
+                string.Equals(c.ContextId, item.ContextId, StringComparison.Ordinal)
+                || (!string.IsNullOrWhiteSpace(c.Path) && string.Equals(c.Path, item.Path, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)));
+            current.Add(item);
+            var updated = seat with { LinkedContexts = current, UpdatedAt = DateTimeOffset.UtcNow };
+            _seats[seatId] = updated;
+            SaveTopologyLocked();
+            return updated;
+        }
+    }
+
+    public WorkbenchSeatSessionDto RemoveSeatContext(string seatId, string contextId)
+    {
+        lock (_gate)
+        {
+            if (!_seats.TryGetValue(seatId, out var seat))
+            {
+                throw new KeyNotFoundException("席位不存在");
+            }
+
+            var current = (seat.LinkedContexts ?? []).Where(c => !string.Equals(c.ContextId, contextId, StringComparison.Ordinal)).ToList();
+            var updated = seat with { LinkedContexts = current.Count > 0 ? current : null, UpdatedAt = DateTimeOffset.UtcNow };
+            _seats[seatId] = updated;
+            SaveTopologyLocked();
+            return updated;
+        }
+    }
+
     public bool TryResolveAttachment(string seatId, string fileName, out byte[] bytes, out string contentType)
     {
         bytes = [];
@@ -942,5 +1287,244 @@ public sealed class WorkbenchWorkspaceStore
         public WorkbenchContextUsageDto? ContextUsage { get; set; }
     }
 
+    private void RegisterContext(WorkbenchContextAttachmentDto dto, string fullPath)
+    {
+        var record = new ContextRecord(dto, fullPath);
+        lock (_gate)
+        {
+            _contexts[dto.ContextId] = record;
+            try
+            {
+                var metaFile = Path.Combine(_contextsDir, SanitizeId(dto.ContextId) + ".meta.json");
+                File.WriteAllText(metaFile, JsonSerializer.Serialize(record, WorkbenchJson.Options), new UTF8Encoding(false));
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private ContextRecord? TryLoadContextMetadataLocked(string contextId)
+    {
+        try
+        {
+            var metaFile = Path.Combine(_contextsDir, SanitizeId(contextId) + ".meta.json");
+            if (!File.Exists(metaFile)) return null;
+            var loaded = JsonSerializer.Deserialize<ContextRecord>(File.ReadAllText(metaFile), WorkbenchJson.Options);
+            if (loaded is not null)
+            {
+                _contexts[contextId] = loaded;
+            }
+            return loaded;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string SanitizeFileName(string? name, string fallback)
+    {
+        var raw = string.IsNullOrWhiteSpace(name) ? fallback : Path.GetFileName(name.Trim());
+        if (string.IsNullOrWhiteSpace(raw)) return fallback;
+        var invalid = Path.GetInvalidFileNameChars();
+        var sb = new StringBuilder(raw.Length);
+        foreach (var ch in raw)
+        {
+            sb.Append(Array.IndexOf(invalid, ch) >= 0 ? '_' : ch);
+        }
+        var cleaned = sb.ToString().Trim();
+        return string.IsNullOrEmpty(cleaned) || cleaned is "." or ".." ? fallback : cleaned;
+    }
+
+    private static string? NormalizeRelativeEntryPath(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var parts = raw.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (parts.Length == 0) return null;
+        var safeParts = new List<string>(parts.Length);
+        foreach (var part in parts)
+        {
+            if (part is "." or "..") return null;
+            safeParts.Add(SanitizeFileName(part, "entry"));
+        }
+        return Path.Combine(safeParts.ToArray());
+    }
+
+    private static byte[] ReadUpToBytes(string filePath, int maxBytes, out bool truncated)
+    {
+        using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        var len = fs.Length;
+        truncated = len > maxBytes;
+        var toRead = (int)Math.Min(len, maxBytes);
+        var buffer = new byte[toRead];
+        var offset = 0;
+        while (offset < toRead)
+        {
+            var read = fs.Read(buffer, offset, toRead - offset);
+            if (read == 0) break;
+            offset += read;
+        }
+        return offset == toRead ? buffer : buffer[..offset];
+    }
+
+    private static (bool IsText, int LineCount, bool Truncated, string Preview) ExtractFilePreview(byte[] bytes, string fileName, int maxChars = MaxPreviewChars)
+    {
+        if (bytes.Length == 0) return (true, 0, false, string.Empty);
+
+        var sampleLen = Math.Min(bytes.Length, 8192);
+        var hasNull = false;
+        for (var i = 0; i < sampleLen; i++)
+        {
+            if (bytes[i] == 0)
+            {
+                hasNull = true;
+                break;
+            }
+        }
+
+        if (hasNull)
+        {
+            return (false, 0, false, $"[二进制文件 {fileName}, {bytes.Length} bytes]");
+        }
+
+        string text;
+        try
+        {
+            text = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true).GetString(bytes);
+        }
+        catch (DecoderFallbackException)
+        {
+            try
+            {
+                text = Encoding.UTF8.GetString(bytes);
+            }
+            catch
+            {
+                return (false, 0, false, $"[二进制文件 {fileName}, {bytes.Length} bytes]");
+            }
+        }
+
+        var lines = 1;
+        foreach (var ch in text)
+        {
+            if (ch == '\n') lines++;
+        }
+
+        var truncated = text.Length > maxChars;
+        var preview = truncated ? text[..maxChars] + "\n... (内容已截断，完整文件请使用读取工具查看)" : text;
+        return (true, lines, truncated, preview);
+    }
+
+    private static List<(string RelPath, long Size, bool IsText, string TextSample)> ScanDirectory(
+        string rootDir,
+        out long totalBytes,
+        out bool truncated)
+    {
+        totalBytes = 0;
+        truncated = false;
+        var results = new List<(string RelPath, long Size, bool IsText, string TextSample)>();
+        var queue = new Queue<string>();
+        queue.Enqueue(rootDir);
+
+        while (queue.Count > 0)
+        {
+            var current = queue.Dequeue();
+            IEnumerable<string> subDirs;
+            try { subDirs = Directory.EnumerateDirectories(current).OrderBy(p => p, StringComparer.OrdinalIgnoreCase); }
+            catch { continue; }
+
+            foreach (var dir in subDirs)
+            {
+                var name = Path.GetFileName(dir);
+                if (IgnoredDirectoryNames.Contains(name)) continue;
+                queue.Enqueue(dir);
+            }
+
+            IEnumerable<string> files;
+            try { files = Directory.EnumerateFiles(current).OrderBy(p => p, StringComparer.OrdinalIgnoreCase); }
+            catch { continue; }
+
+            foreach (var file in files)
+            {
+                if (results.Count >= MaxLinkedTreeEntries)
+                {
+                    truncated = true;
+                    return results;
+                }
+
+                try
+                {
+                    var info = new FileInfo(file);
+                    totalBytes += info.Length;
+                    var rel = Path.GetRelativePath(rootDir, file).Replace('\\', '/');
+                    var isText = false;
+                    var sample = string.Empty;
+                    if (info.Length <= 64 * 1024 && results.Count < 16)
+                    {
+                        var bytes = ReadUpToBytes(file, 4096, out _);
+                        (isText, _, _, sample) = ExtractFilePreview(bytes, rel, 1200);
+                    }
+                    results.Add((rel, info.Length, isText, sample));
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        return results;
+    }
+
+    private static string BuildFolderPreviewSummary(
+        string folderName,
+        string folderPath,
+        IReadOnlyList<(string RelPath, long Size, bool IsText, string TextSample)> entries,
+        out bool truncated)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"目录: {folderName} ({folderPath})");
+        sb.AppendLine($"文件总数: {entries.Count}");
+        sb.AppendLine("目录结构:");
+        var maxList = Math.Min(entries.Count, 120);
+        for (var i = 0; i < maxList; i++)
+        {
+            var e = entries[i];
+            sb.AppendLine($"- {e.RelPath} ({e.Size} bytes)");
+        }
+        if (entries.Count > maxList)
+        {
+            sb.AppendLine($"... 还有 {entries.Count - maxList} 个文件未列出");
+        }
+
+        var sampleCount = 0;
+        foreach (var e in entries)
+        {
+            if (!e.IsText || string.IsNullOrWhiteSpace(e.TextSample) || sampleCount >= 6) continue;
+            if (sb.Length > MaxPreviewChars - 2000) break;
+            sb.AppendLine();
+            sb.AppendLine($"--- {e.RelPath} ---");
+            sb.AppendLine(e.TextSample);
+            sampleCount++;
+        }
+
+        truncated = sb.Length > MaxPreviewChars || entries.Count > maxList;
+        return sb.Length > MaxPreviewChars ? sb.ToString(0, MaxPreviewChars) : sb.ToString().TrimEnd();
+    }
+
+    private static string GuessMimeType(string fileName) => Path.GetExtension(fileName).ToLowerInvariant() switch
+    {
+        ".png" => "image/png",
+        ".jpg" or ".jpeg" => "image/jpeg",
+        ".webp" => "image/webp",
+        ".gif" => "image/gif",
+        ".json" => "application/json",
+        ".md" => "text/markdown",
+        ".cs" or ".ts" or ".tsx" or ".js" or ".jsx" or ".py" or ".shader" or ".hlsl" or ".txt" or ".log" or ".yaml" or ".yml" or ".xml" or ".csv" => "text/plain",
+        ".pdf" => "application/pdf",
+        _ => "application/octet-stream"
+    };
+
     private sealed record AttachmentRecord(WorkbenchImageAttachmentDto Metadata, string FilePath);
+    private sealed record ContextRecord(WorkbenchContextAttachmentDto Metadata, string FullPath);
 }

@@ -84,10 +84,21 @@ public partial class App : System.Windows.Application
             {
                 var dialog = new OpenFolderDialog
                 {
-                    Title = "选择 Unity 项目根目录",
+                    Title = "选择项目或要连接的文件夹",
                     Multiselect = false
                 };
                 return dialog.ShowDialog(MainWindow) == true ? dialog.FolderName : null;
+            }).Task,
+            PickFilesAsync = _ => Dispatcher.InvokeAsync<IReadOnlyList<string>?>(() =>
+            {
+                var dialog = new OpenFileDialog
+                {
+                    Title = "选择要连接到对话的文件或图片",
+                    Multiselect = true,
+                    CheckFileExists = true,
+                    Filter = "所有文件 (*.*)|*.*|图片 (*.png;*.jpg;*.jpeg;*.webp;*.gif)|*.png;*.jpg;*.jpeg;*.webp;*.gif|代码与文档 (*.cs;*.ts;*.tsx;*.js;*.json;*.md;*.txt;*.yaml;*.yml;*.shader;*.xml;*.log)|*.cs;*.ts;*.tsx;*.js;*.json;*.md;*.txt;*.yaml;*.yml;*.shader;*.xml;*.log"
+                };
+                return dialog.ShowDialog(MainWindow) == true ? dialog.FileNames : null;
             }).Task,
             OnThemeChanged = theme => Dispatcher.BeginInvoke(() => ApplyTheme(theme)),
             OpenDirectory = path =>

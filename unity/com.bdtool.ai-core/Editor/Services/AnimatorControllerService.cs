@@ -440,7 +440,11 @@ namespace BDTool.UnityCore
             }
 
             string trimmedState = stateName.Trim();
-            AnimatorState st = FindState(layer.stateMachine, trimmedState) ?? layer.stateMachine.AddState(trimmedState);
+            AnimatorState st = FindState(layer.stateMachine, trimmedState);
+            if (st == null)
+            {
+                st = layer.stateMachine.AddState(trimmedState);
+            }
             var tree = new BlendTree
             {
                 name = string.IsNullOrWhiteSpace(request.BlendTreeName) ? trimmedState : request.BlendTreeName.Trim(),

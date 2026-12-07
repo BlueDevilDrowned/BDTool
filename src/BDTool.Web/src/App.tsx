@@ -252,7 +252,7 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
         case 'toggleInspector': showPane('inspector'); break
         case 'toggleTerminal': toggleTerminal(); break
         case 'newSession':
-          if (workspace && targets.length && !modal) { setSettingsOpen(false); setModal({ type: 'session' }) }
+          if (bootstrapReady && targets.length && !modal) { setSettingsOpen(false); setModal({ type: 'session' }) }
           break
         case 'focusSearch':
           if (!modal) { setSettingsOpen(false); showPane('sidebar', true); requestSearch((value) => value + 1) }
@@ -289,7 +289,7 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
   return <WorkbenchErrorBoundary><div
     className={`workbench-frame ${customChrome ? 'custom-chrome' : ''} ${hostMaximized ? 'window-maximized' : ''}`}
     onContextMenu={(event) => openContextMenu(event, [
-      { id: 'new-session', label: '新建会话', icon: <Plus size={13} />, shortcut: shortcuts.newSession || undefined, disabled: !workspace || !targets.length, onSelect: () => setModal({ type: 'session' }) },
+      { id: 'new-session', label: '新建会话', icon: <Plus size={13} />, shortcut: shortcuts.newSession || undefined, disabled: !bootstrapReady || !targets.length, onSelect: () => setModal({ type: 'session' }) },
       ...(formationEnabled ? [{ id: 'formation', label: '拉编队', icon: <Network size={13} />, disabled: !bootstrapReady, onSelect: () => setModal({ type: 'formation' }) }] : []),
       { id: 'sep-nav', separator: true },
       ...(terminalEnabled ? [{ id: 'toggle-terminal', label: terminalOpen ? '隐藏终端' : '打开终端', icon: <TerminalSquare size={13} />, shortcut: shortcuts.toggleTerminal || undefined, onSelect: toggleTerminal }] : []),
@@ -377,12 +377,12 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
         <div className="conversation-column">
           {seat ? <Chat key={seat.id} workbench={workbench} seat={seat} title={seatTitle || seat.title} target={target} transcript={transcript} online={online}
             collapseSteps={preferences.collapseStepsByDefault} typewriter={preferences.typewriterStreaming} defaultPermissionMode={preferences.defaultPermissionMode} /> :
-            bootstrapReady && workspace && targets.length ? <HomeComposer key={workspace.id} workbench={workbench} workspace={workspace} workspaces={workspaces} targets={targets}
-              permissionMode={preferences.defaultPermissionMode} online={online} more={() => setModal({ type: 'session' })} /> :
+            bootstrapReady && targets.length ? <HomeComposer key={workspace?.id ?? 'general'} workbench={workbench} workspace={workspace} workspaces={workspaces} targets={targets}
+              permissionMode={preferences.defaultPermissionMode} online={online} more={() => setModal({ type: 'session' })} addWorkspace={() => void addWorkspace()} /> :
             <div className="home-empty">
               <div className="empty-icon"><BrandMark /></div>
               <h2>{workspace ? '开始一段新会话' : 'BDTool Studio 工作台'}</h2>
-              <p>{workspace ? bootstrapReady ? '未发现可用的本机 Agent，请先启动或登录 Agent' : '等待本机网关连接后载入工作区' : bootstrapReady ? '添加本机目录以建立工作区' : '等待本机网关连接后载入工作区'}</p>
+              <p>{workspace ? bootstrapReady ? '未发现可用的本机 Agent，请先启动或登录 Agent' : '等待本机网关连接后载入工作区' : bootstrapReady ? '未发现可用的本机 Agent，请先配置模型或添加工作区' : '等待本机网关连接后载入工作区'}</p>
               {bootstrapReady && !workspace && <button className="primary-button" disabled={pickingFolder} onClick={() => void addWorkspace()}><FolderPlus size={16} />添加工作区</button>}
             </div>}
           {terminalEnabled && visitedTerminalWorkspaces.filter((id) => id === workspaceId || workspaces.some((entry) => entry.id === id)).map((id) => {

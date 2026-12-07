@@ -354,6 +354,13 @@
               "unsupported",
               "planned"
             ]
+          },
+          "compact": {
+            "type": "boolean",
+            "default": false
+          },
+          "includePlanned": {
+            "type": "boolean"
           }
         }
       },
@@ -491,7 +498,13 @@
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
-        "properties": {}
+        "properties": {
+          "compact": {
+            "type": "boolean",
+            "default": false,
+            "description": "启用紧凑模式时省略全量 workflowGuidance 与全量能力映射表，显著减小输出体积。"
+          }
+        }
       },
       "resultSchema": {
         "type": "object",
@@ -1125,7 +1138,7 @@
     },
     {
       "id": "unity.gameobject.inspect",
-      "description": "读取活动场景中的一个 GameObject；同名层级路径有歧义时拒绝猜测。",
+      "description": "读取活动场景中的一个或多个 GameObject；支持 targets[]/paths[] 批量读取与 componentTypes[] 过滤，同名层级路径有歧义时拒绝猜测。",
       "effect": "read",
       "environment": [
         "editor"
@@ -1137,9 +1150,6 @@
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
-        "required": [
-          "target"
-        ],
         "properties": {
           "target": {
             "type": "object",
@@ -1194,6 +1204,38 @@
                 }
               }
             ]
+          },
+          "targets": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 50,
+            "items": {
+              "type": [
+                "object",
+                "string"
+              ]
+            }
+          },
+          "paths": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 50,
+            "items": {
+              "type": "string",
+              "pattern": "^/"
+            }
+          },
+          "componentTypes": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "continueOnError": {
+            "type": "boolean",
+            "default": true
           }
         }
       },
@@ -1778,7 +1820,7 @@
       "implemented": true,
       "milestone": "M2",
       "availability": "available",
-      "notes": "输入严格为空对象；ProjectProbeHandler 结果为 typed 8 字段。此操作依赖 Akio 的 bdtool_read_only_probe custom tool；Official Provider 不映射该私有能力，明确返回 CAPABILITY_UNSUPPORTED。只读，不修改场景或资源。"
+      "notes": "输入严格为空对象；ProjectProbeHandler 结果为 typed 8 字段。此操作优先调用 Akio 的 bdtool_read_only_probe custom tool，若目标编辑器未注册该工具则自动回退聚合只读工具；Official Provider 不映射该私有能力，明确返回 CAPABILITY_UNSUPPORTED。只读，不修改场景或资源。"
     },
     {
       "id": "project.asset-snapshot",
@@ -5768,7 +5810,8 @@
             "maximum": 4096
           },
           "includeUi": {
-            "type": "boolean"
+            "type": "boolean",
+            "default": false
           }
         }
       },
@@ -5860,7 +5903,7 @@
       "implemented": true,
       "milestone": "M12",
       "availability": "available",
-      "notes": "-nographics 或无可用视图时返回 PRECONDITION_FAILED，绝不生成空白占位图。"
+      "notes": "includeUi 默认为 false（仅渲染 Camera 画面）；includeUi=true 需要 Game View 打开并聚焦，否则返回 PRECONDITION_FAILED 及降级建议。-nographics 或无可用视图时返回 PRECONDITION_FAILED，绝不生成空白占位图。"
     },
     {
       "id": "unity.build.validate",
@@ -6196,7 +6239,8 @@
       ],
       "implemented": true,
       "milestone": "M13",
-      "availability": "available"
+      "availability": "available",
+      "notes": "省略 buildId/jobId 且无历史构建时返回 Completed，buildState 为 none、isTerminal 为 true。"
     },
     {
       "id": "workflow.validate-build",
@@ -7406,7 +7450,8 @@
       ],
       "implemented": true,
       "milestone": "M15",
-      "availability": "available"
+      "availability": "available",
+      "notes": "EditMode（isPlaying=false）若无有效渲染/帧时间采样，会标记 frameTimingAvailable=false 与 verified=false 并附带告警，不会误报全 0 健康快照。"
     },
     {
       "id": "workflow.profile-performance",
@@ -9772,7 +9817,7 @@
     },
     {
       "id": "unity.component.inspect",
-      "description": "只读检视场景对象或 Prefab 资产上指定组件的序列化字段值与 ObjectReference 引用目标。",
+      "description": "只读检视场景对象或 Prefab 资产上指定组件的序列化字段值与 ObjectReference 引用目标；支持 nonDefaultOnly、多关键词 propertyFilter 与 targets[]/paths[]/componentTypes[] 批量检查。",
       "effect": "read",
       "environment": [
         "editor"
@@ -9811,12 +9856,31 @@
             "type": "string",
             "minLength": 1
           },
+          "componentTypes": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
           "componentIndex": {
             "type": "integer",
             "minimum": 0
           },
           "propertyFilter": {
-            "type": "string"
+            "type": [
+              "string",
+              "array"
+            ],
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "nonDefaultOnly": {
+            "type": "boolean",
+            "default": false
           },
           "maxDepth": {
             "type": "integer",
@@ -9835,6 +9899,30 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 1000
+          },
+          "targets": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 50,
+            "items": {
+              "type": [
+                "object",
+                "string"
+              ]
+            }
+          },
+          "paths": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 50,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "continueOnError": {
+            "type": "boolean",
+            "default": true
           }
         }
       },
@@ -9873,7 +9961,8 @@
                 "type": "string",
                 "enum": [
                   "scene",
-                  "prefab"
+                  "prefab",
+                  "batch"
                 ]
               },
               "assetOrScenePath": {
@@ -9916,6 +10005,30 @@
               },
               "properties": {
                 "type": "array"
+              },
+              "batchCount": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "succeededCount": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "failedCount": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "batchItems": {
+                "type": [
+                  "array",
+                  "null"
+                ]
               }
             }
           },
@@ -13393,6 +13506,15 @@
           "includeUntracked": {
             "type": "boolean",
             "default": true
+          },
+          "compact": {
+            "type": "boolean",
+            "default": false
+          },
+          "maxFiles": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 5000
           }
         }
       },
@@ -13444,6 +13566,15 @@
               },
               "files": {
                 "type": "array"
+              },
+              "totalFileCount": {
+                "type": "integer"
+              },
+              "filesTruncated": {
+                "type": "boolean"
+              },
+              "compact": {
+                "type": "boolean"
               },
               "message": {
                 "type": "string"
@@ -17001,7 +17132,7 @@
     },
     {
       "id": "unity.tests.parse-performance",
-      "description": "离线解析 Unity Test Runner NUnit XML 与 Performance Testing 样本组，输出 P50/P95/P99/StdDev 并执行基线回归对比。",
+      "description": "离线解析 Unity Test Runner NUnit XML 以及自定义 JSON/CSV/Markdown Benchmark 报告，输出 P50/P95/P99/StdDev 并执行基线回归与阈值门禁对比。",
       "effect": "read",
       "environment": [
         "workspace"
@@ -17014,7 +17145,8 @@
         "additionalProperties": false,
         "properties": {
           "resultsXmlPath": {
-            "type": "string"
+            "type": "string",
+            "description": "性能结果文件路径，支持 NUnit .xml 以及自定义 .json/.csv/.md Benchmark 报告。"
           },
           "baselinePath": {
             "type": "string"
@@ -17023,6 +17155,34 @@
             "type": "number",
             "minimum": 0,
             "default": 10
+          },
+          "thresholds": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "metric"
+              ],
+              "properties": {
+                "metric": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "maxMean": {
+                  "type": "number"
+                },
+                "maxP95": {
+                  "type": "number"
+                },
+                "maxValue": {
+                  "type": "number"
+                },
+                "minMean": {
+                  "type": "number"
+                }
+              }
+            }
           }
         }
       },
@@ -17077,6 +17237,12 @@
               },
               "hasRegression": {
                 "type": "boolean"
+              },
+              "thresholdPassed": {
+                "type": "boolean"
+              },
+              "thresholdViolations": {
+                "type": "array"
               },
               "metrics": {
                 "type": "array"
@@ -17484,6 +17650,211 @@
       "artifacts": [],
       "implemented": true,
       "milestone": "S27",
+      "availability": "available"
+    },
+    {
+      "id": "workflow.verify-playmode",
+      "description": "PlayMode 一站式实测闭环：进入 PlayMode → 稳态等待 → 采集 Profiler 快照 + Game View 截图 + Console 错误 + 可选 Benchmark 门禁 → 自动退出 PlayMode 恢复 EditMode。",
+      "effect": "runtime",
+      "environment": [
+        "workspace",
+        "editor"
+      ],
+      "requiredCapabilities": [
+        "editor.status",
+        "unity.runtime.playmode"
+      ],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "waitSeconds": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 60,
+            "default": 1.5
+          },
+          "captureProfiler": {
+            "type": "boolean",
+            "default": true
+          },
+          "includeFrameTiming": {
+            "type": "boolean",
+            "default": true
+          },
+          "captureScreenshot": {
+            "type": "boolean",
+            "default": true
+          },
+          "screenshotWidth": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4096,
+            "default": 1280
+          },
+          "screenshotHeight": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4096,
+            "default": 720
+          },
+          "includeUi": {
+            "type": "boolean",
+            "default": false
+          },
+          "camera": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "exitPlayModeOnComplete": {
+            "type": "boolean",
+            "default": true
+          },
+          "benchmarkPath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "baselinePath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "regressionThresholdPercent": {
+            "type": "number",
+            "minimum": 0,
+            "default": 10
+          },
+          "thresholds": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "maxConsoleErrors": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "default": 20
+          },
+          "timeoutSeconds": {
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 600,
+            "default": 180
+          }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": [
+          "status",
+          "data",
+          "changedAssets",
+          "warnings",
+          "errors",
+          "artifacts",
+          "proof",
+          "next"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "data": {
+            "type": "object",
+            "required": [
+              "enteredPlayMode",
+              "exitedPlayMode",
+              "waitSeconds",
+              "summary",
+              "steps"
+            ],
+            "properties": {
+              "enteredPlayMode": {
+                "type": "boolean"
+              },
+              "exitedPlayMode": {
+                "type": "boolean"
+              },
+              "waitSeconds": {
+                "type": "number"
+              },
+              "thresholdPassed": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "failedStage": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "summary": {
+                "type": "string"
+              },
+              "steps": {
+                "type": "array"
+              },
+              "profiler": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "screenshot": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "benchmark": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "consoleErrors": {
+                "type": "array"
+              }
+            }
+          },
+          "changedAssets": {
+            "type": "array"
+          },
+          "warnings": {
+            "type": "array"
+          },
+          "errors": {
+            "type": "array"
+          },
+          "artifacts": {
+            "type": "array"
+          },
+          "proof": {
+            "type": "object"
+          },
+          "next": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        }
+      },
+      "timeoutSeconds": 600,
+      "artifacts": [
+        "image/png",
+        "application/json"
+      ],
+      "implemented": true,
+      "milestone": "S28",
       "availability": "available"
     },
     {

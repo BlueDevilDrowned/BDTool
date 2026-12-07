@@ -328,6 +328,7 @@ public static class BDToolComposition
         var perfAnalysisService = new UnityPerformanceAnalysisService();
         handlers.Register(new UnityProfilerAnalyzeHandler(perfAnalysisService));
         handlers.Register(new UnityTestsParsePerformanceHandler(perfAnalysisService));
+        handlers.Register(new VerifyPlayModeWorkflowHandler(perfAnalysisService));
         handlers.Register(new WorkspacePatchHandler(leaseService));
         handlers.Register(new WorkspacePatchBatchHandler(leaseService));
         handlers.Register(new WorkspaceListHandler());

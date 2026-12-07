@@ -172,14 +172,14 @@ public sealed class ProjectInspectHandler : IOperationHandler
             var root = document.RootElement;
 
             var rootPath = OperationInputParser.GetString(root, "rootPath") ?? string.Empty;
-            var includeComponents = OperationInputParser.GetBoolean(root, "includeComponents");
+            var nameOnly = OperationInputParser.GetBoolean(root, "nameOnly");
+            var includeComponents = OperationInputParser.GetBoolean(root, "includeComponents", defaultValue: !nameOnly);
             // 上游 get_hierarchy 的 includeInactive 默认为 true；这里显式写回默认值，
             // 避免调用方省略字段时随上游实现变化而改变结果。
             var includeInactive = OperationInputParser.GetBoolean(root, "includeInactive", true);
             var includeLayers = OperationInputParser.GetBoolean(root, "includeLayers");
             var includeTags = OperationInputParser.GetBoolean(root, "includeTags");
             var includeTransform = OperationInputParser.GetBoolean(root, "includeTransform");
-            var nameOnly = OperationInputParser.GetBoolean(root, "nameOnly");
 
             maxDepth = OperationInputParser.GetInt32(root, "maxDepth", DefaultMaxDepth);
             if (maxDepth < 0 || maxDepth > MaximumMaxDepth)
@@ -283,10 +283,16 @@ public sealed class ProjectInspectHandler : IOperationHandler
                 string.IsNullOrWhiteSpace(result.OutputJson) ? "{}" : result.OutputJson,
                 documentOptions);
             var root = document.RootElement;
+            var unityVersion = ReadString(root, "unityVersion");
+            if (string.IsNullOrWhiteSpace(unityVersion))
+            {
+                unityVersion = ReadUnityVersionFromProjectSettings(request.ProjectPath);
+            }
+
             var data = new ProjectInspectData
             {
                 ProjectPath = request.ProjectPath,
-                UnityVersion = ReadString(root, "unityVersion"),
+                UnityVersion = unityVersion,
                 SceneName = ReadString(root, "sceneName"),
                 IsPrefabMode = ReadBoolean(root, "isPrefabMode")
             };
@@ -401,7 +407,27 @@ public sealed class ProjectInspectHandler : IOperationHandler
             {
                 if (component.ValueKind == JsonValueKind.String)
                 {
-                    node.Components.Add(component.GetString() ?? string.Empty);
+                    var text = component.GetString();
+                    if (!string.IsNullOrWhiteSpace(text))
+                    {
+                        node.Components.Add(text);
+                    }
+                }
+                else if (component.ValueKind == JsonValueKind.Object)
+                {
+                    var typeName = ReadString(component, "type");
+                    if (string.IsNullOrWhiteSpace(typeName))
+                    {
+                        typeName = ReadString(component, "name");
+                    }
+                    if (string.IsNullOrWhiteSpace(typeName))
+                    {
+                        typeName = ReadString(component, "componentType");
+                    }
+                    if (!string.IsNullOrWhiteSpace(typeName))
+                    {
+                        node.Components.Add(typeName);
+                    }
                 }
             }
         }
@@ -458,5 +484,35 @@ public sealed class ProjectInspectHandler : IOperationHandler
         element.ValueKind == JsonValueKind.Object
         && element.TryGetProperty(name, out var value)
         && value.ValueKind == JsonValueKind.True;
+
+    private static string ReadUnityVersionFromProjectSettings(string? projectPath)
+    {
+        if (string.IsNullOrWhiteSpace(projectPath))
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            var versionFile = Path.Combine(projectPath, "ProjectSettings", "ProjectVersion.txt");
+            if (!File.Exists(versionFile))
+            {
+                return string.Empty;
+            }
+
+            foreach (var line in File.ReadLines(versionFile))
+            {
+                if (line.StartsWith("m_EditorVersion:", StringComparison.Ordinal))
+                {
+                    return line["m_EditorVersion:".Length..].Trim();
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return string.Empty;
+    }
 
 }

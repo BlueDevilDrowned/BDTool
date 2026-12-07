@@ -142,7 +142,8 @@ namespace BDTool.UnityCore
                 foreach (object tr in trackEnum)
                 {
                     Type trType = tr.GetType();
-                    string name = (tr as UnityEngine.Object)?.name ?? string.Empty;
+                    UnityEngine.Object trackUnityObj = tr as UnityEngine.Object;
+                    string name = trackUnityObj != null ? trackUnityObj.name : string.Empty;
                     bool muted = trType.GetProperty("muted")?.GetValue(tr) is bool m && m;
                     int clipCount = 0;
                     if (trType.GetMethod("GetClips", Type.EmptyTypes)?.Invoke(tr, null) is IEnumerable clips)
@@ -193,8 +194,9 @@ namespace BDTool.UnityCore
             {
                 foreach (object tr in trackEnum)
                 {
+                    UnityEngine.Object trackUnityObj = tr as UnityEngine.Object;
                     if (string.IsNullOrWhiteSpace(trackName) ||
-                        string.Equals((tr as UnityEngine.Object)?.name, trackName.Trim(), StringComparison.Ordinal))
+                        (trackUnityObj != null && string.Equals(trackUnityObj.name, trackName.Trim(), StringComparison.Ordinal)))
                     {
                         return tr;
                     }

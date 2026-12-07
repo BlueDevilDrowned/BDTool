@@ -103,19 +103,24 @@ public sealed class UnityScreenshotCaptureHandler : IOperationHandler
         catch (EditorException exception)
         {
             var cancelled = string.Equals(exception.Code, ErrorCodes.Cancelled, StringComparison.Ordinal);
-            return OperationResults.Failure<UnityScreenshotCaptureData>(
+            var failure = OperationResults.Failure<UnityScreenshotCaptureData>(
                 exception.Code,
                 "editor",
                 exception.Message,
                 cancelled ? OperationStatus.Cancelled : OperationStatus.Failed,
                 exception.Details);
+            AttachGameViewFocusNextIfApplicable(failure, exception.Code, exception.Message, exception.Details);
+            return failure;
         }
 
         if (editorResult.Status != OperationStatus.Completed)
         {
-            var code = editorResult.Errors.Count > 0 ? editorResult.Errors[0].Code : ErrorCodes.ExecutionFailed;
-            var message = editorResult.Errors.Count > 0 ? editorResult.Errors[0].Message : "截图采集失败。";
-            return OperationResults.Failure<UnityScreenshotCaptureData>(code, "editor", message, editorResult.Status);
+            var err = editorResult.Errors.Count > 0 ? editorResult.Errors[0] : null;
+            var code = err?.Code ?? ErrorCodes.ExecutionFailed;
+            var message = err?.Message ?? "截图采集失败。";
+            var failure = OperationResults.Failure<UnityScreenshotCaptureData>(code, "editor", message, editorResult.Status, err?.Details);
+            AttachGameViewFocusNextIfApplicable(failure, code, message, err?.Details);
+            return failure;
         }
 
         UnityScreenshotCapturePayload payload;
@@ -263,5 +268,32 @@ public sealed class UnityScreenshotCaptureHandler : IOperationHandler
         }
 
         return true;
+    }
+
+    private static void AttachGameViewFocusNextIfApplicable(
+        OperationResult<UnityScreenshotCaptureData> failure,
+        string code,
+        string message,
+        IReadOnlyDictionary<string, string>? details)
+    {
+        if (failure.Status != OperationStatus.Failed
+            || !string.Equals(code, ErrorCodes.PreconditionFailed, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        var upstreamCode = details is not null && details.TryGetValue("upstreamCode", out var upCode)
+            ? upCode
+            : null;
+        if (message.Contains("Game View", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("Game view", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(upstreamCode, "GAME_VIEW_NOT_FOCUSED", StringComparison.OrdinalIgnoreCase))
+        {
+            failure.Next = new NextAction
+            {
+                Command = "unity.screenshot.capture",
+                Description = "includeUi=true 需要 Unity Game View 打开并聚焦；可改传 includeUi=false 仅渲染 Camera 画面，或先聚焦 Game View 后重试。"
+            };
+        }
     }
 }

@@ -151,10 +151,21 @@ public sealed class FormationCreateHandler(IFormationServiceFactory formationFac
             tasksCreated++;
         }
 
+        var sessionToken = FormationWorkspaceScopeGuard.IssueSessionHolderToken(request.ProjectPath, currentFormation);
+        var proof = new ProofData();
+        proof.Evidence["formationId"] = formationId;
+        proof.Evidence["logicalRoleScopeOnly"] = logicalScopeOnly ? "true" : "false";
+        if (!string.IsNullOrWhiteSpace(sessionToken))
+        {
+            proof.Evidence["defaultHolderId"] = sessionToken;
+            proof.Evidence["sessionHolderToken"] = sessionToken;
+        }
+
         return new OperationResult<FormationCreateData>
         {
             Status = OperationStatus.Completed,
             Warnings = warnings,
+            Proof = proof,
             Data = new FormationCreateData
             {
                 FormationId = formationId,
@@ -164,7 +175,9 @@ public sealed class FormationCreateHandler(IFormationServiceFactory formationFac
                 TasksCreated = tasksCreated,
                 DryRun = false,
                 LogicalRoleScopeOnly = logicalScopeOnly,
-                Message = $"已创建编队 {formationId}（席位={seatsAdded}，任务={tasksCreated}）。"
+                Message = !string.IsNullOrWhiteSpace(sessionToken)
+                    ? $"已创建编队 {formationId}（席位={seatsAdded}，任务={tasksCreated}，单会话默认令牌={sessionToken}）。"
+                    : $"已创建编队 {formationId}（席位={seatsAdded}，任务={tasksCreated}）。"
             }
         };
     }
@@ -746,6 +759,8 @@ public sealed class FormationCloseHandler(
             releasedCount = await ReleaseLeasesAsync(request.ProjectPath, matchingLeases, warnings, cancellationToken)
                 .ConfigureAwait(false);
         }
+
+        FormationWorkspaceScopeGuard.RevokeSessionHolderToken(request.ProjectPath, formationId);
 
         return new OperationResult<FormationCloseData>
         {

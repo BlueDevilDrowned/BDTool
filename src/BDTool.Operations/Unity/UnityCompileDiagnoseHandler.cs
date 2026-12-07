@@ -1,9 +1,13 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using BDTool.Contracts.Editor;
 using BDTool.Contracts.Errors;
 using BDTool.Contracts.Operations;
 using BDTool.Contracts.Unity;
+using BDTool.Core.Unity;
+using BDTool.Operations.Diagnostics;
 using BDTool.Operations.Handlers;
 using BDTool.Operations.Input;
 
@@ -73,6 +77,103 @@ public sealed class UnityCompileDiagnoseHandler : IOperationHandler
             return OperationResults.Failure<UnityCompileDiagnoseData>(ErrorCodes.InvalidArgument, "input", ex.Message);
         }
 
+        if (diagnoseReq.Mode == "auto")
+        {
+            await TryPopulateLiveConsoleContextAsync(diagnoseReq, context, cancellationToken).ConfigureAwait(false);
+        }
+
         return await _diagnosticService.DiagnoseAsync(diagnoseReq, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task TryPopulateLiveConsoleContextAsync(
+        UnityCompileDiagnoseRequest diagnoseReq,
+        IOperationContext context,
+        CancellationToken cancellationToken)
+    {
+        IEditorKernel? editor;
+        try
+        {
+            editor = context.Editor;
+        }
+        catch (NotSupportedException)
+        {
+            return;
+        }
+
+        if (editor is null)
+        {
+            return;
+        }
+
+        EditorStatus? status;
+        try
+        {
+            status = await editor.GetStatusAsync(
+                new EditorStatusRequest { ProjectPath = diagnoseReq.ProjectPath },
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is NotSupportedException or TimeoutException or EditorException)
+        {
+            return;
+        }
+
+        if (status is null
+            || !string.Equals(status.State, "ready", StringComparison.Ordinal)
+            || !EditorProjectMatch.Matches(diagnoseReq.ProjectPath, status.ProjectPath))
+        {
+            return;
+        }
+
+        var consoleStatus = await EditorConsoleStatusProbe.TryReadConsoleStatusAsync(
+            editor,
+            diagnoseReq.ProjectPath,
+            cancellationToken).ConfigureAwait(false);
+        if (consoleStatus is null)
+        {
+            return;
+        }
+
+        diagnoseReq.LiveCompilationFailed = consoleStatus.CompilationFailed;
+        if (consoleStatus.CompilationFailed == true || consoleStatus.Errors > 0)
+        {
+            var consoleLogs = await EditorConsoleStatusProbe.TryReadConsoleErrorsAsync(
+                editor,
+                diagnoseReq.ProjectPath,
+                cancellationToken).ConfigureAwait(false);
+            if (consoleLogs is not null && consoleLogs.Entries.Count > 0)
+            {
+                var items = new List<UnityCompileDiagnosticItem>(consoleLogs.Entries.Count);
+                foreach (var entry in consoleLogs.Entries)
+                {
+                    if (!string.Equals(entry.Level, "error", StringComparison.OrdinalIgnoreCase)
+                        && string.IsNullOrWhiteSpace(entry.ErrorCode))
+                    {
+                        continue;
+                    }
+
+                    var file = entry.File ?? string.Empty;
+                    items.Add(new UnityCompileDiagnosticItem
+                    {
+                        Severity = string.Equals(entry.Level, "warn", StringComparison.OrdinalIgnoreCase) ? "warning" : "error",
+                        Code = entry.ErrorCode ?? string.Empty,
+                        File = file,
+                        Line = entry.Line ?? 0,
+                        Column = entry.Column ?? 0,
+                        Message = entry.Message ?? string.Empty,
+                        Source = "console-get",
+                        Category = UnityOfflineCompileDiagnosticService.ClassifyDiagnosticScope(file)
+                    });
+                }
+
+                if (items.Count > 0)
+                {
+                    diagnoseReq.LiveConsoleDiagnostics = items;
+                }
+            }
+        }
     }
 }

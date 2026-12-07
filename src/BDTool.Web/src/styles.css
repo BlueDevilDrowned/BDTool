@@ -1246,3 +1246,78 @@ button.agent-identity:hover, button.agent-identity[aria-expanded="true"] { backg
 .formation-edit-form fieldset { display: grid; gap: 12px; min-width: 0; }
 .formation-edit-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .formation-edit-bar .text-button { display: inline-flex; align-items: center; gap: 4px; }
+
+/* ---------- Stage 28: 灵活工作区、文件/文件夹连接与拖拽交互 ---------- */
+.chat-main, .home-start { position: relative; }
+.chat-main-dragging .composer, .home-start.chat-main-dragging .home-composer {
+  border-color: var(--brand);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--brand) 24%, transparent);
+}
+.chat-drop-overlay {
+  position: absolute; inset: 12px; z-index: 40;
+  display: grid; place-items: center; pointer-events: none;
+  border: 2px dashed var(--brand); border-radius: 16px;
+  background: color-mix(in srgb, var(--panel) 84%, transparent);
+  backdrop-filter: blur(8px);
+}
+.chat-drop-overlay > div {
+  display: grid; gap: 4px; text-align: center; padding: 14px 22px;
+  border-radius: 12px; background: var(--surface); border: 1px solid var(--line-strong);
+  box-shadow: var(--elev-2);
+}
+.chat-drop-overlay strong { font-size: 13.5px; color: var(--text); }
+.chat-drop-overlay span { font-size: 11.5px; color: var(--muted); }
+
+.seat-context-bar {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+  margin-bottom: 6px;
+}
+.seat-context-dir {
+  display: inline-flex; align-items: center; gap: 5px; max-width: 100%;
+  padding: 3px 9px; border: 1px solid var(--line); border-radius: 999px;
+  background: var(--surface); color: var(--muted); font-size: 11px;
+  transition: border-color 120ms ease, color 120ms ease;
+}
+.seat-context-dir:hover:not(:disabled) { border-color: var(--brand); color: var(--text); }
+.seat-context-action { color: var(--brand); font-weight: 600; margin-left: 2px; }
+.seat-dir-editor {
+  display: flex; align-items: center; gap: 6px; margin-bottom: 8px;
+}
+.seat-dir-editor input {
+  flex: 1; min-width: 0; min-height: 30px; padding: 4px 9px;
+  border: 1px solid var(--line-strong); border-radius: 8px;
+  background: var(--surface); color: var(--text); font-size: 12px;
+}
+
+.draft-contexts, .message-contexts {
+  display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px;
+}
+.context-chip {
+  display: inline-flex; align-items: center; max-width: 260px;
+  border: 1px solid var(--line-strong); border-radius: 9px;
+  background: var(--surface); color: var(--text); font-size: 11.5px;
+  overflow: hidden;
+}
+.context-chip.is-linked { border-color: color-mix(in srgb, var(--brand) 38%, var(--line)); }
+.context-chip.is-error { border-color: color-mix(in srgb, #e5484d 50%, var(--line)); color: #e5484d; }
+.context-chip-main {
+  display: inline-flex; align-items: center; gap: 5px; min-width: 0;
+  padding: 4px 8px; border: 0; background: transparent; color: inherit; font: inherit;
+}
+.context-chip-main:hover:not(:disabled) { background: var(--raised); }
+.context-chip-name { max-width: 140px; font-weight: 560; }
+.context-chip-meta { color: var(--muted); font-size: 10.5px; white-space: nowrap; }
+.context-chip-remove { width: 22px; height: 24px; border-radius: 0; }
+.message-context-chip { padding: 4px 9px; gap: 5px; }
+
+.context-preview-dialog { width: min(760px, 94vw); }
+.context-preview-meta {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  margin-bottom: 8px; font-size: 11.5px; color: var(--muted);
+}
+.context-preview-code {
+  max-height: 60vh; overflow: auto; margin: 0; padding: 12px;
+  border: 1px solid var(--line); border-radius: 9px;
+  background: var(--canvas); color: var(--text);
+  font: 12px/1.5 var(--mono); white-space: pre-wrap; word-break: break-word;
+}

@@ -622,13 +622,24 @@ internal static class OfficialTestsAndScreenshotProtocol
             + " "
             + (exception.Details.TryGetValue("errorDetails", out var details) ? details : string.Empty);
 
+        if (combined.Contains("No Game view window", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("not drawn in batchmode", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("has not rendered a frame", StringComparison.OrdinalIgnoreCase))
+        {
+            var enrichedDetails = new Dictionary<string, string>(exception.Details, StringComparer.Ordinal)
+            {
+                ["guidance"] = "includeUi=true 需要 Unity Game View 打开并聚焦；可改传 includeUi=false 仅渲染 Camera 画面，或先聚焦 Game View 后重试。"
+            };
+            return new OfficialPipelineException(
+                ErrorCodes.PreconditionFailed,
+                combined.Trim() + "（提示：可改传 includeUi=false 仅渲染 Camera 画面，或在 Unity Editor 中打开并聚焦 Game View 后重试。）",
+                enrichedDetails);
+        }
+
         if (combined.Contains("-nographics", StringComparison.OrdinalIgnoreCase)
             || combined.Contains("No GPU available", StringComparison.OrdinalIgnoreCase)
             || combined.Contains("No active Scene View", StringComparison.OrdinalIgnoreCase)
-            || combined.Contains("No camera found", StringComparison.OrdinalIgnoreCase)
-            || combined.Contains("No Game view window", StringComparison.OrdinalIgnoreCase)
-            || combined.Contains("not drawn in batchmode", StringComparison.OrdinalIgnoreCase)
-            || combined.Contains("has not rendered a frame", StringComparison.OrdinalIgnoreCase))
+            || combined.Contains("No camera found", StringComparison.OrdinalIgnoreCase))
         {
             return new OfficialPipelineException(
                 ErrorCodes.PreconditionFailed,
@@ -744,7 +755,7 @@ internal static class OfficialTestsAndScreenshotProtocol
             throw new ArgumentException("width 与 height 必须在 1 到 4096 之间。");
         }
 
-        var includeUi = ReadOptionalBool(root, "includeUi", true);
+        var includeUi = ReadOptionalBool(root, "includeUi", false);
         return (view, source, camera, width, height, includeUi);
     }
 

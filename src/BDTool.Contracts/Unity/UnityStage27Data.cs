@@ -26,4 +26,19 @@ namespace BDTool.Contracts.Unity
         public List<ProjectConsoleLogEntry> ConsoleErrors { get; set; } = new List<ProjectConsoleLogEntry>();
         public UnityCompileDiagnoseData? CompileDiagnose { get; set; }
     }
+
+    public sealed class WorkflowVerifyPlayModeData
+    {
+        public bool EnteredPlayMode { get; set; }
+        public bool ExitedPlayMode { get; set; }
+        public double WaitSeconds { get; set; }
+        public bool? ThresholdPassed { get; set; }
+        public string? FailedStage { get; set; }
+        public string Summary { get; set; } = string.Empty;
+        public List<WorkflowVerifyStepData> Steps { get; set; } = new List<WorkflowVerifyStepData>();
+        public UnityProfilerSnapshotData? Profiler { get; set; }
+        public UnityScreenshotCaptureData? Screenshot { get; set; }
+        public UnityTestsParsePerformanceData? Benchmark { get; set; }
+        public List<ProjectConsoleLogEntry> ConsoleErrors { get; set; } = new List<ProjectConsoleLogEntry>();
+    }
 }

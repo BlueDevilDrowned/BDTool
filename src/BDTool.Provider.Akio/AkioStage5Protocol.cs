@@ -298,7 +298,14 @@ internal static class AkioStage5Protocol
     {
         if (string.IsNullOrWhiteSpace(request.BuildId))
         {
-            throw new EditorException(ErrorCodes.InvalidArgument, "Akio 查询 build status 需要提供 buildId（或通过 jobId 关联的 remoteBuildId）。");
+            return Completed(handle, new UnityBuildStatusData
+            {
+                BuildState = "none",
+                IsTerminal = true,
+                OutputVerified = false,
+                RuntimeQualityVerified = false,
+                Message = "当前无 Player Build 历史或进行中的构建。"
+            });
         }
 
         var raw = await invokeTool(GetBuildStatusToolName, JsonSerializer.Serialize(new { buildId = request.BuildId }, SerializerOptions), timeoutMilliseconds, cancellationToken).ConfigureAwait(false);
@@ -434,20 +441,39 @@ internal static class AkioStage5Protocol
         var stateRoot = UnwrapResult(stateDoc.RootElement);
         var isPlaying = ReadBool(stateRoot, "isPlaying", false);
 
+        var drawCalls = (int)Math.Round(map.GetValueOrDefault("Draw Calls Count"));
+        var batches = (int)Math.Round(map.GetValueOrDefault("Batches Count"));
+        var setPassCalls = (int)Math.Round(map.GetValueOrDefault("SetPass Calls Count"));
+        var triangles = (int)Math.Round(map.GetValueOrDefault("Triangles Count"));
+        var vertices = (int)Math.Round(map.GetValueOrDefault("Vertices Count"));
+        var totalAllocatedBytes = (long)Math.Round(map.GetValueOrDefault("Total Allocated Memory"));
+        var totalReservedBytes = (long)Math.Round(map.GetValueOrDefault("Total Reserved Memory"));
+        var monoHeapBytes = (long)Math.Round(map.GetValueOrDefault("GC Reserved Memory"));
+
+        var noRenderCounters = drawCalls == 0 && batches == 0 && setPassCalls == 0 && triangles == 0 && vertices == 0;
+        var allCountersZero = noRenderCounters && totalAllocatedBytes <= 0 && totalReservedBytes <= 0 && monoHeapBytes <= 0;
+        var verified = isPlaying ? !allCountersZero : !noRenderCounters;
+        var message = !isPlaying && (allCountersZero || noRenderCounters)
+            ? "当前处于 EditMode（isPlaying=false），未采集到有效渲染与帧时间采样（frameTimingAvailable=false），verified=false。"
+            : !isPlaying
+                ? "已通过 Akio profiler_get_metrics 采集 EditMode 快照（frameTimingAvailable=false）。"
+                : "已通过 Akio profiler_get_metrics 采集性能快照（frameTimingAvailable=false）。";
+
         return Completed(handle, new UnityProfilerSnapshotData
         {
             SampleSource = "akio:profiler_get_metrics",
             IsPlaying = isPlaying,
-            DrawCalls = (int)Math.Round(map.GetValueOrDefault("Draw Calls Count")),
-            Batches = (int)Math.Round(map.GetValueOrDefault("Batches Count")),
-            SetPassCalls = (int)Math.Round(map.GetValueOrDefault("SetPass Calls Count")),
-            Triangles = (int)Math.Round(map.GetValueOrDefault("Triangles Count")),
-            Vertices = (int)Math.Round(map.GetValueOrDefault("Vertices Count")),
-            TotalAllocatedBytes = (long)Math.Round(map.GetValueOrDefault("Total Allocated Memory")),
-            TotalReservedBytes = (long)Math.Round(map.GetValueOrDefault("Total Reserved Memory")),
-            MonoHeapBytes = (long)Math.Round(map.GetValueOrDefault("GC Reserved Memory")),
-            Verified = true,
-            Message = "已通过 Akio profiler_get_metrics 采集性能快照。"
+            DrawCalls = drawCalls,
+            Batches = batches,
+            SetPassCalls = setPassCalls,
+            Triangles = triangles,
+            Vertices = vertices,
+            TotalAllocatedBytes = totalAllocatedBytes,
+            TotalReservedBytes = totalReservedBytes,
+            MonoHeapBytes = monoHeapBytes,
+            FrameTimingAvailable = false,
+            Verified = verified,
+            Message = message
         });
     }
 

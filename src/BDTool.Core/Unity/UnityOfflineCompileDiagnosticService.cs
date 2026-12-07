@@ -101,8 +101,10 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
                     resolvedLogPath);
             }
 
-            return await DiagnoseFromEditorLogAsync(projectRoot, resolvedLogPath, maxDiagnostics, cancellationToken)
+            var logOnlyRes = await DiagnoseFromEditorLogAsync(projectRoot, resolvedLogPath, maxDiagnostics, cancellationToken)
                 .ConfigureAwait(false);
+            FinalizeResult(logOnlyRes, request.LiveCompilationFailed);
+            return logOnlyRes;
         }
 
         if (mode == "dotnet")
@@ -112,30 +114,146 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
             {
                 return Fail(
                     ErrorCodes.PreconditionFailed,
-                    "项目根目录未找到 .sln 或 Assembly-CSharp*.csproj，无法执行离线 dotnet 编译诊断。",
+                    "项目根目录未找到 .sln 或 .csproj，无法执行离线 dotnet 编译诊断。",
                     projectRoot,
                     resolvedLogPath);
             }
 
-            return await DiagnoseFromDotnetBuildAsync(projectRoot, target, maxDiagnostics, cancellationToken)
+            var dotnetOnlyRes = await DiagnoseFromDotnetBuildAsync(projectRoot, target, maxDiagnostics, cancellationToken)
                 .ConfigureAwait(false);
+            FinalizeResult(dotnetOnlyRes, request.LiveCompilationFailed);
+            return dotnetOnlyRes;
         }
 
-        // auto: 优先读取 Editor.log；若缺失则回退至本地 .sln / Assembly-CSharp*.csproj。
-        if (!string.IsNullOrWhiteSpace(resolvedLogPath) && File.Exists(resolvedLogPath))
+        // auto: 优先对齐实时 console-status / console-get；
+        // 当 Editor 报告 compilationFailed=true 但 Editor.log 匹配为 0 时自动回退到 dotnet 诊断。
+        var liveFailed = request.LiveCompilationFailed;
+        var liveDiagnostics = request.LiveConsoleDiagnostics;
+
+        if (liveFailed == false && (liveDiagnostics is null || liveDiagnostics.Count == 0))
         {
-            return await DiagnoseFromEditorLogAsync(projectRoot, resolvedLogPath, maxDiagnostics, cancellationToken)
+            var cleanRes = new OperationResult<UnityCompileDiagnoseData>
+            {
+                Status = OperationStatus.Completed,
+                Data = new UnityCompileDiagnoseData
+                {
+                    ProjectPath = projectRoot,
+                    ModeUsed = "console",
+                    HasErrors = false,
+                    EditorCompilationFailed = false,
+                    ErrorCount = 0,
+                    WarningCount = 0,
+                    EditorLogPath = resolvedLogPath,
+                    Summary = "实时 Console 状态报告编译正常（compilationFailed=false）。"
+                }
+            };
+            FinalizeResult(cleanRes, false);
+            return cleanRes;
+        }
+
+        var hasLogFile = !string.IsNullOrWhiteSpace(resolvedLogPath) && File.Exists(resolvedLogPath);
+        if (hasLogFile)
+        {
+            var logRes = await DiagnoseFromEditorLogAsync(projectRoot, resolvedLogPath, maxDiagnostics, cancellationToken)
                 .ConfigureAwait(false);
+            if (logRes.Status == OperationStatus.Completed && logRes.Data is not null)
+            {
+                if (logRes.Data.ErrorCount > 0)
+                {
+                    FinalizeResult(logRes, liveFailed);
+                    return logRes;
+                }
+
+                var shouldFallbackToDotnet = liveFailed == true
+                    || await EditorLogLatestBlockIndicatesFailureAsync(resolvedLogPath, projectRoot, cancellationToken)
+                        .ConfigureAwait(false);
+                if (!shouldFallbackToDotnet)
+                {
+                    FinalizeResult(logRes, liveFailed);
+                    return logRes;
+                }
+            }
+            else if (liveFailed != true)
+            {
+                FinalizeResult(logRes, liveFailed);
+                return logRes;
+            }
         }
 
         var fallbackTarget = FindDotnetBuildTarget(projectRoot);
         if (fallbackTarget is not null)
         {
-            return await DiagnoseFromDotnetBuildAsync(projectRoot, fallbackTarget, maxDiagnostics, cancellationToken)
+            var dotnetFallbackRes = await DiagnoseFromDotnetBuildAsync(projectRoot, fallbackTarget, maxDiagnostics, cancellationToken)
                 .ConfigureAwait(false);
+            if (dotnetFallbackRes.Status == OperationStatus.Completed && dotnetFallbackRes.Data is not null)
+            {
+                if (dotnetFallbackRes.Data.ErrorCount > 0)
+                {
+                    if (liveFailed == true)
+                    {
+                        dotnetFallbackRes.Data.Summary =
+                            "Editor 报告 compilationFailed=true 且 Editor.log 未匹配到错误，已自动回退 dotnet 诊断："
+                            + dotnetFallbackRes.Data.Summary;
+                    }
+
+                    FinalizeResult(dotnetFallbackRes, liveFailed);
+                    return dotnetFallbackRes;
+                }
+
+                if (liveFailed == true && liveDiagnostics is { Count: > 0 })
+                {
+                    var consoleRes = BuildConsoleDiagnosticsResult(projectRoot, resolvedLogPath, liveDiagnostics, maxDiagnostics);
+                    FinalizeResult(consoleRes, true);
+                    return consoleRes;
+                }
+
+                if (liveFailed == true)
+                {
+                    dotnetFallbackRes.Data.HasErrors = true;
+                    dotnetFallbackRes.Data.Summary =
+                        "Editor 报告 compilationFailed=true，但 Editor.log 与离线 dotnet 均未捕获到具体错误明细。";
+                }
+
+                FinalizeResult(dotnetFallbackRes, liveFailed);
+                return dotnetFallbackRes;
+            }
+
+            if (liveFailed != true)
+            {
+                FinalizeResult(dotnetFallbackRes, liveFailed);
+                return dotnetFallbackRes;
+            }
         }
 
-        return new OperationResult<UnityCompileDiagnoseData>
+        if (liveFailed == true)
+        {
+            if (liveDiagnostics is { Count: > 0 })
+            {
+                var consoleRes = BuildConsoleDiagnosticsResult(projectRoot, resolvedLogPath, liveDiagnostics, maxDiagnostics);
+                FinalizeResult(consoleRes, true);
+                return consoleRes;
+            }
+
+            var statusOnlyRes = new OperationResult<UnityCompileDiagnoseData>
+            {
+                Status = OperationStatus.Completed,
+                Data = new UnityCompileDiagnoseData
+                {
+                    ProjectPath = projectRoot,
+                    ModeUsed = "console-status",
+                    HasErrors = true,
+                    EditorCompilationFailed = true,
+                    ErrorCount = 0,
+                    WarningCount = 0,
+                    EditorLogPath = resolvedLogPath,
+                    Summary = "Editor 报告 compilationFailed=true，但未找到可用的 Editor.log 错误明细或本地 .sln/.csproj。"
+                }
+            };
+            FinalizeResult(statusOnlyRes, true);
+            return statusOnlyRes;
+        }
+
+        var noneRes = new OperationResult<UnityCompileDiagnoseData>
         {
             Status = OperationStatus.Completed,
             Data = new UnityCompileDiagnoseData
@@ -149,6 +267,8 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
                 Summary = "未检测到 Unity Editor.log，且项目根目录不存在 .sln 或 Assembly-CSharp*.csproj。"
             }
         };
+        FinalizeResult(noneRes, liveFailed);
+        return noneRes;
     }
 
     public static string ResolveDefaultEditorLogPath()
@@ -408,8 +528,8 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
         int maxDiagnostics,
         CancellationToken cancellationToken)
     {
-        var primaryCsproj = ResolvePrimaryCsproj(projectRoot, targetPath);
-        if (primaryCsproj is null || !File.Exists(primaryCsproj))
+        var rootProjects = ResolveTargetCsprojs(projectRoot, targetPath);
+        if (rootProjects.Count == 0)
         {
             return null;
         }
@@ -420,7 +540,19 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
             return null;
         }
 
-        var orderedProjects = ResolveProjectGraph(projectRoot, primaryCsproj);
+        var orderedProjects = new List<string>();
+        var seenOrdered = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var rootProj in rootProjects)
+        {
+            foreach (var p in ResolveProjectGraph(projectRoot, rootProj))
+            {
+                if (seenOrdered.Add(p))
+                {
+                    orderedProjects.Add(p);
+                }
+            }
+        }
+
         if (orderedProjects.Count == 0)
         {
             return null;
@@ -812,22 +944,80 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
         }
     }
 
-    private static string? ResolvePrimaryCsproj(string projectRoot, string targetPath)
+    private static List<string> ResolveTargetCsprojs(string projectRoot, string targetPath)
     {
+        var results = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddIfExists(string candidate)
+        {
+            if (string.IsNullOrWhiteSpace(candidate))
+            {
+                return;
+            }
+
+            try
+            {
+                var full = Path.GetFullPath(candidate);
+                if (File.Exists(full) && seen.Add(full))
+                {
+                    results.Add(full);
+                }
+            }
+            catch
+            {
+            }
+        }
+
         if (targetPath.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
         {
-            return targetPath;
+            AddIfExists(targetPath);
+            return results;
         }
 
-        var direct = Path.Combine(projectRoot, "Assembly-CSharp.csproj");
-        if (File.Exists(direct))
+        if (targetPath.EndsWith(".sln", StringComparison.OrdinalIgnoreCase) && File.Exists(targetPath))
         {
-            return direct;
+            try
+            {
+                var slnDir = Path.GetDirectoryName(targetPath) ?? projectRoot;
+                foreach (var line in File.ReadLines(targetPath))
+                {
+                    if (!line.StartsWith("Project(", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    var parts = line.Split('"');
+                    for (var i = 0; i < parts.Length; i++)
+                    {
+                        if (parts[i].EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
+                        {
+                            var rel = parts[i].Replace('\\', Path.DirectorySeparatorChar);
+                            AddIfExists(Path.IsPathRooted(rel) ? rel : Path.Combine(slnDir, rel));
+                            break;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
         }
 
-        return Directory.EnumerateFiles(projectRoot, "Assembly-CSharp*.csproj", SearchOption.TopDirectoryOnly)
-            .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
-            .FirstOrDefault();
+        AddIfExists(Path.Combine(projectRoot, "Assembly-CSharp.csproj"));
+        try
+        {
+            foreach (var p in Directory.EnumerateFiles(projectRoot, "*.csproj", SearchOption.TopDirectoryOnly)
+                         .OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+            {
+                AddIfExists(p);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+
+        return results;
     }
 
     private static string? FindDotnetSdkCscDll()
@@ -926,13 +1116,15 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
                     string.Equals(Path.GetFileName(p), "Assembly-CSharp.csproj", StringComparison.OrdinalIgnoreCase));
                 return primary ?? csprojFiles[0];
             }
+
+            return Directory.EnumerateFiles(projectRoot, "*.csproj", SearchOption.TopDirectoryOnly)
+                .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+                .FirstOrDefault();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return null;
         }
-
-        return null;
     }
 
     private static async Task<List<string>> ReadTailLinesAsync(
@@ -1093,7 +1285,8 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
                         Line = lineNumber,
                         Column = colNumber,
                         Message = message,
-                        Source = source
+                        Source = source,
+                        Category = ClassifyDiagnosticScope(file)
                     };
                 }
                 else
@@ -1116,7 +1309,8 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
                             Line = 0,
                             Column = 0,
                             Message = message,
-                            Source = source
+                            Source = source,
+                            Category = ClassifyDiagnosticScope(file)
                         };
                     }
                 }
@@ -1153,6 +1347,172 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
         }
 
         return items;
+    }
+
+    public static string ClassifyDiagnosticScope(string? filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            return "Other";
+        }
+
+        var normalized = filePath.Trim().Replace('\\', '/');
+        if (normalized.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalized, "Assets", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Assets";
+        }
+
+        if (normalized.StartsWith("Packages/", StringComparison.OrdinalIgnoreCase)
+            || normalized.StartsWith("Library/PackageCache/", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalized, "Packages", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Packages";
+        }
+
+        return "Other";
+    }
+
+    private static async Task<bool> EditorLogLatestBlockIndicatesFailureAsync(
+        string logPath,
+        string projectRoot,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var lines = await ReadTailLinesAsync(logPath, MaxTailLines, cancellationToken).ConfigureAwait(false);
+            var blockStart = FindLatestCompilationBlockStart(lines, projectRoot);
+            for (var i = blockStart; i < lines.Count; i++)
+            {
+                var line = lines[i];
+                if (line.Contains("Compilation failed", StringComparison.OrdinalIgnoreCase)
+                    || line.Contains("Scripts have compiler errors", StringComparison.OrdinalIgnoreCase)
+                    || line.Contains("Error building Player because scripts have compile errors", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return false;
+    }
+
+    private static OperationResult<UnityCompileDiagnoseData> BuildConsoleDiagnosticsResult(
+        string projectRoot,
+        string resolvedLogPath,
+        IReadOnlyList<UnityCompileDiagnosticItem> liveDiagnostics,
+        int maxDiagnostics)
+    {
+        var items = new List<UnityCompileDiagnosticItem>(Math.Min(maxDiagnostics, liveDiagnostics.Count));
+        var errorCount = 0;
+        var warningCount = 0;
+
+        foreach (var raw in liveDiagnostics)
+        {
+            var category = string.IsNullOrWhiteSpace(raw.Category)
+                ? ClassifyDiagnosticScope(raw.File)
+                : raw.Category;
+            var item = new UnityCompileDiagnosticItem
+            {
+                Severity = string.IsNullOrWhiteSpace(raw.Severity) ? "error" : raw.Severity,
+                Code = raw.Code ?? string.Empty,
+                File = NormalizeDiagnosticFilePath(raw.File ?? string.Empty, projectRoot),
+                Line = raw.Line,
+                Column = raw.Column,
+                Message = raw.Message ?? string.Empty,
+                Source = string.IsNullOrWhiteSpace(raw.Source) ? "console-get" : raw.Source,
+                Category = category
+            };
+
+            if (string.Equals(item.Severity, "error", StringComparison.OrdinalIgnoreCase))
+            {
+                errorCount++;
+            }
+            else
+            {
+                warningCount++;
+            }
+
+            if (items.Count < maxDiagnostics)
+            {
+                items.Add(item);
+            }
+        }
+
+        return new OperationResult<UnityCompileDiagnoseData>
+        {
+            Status = OperationStatus.Completed,
+            Data = new UnityCompileDiagnoseData
+            {
+                ProjectPath = projectRoot,
+                ModeUsed = "console-get",
+                HasErrors = errorCount > 0,
+                EditorCompilationFailed = true,
+                ErrorCount = errorCount,
+                WarningCount = warningCount,
+                EditorLogPath = resolvedLogPath,
+                Diagnostics = items,
+                Summary = $"从实时 Console 读取到 {errorCount} 个编译错误、{warningCount} 个警告。"
+            }
+        };
+    }
+
+    private static void FinalizeResult(OperationResult<UnityCompileDiagnoseData> result, bool? liveCompilationFailed)
+    {
+        if (result.Data is null)
+        {
+            return;
+        }
+
+        if (liveCompilationFailed.HasValue && result.Data.EditorCompilationFailed is null)
+        {
+            result.Data.EditorCompilationFailed = liveCompilationFailed.Value;
+        }
+
+        var assetsErrors = 0;
+        var packagesErrors = 0;
+        var otherErrors = 0;
+        foreach (var item in result.Data.Diagnostics)
+        {
+            if (string.IsNullOrWhiteSpace(item.Category))
+            {
+                item.Category = ClassifyDiagnosticScope(item.File);
+            }
+
+            if (string.Equals(item.Severity, "error", StringComparison.OrdinalIgnoreCase))
+            {
+                switch (item.Category)
+                {
+                    case "Assets":
+                        assetsErrors++;
+                        break;
+                    case "Packages":
+                        packagesErrors++;
+                        break;
+                    default:
+                        otherErrors++;
+                        break;
+                }
+            }
+        }
+
+        result.Data.AssetsErrorCount = assetsErrors;
+        result.Data.PackagesErrorCount = packagesErrors;
+        result.Data.OtherErrorCount = otherErrors;
+        result.Data.ErrorCountsByScope = new Dictionary<string, int>(StringComparer.Ordinal)
+        {
+            ["Assets"] = assetsErrors,
+            ["Packages"] = packagesErrors,
+            ["Other"] = otherErrors
+        };
+
+        if (result.Data.ErrorCount > 0 && !result.Data.Summary.Contains("Assets/=", StringComparison.Ordinal))
+        {
+            result.Data.Summary = $"{result.Data.Summary}（Assets/={assetsErrors}, Packages/={packagesErrors}, Other={otherErrors}）";
+        }
     }
 
     private static string NormalizeSeverity(string raw) =>

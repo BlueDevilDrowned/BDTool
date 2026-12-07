@@ -70,6 +70,7 @@ public sealed class WorkbenchGatewayOptions
     public Func<string, (byte[] Content, string ContentType)?>? StaticAssetResolver { get; init; }
     public IEnumerable<string>? AllowedOrigins { get; init; }
     public Func<CancellationToken, Task<string?>>? PickFolderAsync { get; init; }
+    public Func<CancellationToken, Task<IReadOnlyList<string>?>>? PickFilesAsync { get; init; }
     public Action<string>? OnThemeChanged { get; init; }
     public Action<string>? OpenDirectory { get; init; }
     public Func<Task>? RequestRestartAsync { get; init; }
@@ -88,7 +89,8 @@ public sealed record WorkbenchWorkspaceDto(
     string? DefaultBranch,
     bool Pinned,
     DateTimeOffset CreatedAt,
-    DateTimeOffset UpdatedAt);
+    DateTimeOffset UpdatedAt,
+    bool IsGeneral = false);
 
 public sealed record WorkbenchThreadGroupDto(
     string Id,
@@ -120,7 +122,8 @@ public sealed record WorkbenchSeatSessionDto(
     bool NativeFormationSeat,
     long LastSeq,
     DateTimeOffset CreatedAt,
-    DateTimeOffset UpdatedAt);
+    DateTimeOffset UpdatedAt,
+    List<WorkbenchContextAttachmentDto>? LinkedContexts = null);
 
 public sealed record WorkbenchProviderCapabilitiesDto(
     string StreamMode,
@@ -200,10 +203,25 @@ public sealed record WorkbenchApprovalDetailDto(
     string? Decision = null);
 
 public sealed record WorkbenchImageAttachmentDto(
-    string Id,
+    string AttachmentId,
     string FileName,
     string MimeType,
     long SizeBytes,
+    string Url);
+
+public sealed record WorkbenchContextAttachmentDto(
+    string ContextId,
+    string Kind,
+    string Name,
+    string Source,
+    string Path,
+    string MimeType,
+    long SizeBytes,
+    int FileCount,
+    int LineCount,
+    bool IsText,
+    bool Truncated,
+    string PreviewText,
     string Url);
 
 public sealed record WorkbenchTranscriptItemDto(
@@ -217,7 +235,8 @@ public sealed record WorkbenchTranscriptItemDto(
     WorkbenchApprovalDetailDto? Approval,
     long Seq,
     DateTimeOffset UpdatedAt,
-    List<WorkbenchImageAttachmentDto>? Attachments = null);
+    List<WorkbenchImageAttachmentDto>? Attachments = null,
+    List<WorkbenchContextAttachmentDto>? ContextAttachments = null);
 
 public sealed record WorkbenchCommandReceiptDto(
     string ClientRequestId,

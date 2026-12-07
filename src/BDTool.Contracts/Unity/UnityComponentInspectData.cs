@@ -46,6 +46,52 @@ namespace BDTool.Contracts.Unity
         public int PropertyCount { get; set; }
         public bool Truncated { get; set; }
         public List<UnitySerializedPropertyEntry> Properties { get; set; } = new List<UnitySerializedPropertyEntry>();
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
+        public int? BatchCount { get; set; }
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
+        public int? SucceededCount { get; set; }
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
+        public int? FailedCount { get; set; }
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
+        public List<UnityComponentInspectBatchItem>? BatchItems { get; set; }
+    }
+
+    /// <summary>
+    /// 批量组件检查中的单项结果。
+    /// </summary>
+    public sealed class UnityComponentInspectBatchItem
+    {
+        public bool Ok { get; set; }
+        public string TargetKind { get; set; } = string.Empty;
+        public string AssetOrScenePath { get; set; } = string.Empty;
+        public string ObjectPath { get; set; } = string.Empty;
+        public string ObjectName { get; set; } = string.Empty;
+        public string ComponentType { get; set; } = string.Empty;
+        public string ComponentShortName { get; set; } = string.Empty;
+        public int ComponentIndex { get; set; }
+        public string? GlobalObjectId { get; set; }
+        public string? InstanceId { get; set; }
+        public int PropertyCount { get; set; }
+        public bool Truncated { get; set; }
+        public List<UnitySerializedPropertyEntry> Properties { get; set; } = new List<UnitySerializedPropertyEntry>();
+        public string? ErrorCode { get; set; }
+        public string? ErrorMessage { get; set; }
     }
 
     /// <summary>

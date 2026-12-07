@@ -28,6 +28,7 @@ public sealed class ProjectBootstrapService : IProjectBootstrapService
 
     private readonly IUnityEnvironmentService _environmentService;
     private readonly IUnityPackageManagerService _packageManagerService;
+    private readonly IUnityOfflineCompileDiagnosticService _compileDiagnosticService;
     private readonly string _skillsSourceRoot;
     private readonly string _agentsSourceRoot;
     private readonly string _mcpServerAssemblyPath;
@@ -37,10 +38,12 @@ public sealed class ProjectBootstrapService : IProjectBootstrapService
         IUnityPackageManagerService packageManagerService,
         string skillsSourceRoot,
         string agentsSourceRoot,
-        string mcpServerAssemblyPath)
+        string mcpServerAssemblyPath,
+        IUnityOfflineCompileDiagnosticService? compileDiagnosticService = null)
     {
         _environmentService = environmentService ?? throw new ArgumentNullException(nameof(environmentService));
         _packageManagerService = packageManagerService ?? throw new ArgumentNullException(nameof(packageManagerService));
+        _compileDiagnosticService = compileDiagnosticService ?? new UnityOfflineCompileDiagnosticService();
         _skillsSourceRoot = skillsSourceRoot ?? string.Empty;
         _agentsSourceRoot = agentsSourceRoot ?? string.Empty;
         _mcpServerAssemblyPath = mcpServerAssemblyPath ?? string.Empty;
@@ -92,6 +95,7 @@ public sealed class ProjectBootstrapService : IProjectBootstrapService
         };
 
         var errors = new List<KernelError>();
+        var warnings = new List<KernelWarning>();
 
         // 1. Unity 插件安装
         if (request.InstallPlugins)
@@ -125,6 +129,17 @@ public sealed class ProjectBootstrapService : IProjectBootstrapService
                 if (pluginRes.Status != OperationStatus.Completed)
                 {
                     errors.AddRange(pluginRes.Errors);
+                }
+
+                if (!request.DryRun && request.VerifyAfterInstall)
+                {
+                    await VerifyInstalledCorePackageAsync(
+                        projectRoot,
+                        request,
+                        pluginRes.Data.BackupPath,
+                        data,
+                        warnings,
+                        cancellationToken).ConfigureAwait(false);
                 }
             }
         }
@@ -315,6 +330,10 @@ public sealed class ProjectBootstrapService : IProjectBootstrapService
         summaryBuilder.Append($", Skills={data.SkillsInstalledCount}, Agents={data.AgentsInstalledCount}");
         summaryBuilder.Append($", CodexMcpChanged={data.CodexMcpChanged}, McpJsonChanged={data.McpJsonChanged}");
         summaryBuilder.Append($", GitignoreChanged={data.GitignoreChanged}");
+        if (data.CompileSelfCheckExecuted)
+        {
+            summaryBuilder.Append($", CompileSelfCheck={data.CompileSelfCheckStatus}");
+        }
         data.Summary = summaryBuilder.ToString();
 
         var result = new OperationResult<ProjectBootstrapData>
@@ -325,6 +344,7 @@ public sealed class ProjectBootstrapService : IProjectBootstrapService
             Data = data
         };
         result.Errors.AddRange(errors);
+        result.Warnings.AddRange(warnings);
         return result;
     }
 
@@ -594,6 +614,278 @@ public sealed class ProjectBootstrapService : IProjectBootstrapService
         }
 
         return false;
+    }
+
+    private async Task VerifyInstalledCorePackageAsync(
+        string projectRoot,
+        ProjectBootstrapRequest request,
+        string? manifestBackupRelativePath,
+        ProjectBootstrapData data,
+        List<KernelWarning> warnings,
+        CancellationToken cancellationToken)
+    {
+        var coreItem = data.PluginItems.FirstOrDefault(i =>
+            string.Equals(i.PackageName, UnityPackageManagerService.BdtoolCorePackage, StringComparison.Ordinal));
+        if (coreItem is null || coreItem.Status is not ("installed" or "up-to-date" or "already-installed"))
+        {
+            return;
+        }
+
+        OperationResult<UnityCompileDiagnoseData> diagRes;
+        try
+        {
+            var diagnoseMode = HasDotnetBuildTarget(projectRoot) ? "dotnet" : "auto";
+            diagRes = await _compileDiagnosticService.DiagnoseAsync(
+                new UnityCompileDiagnoseRequest
+                {
+                    ProjectPath = projectRoot,
+                    Mode = diagnoseMode,
+                    MaxDiagnostics = 100
+                },
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            data.CompileSelfCheckExecuted = true;
+            data.CompileSelfCheckPassed = true;
+            data.CompileSelfCheckStatus = "skipped-error";
+            data.CompileSelfCheckMessage = "安装后编译自检未能执行：" + ex.Message;
+            return;
+        }
+
+        if (diagRes.Status != OperationStatus.Completed || diagRes.Data is null || diagRes.Data.ModeUsed == "none")
+        {
+            data.CompileSelfCheckExecuted = true;
+            data.CompileSelfCheckPassed = true;
+            data.CompileSelfCheckStatus = "skipped-no-build-target";
+            data.CompileSelfCheckMessage = "未检测到 .sln/.csproj 或 Editor.log，已跳过安装后离线编译自检；请在 Unity Editor 中打开项目确认编译。";
+            return;
+        }
+
+        var packageErrors = diagRes.Data.Diagnostics
+            .Where(d => string.Equals(d.Severity, "error", StringComparison.OrdinalIgnoreCase)
+                        && IsManagedCorePackageDiagnostic(d))
+            .ToList();
+
+        data.CompileSelfCheckExecuted = true;
+        if (packageErrors.Count == 0)
+        {
+            data.CompileSelfCheckPassed = true;
+            data.CompileSelfCheckStatus = "passed";
+            data.CompileSelfCheckMessage =
+                $"托管包 {UnityPackageManagerService.BdtoolCorePackage} 编译自检通过（mode={diagRes.Data.ModeUsed}, warnings={diagRes.Data.WarningCount}）。";
+            return;
+        }
+
+        data.CompileSelfCheckPassed = false;
+        data.CompileSelfCheckStatus = "failed";
+        data.PluginsVerified = false;
+        foreach (var err in packageErrors)
+        {
+            var loc = err.Line > 0 ? $"{err.File}({err.Line},{err.Column})" : err.File;
+            data.PackageCompileErrors.Add($"{loc}: {err.Code}: {err.Message}".Trim(':', ' '));
+        }
+
+        var (pkgBackupRel, resolvedManifestBackupRel) = FindLatestPluginBackups(projectRoot, manifestBackupRelativePath);
+        var backupParts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(pkgBackupRel))
+        {
+            backupParts.Add(pkgBackupRel!);
+        }
+
+        if (!string.IsNullOrWhiteSpace(resolvedManifestBackupRel))
+        {
+            backupParts.Add(resolvedManifestBackupRel!);
+        }
+
+        if (request.RollbackBackup && backupParts.Count > 0)
+        {
+            var restored = await TryRestorePluginBackupsAsync(
+                projectRoot,
+                pkgBackupRel,
+                resolvedManifestBackupRel,
+                cancellationToken).ConfigureAwait(false);
+            data.RolledBack = restored;
+            if (restored)
+            {
+                data.CompileSelfCheckStatus = "failed-rolled-back";
+                data.CompileSelfCheckMessage =
+                    $"托管包 {UnityPackageManagerService.BdtoolCorePackage} 编译自检失败（{packageErrors.Count} 个错误），已自动从备份恢复（{string.Join(", ", backupParts)}）。";
+                data.RollbackGuidance =
+                    $"已自动回退到安装前备份：{string.Join("；", backupParts)}。请先修复源包编译问题后再重新执行 project.bootstrap。";
+            }
+            else
+            {
+                data.CompileSelfCheckMessage =
+                    $"托管包 {UnityPackageManagerService.BdtoolCorePackage} 编译自检发现 {packageErrors.Count} 个错误，自动回退备份失败。";
+                data.RollbackGuidance =
+                    $"请手动从备份恢复（{string.Join("；", backupParts)}）或通过 unity.package.remove 移除 {UnityPackageManagerService.BdtoolCorePackage}。";
+            }
+        }
+        else
+        {
+            data.CompileSelfCheckMessage =
+                $"托管包 {UnityPackageManagerService.BdtoolCorePackage} 编译自检发现 {packageErrors.Count} 个错误。";
+            data.RollbackGuidance = backupParts.Count > 0
+                ? $"检测到安装前备份（{string.Join("；", backupParts)}）。可携带 rollbackBackup=true 重新执行恢复，或手动还原备份目录与 Packages/manifest.json。"
+                : $"当前无历史备份可供回退；可调用 unity.package.remove 移除 {UnityPackageManagerService.BdtoolCorePackage} 或修复包内编译错误后重新导入。";
+        }
+
+        warnings.Add(new KernelWarning
+        {
+            Code = "PACKAGE_COMPILE_ERRORS_DETECTED",
+            Message = $"{data.CompileSelfCheckMessage} {data.RollbackGuidance}".Trim()
+        });
+    }
+
+    private static bool HasDotnetBuildTarget(string projectRoot)
+    {
+        try
+        {
+            return Directory.EnumerateFiles(projectRoot, "*.sln", SearchOption.TopDirectoryOnly).Any()
+                || Directory.EnumerateFiles(projectRoot, "*.csproj", SearchOption.TopDirectoryOnly).Any();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsManagedCorePackageDiagnostic(UnityCompileDiagnosticItem item)
+    {
+        var file = (item.File ?? string.Empty).Replace('\\', '/');
+        if (file.StartsWith("Packages/" + UnityPackageManagerService.BdtoolCorePackage, StringComparison.OrdinalIgnoreCase)
+            || file.Contains("/" + UnityPackageManagerService.BdtoolCorePackage + "/", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (string.Equals(item.Category, "Packages", StringComparison.OrdinalIgnoreCase)
+            && (file.Contains("bdtool", StringComparison.OrdinalIgnoreCase)
+                || (item.Message ?? string.Empty).Contains(UnityPackageManagerService.BdtoolCorePackage, StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static (string? PackageBackupRel, string? ManifestBackupRel) FindLatestPluginBackups(
+        string projectRoot,
+        string? manifestBackupHint)
+    {
+        string? pkgBackupRel = null;
+        string? manifestBackupRel = null;
+
+        try
+        {
+            var backupsDir = PathPolicy.ResolveRelativePath(projectRoot, ".bdtool/backups");
+            if (Directory.Exists(backupsDir))
+            {
+                var pkgPrefix = $"packages-{UnityPackageManagerService.BdtoolCorePackage}-";
+                var latestPkgDir = Directory.EnumerateDirectories(backupsDir, pkgPrefix + "*", SearchOption.TopDirectoryOnly)
+                    .OrderByDescending(d => Path.GetFileName(d), StringComparer.OrdinalIgnoreCase)
+                    .FirstOrDefault();
+                if (!string.IsNullOrWhiteSpace(latestPkgDir))
+                {
+                    pkgBackupRel = Path.GetRelativePath(projectRoot, latestPkgDir).Replace('\\', '/');
+                }
+
+                if (!string.IsNullOrWhiteSpace(manifestBackupHint))
+                {
+                    var hintedAbs = PathPolicy.ResolveRelativePath(projectRoot, manifestBackupHint);
+                    if (File.Exists(hintedAbs))
+                    {
+                        manifestBackupRel = manifestBackupHint.Replace('\\', '/');
+                    }
+                }
+
+                if (manifestBackupRel is null)
+                {
+                    var latestManifest = Directory.EnumerateFiles(backupsDir, "manifest-*.json", SearchOption.TopDirectoryOnly)
+                        .OrderByDescending(f => Path.GetFileName(f), StringComparer.OrdinalIgnoreCase)
+                        .FirstOrDefault();
+                    if (!string.IsNullOrWhiteSpace(latestManifest))
+                    {
+                        manifestBackupRel = Path.GetRelativePath(projectRoot, latestManifest).Replace('\\', '/');
+                    }
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PathPolicyException)
+        {
+        }
+
+        return (pkgBackupRel, manifestBackupRel);
+    }
+
+    private static async Task<bool> TryRestorePluginBackupsAsync(
+        string projectRoot,
+        string? pkgBackupRel,
+        string? manifestBackupRel,
+        CancellationToken cancellationToken)
+    {
+        var restoredAny = false;
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(pkgBackupRel))
+            {
+                var backupDirAbs = PathPolicy.ResolveRelativePath(projectRoot, pkgBackupRel);
+                var targetPkgAbs = PathPolicy.ResolveRelativePath(
+                    projectRoot,
+                    Path.Combine("Packages", UnityPackageManagerService.BdtoolCorePackage));
+                PathPolicy.EnsureNoReparsePoint(projectRoot, backupDirAbs);
+                PathPolicy.EnsureNoReparsePoint(projectRoot, targetPkgAbs);
+
+                if (Directory.Exists(backupDirAbs))
+                {
+                    if (Directory.Exists(targetPkgAbs))
+                    {
+                        Directory.Delete(targetPkgAbs, recursive: true);
+                    }
+
+                    CopyDirectory(backupDirAbs, targetPkgAbs);
+                    restoredAny = true;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(manifestBackupRel))
+            {
+                var manifestBackupAbs = PathPolicy.ResolveRelativePath(projectRoot, manifestBackupRel);
+                var manifestTargetAbs = PathPolicy.ResolveRelativePath(projectRoot, Path.Combine("Packages", "manifest.json"));
+                PathPolicy.EnsureNoReparsePoint(projectRoot, manifestBackupAbs);
+                PathPolicy.EnsureNoReparsePoint(projectRoot, manifestTargetAbs);
+
+                if (File.Exists(manifestBackupAbs))
+                {
+                    var bytes = await File.ReadAllBytesAsync(manifestBackupAbs, cancellationToken).ConfigureAwait(false);
+                    await AtomicFile.WriteAsync(manifestTargetAbs, bytes, overwrite: true, cancellationToken).ConfigureAwait(false);
+                    restoredAny = true;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PathPolicyException)
+        {
+            return false;
+        }
+
+        return restoredAny;
+    }
+
+    private static void CopyDirectory(string sourceDir, string destinationDir)
+    {
+        Directory.CreateDirectory(destinationDir);
+        foreach (var file in Directory.EnumerateFiles(sourceDir, "*", SearchOption.TopDirectoryOnly))
+        {
+            var destFile = Path.Combine(destinationDir, Path.GetFileName(file));
+            File.Copy(file, destFile, overwrite: true);
+        }
+
+        foreach (var dir in Directory.EnumerateDirectories(sourceDir, "*", SearchOption.TopDirectoryOnly))
+        {
+            var destSubDir = Path.Combine(destinationDir, Path.GetFileName(dir));
+            CopyDirectory(dir, destSubDir);
+        }
     }
 
     private static OperationResult<ProjectBootstrapData> Fail(string code, string message)

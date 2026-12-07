@@ -279,7 +279,11 @@ public static class CapabilityRegistryFactory
         Definition(CapabilityIds.UnityBurstInspect, "Inspect Unity Burst configuration and jobs", "diagnostics", "burst", "反射扫描 Burst 编译选项与 [BurstCompile] Job（未安装时安全降级）。", CapabilityEffects.Read, CapabilityRiskLevels.R0, ProviderKinds.Editor, CapabilityIds.UnityBurstInspect, requiresEditor: true),
         Definition(CapabilityIds.UnityEcsInspect, "Inspect Unity Entities Worlds and SubScenes", "diagnostics", "ecs", "反射扫描 Entities World、System 与 SubScene 状态（未安装时安全降级）。", CapabilityEffects.Read, CapabilityRiskLevels.R0, ProviderKinds.Editor, CapabilityIds.UnityEcsInspect, requiresEditor: true),
         Definition(CapabilityIds.UnityProfilerAnalyze, "Analyze Unity Profiler frames and thresholds", "diagnostics", "profile", "在线采集或离线解析 Profiler 快照并计算 P50/P95/P99 与 GC 阈值。", CapabilityEffects.Read, CapabilityRiskLevels.R0, ProviderKinds.Workspace, CapabilityIds.WorkspaceRead),
-        Definition(CapabilityIds.UnityTestsParsePerformance, "Parse Unity Test Runner performance metrics", "tests", "analyze", "解析 NUnit XML / Performance Testing 报告并对比基线回归。", CapabilityEffects.Read, CapabilityRiskLevels.R0, ProviderKinds.Workspace, CapabilityIds.WorkspaceRead)
+        Definition(CapabilityIds.UnityTestsParsePerformance, "Parse Unity Test Runner performance metrics", "tests", "analyze", "解析 NUnit XML / Performance Testing 报告并对比基线回归。", CapabilityEffects.Read, CapabilityRiskLevels.R0, ProviderKinds.Workspace, CapabilityIds.WorkspaceRead),
+        Definition("workflow.verify-playmode", "Verify PlayMode runtime & performance workflow", "runtime", "verify", "一键进入 PlayMode、稳态等待、采集 Profiler 快照与 Game View 截图、校验 Console 与可选 Benchmark 门禁并退出 PlayMode。", CapabilityEffects.Observe, CapabilityRiskLevels.R1, ProviderKinds.Editor, CapabilityIds.UnityRuntimePlayMode, requiresEditor: true, supportsDryRun: false) with
+        {
+            AdditionalRequirements = new[] { CapabilityIds.EditorStatus }
+        }
     };
 
     private static CapabilityDefinition Definition(

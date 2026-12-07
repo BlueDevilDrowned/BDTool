@@ -390,7 +390,9 @@ public sealed class UnityBuildValidateHandler : IOperationHandler
             return OperationResults.Failure<UnityBuildValidateData>(ErrorCodes.ExecutionFailed, "editor", "Build 返回 JSON 无效：" + exception.Message);
         }
 
-        var jobId = !effectiveDryRun ? "job-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture) : null;
+        var jobId = !effectiveDryRun && !string.Equals(data.BuildState, "invalid", StringComparison.OrdinalIgnoreCase)
+            ? "job-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture)
+            : null;
         data.JobId = jobId;
         data.DryRun = effectiveDryRun;
         data.RuntimeQualityVerified = false;
@@ -554,6 +556,21 @@ public sealed class UnityBuildStatusHandler : IOperationHandler
                 buildId = savedBuildId;
             }
         }
+        else if (string.IsNullOrWhiteSpace(buildId) && string.IsNullOrWhiteSpace(jobId) && _jobStore is not null)
+        {
+            var latestBuilds = await _jobStore
+                .QueryAsync(new JobQuery { OperationId = CapabilityIds.UnityBuildValidate, Limit = 1 }, cancellationToken)
+                .ConfigureAwait(false);
+            var latestJob = latestBuilds.Jobs.FirstOrDefault();
+            if (latestJob is not null
+                && latestJob.Metadata.TryGetValue("remoteBuildId", out var latestBuildId)
+                && !string.IsNullOrWhiteSpace(latestBuildId))
+            {
+                existingJob = latestJob;
+                jobId = latestJob.JobId;
+                buildId = latestBuildId;
+            }
+        }
 
         var editorInput = JsonSerializer.Serialize(new { buildId }, new JsonSerializerOptions(JsonSerializerDefaults.Web)
         {
@@ -596,13 +613,27 @@ public sealed class UnityBuildStatusHandler : IOperationHandler
             ?? new UnityBuildStatusData();
         data.JobId ??= jobId;
         data.RuntimeQualityVerified = false;
+        if (string.IsNullOrWhiteSpace(buildId)
+            && string.IsNullOrWhiteSpace(jobId)
+            && (string.IsNullOrWhiteSpace(data.BuildState)
+                || string.Equals(data.BuildState, "idle", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(data.BuildState, "none", StringComparison.OrdinalIgnoreCase)))
+        {
+            data.BuildState = "none";
+            data.IsTerminal = true;
+            data.OutputVerified = false;
+            if (string.IsNullOrWhiteSpace(data.Message))
+            {
+                data.Message = "当前无 Player Build 历史或进行中的构建。";
+            }
+        }
         data.EnvironmentFingerprint = await BuildEnvironmentHelper
             .CaptureAsync(projectRoot, context, data.Target, cancellationToken)
             .ConfigureAwait(false);
 
         var warnings = new List<KernelWarning>();
         ArtifactReference? reportArtifact = null;
-        if (data.IsTerminal)
+        if (data.IsTerminal && !string.Equals(data.BuildState, "none", StringComparison.OrdinalIgnoreCase))
         {
             reportArtifact = await BuildEnvironmentHelper
                 .TryWriteJsonReportAsync(context, $"build-status-{(data.RemoteBuildId ?? data.JobId ?? "latest")}.json", data, warnings, cancellationToken)

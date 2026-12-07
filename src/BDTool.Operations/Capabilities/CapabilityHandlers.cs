@@ -57,7 +57,9 @@ public sealed class CapabilitiesListHandler : IOperationHandler
                 "domain",
                 "task",
                 "providerId",
-                "status");
+                "status",
+                "compact",
+                "includePlanned");
             var query = new CapabilityQuery
             {
                 Domain = OperationInputParser.GetString(input.RootElement, "domain") ?? string.Empty,
@@ -65,6 +67,8 @@ public sealed class CapabilitiesListHandler : IOperationHandler
                 ProviderId = OperationInputParser.GetString(input.RootElement, "providerId") ?? string.Empty,
                 Status = OperationInputParser.GetString(input.RootElement, "status") ?? string.Empty
             };
+            var compact = OperationInputParser.GetBoolean(input.RootElement, "compact", false);
+            var includePlanned = OperationInputParser.GetBoolean(input.RootElement, "includePlanned", !compact);
 
             if (!string.IsNullOrWhiteSpace(query.Status)
                 && !CapabilityStatuses.IsKnown(query.Status))
@@ -78,7 +82,20 @@ public sealed class CapabilitiesListHandler : IOperationHandler
             var data = new CapabilityListData();
             foreach (var descriptor in _registry.List(query))
             {
-                data.Capabilities.Add(CapabilityViewMapper.ToSummary(descriptor));
+                if (!includePlanned
+                    && string.IsNullOrWhiteSpace(query.Status)
+                    && string.Equals(descriptor.Status, CapabilityStatuses.Planned, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var summary = CapabilityViewMapper.ToSummary(descriptor);
+                if (compact)
+                {
+                    summary.DisplayName = string.Empty;
+                    summary.Task = string.Empty;
+                }
+                data.Capabilities.Add(summary);
             }
 
             return Task.FromResult<OperationResult>(new OperationResult<CapabilityListData>

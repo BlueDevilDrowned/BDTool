@@ -94,6 +94,7 @@ export interface WorkbenchWorkspace {
   rootPath: string;
   rootPaths?: string[] | null;
   pinned?: boolean;
+  isGeneral?: boolean;
   importedPathsOnly?: boolean;
   sourceInstanceId?: string | null;
   sourceProjectId?: string | null;
@@ -146,6 +147,7 @@ export interface WorkbenchSeatSession {
   lastSeq: number;
   createdAt: string;
   updatedAt: string;
+  linkedContexts?: WorkbenchContextAttachment[] | null;
 }
 
 export type * from "./workbench.ecosystem";
@@ -246,6 +248,47 @@ export interface WorkbenchUploadAttachmentRequest {
   dataBase64: string;
 }
 
+export interface WorkbenchContextAttachment {
+  contextId: string;
+  kind: "file" | "folder";
+  name: string;
+  source: "upload" | "linked";
+  path: string;
+  mimeType: string;
+  sizeBytes: number;
+  fileCount: number;
+  lineCount: number;
+  isText: boolean;
+  truncated: boolean;
+  previewText: string;
+  url: string;
+}
+
+export interface WorkbenchUploadContextFileRequest {
+  fileName: string;
+  mimeType?: string;
+  dataBase64: string;
+  bindToSeat?: boolean;
+}
+
+export interface WorkbenchUploadContextFolderRequest {
+  folderName: string;
+  entries: { relativePath: string; mimeType?: string; dataBase64: string }[];
+  bindToSeat?: boolean;
+}
+
+export interface WorkbenchLinkContextRequest {
+  path?: string;
+  paths?: string[];
+  bindToSeat?: boolean;
+}
+
+export interface WorkbenchFilePickResult {
+  supported: boolean;
+  cancelled: boolean;
+  paths: string[];
+}
+
 export interface WorkbenchTranscriptItem {
   itemId: string;
   seatId: string;
@@ -258,6 +301,7 @@ export interface WorkbenchTranscriptItem {
   seq: number;
   updatedAt: string;
   attachments?: WorkbenchImageAttachment[];
+  contextAttachments?: WorkbenchContextAttachment[];
   phase?: "commentary" | "final";
   userInput?: WorkbenchUserInput;
 }
@@ -650,6 +694,7 @@ export interface WorkbenchSeatUpdateRequest {
   permissionMode?: WorkbenchPermissionMode;
   provider?: WorkbenchProviderKind;
   instanceId?: string;
+  workingDirectory?: string | null;
 }
 
 export interface WorkbenchPreferences {
@@ -689,7 +734,7 @@ export interface WorkbenchBootstrapResponse {
 }
 
 export interface WorkbenchCreateGroupRequest {
-  workspaceId: string;
+  workspaceId?: string;
   rootPath?: string;
   kind?: WorkbenchGroupKind;
   title?: string;
@@ -703,6 +748,7 @@ export interface WorkbenchCreateGroupRequest {
 }
 
 export interface WorkbenchCreateGroupResponse {
+  workspace?: WorkbenchWorkspace;
   group: WorkbenchThreadGroup;
   seat: WorkbenchSeatSession;
 }
@@ -744,6 +790,7 @@ export interface WorkbenchSendMessageRequest {
   model?: string;
   thinking?: string;
   attachmentIds?: string[];
+  contextIds?: string[];
   permissionMode?: WorkbenchPermissionMode;
 }
 
@@ -757,6 +804,7 @@ export interface WorkbenchSteerRequest {
   expectedTurnId?: string;
   prompt?: string;
   attachmentIds?: string[];
+  contextIds?: string[];
 }
 
 export type WorkbenchSteerResponse = WorkbenchSendMessageResponse;

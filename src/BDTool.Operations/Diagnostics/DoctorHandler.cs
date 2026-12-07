@@ -2,16 +2,19 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using BDTool.Contracts;
 using BDTool.Contracts.Editor;
 using BDTool.Contracts.Errors;
 using BDTool.Contracts.Operations;
+using BDTool.Contracts.Projects;
 using BDTool.Contracts.Providers;
 using BDTool.Core;
 using BDTool.Operations.Handlers;
 using BDTool.Operations.Input;
+using BDTool.Operations.Projects;
 
 namespace BDTool.Operations.Diagnostics;
 
@@ -118,6 +121,14 @@ public sealed class DoctorHandler : IOperationHandler
             {
                 Command = "bdtool run project.bootstrap --input-json '{\"installPlugins\":false,\"dryRun\":false}'",
                 Description = "检测到项目接入配置或 Skills/Agents 存在漂移，建议仅同步接入配置与 Skills/Agents（不改动 UPM 插件依赖）。"
+            };
+        }
+        else if (string.Equals(report.Unity.Integration, "degraded", StringComparison.Ordinal))
+        {
+            result.Next = new NextAction
+            {
+                Command = "unity.compile.diagnose",
+                Description = "Unity Editor 处于编译失败降级态（旧域内存运行中，代码未重新加载），请先调用 unity.compile.diagnose 排查编译错误。"
             };
         }
         else if (currentEditor is null && _editorSlot is not null)
@@ -249,16 +260,23 @@ public sealed class DoctorHandler : IOperationHandler
                     editorStatus.ProjectPath);
                 var connected = string.Equals(editorStatus.State, "ready", StringComparison.Ordinal)
                     && projectMatches;
+                var consoleStatus = connected
+                    ? await EditorConsoleStatusProbe.TryReadConsoleStatusAsync(
+                        currentEditor, requestedProjectPath, cancellationToken).ConfigureAwait(false)
+                    : null;
+                var compilationFailed = consoleStatus?.CompilationFailed == true;
                 report.Unity = new UnityConnectionReport
                 {
                     Connected = connected,
-                    Integration = editorStatus.State,
-                    Detail = BuildEditorDetail(editorStatus, requestedProjectPath, projectMatches)
+                    Integration = compilationFailed ? "degraded" : editorStatus.State,
+                    Detail = compilationFailed
+                        ? BuildDegradedEditorDetail(editorStatus, requestedProjectPath, consoleStatus!)
+                        : BuildEditorDetail(editorStatus, requestedProjectPath, projectMatches)
                 };
                 report.Checks.Add(Check(
                     "unity.connection",
                     "Unity 连接",
-                    connected ? DoctorCheckStatuses.Pass : DoctorCheckStatuses.Warn,
+                    connected && !compilationFailed ? DoctorCheckStatuses.Pass : DoctorCheckStatuses.Warn,
                     report.Unity.Detail));
             }
             catch (OperationCanceledException)
@@ -388,6 +406,21 @@ public sealed class DoctorHandler : IOperationHandler
         }
 
         return detail;
+    }
+
+    private static string BuildDegradedEditorDetail(
+        EditorStatus status,
+        string requestedProjectPath,
+        ProjectConsoleStatusData consoleStatus)
+    {
+        var baseDetail = BuildEditorDetail(status, requestedProjectPath, projectMatches: true);
+        if (baseDetail.StartsWith("state=" + status.State, StringComparison.Ordinal))
+        {
+            baseDetail = "state=degraded" + baseDetail[("state=" + status.State).Length..];
+        }
+
+        return baseDetail
+            + $"; compilationFailed=true（旧域内存运行中，代码未重新加载，errors={consoleStatus.Errors}, warnings={consoleStatus.Warnings}）";
     }
 
     /// <summary>
@@ -718,5 +751,142 @@ public sealed class DoctorHandler : IOperationHandler
         public int ProviderCount { get; }
 
         public bool HasFailure => !string.IsNullOrEmpty(ReasonCode);
+    }
+}
+
+internal static class EditorConsoleStatusProbe
+{
+    private const int MaxPollIterations = 50;
+    private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(5);
+    private static readonly JsonSerializerOptions s_caseInsensitiveJson = new() { PropertyNameCaseInsensitive = true };
+
+    public static async Task<ProjectConsoleStatusData?> TryReadConsoleStatusAsync(
+        IEditorKernel editor,
+        string projectPath,
+        CancellationToken cancellationToken)
+    {
+        var outputJson = await TryInvokeEditorReadAsync(
+            editor,
+            projectPath,
+            ProjectConsoleStatusHandler.StableOperationId,
+            "{}",
+            cancellationToken).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(outputJson))
+        {
+            return null;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(outputJson);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            if (!root.TryGetProperty(nameof(ProjectConsoleStatusData.CompilationFailed), out _)
+                && !root.TryGetProperty("compilationFailed", out _)
+                && !root.TryGetProperty(nameof(ProjectConsoleStatusData.Errors), out _)
+                && !root.TryGetProperty("errors", out _))
+            {
+                return null;
+            }
+
+            return JsonSerializer.Deserialize<ProjectConsoleStatusData>(outputJson, s_caseInsensitiveJson);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    public static async Task<ProjectConsoleLogData?> TryReadConsoleErrorsAsync(
+        IEditorKernel editor,
+        string projectPath,
+        CancellationToken cancellationToken)
+    {
+        var outputJson = await TryInvokeEditorReadAsync(
+            editor,
+            projectPath,
+            ProjectConsoleGetHandler.StableOperationId,
+            """{"level":"error","tail":50}""",
+            cancellationToken).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(outputJson))
+        {
+            return null;
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize<ProjectConsoleLogData>(outputJson, s_caseInsensitiveJson);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static async Task<string?> TryInvokeEditorReadAsync(
+        IEditorKernel editor,
+        string projectPath,
+        string operationId,
+        string inputJson,
+        CancellationToken cancellationToken)
+    {
+        OperationHandle? handle = null;
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(ProbeTimeout);
+        try
+        {
+            handle = await editor.SubmitAsync(
+                new EditorOperationRequest
+                {
+                    ProjectPath = projectPath,
+                    OperationId = operationId,
+                    InputJson = inputJson,
+                    TimeoutSeconds = 10
+                },
+                timeoutCts.Token).ConfigureAwait(false);
+
+            for (var i = 0; i < MaxPollIterations; i++)
+            {
+                timeoutCts.Token.ThrowIfCancellationRequested();
+                var result = await editor.GetResultAsync(handle, timeoutCts.Token).ConfigureAwait(false);
+                if (result.Status is OperationStatus.Queued or OperationStatus.Running)
+                {
+                    await Task.Delay(50, timeoutCts.Token).ConfigureAwait(false);
+                    continue;
+                }
+
+                return result.Status == OperationStatus.Completed ? result.OutputJson : null;
+            }
+
+            return null;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            if (handle is not null)
+            {
+                try { await editor.CancelAsync(handle, CancellationToken.None).ConfigureAwait(false); }
+                catch { }
+            }
+
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            if (handle is not null)
+            {
+                try { await editor.CancelAsync(handle, CancellationToken.None).ConfigureAwait(false); }
+                catch { }
+            }
+
+            return null;
+        }
+        catch (Exception ex) when (ex is NotSupportedException or TimeoutException or EditorException)
+        {
+            return null;
+        }
     }
 }

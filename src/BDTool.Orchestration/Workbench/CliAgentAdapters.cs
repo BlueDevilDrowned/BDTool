@@ -176,23 +176,61 @@ public static class CliAgentLocator
         return startInfo;
     }
 
-    internal static string BuildPromptWithAssets(AgentTurnRequest request)
+    internal static string BuildPromptWithAssets(AgentTurnRequest request, bool includeImagePathsAsText = true)
     {
-        if (request.ReferencedAssets.Count == 0)
-        {
-            return request.Prompt;
-        }
+        var sb = new StringBuilder(request.Prompt ?? string.Empty);
 
         var validAssets = request.ReferencedAssets
             .Where(a => !string.IsNullOrWhiteSpace(a))
             .Select(a => a.Trim())
             .ToArray();
-        if (validAssets.Length == 0)
+        if (validAssets.Length > 0)
         {
-            return request.Prompt;
+            sb.Append("\n\n[Referenced Project Assets]\n");
+            foreach (var asset in validAssets)
+            {
+                sb.Append("- ").AppendLine(asset);
+            }
         }
 
-        return request.Prompt + "\n\n[Referenced Project Assets]\n" + string.Join("\n", validAssets.Select(a => "- " + a));
+        if (request.LinkedPaths.Count > 0)
+        {
+            sb.Append("\n\n[Connected Files & Folders]\n");
+            foreach (var p in request.LinkedPaths.Where(x => !string.IsNullOrWhiteSpace(x)))
+            {
+                sb.Append("- ").AppendLine(p.Trim());
+            }
+        }
+
+        var attachmentsToDescribe = request.Attachments
+            .Where(a => includeImagePathsAsText || !string.Equals(a.Kind, "image", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (attachmentsToDescribe.Count > 0)
+        {
+            sb.Append("\n\n[Attached Context]\n");
+            var remainingBudget = 32_000;
+            foreach (var item in attachmentsToDescribe)
+            {
+                sb.Append("- [").Append(item.Kind).Append("] ").Append(item.Name);
+                if (!string.IsNullOrWhiteSpace(item.Path))
+                {
+                    sb.Append(" (path: ").Append(item.Path).Append(')');
+                }
+                sb.AppendLine();
+                if (!string.IsNullOrWhiteSpace(item.PreviewText) && remainingBudget > 0)
+                {
+                    var snippet = item.PreviewText.Length <= remainingBudget
+                        ? item.PreviewText
+                        : item.PreviewText[..remainingBudget] + "\n... (内容已截断)";
+                    remainingBudget -= snippet.Length;
+                    sb.AppendLine("```");
+                    sb.AppendLine(snippet);
+                    sb.AppendLine("```");
+                }
+            }
+        }
+
+        return sb.ToString().Trim();
     }
 
     internal static void TryKillProcessTree(Process process)
@@ -478,6 +516,23 @@ public sealed class CodexAppServerAdapter
                 }
             }
 
+            var turnInput = new JsonArray
+            {
+                new JsonObject
+                {
+                    ["type"] = "text",
+                    ["text"] = CliAgentLocator.BuildPromptWithAssets(request, includeImagePathsAsText: false)
+                }
+            };
+            foreach (var img in request.Attachments.Where(a => string.Equals(a.Kind, "image", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(a.Path) && File.Exists(a.Path)))
+            {
+                turnInput.Add(new JsonObject
+                {
+                    ["type"] = "localImage",
+                    ["path"] = img.Path
+                });
+            }
+
             await SendJsonRpcAsync(
                 process.StandardInput,
                 new JsonObject
@@ -488,14 +543,7 @@ public sealed class CodexAppServerAdapter
                     ["params"] = new JsonObject
                     {
                         ["threadId"] = session.ExternalThreadId,
-                        ["input"] = new JsonArray
-                        {
-                            new JsonObject
-                            {
-                                ["type"] = "text",
-                                ["text"] = CliAgentLocator.BuildPromptWithAssets(request)
-                            }
-                        }
+                        ["input"] = turnInput
                     }
                 },
                 cancellationToken).ConfigureAwait(false);

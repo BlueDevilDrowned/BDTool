@@ -190,7 +190,10 @@ internal sealed class OfficialOperationExecutor
                         timeoutMilliseconds,
                         cancellationToken)
                     .ConfigureAwait(false);
-                return OfficialHierarchyNormalizer.Normalize(hierarchy, status.UnityVersion, input);
+                var inspectVersion = !string.IsNullOrWhiteSpace(status.UnityVersion)
+                    ? status.UnityVersion
+                    : ReadUnityVersionFromProjectSettings(projectPath);
+                return OfficialHierarchyNormalizer.Normalize(hierarchy, inspectVersion, input);
 
             case "unity.scene.inspect":
             case "unity.gameobject.inspect":
@@ -512,4 +515,34 @@ internal sealed class OfficialOperationExecutor
         && value.ValueKind is JsonValueKind.True or JsonValueKind.False
             ? value.GetBoolean()
             : defaultValue;
+
+    private static string ReadUnityVersionFromProjectSettings(string? projectPath)
+    {
+        if (string.IsNullOrWhiteSpace(projectPath))
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            var versionFile = Path.Combine(projectPath, "ProjectSettings", "ProjectVersion.txt");
+            if (!File.Exists(versionFile))
+            {
+                return string.Empty;
+            }
+
+            foreach (var line in File.ReadLines(versionFile))
+            {
+                if (line.StartsWith("m_EditorVersion:", StringComparison.Ordinal))
+                {
+                    return line["m_EditorVersion:".Length..].Trim();
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return string.Empty;
+    }
 }

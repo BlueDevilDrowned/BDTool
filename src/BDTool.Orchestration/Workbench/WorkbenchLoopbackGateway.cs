@@ -29,6 +29,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
 {
     private const int MaxRequestBytes = 1024 * 1024;
     private const int MaxAttachmentRequestBytes = 16 * 1024 * 1024;
+    private const int MaxContextRequestBytes = 48 * 1024 * 1024;
     private const int TerminalReplayCharacters = 64 * 1024;
     private const int MaxReplayEvents = 200;
     private static readonly TimeSpan ExchangeCodeLifetime = TimeSpan.FromSeconds(60);
@@ -597,6 +598,23 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 }
                 break;
 
+            case ["workbench", "pick-files"] when method == "POST":
+                if (_options.PickFilesAsync is null)
+                {
+                    result = new { supported = false, cancelled = false, paths = Array.Empty<string>() };
+                }
+                else
+                {
+                    var pickedFiles = await _options.PickFilesAsync(cancellationToken).ConfigureAwait(false);
+                    var normalizedPaths = (pickedFiles ?? [])
+                        .Where(p => !string.IsNullOrWhiteSpace(p))
+                        .Select(p => Path.GetFullPath(p.Trim()))
+                        .Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
+                        .ToArray();
+                    result = new { supported = true, cancelled = normalizedPaths.Length == 0, paths = normalizedPaths };
+                }
+                break;
+
             case ["workspaces", "import"] when method == "POST":
                 result = await ImportDiscoveredWorkspacesAsync(cancellationToken).ConfigureAwait(false);
                 break;
@@ -632,12 +650,17 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
 
             case ["groups"] when method == "POST":
                 var groupBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
-                var targetWs = RequireWorkspace(RequiredText(groupBody, "workspaceId"));
+                var requestedWsId = OptionalText(groupBody, "workspaceId")?.Trim();
+                var targetWs = string.IsNullOrWhiteSpace(requestedWsId)
+                    || string.Equals(requestedWsId, WorkbenchWorkspaceStore.GeneralWorkspaceId, StringComparison.Ordinal)
+                    ? _store.EnsureGeneralWorkspace()
+                    : RequireWorkspace(requestedWsId);
                 var title = OptionalText(groupBody, "title");
                 var provider = OptionalText(groupBody, "provider") ?? "dsh";
                 var instanceId = OptionalText(groupBody, "instanceId") ?? AgentWorkbenchService.DirectModelBackendId;
                 var model = OptionalText(groupBody, "model");
-                result = CreateGroupAndSeat(targetWs, title, provider, instanceId, model);
+                var customRootPath = OptionalText(groupBody, "rootPath")?.Trim();
+                result = CreateGroupAndSeat(targetWs, title, provider, instanceId, model, customRootPath);
                 status = 201;
                 break;
 
@@ -726,6 +749,107 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 var bytes = Convert.FromBase64String(base64);
                 result = _store.SaveAttachment(seatId, fileName, mimeType, bytes);
                 status = 201;
+                break;
+
+            case ["seats", var seatId, "contexts", "upload-file"] when method == "POST":
+                RequireSeat(seatId);
+                var ctxFileBody = await ReadBodyAsync(context.Request, cancellationToken, maxBytes: MaxContextRequestBytes).ConfigureAwait(false);
+                var ctxFileName = RequiredText(ctxFileBody, "fileName");
+                var ctxMimeType = OptionalText(ctxFileBody, "mimeType");
+                var ctxBase64 = RequiredText(ctxFileBody, "dataBase64");
+                var ctxBytes = Convert.FromBase64String(ctxBase64);
+                var savedFileCtx = _store.SaveContextFile(seatId, ctxFileName, ctxMimeType, ctxBytes);
+                if (OptionalBool(ctxFileBody, "bindToSeat") == true)
+                {
+                    BindSeatContext(seatId, savedFileCtx);
+                }
+                result = savedFileCtx;
+                status = 201;
+                break;
+
+            case ["seats", var seatId, "contexts", "upload-folder"] when method == "POST":
+                RequireSeat(seatId);
+                var ctxFolderBody = await ReadBodyAsync(context.Request, cancellationToken, maxBytes: MaxContextRequestBytes).ConfigureAwait(false);
+                var folderName = RequiredText(ctxFolderBody, "folderName");
+                var entriesList = new List<(string RelativePath, byte[] Bytes, string? MimeType)>();
+                if (ctxFolderBody.TryGetProperty("entries", out var entriesEl) && entriesEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var entryEl in entriesEl.EnumerateArray())
+                    {
+                        var rel = OptionalText(entryEl, "relativePath");
+                        var b64 = OptionalText(entryEl, "dataBase64");
+                        if (string.IsNullOrWhiteSpace(rel) || b64 is null) continue;
+                        entriesList.Add((rel, Convert.FromBase64String(b64), OptionalText(entryEl, "mimeType")));
+                    }
+                }
+                var savedFolderCtx = _store.SaveContextFolderUpload(seatId, folderName, entriesList);
+                if (OptionalBool(ctxFolderBody, "bindToSeat") == true)
+                {
+                    BindSeatContext(seatId, savedFolderCtx);
+                }
+                result = savedFolderCtx;
+                status = 201;
+                break;
+
+            case ["seats", var seatId, "contexts", "link"] when method == "POST":
+                RequireSeat(seatId);
+                var linkBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+                var linkPaths = new List<string>();
+                if (OptionalText(linkBody, "path") is { Length: > 0 } singleLink)
+                {
+                    linkPaths.Add(singleLink);
+                }
+                if (linkBody.TryGetProperty("paths", out var pathsEl) && pathsEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var pEl in pathsEl.EnumerateArray())
+                    {
+                        if (pEl.ValueKind == JsonValueKind.String && pEl.GetString() is { Length: > 0 } pStr)
+                        {
+                            linkPaths.Add(pStr);
+                        }
+                    }
+                }
+                if (linkPaths.Count == 0)
+                {
+                    throw BadRequest("请提供至少一个本地文件或文件夹路径");
+                }
+
+                var bindToSeat = OptionalBool(linkBody, "bindToSeat") ?? false;
+                var linkedItems = new List<WorkbenchContextAttachmentDto>();
+                WorkbenchSeatSessionDto? updatedSeatAfterLink = null;
+                foreach (var lp in linkPaths.Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal))
+                {
+                    WorkbenchContextAttachmentDto linked;
+                    try
+                    {
+                        linked = _store.LinkLocalPath(seatId, lp);
+                    }
+                    catch (FileNotFoundException ex)
+                    {
+                        throw BadRequest(ex.Message);
+                    }
+                    linkedItems.Add(linked);
+                    if (bindToSeat)
+                    {
+                        updatedSeatAfterLink = BindSeatContext(seatId, linked);
+                    }
+                }
+                result = new { items = linkedItems, seat = updatedSeatAfterLink };
+                status = 201;
+                break;
+
+            case ["seats", var seatId, "contexts", var contextId, "content"] when method == "GET":
+                RequireSeat(seatId);
+                if (!_store.TryGetContext(contextId, out var ctxMeta, out _, out var ctxFullText))
+                {
+                    throw NotFound("上下文附件不存在");
+                }
+                result = new { context = ctxMeta, content = ctxFullText ?? ctxMeta.PreviewText };
+                break;
+
+            case ["seats", var seatId, "contexts", var contextId] when method == "DELETE":
+                RequireSeat(seatId);
+                result = UnbindSeatContext(seatId, contextId);
                 break;
 
             case ["seats", _, "outputs", "preview"] when method == "POST":
@@ -848,7 +972,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                     SupportsRename: true,
                     SupportsArchive: true,
                     SupportsDelete: true,
-                    SupportsImages: false,
+                    SupportsImages: isDirect || backend.Id is AgentWorkbenchService.CodexBackendId or AgentWorkbenchService.ClaudeBackendId,
                     SupportsSteer: false,
                     SupportsPermissionMode: true,
                     SupportsContextUsage: false),
@@ -945,13 +1069,25 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         string? title,
         string provider,
         string instanceId,
-        string? model)
+        string? model,
+        string? customRootPath = null)
     {
+        var effectiveWorkingDir = workspace.RootPath;
+        if (!string.IsNullOrWhiteSpace(customRootPath))
+        {
+            var normalizedDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(customRootPath));
+            if (!Directory.Exists(normalizedDir))
+            {
+                throw BadRequest("指定的会话工作目录不存在：" + normalizedDir);
+            }
+            effectiveWorkingDir = normalizedDir;
+        }
+
         var backendId = WorkbenchWorkspaceStore.MapWireToBackend(provider, instanceId);
         var profileId = ResolveProfileIdFromSelection(model) ?? _modelProfiles.GetActiveProfile()?.Id ?? string.Empty;
         var defaultPermission = WorkbenchWorkspaceStore.MapWireToPermission(_store.ReadPreferences().DefaultPermissionMode);
         var session = _agentWorkbench.CreateSession(
-            workspace.RootPath,
+            effectiveWorkingDir,
             string.IsNullOrWhiteSpace(title) ? "新会话" : title.Trim(),
             backendId,
             profileId,
@@ -975,7 +1111,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             WorkbenchWorkspaceStore.MapPermissionToWire(defaultPermission),
             false,
             null,
-            workspace.RootPath,
+            effectiveWorkingDir,
             false,
             false,
             0,
@@ -988,7 +1124,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             _store.SaveSeat(seat);
         }
 
-        return new { group, seat };
+        return new { workspace, group, seat };
     }
 
     private WorkbenchThreadGroupDto UpdateGroup(string groupId, JsonElement patch)
@@ -1029,18 +1165,69 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         }
     }
 
+    private WorkbenchSeatSessionDto BindSeatContext(string seatId, WorkbenchContextAttachmentDto item)
+    {
+        lock (_seatGate)
+        {
+            var updated = _store.AttachSeatContext(seatId, item);
+            var events = new List<WorkbenchEventEnvelopeDto>();
+            var saved = AppendSeatLocked(updated, events);
+            PublishEvents(events);
+            return saved;
+        }
+    }
+
+    private WorkbenchSeatSessionDto UnbindSeatContext(string seatId, string contextId)
+    {
+        lock (_seatGate)
+        {
+            var updated = _store.RemoveSeatContext(seatId, contextId);
+            var events = new List<WorkbenchEventEnvelopeDto>();
+            var saved = AppendSeatLocked(updated, events);
+            PublishEvents(events);
+            return saved;
+        }
+    }
+
     private WorkbenchSeatSessionDto UpdateSeat(string seatId, JsonElement patch)
     {
         WorkbenchSeatSessionDto saved;
+        string? previousWorkingDir;
         lock (_seatGate)
         {
             var seat = _store.FindSeat(seatId) ?? throw NotFound("席位不存在");
+            previousWorkingDir = seat.WorkingDirectory;
             var isRunning = _activeTurns.ContainsKey(seatId);
             var nextModel = OptionalText(patch, "model");
             var nextThinking = OptionalText(patch, "thinking");
             var nextPermission = OptionalText(patch, "permissionMode");
             var nextProvider = OptionalText(patch, "provider")?.Trim();
             var nextInstanceId = OptionalText(patch, "instanceId")?.Trim();
+            string? nextWorkingDir = null;
+            if (patch.TryGetProperty("workingDirectory", out var wdProp))
+            {
+                if (wdProp.ValueKind == JsonValueKind.Null)
+                {
+                    nextWorkingDir = _store.FindWorkspace(seat.WorkspaceId)?.RootPath ?? string.Empty;
+                }
+                else if (wdProp.ValueKind == JsonValueKind.String)
+                {
+                    var rawDir = wdProp.GetString()?.Trim();
+                    if (string.IsNullOrEmpty(rawDir))
+                    {
+                        nextWorkingDir = _store.FindWorkspace(seat.WorkspaceId)?.RootPath ?? string.Empty;
+                    }
+                    else
+                    {
+                        var normalizedDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rawDir));
+                        if (!Directory.Exists(normalizedDir))
+                        {
+                            throw BadRequest("指定的会话工作目录不存在：" + normalizedDir);
+                        }
+                        nextWorkingDir = normalizedDir;
+                    }
+                }
+            }
 
             if (isRunning && ((nextProvider is not null && !string.Equals(nextProvider, seat.Provider, StringComparison.Ordinal))
                 || (nextInstanceId is not null && !string.Equals(nextInstanceId, seat.InstanceId, StringComparison.Ordinal))))
@@ -1062,6 +1249,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 PermissionMode = nextPermission ?? seat.PermissionMode,
                 Provider = !string.IsNullOrWhiteSpace(nextProvider) ? nextProvider : seat.Provider,
                 InstanceId = !string.IsNullOrWhiteSpace(nextInstanceId) ? nextInstanceId : seat.InstanceId,
+                WorkingDirectory = nextWorkingDir ?? seat.WorkingDirectory,
                 UpdatedAt = DateTimeOffset.UtcNow
             };
 
@@ -1070,9 +1258,13 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             PublishEvents(events);
         }
 
-        if (!string.IsNullOrWhiteSpace(saved.WorkingDirectory))
+        var sessionLookupDir = !string.IsNullOrWhiteSpace(previousWorkingDir)
+            ? previousWorkingDir
+            : saved.WorkingDirectory;
+        if (!string.IsNullOrWhiteSpace(sessionLookupDir))
         {
-            var existingSession = _agentWorkbench.GetSession(saved.WorkingDirectory, saved.Id);
+            var existingSession = _agentWorkbench.GetSession(sessionLookupDir, saved.Id)
+                ?? (!string.IsNullOrWhiteSpace(saved.WorkingDirectory) ? _agentWorkbench.GetSession(saved.WorkingDirectory, saved.Id) : null);
             if (existingSession is not null)
             {
                 existingSession.Title = saved.Title;
@@ -1085,6 +1277,10 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 if (!string.IsNullOrWhiteSpace(saved.PermissionMode))
                 {
                     existingSession.PermissionMode = WorkbenchWorkspaceStore.MapWireToPermission(saved.PermissionMode);
+                }
+                if (!string.IsNullOrWhiteSpace(saved.WorkingDirectory))
+                {
+                    existingSession.ProjectPath = saved.WorkingDirectory;
                 }
                 existingSession.UpdatedAtUtc = saved.UpdatedAt;
                 new AgentSessionStore().Save(existingSession);
@@ -1141,9 +1337,12 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
     {
         var clientRequestId = RequiredText(body, "clientRequestId");
         var prompt = OptionalText(body, "prompt") ?? string.Empty;
-        if (string.IsNullOrWhiteSpace(prompt))
+        var attachmentIds = ReadOptionalStringArray(body, "attachmentIds");
+        var contextIds = ReadOptionalStringArray(body, "contextIds");
+
+        if (string.IsNullOrWhiteSpace(prompt) && attachmentIds.Count == 0 && contextIds.Count == 0)
         {
-            throw BadRequest("消息内容不能为空");
+            throw BadRequest("消息内容或附件不能同时为空");
         }
 
         var requestedModel = OptionalText(body, "model");
@@ -1175,6 +1374,90 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             var turnId = "turn-" + Guid.NewGuid().ToString("N")[..12];
             var userItemId = "user:" + clientRequestId;
 
+            var imageDtos = new List<WorkbenchImageAttachmentDto>();
+            var turnAttachments = new List<AgentAttachmentInput>();
+            var linkedPaths = new List<string>();
+            foreach (var attId in attachmentIds)
+            {
+                if (_store.TryGetAttachment(attId, out var meta, out var filePath))
+                {
+                    imageDtos.Add(meta);
+                    turnAttachments.Add(new AgentAttachmentInput
+                    {
+                        Kind = "image",
+                        AttachmentId = meta.AttachmentId,
+                        Name = meta.FileName,
+                        MimeType = meta.MimeType,
+                        Path = filePath,
+                        Source = "upload",
+                        SizeBytes = meta.SizeBytes
+                    });
+                }
+            }
+
+            var messageContextDtos = new List<WorkbenchContextAttachmentDto>();
+            var seenContextIds = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var ctxId in contextIds)
+            {
+                if (!seenContextIds.Add(ctxId)) continue;
+                if (_store.TryGetContext(ctxId, out var ctxMeta, out var ctxPath, out var ctxFullText))
+                {
+                    messageContextDtos.Add(ctxMeta);
+                    turnAttachments.Add(new AgentAttachmentInput
+                    {
+                        Kind = ctxMeta.Kind,
+                        AttachmentId = ctxMeta.ContextId,
+                        Name = ctxMeta.Name,
+                        MimeType = ctxMeta.MimeType,
+                        Path = ctxPath,
+                        Source = ctxMeta.Source,
+                        SizeBytes = ctxMeta.SizeBytes,
+                        FileCount = ctxMeta.FileCount,
+                        LineCount = ctxMeta.LineCount,
+                        IsText = ctxMeta.IsText,
+                        Truncated = ctxMeta.Truncated,
+                        PreviewText = ctxFullText is { Length: > 0 } && ctxFullText.Length <= 24_000
+                            ? ctxFullText
+                            : ctxMeta.PreviewText
+                    });
+                    if (!string.IsNullOrWhiteSpace(ctxPath))
+                    {
+                        linkedPaths.Add(ctxPath);
+                    }
+                }
+            }
+
+            foreach (var seatCtx in seat.LinkedContexts ?? [])
+            {
+                if (!string.IsNullOrWhiteSpace(seatCtx.Path))
+                {
+                    linkedPaths.Add(seatCtx.Path);
+                }
+                if (seenContextIds.Add(seatCtx.ContextId))
+                {
+                    var preview = seatCtx.PreviewText;
+                    if (_store.TryGetContext(seatCtx.ContextId, out var refreshedMeta, out var refreshedPath, out var fullText))
+                    {
+                        preview = fullText is { Length: > 0 } && fullText.Length <= 24_000 ? fullText : refreshedMeta.PreviewText;
+                        turnAttachments.Add(new AgentAttachmentInput
+                        {
+                            Kind = refreshedMeta.Kind,
+                            AttachmentId = refreshedMeta.ContextId,
+                            Name = refreshedMeta.Name,
+                            MimeType = refreshedMeta.MimeType,
+                            Path = refreshedPath,
+                            Source = refreshedMeta.Source,
+                            SizeBytes = refreshedMeta.SizeBytes,
+                            FileCount = refreshedMeta.FileCount,
+                            LineCount = refreshedMeta.LineCount,
+                            IsText = refreshedMeta.IsText,
+                            Truncated = refreshedMeta.Truncated,
+                            PreviewText = preview
+                        });
+                    }
+                }
+            }
+
             var events = new List<WorkbenchEventEnvelopeDto>();
             var receipt = AppendReceiptLocked(seatId, clientRequestId, turnId, "accepted", string.Empty, events);
             AppendItemLocked(new WorkbenchTranscriptItemDto(
@@ -1187,7 +1470,9 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 null,
                 null,
                 0,
-                DateTimeOffset.UtcNow), "item.upsert", events);
+                DateTimeOffset.UtcNow,
+                Attachments: imageDtos.Count > 0 ? imageDtos : null,
+                ContextAttachments: messageContextDtos.Count > 0 ? messageContextDtos : null), "item.upsert", events);
 
             var runningSeat = AppendSeatLocked(seat with
             {
@@ -1204,21 +1489,46 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
 
             var backendId = WorkbenchWorkspaceStore.MapWireToBackend(seat.Provider, seat.InstanceId);
             var activeProviderId = _workspaceProviders.GetValueOrDefault(workspace.Id, _options.InitialProviderId);
+            var effectiveProjectPath = !string.IsNullOrWhiteSpace(seat.WorkingDirectory) && Directory.Exists(seat.WorkingDirectory)
+                ? seat.WorkingDirectory
+                : workspace.RootPath;
             var turnRequest = new AgentTurnRequest
             {
                 SessionId = seat.Id,
-                ProjectPath = workspace.RootPath,
+                ProjectPath = effectiveProjectPath,
                 Prompt = prompt,
                 BackendId = backendId,
                 ProfileId = resolvedProfileId ?? _modelProfiles.GetActiveProfile()?.Id ?? string.Empty,
                 ModelId = resolvedModelId ?? string.Empty,
                 PermissionMode = WorkbenchWorkspaceStore.MapWireToPermission(effectivePermission),
+                Attachments = turnAttachments,
+                LinkedPaths = linkedPaths.Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal).ToList(),
+                IsGeneralWorkspace = workspace.IsGeneral && string.Equals(effectiveProjectPath, workspace.RootPath, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal),
                 ActiveProviderId = activeProviderId
             };
 
             turn.Completion = Task.Run(() => ExecuteTurnAsync(seatId, turn, turnRequest));
             return new { receipt, seat = WithActiveTurn(runningSeat) };
         }
+    }
+
+    private static List<string> ReadOptionalStringArray(JsonElement body, string propertyName)
+    {
+        var list = new List<string>();
+        if (body.ValueKind == JsonValueKind.Object
+            && body.TryGetProperty(propertyName, out var prop)
+            && prop.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in prop.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String && item.GetString() is { Length: > 0 } val)
+                {
+                    list.Add(val);
+                }
+            }
+        }
+
+        return list;
     }
 
     private async Task ExecuteTurnAsync(string seatId, ActiveTurn turn, AgentTurnRequest turnRequest)

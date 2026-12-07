@@ -51,7 +51,8 @@ namespace BDTool.Contracts.Operations
             "unity.profiler.analyze",
             "unity.tests.parse-performance",
             "workflow.validate-build",
-            "workflow.verify-code-change"
+            "workflow.verify-code-change",
+            "workflow.verify-playmode"
         };
 
         private static readonly HashSet<string> ImplementerAllowedIds = new HashSet<string>(StringComparer.Ordinal)
@@ -74,6 +75,7 @@ namespace BDTool.Contracts.Operations
             "unity.ecs.inspect",
             "unity.profiler.analyze",
             "workflow.verify-code-change",
+            "workflow.verify-playmode",
             "job.list",
             "job.status",
             "formation.status",

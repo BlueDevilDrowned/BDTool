@@ -46,6 +46,23 @@ namespace BDTool.Contracts.Workbench
         public bool IsMutating { get; set; }
     }
 
+    /// <summary>随消息或会话附带的图片、文件或文件夹上下文。</summary>
+    public sealed class AgentAttachmentInput
+    {
+        public string Kind { get; set; } = "file";
+        public string AttachmentId { get; set; } = string.Empty;
+        public string Name { get; set; } = string.Empty;
+        public string MimeType { get; set; } = string.Empty;
+        public string Path { get; set; } = string.Empty;
+        public string Source { get; set; } = "upload";
+        public long SizeBytes { get; set; }
+        public int FileCount { get; set; }
+        public int LineCount { get; set; }
+        public bool IsText { get; set; }
+        public bool Truncated { get; set; }
+        public string PreviewText { get; set; } = string.Empty;
+    }
+
     /// <summary>对话线程内的单条消息。</summary>
     public sealed class AgentMessageRecord
     {
@@ -58,10 +75,11 @@ namespace BDTool.Contracts.Workbench
         public string BackendId { get; set; } = string.Empty;
         public string ModelId { get; set; } = string.Empty;
         public List<AgentToolCallRecord> ToolCalls { get; set; } = new List<AgentToolCallRecord>();
+        public List<AgentAttachmentInput> Attachments { get; set; } = new List<AgentAttachmentInput>();
         public string ErrorMessage { get; set; } = string.Empty;
     }
 
-    /// <summary>按 Unity 项目隔离持久化的 AI 对话线程。</summary>
+    /// <summary>按项目或自由工作区隔离持久化的 AI 对话线程。</summary>
     public sealed class AgentSessionRecord
     {
         public string SessionId { get; set; } = string.Empty;
@@ -73,6 +91,7 @@ namespace BDTool.Contracts.Workbench
         public DateTimeOffset CreatedAtUtc { get; set; }
         public DateTimeOffset UpdatedAtUtc { get; set; }
         public string ExternalThreadId { get; set; } = string.Empty;
+        public List<string> LinkedPaths { get; set; } = new List<string>();
         public List<AgentMessageRecord> Messages { get; set; } = new List<AgentMessageRecord>();
     }
 
@@ -115,6 +134,9 @@ namespace BDTool.Contracts.Workbench
         public string ModelId { get; set; } = string.Empty;
         public AgentPermissionMode PermissionMode { get; set; } = AgentPermissionMode.ConfirmWrites;
         public List<string> ReferencedAssets { get; set; } = new List<string>();
+        public List<AgentAttachmentInput> Attachments { get; set; } = new List<AgentAttachmentInput>();
+        public List<string> LinkedPaths { get; set; } = new List<string>();
+        public bool IsGeneralWorkspace { get; set; }
         public string ActiveProviderId { get; set; } = "akio";
     }
 

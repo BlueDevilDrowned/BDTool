@@ -267,7 +267,7 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
       </div>
       <div className="workspace-controls">
         <nav className="sidebar-nav" aria-label="快捷入口">
-          <button type="button" className="nav-row" title={shortcutTitle('新建会话', shortcuts.newSession)} disabled={!workspace || !targets.length} onClick={() => setModal({ type: 'session' })}><Plus size={16} /><span>新建会话</span>{shortcuts.newSession && <kbd aria-hidden="true">{shortcuts.newSession}</kbd>}</button>
+          <button type="button" className="nav-row" title={shortcutTitle('新建会话', shortcuts.newSession)} disabled={!bootstrapReady || !targets.length} onClick={() => setModal({ type: 'session' })}><Plus size={16} /><span>新建会话</span>{shortcuts.newSession && <kbd aria-hidden="true">{shortcuts.newSession}</kbd>}</button>
           {formationEnabled && <button type="button" className="nav-row" disabled={!bootstrapReady} onClick={() => setModal({ type: 'formation' })}><Network size={15} /><span>拉编队</span></button>}
           {ecosystemEnabled && <button type="button" className="nav-row" onClick={() => openSettings('skills')}><Sparkles size={15} /><span>Skill 与规则</span></button>}
           <button type="button" className="nav-row" onClick={() => openSettings('plugins')}><Blocks size={15} /><span>插件专区</span></button>
@@ -293,7 +293,7 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
         </div>
         <div className="session-scroll"
           onContextMenu={(event) => openContextMenu(event, [
-            { id: 'ws-new-session', label: '新建会话', icon: <Plus size={13} />, disabled: !workspace || !targets.length, onSelect: () => setModal({ type: 'session' }) },
+            { id: 'ws-new-session', label: '新建会话', icon: <Plus size={13} />, disabled: !bootstrapReady || !targets.length, onSelect: () => setModal({ type: 'session' }) },
             ...(formationEnabled ? [{ id: 'ws-formation', label: '拉编队', icon: <Network size={13} />, disabled: !bootstrapReady, onSelect: () => setModal({ type: 'formation' }) }] : []),
             { id: 'sep-sc', separator: true },
             { id: 'ws-plugins', label: '打开插件专区', icon: <Blocks size={13} />, onSelect: () => openSettings('plugins') },
@@ -304,7 +304,7 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
             {!recent.length && <p className="rail-empty">{search ? '没有匹配的会话' : '暂无会话'}</p>}
             {recent.map(({ seat, group, project }) => seatRow(seat, group, project))}
           </div> : <>
-          {!projects.length && <p className="rail-empty">{search || filter !== 'all' ? '没有匹配的会话' : '添加工作区后开始会话'}</p>}
+          {!projects.length && <p className="rail-empty">{search || filter !== 'all' ? '没有匹配的会话' : '暂无工作区 · 可直接新建自由会话或添加目录'}</p>}
           {projects.map(({ project, rows }) => <div className="tree-branch project-branch" key={project.id}>
             <details className="project-tree" open>
               <summary className={`tree-row project-heading ${project.id === workspaceId ? 'project-current' : ''}`} title={project.rootPath}
@@ -358,7 +358,7 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
       </div>
     </aside>
     {modal?.type === 'workspace' && <WorkspaceDialog workbench={workbench} close={close} />}
-    {modal?.type === 'session' && sessionWorkspace && <NewSession workbench={workbench} workspace={sessionWorkspace} targets={targets} close={close} />}
+    {modal?.type === 'session' && <NewSession workbench={workbench} workspace={sessionWorkspace} targets={targets} close={close} />}
     {modal?.type === 'formation' && <FormationDialog workbench={workbench} workspaceId={workspaceId} workspaces={workspaces} targets={targets} initialEditRunId={modal.editRunId} close={close} />}
     {modal?.type === 'workspace-import' && <ImportWorkspaces workbench={workbench} sources={sources} close={close} />}
     {modal?.type === 'workspace-edit' && editedWorkspace && <EditWorkspace workbench={workbench} project={editedWorkspace} close={close}
@@ -447,10 +447,10 @@ function MutationDialog({ title, close, action, children, danger = false, disabl
 }
 
 function NewSession({ workbench, workspace, targets, close }: {
-  workbench: Workbench; workspace: WorkbenchWorkspace; targets: WorkbenchAgentTarget[]; close: () => void
+  workbench: Workbench; workspace?: WorkbenchWorkspace; targets: WorkbenchAgentTarget[]; close: () => void
 }) {
-  const paths = workspace.rootPaths ?? [workspace.rootPath]
-  const [rootPath, setRootPath] = useState(workspace.rootPath)
+  const paths = workspace ? (workspace.rootPaths ?? [workspace.rootPath]) : []
+  const [rootPath, setRootPath] = useState(workspace?.rootPath ?? '')
   const [targetKey, setTargetKey] = useState(targets.find((entry) => entry.availability === 'ready')?.key ?? targets[0]?.key ?? '')
   const [attach, setAttach] = useState(false)
   const [externalId, setExternalId] = useState('')
@@ -479,10 +479,16 @@ function NewSession({ workbench, workspace, targets, close }: {
       if (!target) return
       if (attach && !externalId) throw new Error('请选择已有会话')
       const title = String(form.get('title')).trim() || undefined
-      const result = await workbench.api.createGroup({ workspaceId: workspace.id, kind: 'single', title,
-        provider: target.provider, instanceId: target.instanceId, ...(paths.length > 1 && { rootPath }),
-        ...(attach ? { externalSessionId: externalId } : { deferNativeSession: true }) })
-      workbench.saveSession(result.group, result.seat)
+      const result = await workbench.api.createGroup({
+        ...(workspace ? { workspaceId: workspace.id } : {}),
+        kind: 'single',
+        title,
+        provider: target.provider,
+        instanceId: target.instanceId,
+        ...(paths.length > 1 && rootPath ? { rootPath } : {}),
+        ...(attach ? { externalSessionId: externalId } : { deferNativeSession: true }),
+      })
+      workbench.saveSession(result.group, result.seat, true, result.workspace)
       if (!attach) {
         workbench.editDraft(result.seat.id, (draft) => ({ ...draft, prompt: result.seat.title }))
         workbench.outgoing.submit(result.seat.id, { clientRequestId: crypto.randomUUID(), prompt: result.seat.title,
@@ -491,7 +497,7 @@ function NewSession({ workbench, workspace, targets, close }: {
     }}>
     {paths.length > 1 ? <label>工作目录<StyledSelect aria-label="工作目录" value={rootPath} onChange={(val) => { setRootPath(val); setExternalId(''); setSessions([]) }}>
       {paths.map((path) => <option key={path} value={path}>{path}</option>)}
-    </StyledSelect></label> : <div className="dialog-context"><Folder size={15} /><span className="truncate" title={workspace.rootPath}>{workspace.rootPath}</span></div>}
+    </StyledSelect></label> : <div className="dialog-context"><Folder size={15} /><span className="truncate" title={workspace?.rootPath || '自由对话（无项目绑定）'}>{workspace?.rootPath || '自由对话（无项目绑定）'}</span></div>}
     <label><span className="avatar-field"><AgentMark target={target} />Agent</span><StyledSelect aria-label="Agent" value={targetKey} onChange={(val) => { setTargetKey(val); setExternalId(''); setSessions([]); setAttach(false) }}>
       {targets.map((entry) => <option value={entry.key} key={entry.key}>{entry.displayName}{entry.availability === 'ready' ? '' : `（${agentStatusLabels[entry.availability]}）`}</option>)}
     </StyledSelect></label>

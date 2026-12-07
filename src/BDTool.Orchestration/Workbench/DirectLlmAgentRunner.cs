@@ -136,7 +136,8 @@ public sealed class DirectLlmAgentRunner
     {
         var endpoint = BuildOpenAiCompatibleEndpoint(profile.BaseUrl);
         var tools = _toolBridge.BuildOpenAiChatTools();
-        var messages = BuildOpenAiMessages(session, request.Prompt, systemPrompt);
+        AppendContextToolsForOpenAiChat(tools, session, request);
+        var messages = BuildOpenAiMessages(session, request, systemPrompt);
 
         for (var round = 0; round <= _maxToolRounds; round++)
         {
@@ -293,7 +294,7 @@ public sealed class DirectLlmAgentRunner
                 });
 
                 var execResult = await ExecuteToolWithEventsAsync(
-                    session, turnId, traceId, agentId, request.ProjectPath, permissionMode,
+                    session, request, turnId, traceId, agentId, request.ProjectPath, permissionMode,
                     pending.ToolName, argsJson, callId, assistantMessage,
                     onEvent, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
 
@@ -338,7 +339,8 @@ public sealed class DirectLlmAgentRunner
     {
         var endpoint = BuildOpenAiResponsesEndpoint(profile.BaseUrl);
         var tools = _toolBridge.BuildOpenAiResponsesTools();
-        var inputItems = BuildOpenAiResponsesInput(session, request.Prompt);
+        AppendContextToolsForOpenAiResponses(tools, session, request);
+        var inputItems = BuildOpenAiResponsesInput(session, request);
 
         for (var round = 0; round <= _maxToolRounds; round++)
         {
@@ -561,7 +563,7 @@ public sealed class DirectLlmAgentRunner
                 });
 
                 var execResult = await ExecuteToolWithEventsAsync(
-                    session, turnId, traceId, agentId, request.ProjectPath, permissionMode,
+                    session, request, turnId, traceId, agentId, request.ProjectPath, permissionMode,
                     pending.ToolName, argsJson, callId, assistantMessage,
                     onEvent, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
 
@@ -593,7 +595,8 @@ public sealed class DirectLlmAgentRunner
     {
         var endpoint = BuildAnthropicEndpoint(profile.BaseUrl);
         var tools = _toolBridge.BuildAnthropicTools();
-        var messages = BuildAnthropicMessages(session, request.Prompt);
+        AppendContextToolsForAnthropic(tools, session, request);
+        var messages = BuildAnthropicMessages(session, request);
 
         for (var round = 0; round <= _maxToolRounds; round++)
         {
@@ -777,7 +780,7 @@ public sealed class DirectLlmAgentRunner
                 });
 
                 var execResult = await ExecuteToolWithEventsAsync(
-                    session, turnId, traceId, agentId, request.ProjectPath, permissionMode,
+                    session, request, turnId, traceId, agentId, request.ProjectPath, permissionMode,
                     pending.ToolName, argsJson, callId, assistantMessage,
                     onEvent, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
 
@@ -821,7 +824,8 @@ public sealed class DirectLlmAgentRunner
     {
         var endpoint = BuildGeminiEndpoint(profile.BaseUrl, modelId);
         var declarations = _toolBridge.BuildGeminiFunctionDeclarations();
-        var contents = BuildGeminiContents(session, request.Prompt);
+        AppendContextToolsForGemini(declarations, session, request);
+        var contents = BuildGeminiContents(session, request);
 
         for (var round = 0; round <= _maxToolRounds; round++)
         {
@@ -969,7 +973,7 @@ public sealed class DirectLlmAgentRunner
             foreach (var (callId, name, argsJson) in functionCalls)
             {
                 var execResult = await ExecuteToolWithEventsAsync(
-                    session, turnId, traceId, agentId, request.ProjectPath, permissionMode,
+                    session, request, turnId, traceId, agentId, request.ProjectPath, permissionMode,
                     name, argsJson, callId, assistantMessage,
                     onEvent, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
 
@@ -1011,6 +1015,7 @@ public sealed class DirectLlmAgentRunner
 
     private async Task<GatewayToolExecutionResult> ExecuteToolWithEventsAsync(
         AgentSessionRecord session,
+        AgentTurnRequest request,
         string turnId,
         string traceId,
         string agentId,
@@ -1024,7 +1029,8 @@ public sealed class DirectLlmAgentRunner
         Func<AgentToolCallRecord, CancellationToken, Task<bool>>? approveMutatingToolAsync,
         CancellationToken cancellationToken)
     {
-        var isMutating = GatewayToolBridge.IsEffectMutating(
+        var isContextTool = IsScopedContextTool(toolName);
+        var isMutating = !isContextTool && GatewayToolBridge.IsEffectMutating(
             _toolBridge.GetToolDefinitions()
                 .FirstOrDefault(t => string.Equals(t.ToolName, toolName, StringComparison.Ordinal))
                 ?.IsMutating == false
@@ -1048,17 +1054,19 @@ public sealed class DirectLlmAgentRunner
             ToolCall = startedRecord
         });
 
-        var result = await _toolBridge.ExecuteToolAsync(
-            toolName,
-            argumentsJson,
-            callId,
-            projectPath,
-            permissionMode,
-            agentId,
-            session.SessionId,
-            traceId,
-            approveMutatingToolAsync,
-            cancellationToken).ConfigureAwait(false);
+        var result = isContextTool
+            ? ExecuteScopedContextTool(session, request, toolName, argumentsJson, callId)
+            : await _toolBridge.ExecuteToolAsync(
+                toolName,
+                argumentsJson,
+                callId,
+                projectPath,
+                permissionMode,
+                agentId,
+                session.SessionId,
+                traceId,
+                approveMutatingToolAsync,
+                cancellationToken).ConfigureAwait(false);
 
         assistantMessage.ToolCalls.Add(result.ToolCall);
         onEvent(new AgentStreamEvent
@@ -1217,9 +1225,27 @@ public sealed class DirectLlmAgentRunner
     private static string BuildSystemPrompt(ModelProfile profile, AgentTurnRequest request)
     {
         var sb = new StringBuilder();
-        sb.Append("You are the BDTool Unity AI assistant operating within the project at: ");
-        sb.Append(request.ProjectPath);
-        sb.AppendLine(". Use the available BDTool tools to inspect and modify the project accurately, and report verified results.");
+        var isUnityProject = !string.IsNullOrWhiteSpace(request.ProjectPath)
+            && Directory.Exists(Path.Combine(request.ProjectPath, "Assets"))
+            && Directory.Exists(Path.Combine(request.ProjectPath, "ProjectSettings"));
+
+        if (request.IsGeneralWorkspace)
+        {
+            sb.AppendLine("You are the BDTool Studio AI assistant operating in a flexible, workspace-free general conversation.");
+            sb.AppendLine("You can directly analyze attached images, inspect uploaded or linked files and folders, and use context__list / context__read / context__search tools to explore any connected paths.");
+        }
+        else if (isUnityProject)
+        {
+            sb.Append("You are the BDTool Unity AI assistant operating within the project at: ");
+            sb.Append(request.ProjectPath);
+            sb.AppendLine(". Use the available BDTool tools to inspect and modify the project accurately, and report verified results.");
+        }
+        else
+        {
+            sb.Append("You are the BDTool Studio AI assistant operating with working directory: ");
+            sb.Append(request.ProjectPath);
+            sb.AppendLine(". You can inspect files, folders, code, and attached images accurately using the available tools and report verified results.");
+        }
 
         if (!string.IsNullOrWhiteSpace(profile.SystemPrompt))
         {
@@ -1237,10 +1263,20 @@ public sealed class DirectLlmAgentRunner
             }
         }
 
+        if (request.LinkedPaths.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("Connected external files/folders in this conversation (inspectable with context__list / context__read / context__search):");
+            foreach (var linked in request.LinkedPaths.Where(p => !string.IsNullOrWhiteSpace(p)))
+            {
+                sb.Append("- ").AppendLine(linked.Trim());
+            }
+        }
+
         return sb.ToString().Trim();
     }
 
-    private static JsonArray BuildOpenAiMessages(AgentSessionRecord session, string prompt, string systemPrompt)
+    private static JsonArray BuildOpenAiMessages(AgentSessionRecord session, AgentTurnRequest request, string systemPrompt)
     {
         var messages = new JsonArray
         {
@@ -1251,75 +1287,185 @@ public sealed class DirectLlmAgentRunner
             }
         };
 
-        var history = CollectHistoryMessages(session, prompt);
-        foreach (var (role, content) in history)
+        var history = CollectHistoryRecords(session, request);
+        foreach (var (role, text, images) in history)
         {
-            messages.Add(new JsonObject
+            if (role == "user" && images.Count > 0)
             {
-                ["role"] = role,
-                ["content"] = content
-            });
+                var parts = new JsonArray
+                {
+                    new JsonObject { ["type"] = "text", ["text"] = text }
+                };
+                foreach (var img in images)
+                {
+                    if (TryReadImageBase64(img, out var mime, out var b64))
+                    {
+                        parts.Add(new JsonObject
+                        {
+                            ["type"] = "image_url",
+                            ["image_url"] = new JsonObject
+                            {
+                                ["url"] = $"data:{mime};base64,{b64}"
+                            }
+                        });
+                    }
+                }
+                messages.Add(new JsonObject
+                {
+                    ["role"] = role,
+                    ["content"] = parts
+                });
+            }
+            else
+            {
+                messages.Add(new JsonObject
+                {
+                    ["role"] = role,
+                    ["content"] = text
+                });
+            }
         }
 
         return messages;
     }
 
-    private static JsonArray BuildOpenAiResponsesInput(AgentSessionRecord session, string prompt)
+    private static JsonArray BuildOpenAiResponsesInput(AgentSessionRecord session, AgentTurnRequest request)
     {
         var items = new JsonArray();
-        foreach (var (role, content) in CollectHistoryMessages(session, prompt))
+        foreach (var (role, text, images) in CollectHistoryRecords(session, request))
         {
-            items.Add(new JsonObject
+            if (role == "user" && images.Count > 0)
             {
-                ["role"] = role,
-                ["content"] = content
-            });
+                var parts = new JsonArray
+                {
+                    new JsonObject { ["type"] = "input_text", ["text"] = text }
+                };
+                foreach (var img in images)
+                {
+                    if (TryReadImageBase64(img, out var mime, out var b64))
+                    {
+                        parts.Add(new JsonObject
+                        {
+                            ["type"] = "input_image",
+                            ["image_url"] = $"data:{mime};base64,{b64}"
+                        });
+                    }
+                }
+                items.Add(new JsonObject
+                {
+                    ["role"] = role,
+                    ["content"] = parts
+                });
+            }
+            else
+            {
+                items.Add(new JsonObject
+                {
+                    ["role"] = role,
+                    ["content"] = text
+                });
+            }
         }
 
         return items;
     }
 
-    private static JsonArray BuildAnthropicMessages(AgentSessionRecord session, string prompt)
+    private static JsonArray BuildAnthropicMessages(AgentSessionRecord session, AgentTurnRequest request)
     {
         var messages = new JsonArray();
-        foreach (var (role, content) in CollectHistoryMessages(session, prompt))
+        foreach (var (role, text, images) in CollectHistoryRecords(session, request))
         {
-            messages.Add(new JsonObject
+            if (role == "user" && images.Count > 0)
             {
-                ["role"] = role,
-                ["content"] = content
-            });
+                var parts = new JsonArray();
+                foreach (var img in images)
+                {
+                    if (TryReadImageBase64(img, out var mime, out var b64))
+                    {
+                        parts.Add(new JsonObject
+                        {
+                            ["type"] = "image",
+                            ["source"] = new JsonObject
+                            {
+                                ["type"] = "base64",
+                                ["media_type"] = mime,
+                                ["data"] = b64
+                            }
+                        });
+                    }
+                }
+                parts.Add(new JsonObject { ["type"] = "text", ["text"] = text });
+                messages.Add(new JsonObject
+                {
+                    ["role"] = role,
+                    ["content"] = parts
+                });
+            }
+            else
+            {
+                messages.Add(new JsonObject
+                {
+                    ["role"] = role,
+                    ["content"] = text
+                });
+            }
         }
 
         return messages;
     }
 
-    private static JsonArray BuildGeminiContents(AgentSessionRecord session, string prompt)
+    private static JsonArray BuildGeminiContents(AgentSessionRecord session, AgentTurnRequest request)
     {
         var contents = new JsonArray();
-        foreach (var (role, content) in CollectHistoryMessages(session, prompt))
+        foreach (var (role, text, images) in CollectHistoryRecords(session, request))
         {
+            var parts = new JsonArray
+            {
+                new JsonObject { ["text"] = text }
+            };
+            if (role == "user" && images.Count > 0)
+            {
+                foreach (var img in images)
+                {
+                    if (TryReadImageBase64(img, out var mime, out var b64))
+                    {
+                        parts.Add(new JsonObject
+                        {
+                            ["inlineData"] = new JsonObject
+                            {
+                                ["mimeType"] = mime,
+                                ["data"] = b64
+                            }
+                        });
+                    }
+                }
+            }
             contents.Add(new JsonObject
             {
                 ["role"] = string.Equals(role, "assistant", StringComparison.OrdinalIgnoreCase) ? "model" : "user",
-                ["parts"] = new JsonArray
-                {
-                    new JsonObject { ["text"] = content }
-                }
+                ["parts"] = parts
             });
         }
 
         return contents;
     }
 
-    private static List<(string Role, string Content)> CollectHistoryMessages(
+    private static List<(string Role, string Text, IReadOnlyList<AgentAttachmentInput> Images)> CollectHistoryRecords(
         AgentSessionRecord session,
-        string currentPrompt)
+        AgentTurnRequest request)
     {
-        var list = new List<(string Role, string Content)>();
-        foreach (var msg in session.Messages)
+        var list = new List<(string Role, string Text, IReadOnlyList<AgentAttachmentInput> Images)>();
+        for (var i = 0; i < session.Messages.Count; i++)
         {
-            if (string.IsNullOrWhiteSpace(msg.Content))
+            var msg = session.Messages[i];
+            var isLast = i == session.Messages.Count - 1;
+            var msgAttachments = msg.Attachments is { Count: > 0 }
+                ? msg.Attachments
+                : (isLast && string.Equals(msg.Role, "user", StringComparison.OrdinalIgnoreCase) && string.Equals(msg.Content, request.Prompt, StringComparison.Ordinal)
+                    ? request.Attachments
+                    : Array.Empty<AgentAttachmentInput>() as IReadOnlyList<AgentAttachmentInput>);
+
+            if (string.IsNullOrWhiteSpace(msg.Content) && msgAttachments.Count == 0)
             {
                 continue;
             }
@@ -1327,17 +1473,459 @@ public sealed class DirectLlmAgentRunner
             var role = string.Equals(msg.Role, "assistant", StringComparison.OrdinalIgnoreCase)
                 ? "assistant"
                 : "user";
-            list.Add((role, msg.Content));
+            var images = role == "user"
+                ? msgAttachments.Where(a => string.Equals(a.Kind, "image", StringComparison.OrdinalIgnoreCase)).ToList()
+                : [];
+            var text = role == "user"
+                ? BuildUserTextWithAttachments(msg.Content, msgAttachments)
+                : msg.Content;
+            list.Add((role, text, images));
         }
 
         if (list.Count == 0
             || !string.Equals(list[^1].Role, "user", StringComparison.Ordinal)
-            || !string.Equals(list[^1].Content, currentPrompt, StringComparison.Ordinal))
+            || !string.Equals(session.Messages.LastOrDefault()?.Content, request.Prompt, StringComparison.Ordinal))
         {
-            list.Add(("user", currentPrompt));
+            var images = request.Attachments.Where(a => string.Equals(a.Kind, "image", StringComparison.OrdinalIgnoreCase)).ToList();
+            list.Add(("user", BuildUserTextWithAttachments(request.Prompt, request.Attachments), images));
         }
 
         return list;
+    }
+
+    private static string BuildUserTextWithAttachments(string prompt, IReadOnlyList<AgentAttachmentInput> attachments)
+    {
+        var nonImage = attachments
+            .Where(a => !string.Equals(a.Kind, "image", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        var imageCount = attachments.Count - nonImage.Count;
+        var baseText = string.IsNullOrWhiteSpace(prompt)
+            ? (imageCount > 0 ? "请查看并分析附带的图片。" : "请查看并分析附带的文件或文件夹。")
+            : prompt;
+
+        if (nonImage.Count == 0)
+        {
+            return baseText;
+        }
+
+        var sb = new StringBuilder(baseText);
+        sb.AppendLine();
+        sb.AppendLine();
+        sb.AppendLine("[Attached Files & Folders]");
+        var remainingBudget = 48_000;
+        foreach (var item in nonImage)
+        {
+            sb.Append("- ").Append(item.Kind == "folder" ? "[Folder] " : "[File] ").Append(item.Name);
+            if (!string.IsNullOrWhiteSpace(item.Path))
+            {
+                sb.Append(" (path: ").Append(item.Path).Append(')');
+            }
+            if (item.Kind == "folder")
+            {
+                sb.Append($" [{item.FileCount} files, {item.SizeBytes} bytes]");
+            }
+            else if (item.LineCount > 0)
+            {
+                sb.Append($" [{item.LineCount} lines, {item.SizeBytes} bytes]");
+            }
+            else
+            {
+                sb.Append($" [{item.SizeBytes} bytes]");
+            }
+            sb.AppendLine();
+
+            if (!string.IsNullOrWhiteSpace(item.PreviewText) && remainingBudget > 0)
+            {
+                var snippet = item.PreviewText.Length <= remainingBudget
+                    ? item.PreviewText
+                    : item.PreviewText[..remainingBudget] + "\n... (内容已截断，请使用 context__read 查看完整内容)";
+                remainingBudget -= snippet.Length;
+                sb.AppendLine("```");
+                sb.AppendLine(snippet);
+                sb.AppendLine("```");
+            }
+        }
+
+        return sb.ToString().TrimEnd();
+    }
+
+    private static bool TryReadImageBase64(AgentAttachmentInput image, out string mimeType, out string base64)
+    {
+        mimeType = string.IsNullOrWhiteSpace(image.MimeType) ? "image/png" : image.MimeType;
+        base64 = string.Empty;
+        if (string.IsNullOrWhiteSpace(image.Path) || !File.Exists(image.Path))
+        {
+            return false;
+        }
+
+        try
+        {
+            var bytes = File.ReadAllBytes(image.Path);
+            if (bytes.Length == 0 || bytes.Length > 16 * 1024 * 1024)
+            {
+                return false;
+            }
+            base64 = Convert.ToBase64String(bytes);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool ShouldIncludeContextTools(AgentSessionRecord session, AgentTurnRequest request) =>
+        request.IsGeneralWorkspace
+        || request.LinkedPaths.Count > 0
+        || session.LinkedPaths.Count > 0
+        || request.Attachments.Any(a => a.Kind is "file" or "folder");
+
+    private static bool IsScopedContextTool(string toolName) =>
+        toolName is "context__list" or "context__read" or "context__search";
+
+    private static IReadOnlyList<(string Name, string Description, JsonObject Schema)> GetContextToolSchemas() =>
+    [
+        (
+            "context__list",
+            "List files and subdirectories inside a connected folder or working directory.",
+            new JsonObject
+            {
+                ["type"] = "object",
+                ["properties"] = new JsonObject
+                {
+                    ["path"] = new JsonObject { ["type"] = "string", ["description"] = "Absolute path of a connected folder (optional; defaults to first connected folder or project root)." },
+                    ["maxEntries"] = new JsonObject { ["type"] = "integer", ["description"] = "Maximum entries to return (default 120)." }
+                },
+                ["additionalProperties"] = false
+            }
+        ),
+        (
+            "context__read",
+            "Read lines from an attached or connected file (or a file inside a connected folder).",
+            new JsonObject
+            {
+                ["type"] = "object",
+                ["properties"] = new JsonObject
+                {
+                    ["path"] = new JsonObject { ["type"] = "string", ["description"] = "File path (absolute connected path, or relative to a connected folder)." },
+                    ["startLine"] = new JsonObject { ["type"] = "integer", ["description"] = "1-based start line (default 1)." },
+                    ["endLine"] = new JsonObject { ["type"] = "integer", ["description"] = "1-based end line inclusive (default startLine + 240)." }
+                },
+                ["required"] = new JsonArray { "path" },
+                ["additionalProperties"] = false
+            }
+        ),
+        (
+            "context__search",
+            "Search for text across attached or connected files and folders.",
+            new JsonObject
+            {
+                ["type"] = "object",
+                ["properties"] = new JsonObject
+                {
+                    ["query"] = new JsonObject { ["type"] = "string", ["description"] = "Text to search for (case-insensitive)." },
+                    ["path"] = new JsonObject { ["type"] = "string", ["description"] = "Optional connected root path to restrict search." },
+                    ["maxResults"] = new JsonObject { ["type"] = "integer", ["description"] = "Maximum matching lines (default 40)." }
+                },
+                ["required"] = new JsonArray { "query" },
+                ["additionalProperties"] = false
+            }
+        )
+    ];
+
+    private static void AppendContextToolsForOpenAiChat(JsonArray tools, AgentSessionRecord session, AgentTurnRequest request)
+    {
+        if (!ShouldIncludeContextTools(session, request)) return;
+        foreach (var (name, desc, schema) in GetContextToolSchemas())
+        {
+            tools.Add(new JsonObject
+            {
+                ["type"] = "function",
+                ["function"] = new JsonObject
+                {
+                    ["name"] = name,
+                    ["description"] = desc,
+                    ["parameters"] = schema
+                }
+            });
+        }
+    }
+
+    private static void AppendContextToolsForOpenAiResponses(JsonArray tools, AgentSessionRecord session, AgentTurnRequest request)
+    {
+        if (!ShouldIncludeContextTools(session, request)) return;
+        foreach (var (name, desc, schema) in GetContextToolSchemas())
+        {
+            tools.Add(new JsonObject
+            {
+                ["type"] = "function",
+                ["name"] = name,
+                ["description"] = desc,
+                ["parameters"] = schema
+            });
+        }
+    }
+
+    private static void AppendContextToolsForAnthropic(JsonArray tools, AgentSessionRecord session, AgentTurnRequest request)
+    {
+        if (!ShouldIncludeContextTools(session, request)) return;
+        foreach (var (name, desc, schema) in GetContextToolSchemas())
+        {
+            tools.Add(new JsonObject
+            {
+                ["name"] = name,
+                ["description"] = desc,
+                ["input_schema"] = schema
+            });
+        }
+    }
+
+    private static void AppendContextToolsForGemini(JsonArray declarations, AgentSessionRecord session, AgentTurnRequest request)
+    {
+        if (!ShouldIncludeContextTools(session, request)) return;
+        foreach (var (name, desc, schema) in GetContextToolSchemas())
+        {
+            declarations.Add(new JsonObject
+            {
+                ["name"] = name,
+                ["description"] = desc,
+                ["parameters"] = schema
+            });
+        }
+    }
+
+    private static GatewayToolExecutionResult ExecuteScopedContextTool(
+        AgentSessionRecord session,
+        AgentTurnRequest request,
+        string toolName,
+        string argumentsJson,
+        string callId)
+    {
+        var record = new AgentToolCallRecord
+        {
+            CallId = string.IsNullOrWhiteSpace(callId) ? Guid.NewGuid().ToString("N")[..12] : callId,
+            ToolName = toolName,
+            ArgumentsJson = string.IsNullOrWhiteSpace(argumentsJson) ? "{}" : argumentsJson,
+            Status = "running",
+            IsMutating = false
+        };
+
+        var allowedRoots = CollectAllowedContextRoots(session, request);
+        try
+        {
+            using var doc = JsonDocument.Parse(record.ArgumentsJson);
+            var root = doc.RootElement;
+            string payload;
+            switch (toolName)
+            {
+                case "context__list":
+                    {
+                        var requested = root.TryGetProperty("path", out var pEl) && pEl.ValueKind == JsonValueKind.String ? pEl.GetString() : null;
+                        var maxEntries = root.TryGetProperty("maxEntries", out var mEl) && mEl.TryGetInt32(out var mv) ? Math.Clamp(mv, 1, 500) : 120;
+                        var targetDir = ResolveAllowedTarget(requested, allowedRoots, preferDirectory: true);
+                        if (!Directory.Exists(targetDir))
+                        {
+                            throw new FileNotFoundException("目录不存在或不在已连接上下文范围内：" + targetDir);
+                        }
+                        var items = EnumerateScopedFiles(targetDir, maxEntries).ToArray();
+                        payload = JsonSerializer.Serialize(new { status = "completed", data = new { path = targetDir, count = items.Length, entries = items } });
+                        break;
+                    }
+
+                case "context__read":
+                    {
+                        var requested = root.GetProperty("path").GetString() ?? string.Empty;
+                        var startLine = root.TryGetProperty("startLine", out var sEl) && sEl.TryGetInt32(out var sv) ? Math.Max(1, sv) : 1;
+                        var endLine = root.TryGetProperty("endLine", out var eEl) && eEl.TryGetInt32(out var ev) ? Math.Max(startLine, ev) : startLine + 239;
+                        endLine = Math.Min(endLine, startLine + 499);
+                        var targetFile = ResolveAllowedTarget(requested, allowedRoots, preferDirectory: false);
+                        if (!File.Exists(targetFile))
+                        {
+                            throw new FileNotFoundException("文件不存在或不在已连接上下文范围内：" + targetFile);
+                        }
+                        var allLines = File.ReadAllLines(targetFile);
+                        var startIdx = Math.Min(startLine - 1, allLines.Length);
+                        var count = Math.Max(0, Math.Min(endLine, allLines.Length) - startIdx);
+                        var slice = allLines.Skip(startIdx).Take(count)
+                            .Select((line, idx) => $"{startIdx + idx + 1}: {line}");
+                        payload = JsonSerializer.Serialize(new
+                        {
+                            status = "completed",
+                            data = new
+                            {
+                                path = targetFile,
+                                totalLines = allLines.Length,
+                                startLine = startIdx + 1,
+                                endLine = startIdx + count,
+                                content = string.Join("\n", slice)
+                            }
+                        });
+                        break;
+                    }
+
+                case "context__search":
+                    {
+                        var query = root.GetProperty("query").GetString() ?? string.Empty;
+                        if (string.IsNullOrWhiteSpace(query))
+                        {
+                            throw new ArgumentException("query 不能为空");
+                        }
+                        var requested = root.TryGetProperty("path", out var pEl) && pEl.ValueKind == JsonValueKind.String ? pEl.GetString() : null;
+                        var maxResults = root.TryGetProperty("maxResults", out var mEl) && mEl.TryGetInt32(out var mv) ? Math.Clamp(mv, 1, 100) : 40;
+                        var rootsToSearch = !string.IsNullOrWhiteSpace(requested)
+                            ? [ResolveAllowedTarget(requested, allowedRoots, preferDirectory: true)]
+                            : allowedRoots;
+                        var hits = new List<object>();
+                        foreach (var r in rootsToSearch)
+                        {
+                            if (hits.Count >= maxResults) break;
+                            var files = File.Exists(r)
+                                ? [r]
+                                : Directory.Exists(r) ? EnumerateScopedFiles(r, 400).Select(rel => Path.Combine(r, rel)) : Array.Empty<string>();
+                            foreach (var file in files)
+                            {
+                                if (hits.Count >= maxResults) break;
+                                try
+                                {
+                                    if (new FileInfo(file).Length > 1024 * 1024) continue;
+                                    var lines = File.ReadAllLines(file);
+                                    for (var i = 0; i < lines.Length && hits.Count < maxResults; i++)
+                                    {
+                                        if (lines[i].Contains(query, StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            hits.Add(new { path = file, line = i + 1, text = lines[i].Length > 240 ? lines[i][..240] : lines[i] });
+                                        }
+                                    }
+                                }
+                                catch
+                                {
+                                }
+                            }
+                        }
+                        payload = JsonSerializer.Serialize(new { status = "completed", data = new { query, count = hits.Count, matches = hits } });
+                        break;
+                    }
+
+                default:
+                    throw new InvalidOperationException("Unsupported context tool: " + toolName);
+            }
+
+            record.Status = "completed";
+            record.ResultSummary = payload.Length > 500 ? payload[..500] : payload;
+            return new GatewayToolExecutionResult { ToolCall = record, ResultJson = payload, IsError = false };
+        }
+        catch (Exception ex)
+        {
+            record.Status = "failed";
+            record.ErrorCode = "CONTEXT_TOOL_FAILED";
+            record.ResultSummary = ex.Message;
+            return new GatewayToolExecutionResult
+            {
+                ToolCall = record,
+                IsError = true,
+                ResultJson = JsonSerializer.Serialize(new { status = "failed", error = ex.Message })
+            };
+        }
+    }
+
+    private static List<string> CollectAllowedContextRoots(AgentSessionRecord session, AgentTurnRequest request)
+    {
+        var roots = new List<string>();
+        var cmp = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        void Add(string? p)
+        {
+            if (string.IsNullOrWhiteSpace(p)) return;
+            var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(p.Trim()));
+            if (!roots.Contains(full, cmp)) roots.Add(full);
+        }
+
+        foreach (var att in request.Attachments) Add(att.Path);
+        foreach (var lp in request.LinkedPaths) Add(lp);
+        foreach (var lp in session.LinkedPaths) Add(lp);
+        Add(request.ProjectPath);
+        return roots;
+    }
+
+    private static string ResolveAllowedTarget(string? requested, List<string> allowedRoots, bool preferDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(requested))
+        {
+            var fallback = preferDirectory
+                ? allowedRoots.FirstOrDefault(Directory.Exists)
+                : allowedRoots.FirstOrDefault(File.Exists);
+            return fallback ?? allowedRoots.FirstOrDefault() ?? throw new FileNotFoundException("没有已连接的文件夹或文件上下文");
+        }
+
+        var trimmed = requested.Trim();
+        var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+        var candidates = new List<string>();
+        if (Path.IsPathRooted(trimmed))
+        {
+            candidates.Add(Path.TrimEndingDirectorySeparator(Path.GetFullPath(trimmed)));
+        }
+        else
+        {
+            foreach (var root in allowedRoots)
+            {
+                if (Directory.Exists(root))
+                {
+                    candidates.Add(Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Combine(root, trimmed))));
+                }
+                else if (File.Exists(root) && string.Equals(Path.GetFileName(root), Path.GetFileName(trimmed), cmp))
+                {
+                    candidates.Add(root);
+                }
+            }
+        }
+
+        foreach (var candidate in candidates)
+        {
+            var permitted = allowedRoots.Any(root =>
+            {
+                if (string.Equals(candidate, root, comparison)) return true;
+                var rootPrefix = root + Path.DirectorySeparatorChar;
+                return Directory.Exists(root) && candidate.StartsWith(rootPrefix, comparison);
+            });
+            if (permitted && (File.Exists(candidate) || Directory.Exists(candidate)))
+            {
+                return candidate;
+            }
+        }
+
+        throw new UnauthorizedAccessException("路径不在当前对话已连接的文件/文件夹或工作目录范围内：" + trimmed);
+    }
+
+    private static IEnumerable<string> EnumerateScopedFiles(string rootDir, int maxEntries)
+    {
+        var ignored = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".git", ".svn", "node_modules", "Library", "Temp", "Logs", "obj", "bin", ".vs", ".idea"
+        };
+        var queue = new Queue<string>();
+        queue.Enqueue(rootDir);
+        var count = 0;
+        while (queue.Count > 0 && count < maxEntries)
+        {
+            var current = queue.Dequeue();
+            IEnumerable<string> dirs;
+            try { dirs = Directory.EnumerateDirectories(current).OrderBy(d => d, StringComparer.OrdinalIgnoreCase); }
+            catch { continue; }
+            foreach (var d in dirs)
+            {
+                if (!ignored.Contains(Path.GetFileName(d))) queue.Enqueue(d);
+            }
+            IEnumerable<string> files;
+            try { files = Directory.EnumerateFiles(current).OrderBy(f => f, StringComparer.OrdinalIgnoreCase); }
+            catch { continue; }
+            foreach (var f in files)
+            {
+                if (count >= maxEntries) yield break;
+                count++;
+                yield return Path.GetRelativePath(rootDir, f).Replace('\\', '/');
+            }
+        }
     }
 
     private static string BuildOpenAiCompatibleEndpoint(string? baseUrl)

@@ -86,11 +86,20 @@ public sealed class UnityPerformanceAnalysisService
         };
     }
 
+    public Task<OperationResult<UnityTestsParsePerformanceData>> ParsePerformanceTestsAsync(
+        string projectPath,
+        string? resultsXmlPath,
+        string? baselinePath,
+        double regressionThresholdPercent,
+        CancellationToken cancellationToken) =>
+        ParsePerformanceTestsAsync(projectPath, resultsXmlPath, baselinePath, regressionThresholdPercent, thresholds: null, cancellationToken);
+
     public async Task<OperationResult<UnityTestsParsePerformanceData>> ParsePerformanceTestsAsync(
         string projectPath,
         string? resultsXmlPath,
         string? baselinePath,
         double regressionThresholdPercent,
+        IReadOnlyList<UnityBenchmarkThresholdRule>? thresholds,
         CancellationToken cancellationToken)
     {
         string projectRoot;
@@ -150,9 +159,7 @@ public sealed class UnityPerformanceAnalysisService
         {
             var rawText = await File.ReadAllTextAsync(resolvedResultsPath, cancellationToken).ConfigureAwait(false);
             var relResults = Path.GetRelativePath(projectRoot, resolvedResultsPath).Replace('\\', '/');
-            var data = resolvedResultsPath.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
-                ? ParseJsonPerformanceResults(rawText, relResults)
-                : ParseNUnitXmlPerformanceResults(rawText, relResults);
+            var data = ParseAnyPerformanceFormat(rawText, resolvedResultsPath, relResults);
 
             if (resolvedBaselinePath is not null)
             {
@@ -160,16 +167,20 @@ public sealed class UnityPerformanceAnalysisService
                 var baseRel = Path.GetRelativePath(projectRoot, resolvedBaselinePath).Replace('\\', '/');
                 data.BaselinePath = baseRel;
 
-                var baselineData = resolvedBaselinePath.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
-                    ? ParseJsonPerformanceResults(baseText, baseRel)
-                    : ParseNUnitXmlPerformanceResults(baseText, baseRel);
-
+                var baselineData = ParseAnyPerformanceFormat(baseText, resolvedBaselinePath, baseRel);
                 CompareBaseline(data, baselineData, regressionThresholdPercent);
+            }
+
+            if (thresholds is { Count: > 0 })
+            {
+                ApplyCustomBenchmarkThresholds(data, thresholds);
             }
 
             data.SampleGroupCount = data.Metrics.Count;
             data.Message = $"已解析 {data.TotalTests} 个测试（通过={data.PassedTests}，失败={data.FailedTests}），提取 {data.SampleGroupCount} 组性能样本"
-                + (data.HasRegression ? "（检测到性能回归）" : "。") ;
+                + (!data.ThresholdPassed
+                    ? $"（未通过自定义阈值门禁：{data.ThresholdViolations.Count} 项）"
+                    : data.HasRegression ? "（检测到性能回归）" : "。");
 
             return new OperationResult<UnityTestsParsePerformanceData>
             {
@@ -362,6 +373,27 @@ public sealed class UnityPerformanceAnalysisService
         };
     }
 
+    private static UnityTestsParsePerformanceData ParseAnyPerformanceFormat(string rawText, string fullPath, string relPath)
+    {
+        if (fullPath.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+        {
+            return ParseJsonPerformanceResults(rawText, relPath);
+        }
+
+        if (fullPath.EndsWith(".csv", StringComparison.OrdinalIgnoreCase))
+        {
+            return ParseCsvBenchmarkResults(rawText, relPath);
+        }
+
+        if (fullPath.EndsWith(".md", StringComparison.OrdinalIgnoreCase)
+            || fullPath.EndsWith(".markdown", StringComparison.OrdinalIgnoreCase))
+        {
+            return ParseMarkdownBenchmarkResults(rawText, relPath);
+        }
+
+        return ParseNUnitXmlPerformanceResults(rawText, relPath);
+    }
+
     private static UnityTestsParsePerformanceData ParseJsonPerformanceResults(string rawText, string relPath)
     {
         using var doc = JsonDocument.Parse(rawText);
@@ -392,8 +424,218 @@ public sealed class UnityPerformanceAnalysisService
             data.PassedTests = 1;
             AddJsonSampleGroups("PerformanceSuite", topSg, data.Metrics);
         }
+        else if ((root.TryGetProperty("metrics", out var metricsArr) || root.TryGetProperty("benchmarks", out metricsArr))
+                 && metricsArr.ValueKind == JsonValueKind.Array)
+        {
+            data.TotalTests = 1;
+            data.PassedTests = 1;
+            AddJsonSampleGroups("CustomBenchmark", metricsArr, data.Metrics);
+        }
+        else if (root.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in root.EnumerateObject())
+            {
+                if (prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetDouble(out var num))
+                {
+                    data.Metrics.Add(CreateSingleMetric("CustomBenchmark", prop.Name, InferUnitFromName(prop.Name), num, num, num, num));
+                }
+            }
+            if (data.Metrics.Count > 0)
+            {
+                data.TotalTests = 1;
+                data.PassedTests = 1;
+            }
+        }
 
         return data;
+    }
+
+    private static UnityTestsParsePerformanceData ParseCsvBenchmarkResults(string rawText, string relPath)
+    {
+        var data = new UnityTestsParsePerformanceData { ResultsPath = relPath };
+        var lines = rawText.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+            .Select(l => l.Trim())
+            .Where(l => !string.IsNullOrWhiteSpace(l) && !l.StartsWith('#'))
+            .ToArray();
+        if (lines.Length < 2) return data;
+
+        var headers = lines[0].Split(',').Select(h => h.Trim().ToLowerInvariant()).ToArray();
+        var nameIdx = Array.FindIndex(headers, h => h is "metric" or "samplegroup" or "group" or "name");
+        var testIdx = Array.FindIndex(headers, h => h is "test" or "testname" or "scenario");
+        var valIdx = Array.FindIndex(headers, h => h is "mean" or "avg" or "average" or "value" or "frametimems" or "fps");
+        var p95Idx = Array.FindIndex(headers, h => h is "p95" or "p95ms");
+        var maxIdx = Array.FindIndex(headers, h => h is "max" or "maxms");
+        var minIdx = Array.FindIndex(headers, h => h is "min" or "minms");
+        var unitIdx = Array.FindIndex(headers, h => h is "unit");
+
+        if (nameIdx < 0) nameIdx = 0;
+        if (valIdx < 0) valIdx = Math.Min(1, headers.Length - 1);
+
+        for (var i = 1; i < lines.Length; i++)
+        {
+            var cols = lines[i].Split(',').Select(c => c.Trim()).ToArray();
+            if (cols.Length <= Math.Max(nameIdx, valIdx)) continue;
+            var metricName = cols[nameIdx];
+            if (string.IsNullOrWhiteSpace(metricName)) continue;
+            if (!double.TryParse(cols[valIdx], NumberStyles.Float, CultureInfo.InvariantCulture, out var mean)) continue;
+            var testName = testIdx >= 0 && testIdx < cols.Length && !string.IsNullOrWhiteSpace(cols[testIdx]) ? cols[testIdx] : "CustomBenchmark";
+            var min = minIdx >= 0 && minIdx < cols.Length && double.TryParse(cols[minIdx], NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedMin) ? parsedMin : mean;
+            var max = maxIdx >= 0 && maxIdx < cols.Length && double.TryParse(cols[maxIdx], NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedMax) ? parsedMax : mean;
+            var p95 = p95Idx >= 0 && p95Idx < cols.Length && double.TryParse(cols[p95Idx], NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedP95) ? parsedP95 : max;
+            var unit = unitIdx >= 0 && unitIdx < cols.Length && !string.IsNullOrWhiteSpace(cols[unitIdx]) ? cols[unitIdx] : InferUnitFromName(metricName);
+            data.Metrics.Add(CreateSingleMetric(testName, metricName, unit, mean, min, max, p95));
+        }
+
+        if (data.Metrics.Count > 0)
+        {
+            data.TotalTests = 1;
+            data.PassedTests = 1;
+        }
+        return data;
+    }
+
+    private static UnityTestsParsePerformanceData ParseMarkdownBenchmarkResults(string rawText, string relPath)
+    {
+        var data = new UnityTestsParsePerformanceData { ResultsPath = relPath };
+        var lines = rawText.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+        int nameIdx = 0, valIdx = 1, p95Idx = 2, maxIdx = 3, unitIdx = -1;
+        foreach (var rawLine in lines)
+        {
+            var line = rawLine.Trim();
+            if (line.StartsWith('|') && line.EndsWith('|'))
+            {
+                var cells = line.Trim('|').Split('|').Select(c => c.Trim()).ToArray();
+                if (cells.All(c => c.All(ch => ch is '-' or ':' or ' ')))
+                {
+                    continue;
+                }
+
+                var lower = cells.Select(c => c.Trim('*', '`', ' ').ToLowerInvariant()).ToArray();
+                if (lower.Any(h => h is "metric" or "samplegroup" or "group" or "name")
+                    && lower.Any(h => h is "value" or "mean" or "avg" or "average" or "frametimems" or "fps"))
+                {
+                    nameIdx = Array.FindIndex(lower, h => h is "metric" or "samplegroup" or "group" or "name");
+                    valIdx = Array.FindIndex(lower, h => h is "value" or "mean" or "avg" or "average" or "frametimems" or "fps");
+                    p95Idx = Array.FindIndex(lower, h => h is "p95" or "p95ms");
+                    maxIdx = Array.FindIndex(lower, h => h is "max" or "maxms");
+                    unitIdx = Array.FindIndex(lower, h => h is "unit");
+                    continue;
+                }
+
+                if (cells.Length > Math.Max(nameIdx, valIdx))
+                {
+                    var metricName = cells[nameIdx].Trim('*', '`', ' ');
+                    if (!string.IsNullOrWhiteSpace(metricName) && TryParseFirstNumber(cells[valIdx], out var val, out var unit))
+                    {
+                        if (unitIdx >= 0 && unitIdx < cells.Length && !string.IsNullOrWhiteSpace(cells[unitIdx]))
+                        {
+                            unit = cells[unitIdx].Trim();
+                        }
+                        var p95 = p95Idx >= 0 && p95Idx < cells.Length && TryParseFirstNumber(cells[p95Idx], out var c3, out _) ? c3 : val;
+                        var max = maxIdx >= 0 && maxIdx < cells.Length && TryParseFirstNumber(cells[maxIdx], out var c4, out _) ? c4 : Math.Max(val, p95);
+                        data.Metrics.Add(CreateSingleMetric("MarkdownBenchmark", metricName, unit ?? InferUnitFromName(metricName), val, val, max, p95));
+                    }
+                }
+                continue;
+            }
+
+            var cleaned = line.TrimStart('-', '*', ' ');
+            var colon = cleaned.IndexOf(':');
+            if (colon > 0 && colon < cleaned.Length - 1)
+            {
+                var key = cleaned[..colon].Trim('*', '`', ' ');
+                var valStr = cleaned[(colon + 1)..].Trim();
+                if (!string.IsNullOrWhiteSpace(key) && TryParseFirstNumber(valStr, out var val, out var unit))
+                {
+                    data.Metrics.Add(CreateSingleMetric("MarkdownBenchmark", key, unit ?? InferUnitFromName(key), val, val, val, val));
+                }
+            }
+        }
+
+        if (data.Metrics.Count > 0)
+        {
+            data.TotalTests = 1;
+            data.PassedTests = 1;
+        }
+        return data;
+    }
+
+    private static bool TryParseFirstNumber(string text, out double value, out string? unit)
+    {
+        value = 0;
+        unit = null;
+        var match = System.Text.RegularExpressions.Regex.Match(text, @"(-?\d+(?:\.\d+)?)\s*(ms|fps|kb|mb|%|s)?", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (!match.Success) return false;
+        if (!double.TryParse(match.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out value)) return false;
+        unit = match.Groups[2].Success && !string.IsNullOrWhiteSpace(match.Groups[2].Value) ? match.Groups[2].Value : null;
+        return true;
+    }
+
+    private static string InferUnitFromName(string metricName) =>
+        metricName.Contains("fps", StringComparison.OrdinalIgnoreCase) ? "fps"
+        : metricName.Contains("kb", StringComparison.OrdinalIgnoreCase) ? "KB"
+        : metricName.Contains("mb", StringComparison.OrdinalIgnoreCase) ? "MB"
+        : "ms";
+
+    private static UnityPerformanceSampleGroupMetric CreateSingleMetric(
+        string testName, string sampleGroup, string unit, double mean, double min, double max, double p95) => new()
+    {
+        TestName = testName,
+        SampleGroup = sampleGroup,
+        Unit = unit,
+        SampleCount = 1,
+        Min = Math.Round(min, 4),
+        Max = Math.Round(max, 4),
+        Mean = Math.Round(mean, 4),
+        MedianP50 = Math.Round(mean, 4),
+        P95 = Math.Round(p95, 4),
+        P99 = Math.Round(max, 4),
+        StdDev = 0
+    };
+
+    private static void ApplyCustomBenchmarkThresholds(
+        UnityTestsParsePerformanceData data,
+        IReadOnlyList<UnityBenchmarkThresholdRule> rules)
+    {
+        data.ThresholdViolations.Clear();
+        foreach (var rule in rules)
+        {
+            if (string.IsNullOrWhiteSpace(rule.Metric)) continue;
+            var matched = data.Metrics.Where(m =>
+                m.SampleGroup.Contains(rule.Metric, StringComparison.OrdinalIgnoreCase)
+                || m.TestName.Contains(rule.Metric, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (matched.Count == 0)
+            {
+                data.ThresholdViolations.Add($"未找到匹配指标 '{rule.Metric}' 的样本数据。");
+                continue;
+            }
+
+            foreach (var m in matched)
+            {
+                if (rule.MaxMean.HasValue && m.Mean > rule.MaxMean.Value)
+                {
+                    data.ThresholdViolations.Add($"{m.SampleGroup} Mean={m.Mean:F2}{m.Unit} 超过 MaxMean={rule.MaxMean.Value:F2}");
+                }
+                if (rule.MaxP95.HasValue && m.P95 > rule.MaxP95.Value)
+                {
+                    data.ThresholdViolations.Add($"{m.SampleGroup} P95={m.P95:F2}{m.Unit} 超过 MaxP95={rule.MaxP95.Value:F2}");
+                }
+                if (rule.MaxValue.HasValue && m.Max > rule.MaxValue.Value)
+                {
+                    data.ThresholdViolations.Add($"{m.SampleGroup} Max={m.Max:F2}{m.Unit} 超过 MaxValue={rule.MaxValue.Value:F2}");
+                }
+                if (rule.MinMean.HasValue && m.Mean < rule.MinMean.Value)
+                {
+                    data.ThresholdViolations.Add($"{m.SampleGroup} Mean={m.Mean:F2}{m.Unit} 低于 MinMean={rule.MinMean.Value:F2}");
+                }
+            }
+        }
+
+        data.ThresholdPassed = data.ThresholdViolations.Count == 0;
+        if (!data.ThresholdPassed)
+        {
+            data.HasRegression = true;
+        }
     }
 
     private static UnityTestsParsePerformanceData ParseNUnitXmlPerformanceResults(string rawText, string relPath)
@@ -650,11 +892,22 @@ public sealed class UnityPerformanceAnalysisService
 
     private static string? FindDefaultTestResultsFile(string projectRoot)
     {
-        foreach (var dir in new[] { Path.Combine(projectRoot, ".bdtool", "artifacts"), Path.Combine(projectRoot, "Logs"), projectRoot })
+        foreach (var dir in new[]
+        {
+            Path.Combine(projectRoot, ".bdtool", "artifacts"),
+            Path.Combine(projectRoot, ".bdtool", "artifacts", "benchmarks"),
+            Path.Combine(projectRoot, "Logs"),
+            projectRoot
+        })
         {
             if (!Directory.Exists(dir)) continue;
             var match = Directory.EnumerateFiles(dir, "*TestResults*.xml", SearchOption.TopDirectoryOnly)
                 .Concat(Directory.EnumerateFiles(dir, "PerformanceTestResults*.json", SearchOption.TopDirectoryOnly))
+                .Concat(dir.EndsWith("benchmarks", StringComparison.OrdinalIgnoreCase)
+                    ? Directory.EnumerateFiles(dir, "*.json", SearchOption.TopDirectoryOnly)
+                        .Concat(Directory.EnumerateFiles(dir, "*.csv", SearchOption.TopDirectoryOnly))
+                        .Concat(Directory.EnumerateFiles(dir, "*.md", SearchOption.TopDirectoryOnly))
+                    : Array.Empty<string>())
                 .OrderByDescending(File.GetLastWriteTimeUtc)
                 .FirstOrDefault();
             if (match is not null) return match;

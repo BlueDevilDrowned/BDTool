@@ -9,7 +9,10 @@ import type {
   WorkbenchCreateFormationRequest, WorkbenchCreateFormationResponse, WorkbenchFormationActionRequest,
   WorkbenchFormationSummary, WorkbenchFormationsResponse, WorkbenchUpdateFormationRequest, WorkbenchFormationUpdateMemberRequest,
   WorkbenchSeatUpdateRequest,
-  WorkbenchImageAttachment, WorkbenchUploadAttachmentRequest, WorkbenchSeatSubagentsResponse, WorkbenchPreferences,
+  WorkbenchImageAttachment, WorkbenchUploadAttachmentRequest,
+  WorkbenchContextAttachment, WorkbenchUploadContextFileRequest, WorkbenchUploadContextFolderRequest,
+  WorkbenchLinkContextRequest, WorkbenchFilePickResult,
+  WorkbenchSeatSubagentsResponse, WorkbenchPreferences,
   WorkbenchEcosystemResponse, WorkbenchEcosystemSection, WorkbenchEcosystemOpenDataResult, WorkbenchSkillSyncRequest, WorkbenchSkillSyncResult,
   WorkbenchEcosystemRules, WorkbenchRuleOpenRequest, WorkbenchRuleOpenResult, WorkbenchRuleSyncRequest, WorkbenchRuleSyncResult,
   WorkbenchSubagentContextResponse, WorkbenchSteerRequest, WorkbenchSteerResponse, WorkbenchSystemFontsResponse,
@@ -147,6 +150,7 @@ export function createApi(token: string | (() => string)) {
     importWorkspacePaths: (instanceId: string) => request<WorkbenchWorkspaceImportResult>('/workspaces/import', 'POST', { instanceId }),
     updateWorkspace: (value: string, patch: WorkbenchWorkspaceUpdate) => request<WorkbenchWorkspace>(workspace(value), 'PATCH', patch),
     pickFolder: () => request<WorkbenchFolderPickResult>('/workspaces/pick-folder', 'POST'),
+    pickFiles: () => request<WorkbenchFilePickResult>('/workbench/pick-files', 'POST'),
     removeWorkspace: (value: string) => request<void>(workspace(value), 'DELETE'),
     createGroup: (body: WorkbenchCreateGroupRequest) => request<WorkbenchCreateGroupResponse>('/groups', 'POST', body),
     renameGroup: (value: string, title: string) => request<WorkbenchThreadGroup>(group(value), 'PATCH', { title }),
@@ -160,6 +164,16 @@ export function createApi(token: string | (() => string)) {
     contextUsage: (value: string) => request<{ usage?: WorkbenchContextUsage | null }>(`${seat(value)}/context-usage`),
     uploadAttachment: (value: string, body: WorkbenchUploadAttachmentRequest) =>
       request<WorkbenchImageAttachment>(`${seat(value)}/attachments`, 'POST', body),
+    uploadContextFile: (value: string, body: WorkbenchUploadContextFileRequest) =>
+      request<WorkbenchContextAttachment>(`${seat(value)}/contexts/upload-file`, 'POST', body),
+    uploadContextFolder: (value: string, body: WorkbenchUploadContextFolderRequest) =>
+      request<WorkbenchContextAttachment>(`${seat(value)}/contexts/upload-folder`, 'POST', body),
+    linkSeatContext: (value: string, body: WorkbenchLinkContextRequest) =>
+      request<{ items: WorkbenchContextAttachment[]; seat?: WorkbenchSeatSession | null }>(`${seat(value)}/contexts/link`, 'POST', body),
+    unlinkSeatContext: (value: string, contextId: string) =>
+      request<WorkbenchSeatSession>(`${seat(value)}/contexts/${id(contextId)}`, 'DELETE'),
+    readContextContent: (value: string, contextId: string) =>
+      request<{ context: WorkbenchContextAttachment; content: string }>(`${seat(value)}/contexts/${id(contextId)}/content`),
     previewOutput: (value: string, reference: WorkbenchOutputReference) =>
       request<WorkbenchOutputPreview>(`${seat(value)}/outputs/preview`, 'POST', reference),
     revealOutput: (value: string, reference: WorkbenchOutputReference) =>

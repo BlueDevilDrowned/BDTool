@@ -342,25 +342,45 @@ internal static class OfficialStage5Protocol
         var memory = perf.TryGetProperty("memory", out var mEl) && mEl.ValueKind == JsonValueKind.Object ? mEl : default;
         var timing = perf.TryGetProperty("frameTiming", out var tEl) && tEl.ValueKind == JsonValueKind.Object ? tEl : default;
 
+        var isPlaying = status.State == "ready" && ReadBool(perf, "isPlaying", false);
+        var drawCalls = ReadInt(render, "drawCalls");
+        var batches = ReadInt(render, "batches");
+        var setPassCalls = ReadInt(render, "setPassCalls");
+        var triangles = ReadInt(render, "triangles");
+        var vertices = ReadInt(render, "vertices");
+        var totalAllocatedBytes = ReadLong(memory, "totalAllocatedBytes");
+        var totalReservedBytes = ReadLong(memory, "totalReservedBytes");
+        var monoUsedBytes = ReadLong(memory, "monoUsedBytes");
+        var monoHeapBytes = ReadLong(memory, "monoHeapBytes");
+        var frameTimingAvailable = ReadBool(timing, "available", false);
+
+        var noRenderCounters = drawCalls == 0 && batches == 0 && setPassCalls == 0 && triangles == 0 && vertices == 0;
+        var allCountersZero = noRenderCounters && totalAllocatedBytes <= 0 && totalReservedBytes <= 0 && monoUsedBytes <= 0 && monoHeapBytes <= 0;
+        var verified = memory.ValueKind == JsonValueKind.Object
+            && (isPlaying ? !allCountersZero : !(noRenderCounters && !frameTimingAvailable));
+        var message = !isPlaying && !frameTimingAvailable && noRenderCounters
+            ? "当前处于 EditMode（isPlaying=false），无有效渲染与帧时间采样（frameTimingAvailable=false），verified=false。"
+            : "已采集 Official Editor 渲染与内存性能快照。";
+
         var data = new UnityProfilerSnapshotData
         {
             SampleSource = "official:diagnostics.get_performance",
-            IsPlaying = status.State == "ready" && ReadBool(perf, "isPlaying", false),
-            DrawCalls = ReadInt(render, "drawCalls"),
-            Batches = ReadInt(render, "batches"),
-            SetPassCalls = ReadInt(render, "setPassCalls"),
-            Triangles = ReadInt(render, "triangles"),
-            Vertices = ReadInt(render, "vertices"),
-            TotalAllocatedBytes = ReadLong(memory, "totalAllocatedBytes"),
-            TotalReservedBytes = ReadLong(memory, "totalReservedBytes"),
-            MonoUsedBytes = ReadLong(memory, "monoUsedBytes"),
-            MonoHeapBytes = ReadLong(memory, "monoHeapBytes"),
-            FrameTimingAvailable = ReadBool(timing, "available", false),
+            IsPlaying = isPlaying,
+            DrawCalls = drawCalls,
+            Batches = batches,
+            SetPassCalls = setPassCalls,
+            Triangles = triangles,
+            Vertices = vertices,
+            TotalAllocatedBytes = totalAllocatedBytes,
+            TotalReservedBytes = totalReservedBytes,
+            MonoUsedBytes = monoUsedBytes,
+            MonoHeapBytes = monoHeapBytes,
+            FrameTimingAvailable = frameTimingAvailable,
             CpuFrameTimeMs = ReadDouble(timing, "cpuFrameTimeMs"),
             GpuFrameTimeMs = ReadDouble(timing, "gpuFrameTimeMs"),
             CpuMainThreadFrameTimeMs = ReadDouble(timing, "cpuMainThreadFrameTimeMs"),
-            Verified = memory.ValueKind == JsonValueKind.Object,
-            Message = "已采集 Official Editor 渲染与内存性能快照。"
+            Verified = verified,
+            Message = message
         };
         return JsonSerializer.Serialize(data, SerializerOptions);
     }
@@ -501,8 +521,12 @@ internal static class OfficialStage5Protocol
             "completed" => succeeded ? "succeeded" : "failed",
             "failed" => "failed",
             "interrupted" => "interrupted",
-            _ => "idle"
+            _ => "none"
         };
+        if (buildState == "none")
+        {
+            isTerminal = true;
+        }
 
         return new UnityBuildStatusData
         {
@@ -525,7 +549,7 @@ internal static class OfficialStage5Protocol
                 "succeeded" => "Player Build 成功完成。",
                 "failed" => "Player Build 失败。",
                 "queued" or "building" => "Player Build 正在进行中。",
-                _ => "当前无活动 Player Build。"
+                _ => "当前无 Player Build 历史或进行中的构建。"
             }
         };
     }

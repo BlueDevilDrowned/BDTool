@@ -213,6 +213,15 @@ namespace BDTool.Contracts.Unity
         public bool RegressionDetected { get; set; }
     }
 
+    public sealed class UnityBenchmarkThresholdRule
+    {
+        public string Metric { get; set; } = string.Empty;
+        public double? MaxMean { get; set; }
+        public double? MaxP95 { get; set; }
+        public double? MaxValue { get; set; }
+        public double? MinMean { get; set; }
+    }
+
     public sealed class UnityTestsParsePerformanceData
     {
         public string ResultsPath { get; set; } = string.Empty;
@@ -222,6 +231,8 @@ namespace BDTool.Contracts.Unity
         public int FailedTests { get; set; }
         public int SampleGroupCount { get; set; }
         public bool HasRegression { get; set; }
+        public bool ThresholdPassed { get; set; } = true;
+        public List<string> ThresholdViolations { get; set; } = new List<string>();
         public List<UnityPerformanceSampleGroupMetric> Metrics { get; set; } = new List<UnityPerformanceSampleGroupMetric>();
         public string Message { get; set; } = string.Empty;
     }

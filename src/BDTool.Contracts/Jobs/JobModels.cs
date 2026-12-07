@@ -101,6 +101,7 @@ namespace BDTool.Contracts.Jobs
             "workflow.verify-animator",
             "workflow.profile-performance",
             "workflow.runtime-debug",
+            "workflow.verify-playmode",
             "workflow.safe-edit-prefab",
             "workflow.modify-component"
         };

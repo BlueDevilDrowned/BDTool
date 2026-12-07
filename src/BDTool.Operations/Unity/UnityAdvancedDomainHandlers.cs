@@ -417,6 +417,59 @@ public sealed class UnityProfilerSnapshotHandler : IOperationHandler
         var data = JsonSerializer.Deserialize<UnityProfilerSnapshotData>(editorResult.OutputJson, JsonSerializerOptions.Web)
             ?? new UnityProfilerSnapshotData();
         var warnings = new List<KernelWarning>();
+        var allCountersZero = data.DrawCalls == 0
+            && data.Batches == 0
+            && data.SetPassCalls == 0
+            && data.Triangles == 0
+            && data.Vertices == 0
+            && data.TotalAllocatedBytes <= 0
+            && data.TotalReservedBytes <= 0
+            && data.MonoUsedBytes <= 0
+            && data.MonoHeapBytes <= 0;
+        var noRenderCounters = data.DrawCalls == 0
+            && data.Batches == 0
+            && data.SetPassCalls == 0
+            && data.Triangles == 0
+            && data.Vertices == 0;
+
+        if (!data.IsPlaying)
+        {
+            if (allCountersZero || (noRenderCounters && !data.FrameTimingAvailable))
+            {
+                data.FrameTimingAvailable = false;
+                data.Verified = false;
+                const string note = "当前处于 EditMode（isPlaying=false）且无有效渲染/帧时间采样（frameTimingAvailable=false），verified 已置为 false；如需完整性能基线请进入 PlayMode 后采样。";
+                warnings.Add(new KernelWarning
+                {
+                    Code = "PROFILER_EDITMODE_NO_EFFECTIVE_SAMPLE",
+                    Message = note
+                });
+                if (string.IsNullOrWhiteSpace(data.Message))
+                {
+                    data.Message = note;
+                }
+            }
+            else if (!data.FrameTimingAvailable)
+            {
+                data.FrameTimingAvailable = false;
+                warnings.Add(new KernelWarning
+                {
+                    Code = "PROFILER_EDITMODE_NO_FRAME_TIMING",
+                    Message = "当前处于 EditMode（isPlaying=false），帧时间采样不可用（frameTimingAvailable=false）；部分计数器仅反映 Editor 静态状态。"
+                });
+            }
+        }
+        else if (allCountersZero && !data.FrameTimingAvailable)
+        {
+            data.FrameTimingAvailable = false;
+            data.Verified = false;
+            warnings.Add(new KernelWarning
+            {
+                Code = "PROFILER_EMPTY_SNAPSHOT",
+                Message = "Profiler 返回全 0 计数器且 frameTimingAvailable=false，verified 已置为 false。"
+            });
+        }
+
         var artifact = await BuildEnvironmentHelper
             .TryWriteJsonReportAsync(context, $"profiler-snapshot-{Guid.NewGuid():N}.json", data, warnings, cancellationToken)
             .ConfigureAwait(false);
@@ -425,6 +478,7 @@ public sealed class UnityProfilerSnapshotHandler : IOperationHandler
         var proof = new ProofData();
         proof.Evidence["sampleSource"] = data.SampleSource;
         proof.Evidence["verified"] = data.Verified ? "true" : "false";
+        proof.Evidence["frameTimingAvailable"] = data.FrameTimingAvailable ? "true" : "false";
         proof.Evidence["totalAllocatedBytes"] = data.TotalAllocatedBytes.ToString(CultureInfo.InvariantCulture);
         if (artifact is not null) proof.Evidence["reportArtifactSha256"] = artifact.Sha256;
 

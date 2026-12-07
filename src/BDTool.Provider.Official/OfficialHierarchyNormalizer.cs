@@ -16,7 +16,8 @@ internal static class OfficialHierarchyNormalizer
         JsonElement input)
     {
         var rootPath = GetString(input, "rootPath");
-        var includeComponents = GetBoolean(input, "includeComponents", defaultValue: false);
+        var nameOnly = GetBoolean(input, "nameOnly", defaultValue: false);
+        var includeComponents = GetBoolean(input, "includeComponents", defaultValue: !nameOnly);
         var includeInactive = GetBoolean(input, "includeInactive", defaultValue: true);
         var maxDepth = Math.Clamp(GetInt32(input, "maxDepth", 8), 0, 32);
         var maxObjects = Math.Clamp(GetInt32(input, "maxObjects", 2000), 1, 10000);

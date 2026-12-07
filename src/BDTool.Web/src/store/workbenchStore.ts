@@ -5,7 +5,7 @@ import type {
   WorkbenchImageAttachment, WorkbenchThreadGroup, WorkbenchWorkspace,
   WorkbenchSeatSession, WorkbenchSendMessageRequest, WorkbenchServerWsMessage,
   WorkbenchSeatNoticeMessage, WorkbenchSeatUpdateRequest,
-  WorkbenchPermissionMode, WorkbenchPreferences,
+  WorkbenchPermissionMode, WorkbenchPreferences, WorkbenchContextAttachment,
 } from '../types/workbench'
 import { ApiError, createApi, createAuthenticationBootstrap, errorText, readToken, webSocketUrl } from '../lib/api'
 import type { WorkbenchApi } from '../lib/api'
@@ -14,7 +14,10 @@ import { isWindowUnfocused, triggerDesktopAlert } from '../lib/notifications'
 import { createWsClient } from '../lib/wsClient'
 import type { ConnectionState } from '../lib/wsClient'
 import { emptyTranscript, mergeEvent, mergeSnapshot, upsertReceipt } from './transcript'
-import { imageMimeTypes, maxImageBytes, maxImages, readImage } from '../lib/attachment'
+import {
+  extractDroppedBatch, imageMimeTypes, maxContextFileBytes, maxContextFiles, maxImageBytes, maxImages, readFileBase64, readImage,
+} from '../lib/attachment'
+import type { DroppedFolder } from '../lib/attachment'
 import type { Transcript } from './transcript'
 import { createOutgoing } from './outgoing'
 import type { OutgoingSeat } from './outgoing'
@@ -69,6 +72,16 @@ export interface DraftImage {
   error?: string
 }
 
+export interface DraftContextItem {
+  id: string
+  kind: 'file' | 'folder'
+  name: string
+  sizeBytes: number
+  fileCount?: number
+  context?: WorkbenchContextAttachment
+  error?: string
+}
+
 export interface ComposerDraft {
   prompt: string
   model?: string
@@ -79,6 +92,8 @@ export interface ComposerDraft {
   error?: string
   images?: DraftImage[]
   imageError?: string
+  contexts?: DraftContextItem[]
+  contextError?: string
 }
 
 type TerminalMessage = Extract<WorkbenchServerWsMessage, { type: 'terminal.output' | 'terminal.exit' }>
@@ -588,6 +603,128 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
     }
   }
 
+  async function addContextFiles(seatId: string, files: File[]) {
+    const state = store.getState()
+    const seat = state.seats.find((entry) => entry.id === seatId)
+    if (!seat || state.drafts[seatId]?.busy || !files.length) return
+    const queue: { entry: DraftContextItem; file: File }[] = []
+    const problems = new Set<string>()
+    const existing = state.drafts[seatId]?.contexts?.length ?? 0
+    for (const file of files) {
+      if (file.size > maxContextFileBytes) problems.add(`单个文件最多 20 MiB (${file.name})`)
+      else if (existing + queue.length >= maxContextFiles) problems.add(`每条消息最多附加 ${maxContextFiles} 个文件/文件夹`)
+      else queue.push({ entry: { id: crypto.randomUUID(), kind: 'file', name: file.name, sizeBytes: file.size }, file })
+    }
+    editDraft(seatId, (draft) => ({
+      ...draft,
+      contextError: [...problems].join(' · '),
+      contexts: [...draft.contexts ?? [], ...queue.map(({ entry }) => entry)],
+    }))
+    for (const { entry, file } of queue) {
+      if (!store.getState().drafts[seatId]?.contexts?.some((item) => item.id === entry.id)) continue
+      let result: Partial<DraftContextItem>
+      try {
+        const dataBase64 = await readFileBase64(file)
+        if (!store.getState().drafts[seatId]?.contexts?.some((item) => item.id === entry.id)) continue
+        const uploaded = await api.uploadContextFile(seatId, {
+          fileName: file.name,
+          mimeType: file.type || undefined,
+          dataBase64,
+        })
+        result = { context: uploaded, sizeBytes: uploaded.sizeBytes }
+      } catch (failure) {
+        result = { error: errorText(failure) }
+      }
+      editDraft(seatId, (draft) => ({
+        ...draft,
+        contexts: draft.contexts?.map((item) => item.id === entry.id ? { ...item, ...result } : item),
+      }))
+    }
+  }
+
+  async function addContextFolders(seatId: string, folders: DroppedFolder[]) {
+    const state = store.getState()
+    const seat = state.seats.find((entry) => entry.id === seatId)
+    if (!seat || state.drafts[seatId]?.busy || !folders.length) return
+    const queue: { entry: DraftContextItem; folder: DroppedFolder }[] = []
+    const problems = new Set<string>()
+    const existing = state.drafts[seatId]?.contexts?.length ?? 0
+    for (const folder of folders) {
+      if (existing + queue.length >= maxContextFiles) {
+        problems.add(`每条消息最多附加 ${maxContextFiles} 个文件/文件夹`)
+        break
+      }
+      const totalBytes = folder.entries.reduce((sum, item) => sum + item.file.size, 0)
+      queue.push({
+        entry: { id: crypto.randomUUID(), kind: 'folder', name: folder.name, sizeBytes: totalBytes, fileCount: folder.entries.length },
+        folder,
+      })
+    }
+    editDraft(seatId, (draft) => ({
+      ...draft,
+      contextError: [...problems].join(' · '),
+      contexts: [...draft.contexts ?? [], ...queue.map(({ entry }) => entry)],
+    }))
+    for (const { entry, folder } of queue) {
+      if (!store.getState().drafts[seatId]?.contexts?.some((item) => item.id === entry.id)) continue
+      let result: Partial<DraftContextItem>
+      try {
+        const encoded = await Promise.all(folder.entries.map(async ({ relativePath, file }) => ({
+          relativePath,
+          mimeType: file.type || undefined,
+          dataBase64: await readFileBase64(file),
+        })))
+        if (!store.getState().drafts[seatId]?.contexts?.some((item) => item.id === entry.id)) continue
+        const uploaded = await api.uploadContextFolder(seatId, { folderName: folder.name, entries: encoded })
+        result = { context: uploaded, sizeBytes: uploaded.sizeBytes, fileCount: uploaded.fileCount }
+      } catch (failure) {
+        result = { error: errorText(failure) }
+      }
+      editDraft(seatId, (draft) => ({
+        ...draft,
+        contexts: draft.contexts?.map((item) => item.id === entry.id ? { ...item, ...result } : item),
+      }))
+    }
+  }
+
+  async function addDroppedEntries(seatId: string, dataTransfer: DataTransfer) {
+    const batch = await extractDroppedBatch(dataTransfer)
+    if (batch.images.length) void addImages(seatId, batch.images)
+    if (batch.files.length) void addContextFiles(seatId, batch.files)
+    if (batch.folders.length) void addContextFolders(seatId, batch.folders)
+  }
+
+  async function linkSeatPaths(seatId: string, paths: string[], bindToSeat = false) {
+    if (!paths.length) return []
+    const res = await api.linkSeatContext(seatId, { paths, bindToSeat })
+    if (res.seat) {
+      patchTopology({ seats: upsert(store.getState().seats, res.seat) })
+    }
+    if (!bindToSeat && res.items.length) {
+      editDraft(seatId, (draft) => ({
+        ...draft,
+        contexts: [
+          ...(draft.contexts ?? []),
+          ...res.items.map((item) => ({
+            id: crypto.randomUUID(),
+            kind: item.kind,
+            name: item.name,
+            sizeBytes: item.sizeBytes,
+            fileCount: item.fileCount,
+            context: item,
+          })),
+        ],
+      }))
+    }
+    return res.items
+  }
+
+  async function unlinkSeatContext(seatId: string, contextId: string) {
+    const updated = await api.unlinkSeatContext(seatId, contextId)
+    patchTopology({ seats: upsert(store.getState().seats, updated) })
+    return updated
+  }
+
   async function renameEntry(entry: { kind: 'group' | 'seat'; id: string }, title: string) {
     if (entry.kind === 'group') {
       const next = await api.renameGroup(entry.id, title)
@@ -716,7 +853,7 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
   const outgoing = createOutgoing(store, api, ({ seat, receipt }) => reconcileSend(seat, receipt), receiveSnapshot)
 
   return {
-    store, api, settings, outgoing, refresh, refreshFormations, syncFormationView, reportError, selectWorkspace, selectSeat, setPreferences, checkPreferences, editDraft, addImages, archiveGroup, renameEntry, deleteEntry,
+    store, api, settings, outgoing, refresh, refreshFormations, syncFormationView, reportError, selectWorkspace, selectSeat, setPreferences, checkPreferences, editDraft, addImages, addContextFiles, addContextFolders, addDroppedEntries, linkSeatPaths, unlinkSeatContext, archiveGroup, renameEntry, deleteEntry,
     markSeatRead, markAllNotificationsRead, dismissToast, dismissNotification,
     async updateSeat(seatId: string, patch: WorkbenchSeatUpdateRequest) {
       const updated = await api.updateSeat(seatId, patch)
@@ -738,9 +875,13 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
     saveWorkspaces(workspaces: WorkbenchWorkspace[]) {
       patchTopology({ workspaces: workspaces.reduce(upsert, store.getState().workspaces) })
     },
-    saveSession(group: WorkbenchThreadGroup, seat: WorkbenchSeatSession, select = true) {
+    saveSession(group: WorkbenchThreadGroup, seat: WorkbenchSeatSession, select = true, workspace?: WorkbenchWorkspace) {
       const state = store.getState()
-      const patch = { groups: upsert(state.groups, group), seats: upsert(state.seats, seat) }
+      const patch = {
+        ...(workspace ? { workspaces: upsert(state.workspaces, workspace) } : {}),
+        groups: upsert(state.groups, group),
+        seats: upsert(state.seats, seat),
+      }
       if (select) patchTopology(patch, seat.workspaceId, seat.id)
       else {
         bootVersion++

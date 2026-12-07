@@ -138,7 +138,7 @@ internal static class AkioTestsAndScreenshotProtocol
             throw CreateInvalidInput(CapabilityIds.UnityScreenshotCapture, "dimensions_out_of_range");
         }
 
-        var includeUi = GetOptionalBoolean(fields, "includeUi", true, CapabilityIds.UnityScreenshotCapture);
+        var includeUi = GetOptionalBoolean(fields, "includeUi", false, CapabilityIds.UnityScreenshotCapture);
         return new ScreenshotCaptureRequest(view, source, camera, width, height, includeUi);
     }
 
@@ -597,11 +597,21 @@ internal static class AkioTestsAndScreenshotProtocol
 
         if (isScreenshot)
         {
-            if (code is "GAME_VIEW_NOT_FOCUSED" or "GAME_CAPTURE_UNAVAILABLE" or "GAME_CAPTURE_BUSY"
+            var isFocusIssue = string.Equals(code, "GAME_VIEW_NOT_FOCUSED", StringComparison.OrdinalIgnoreCase)
+                || error.Contains("Focus the Game View", StringComparison.OrdinalIgnoreCase);
+            if (isFocusIssue)
+            {
+                details["guidance"] = "includeUi=true 需要 Unity Game View 打开并聚焦；可改传 includeUi=false 仅渲染 Camera 画面，或先聚焦 Game View 后重试。";
+                throw new EditorException(
+                    ErrorCodes.PreconditionFailed,
+                    error + "（提示：可改传 includeUi=false 仅渲染 Camera 画面，或在 Unity Editor 中打开并聚焦 Game View 后重试。）",
+                    details);
+            }
+
+            if (code is "GAME_CAPTURE_UNAVAILABLE" or "GAME_CAPTURE_BUSY"
                 || error.Contains("not found", StringComparison.OrdinalIgnoreCase)
                 || error.Contains("graphics", StringComparison.OrdinalIgnoreCase)
-                || error.Contains("batchmode", StringComparison.OrdinalIgnoreCase)
-                || error.Contains("Focus the Game View", StringComparison.OrdinalIgnoreCase))
+                || error.Contains("batchmode", StringComparison.OrdinalIgnoreCase))
             {
                 throw new EditorException(ErrorCodes.PreconditionFailed, error, details);
             }

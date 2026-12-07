@@ -14,7 +14,10 @@ namespace BDTool.UnityCore
         PreconditionFailed,
         InvalidAsset,
         WriteFailed,
-        CapabilityUnsupported
+        CapabilityUnsupported,
+        Unsupported,
+        AssetAlreadyExists,
+        ExecutionFailed
     }
 
     /// <summary>
@@ -35,5 +38,65 @@ namespace BDTool.UnityCore
         }
 
         public UnityCoreErrorCode Code { get; }
+
+        public static UnityCoreException InvalidArgument(string message) =>
+            new UnityCoreException(UnityCoreErrorCode.InvalidArgument, message);
+
+        public static UnityCoreException InvalidArgument(string message, Exception innerException) =>
+            new UnityCoreException(UnityCoreErrorCode.InvalidArgument, message, innerException);
+
+        public static UnityCoreException AssetNotFound(string message) =>
+            new UnityCoreException(UnityCoreErrorCode.AssetNotFound, message);
+
+        public static UnityCoreException AssetNotFound(string message, Exception innerException) =>
+            new UnityCoreException(UnityCoreErrorCode.AssetNotFound, message, innerException);
+
+        public static UnityCoreException NotPrefab(string message) =>
+            new UnityCoreException(UnityCoreErrorCode.NotPrefab, message);
+
+        public static UnityCoreException NotPrefab(string message, Exception innerException) =>
+            new UnityCoreException(UnityCoreErrorCode.NotPrefab, message, innerException);
+
+        public static UnityCoreException PreconditionFailed(string message) =>
+            new UnityCoreException(UnityCoreErrorCode.PreconditionFailed, message);
+
+        public static UnityCoreException PreconditionFailed(string message, Exception innerException) =>
+            new UnityCoreException(UnityCoreErrorCode.PreconditionFailed, message, innerException);
+
+        public static UnityCoreException InvalidAsset(string message) =>
+            new UnityCoreException(UnityCoreErrorCode.InvalidAsset, message);
+
+        public static UnityCoreException InvalidAsset(string message, Exception innerException) =>
+            new UnityCoreException(UnityCoreErrorCode.InvalidAsset, message, innerException);
+
+        public static UnityCoreException WriteFailed(string message) =>
+            new UnityCoreException(UnityCoreErrorCode.WriteFailed, message);
+
+        public static UnityCoreException WriteFailed(string message, Exception innerException) =>
+            new UnityCoreException(UnityCoreErrorCode.WriteFailed, message, innerException);
+
+        public static UnityCoreException CapabilityUnsupported(string message) =>
+            new UnityCoreException(UnityCoreErrorCode.CapabilityUnsupported, message);
+
+        public static UnityCoreException CapabilityUnsupported(string message, Exception innerException) =>
+            new UnityCoreException(UnityCoreErrorCode.CapabilityUnsupported, message, innerException);
+
+        public static UnityCoreException Unsupported(string message) =>
+            new UnityCoreException(UnityCoreErrorCode.Unsupported, message);
+
+        public static UnityCoreException Unsupported(string message, Exception innerException) =>
+            new UnityCoreException(UnityCoreErrorCode.Unsupported, message, innerException);
+
+        public static UnityCoreException AssetAlreadyExists(string message) =>
+            new UnityCoreException(UnityCoreErrorCode.AssetAlreadyExists, message);
+
+        public static UnityCoreException AssetAlreadyExists(string message, Exception innerException) =>
+            new UnityCoreException(UnityCoreErrorCode.AssetAlreadyExists, message, innerException);
+
+        public static UnityCoreException ExecutionFailed(string message) =>
+            new UnityCoreException(UnityCoreErrorCode.ExecutionFailed, message);
+
+        public static UnityCoreException ExecutionFailed(string message, Exception innerException) =>
+            new UnityCoreException(UnityCoreErrorCode.ExecutionFailed, message, innerException);
     }
 }

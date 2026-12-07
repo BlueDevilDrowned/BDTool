@@ -17,7 +17,7 @@ namespace BDTool.Operations.Git;
 public sealed class GitStatusHandler(IGitWorkspaceService git) : IOperationHandler
 {
     public const string StableOperationId = CapabilityIds.GitStatus;
-    private static readonly string[] s_allowed = ["includeUntracked"];
+    private static readonly string[] s_allowed = ["includeUntracked", "compact", "maxFiles"];
     private readonly IGitWorkspaceService _git = git ?? throw new ArgumentNullException(nameof(git));
 
     public string OperationId => StableOperationId;
@@ -28,10 +28,22 @@ public sealed class GitStatusHandler(IGitWorkspaceService git) : IOperationHandl
         ArgumentNullException.ThrowIfNull(context);
 
         bool includeUntracked;
+        bool compact;
+        int? maxFiles = null;
         try
         {
             using var doc = OperationInputParser.ParseObject(request.InputJson, s_allowed);
-            includeUntracked = OperationInputParser.GetBoolean(doc.RootElement, "includeUntracked", true);
+            var root = doc.RootElement;
+            includeUntracked = OperationInputParser.GetBoolean(root, "includeUntracked", true);
+            compact = OperationInputParser.GetBoolean(root, "compact", false);
+            if (root.TryGetProperty("maxFiles", out var mfEl) && mfEl.ValueKind != JsonValueKind.Null)
+            {
+                if (mfEl.ValueKind != JsonValueKind.Number || !mfEl.TryGetInt32(out var mf) || mf < 1 || mf > 5000)
+                {
+                    throw new OperationInputException("maxFiles 必须是 1..5000 之间的整数。");
+                }
+                maxFiles = mf;
+            }
         }
         catch (OperationInputException ex)
         {
@@ -41,6 +53,16 @@ public sealed class GitStatusHandler(IGitWorkspaceService git) : IOperationHandl
         try
         {
             var data = await _git.GetStatusAsync(request.ProjectPath, includeUntracked, cancellationToken).ConfigureAwait(false);
+            data.TotalFileCount = data.Files.Count;
+            data.Compact = compact;
+            var effectiveLimit = maxFiles ?? (compact ? 30 : int.MaxValue);
+            if (data.Files.Count > effectiveLimit)
+            {
+                data.Files = data.Files.GetRange(0, effectiveLimit);
+                data.FilesTruncated = true;
+                var note = $"[compact] 仅展示前 {effectiveLimit}/{data.TotalFileCount} 个变更文件。";
+                data.Message = string.IsNullOrWhiteSpace(data.Message) ? note : $"{data.Message} {note}";
+            }
             return new OperationResult<GitStatusData> { Status = OperationStatus.Completed, Data = data };
         }
         catch (OperationCanceledException)

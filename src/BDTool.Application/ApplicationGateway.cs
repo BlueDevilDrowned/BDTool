@@ -325,6 +325,9 @@ public sealed class ApplicationGateway : IApplicationGateway
             }
 
             var handlerRequest = StripHolderIdForEditorHandlers(descriptor, request);
+            using var actorScope = FormationWorkspaceScopeGuard.PushActorScope(
+                activity.Actor.AgentId,
+                activity.Actor.SessionId);
             var result = await handler.ExecuteAsync(handlerRequest, context, executionCts.Token).ConfigureAwait(false);
             result ??= Failure(ErrorCodes.InternalError, "execution", "Handler 返回了空结果。");
 
@@ -462,33 +465,15 @@ public sealed class ApplicationGateway : IApplicationGateway
 
     private static bool RequiresEditorWriteLock(OperationDescriptor descriptor, OperationRequest request)
     {
-        if (string.Equals(descriptor.Effect, OperationEffects.EditorWrite, StringComparison.Ordinal))
-        {
-            return true;
-        }
-
-        if (!string.Equals(descriptor.Effect, OperationEffects.Runtime, StringComparison.Ordinal))
+        if (!(string.Equals(descriptor.Effect, OperationEffects.EditorWrite, StringComparison.Ordinal)
+              || string.Equals(descriptor.Effect, OperationEffects.Runtime, StringComparison.Ordinal)))
         {
             return false;
         }
 
-        if (string.Equals(descriptor.Id, "unity.runtime.playmode", StringComparison.Ordinal)
-            && !string.IsNullOrWhiteSpace(request.InputJson))
+        if (FormationWorkspaceScopeGuard.IsReadOnlyEditorAction(descriptor.Id, request.InputJson))
         {
-            try
-            {
-                using var doc = System.Text.Json.JsonDocument.Parse(request.InputJson);
-                if (doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object
-                    && doc.RootElement.TryGetProperty("action", out var actionProp)
-                    && actionProp.ValueKind == System.Text.Json.JsonValueKind.String
-                    && string.Equals(actionProp.GetString(), "status", StringComparison.OrdinalIgnoreCase))
-                {
-                    return false;
-                }
-            }
-            catch
-            {
-            }
+            return false;
         }
 
         return true;

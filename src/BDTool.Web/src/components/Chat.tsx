@@ -1,6 +1,6 @@
 import { memo, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useStore } from 'zustand'
-import { ArrowDown, ArrowUp, Brain, Check, ChevronDown, CircleAlert, CircleCheck, ClipboardPaste, Copy, Eraser, Inbox, KeyRound, LoaderCircle, Monitor, Paperclip, Pencil, Quote, Sparkles, Square, TerminalSquare, Wrench, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, Brain, Check, ChevronDown, CircleAlert, CircleCheck, ClipboardPaste, Copy, Eraser, FilePlus2, FolderPlus, Inbox, KeyRound, LoaderCircle, Monitor, Paperclip, Pencil, Quote, Sparkles, Square, TerminalSquare, Wrench, X } from 'lucide-react'
 import type { WorkbenchAgentTarget, WorkbenchApprovalDecision, WorkbenchCommandReceipt, WorkbenchPermissionMode, WorkbenchSeatSession, WorkbenchSendMessageRequest, WorkbenchTranscriptItem } from '../types/workbench'
 import type { ComposerDraft, Workbench } from '../store/workbenchStore'
 import { formationMemberForSeat } from '../store/workbenchStore'
@@ -9,9 +9,10 @@ import { ApiError, errorText } from '../lib/api'
 import { bdtoolApi, extractImageArtifactsFromToolOutput, formatModelSelectionLabel } from '../lib/bdtoolApi'
 import type { BdtoolAggregatedModelGroup } from '../lib/bdtoolApi'
 import { allowedThinking, baseModelSelection, defaultThinkingForModel } from '../lib/modelThinking'
-import { imageMimeTypes } from '../lib/attachment'
+import { groupDirectoryInputFiles, imageMimeTypes, isImageFile } from '../lib/attachment'
 import { ArtifactImagePreview } from './ArtifactImagePreview'
 import { DraftImages, MessageImages } from './ChatImages'
+import { DraftContextChips, MessageContextChips, SeatLinkedContextBar } from './ContextAttachments'
 import { ChatOutputContext, OutputMedia } from './ChatOutput'
 import { Markdown } from './Markdown'
 import { useContextMenu } from './ContextMenu'
@@ -94,8 +95,8 @@ function MessageCopy({ text, label }: { text: string; label: string }) {
   </div>
 }
 
-function UserMessage({ item, actions, resend }: {
-  item: WorkbenchTranscriptItem; actions: boolean; resend?: (text: string) => boolean
+function UserMessage({ item, workbench, actions, resend }: {
+  item: WorkbenchTranscriptItem; workbench?: Workbench; actions: boolean; resend?: (text: string) => boolean
 }) {
   const [draft, setDraft] = useState<string>()
   const [error, setError] = useState('')
@@ -103,6 +104,7 @@ function UserMessage({ item, actions, resend }: {
   const restoreFocus = useRef(false)
   const { openContextMenu } = useContextMenu()
   const images = item.attachments
+  const contexts = item.contextAttachments
   useLayoutEffect(() => {
     if (draft === undefined && restoreFocus.current) {
       restoreFocus.current = false
@@ -122,6 +124,7 @@ function UserMessage({ item, actions, resend }: {
     {draft === undefined ? <>
       <div className="user-bubble">
         {!!images?.length && <MessageImages images={images} />}
+        {!!contexts?.length && <MessageContextChips items={contexts} seatId={item.seatId} workbench={workbench} />}
         {item.text && <p>{item.text}</p>}
       </div>
       {actions && <div className="user-message-actions">
@@ -161,7 +164,7 @@ export const TranscriptRow = memo(function TranscriptRow({ item, workbench, targ
   const status = itemLabels[item.status]
   switch (item.kind) {
     case 'userMessage':
-      return <UserMessage item={item} actions={!!userActions} resend={resend} />
+      return <UserMessage item={item} workbench={workbench} actions={!!userActions} resend={resend} />
     case 'assistantMessage': {
       const markerStart = item.text.search(questionMarker)
       const text = markerStart < 0 ? item.text : item.text.slice(0, markerStart).trimEnd()
@@ -549,7 +552,49 @@ export const Chat = memo(function Chat({ workbench, seat, title, target, transcr
     } else list.scrollTop = list.scrollHeight
   }
 
-  return <div className="chat-main">
+  const [chatDragging, setChatDragging] = useState(false)
+
+  function handleChatDrop(dataTransfer: DataTransfer) {
+    if (seat.archived || !online) return
+    const target = workbench.store.getState().targets.find((entry) => entry.provider === seat.provider && entry.instanceId === seat.instanceId)
+    const canImages = target?.capabilities.supportsImages === true
+    const items = Array.from(dataTransfer.items ?? [])
+    const hasEntryApi = items.some((item) => typeof (item as DataTransferItem & { webkitGetAsEntry?: unknown }).webkitGetAsEntry === 'function')
+    if (hasEntryApi) {
+      void workbench.addDroppedEntries(seat.id, dataTransfer)
+      return
+    }
+    const files = Array.from(dataTransfer.files ?? [])
+    if (!files.length) return
+    const imgs = files.filter(isImageFile)
+    const others = files.filter((file) => !isImageFile(file))
+    if (imgs.length && canImages) void workbench.addImages(seat.id, imgs)
+    if (others.length) void workbench.addContextFiles(seat.id, others)
+  }
+
+  return <div className={`chat-main ${chatDragging ? 'chat-main-dragging' : ''}`}
+    onDragOver={(event) => {
+      if (!Array.from(event.dataTransfer.types ?? []).includes('Files')) return
+      event.preventDefault()
+      if (online && !seat.archived) setChatDragging(true)
+    }}
+    onDragLeave={(event) => {
+      if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setChatDragging(false)
+    }}
+    onDrop={(event) => {
+      setChatDragging(false)
+      if (!Array.from(event.dataTransfer.types ?? []).includes('Files') && !event.dataTransfer.files?.length) return
+      event.preventDefault()
+      handleChatDrop(event.dataTransfer)
+    }}>
+    {chatDragging && (
+      <div className="chat-drop-overlay" aria-hidden="true">
+        <div>
+          <strong>松开即可连接到当前对话</strong>
+          <span>支持图片、代码/文档文件、以及整个文件夹</span>
+        </div>
+      </div>
+    )}
     <div className="timeline" ref={scroller} onWheel={(event) => {
       if (event.deltaY < 0 && event.currentTarget.scrollHeight > event.currentTarget.clientHeight) {
         returning.current = false
@@ -609,8 +654,14 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
   const cancelling = !!draft.busy
   const input = useRef<HTMLTextAreaElement>(null)
   const filePicker = useRef<HTMLInputElement>(null)
+  const contextFilePicker = useRef<HTMLInputElement>(null)
+  const contextFolderPicker = useRef<HTMLInputElement>(null)
   const [dragging, setDragging] = useState(false)
+  const [dirInputOpen, setDirInputOpen] = useState(false)
+  const [dirInputValue, setDirInputValue] = useState('')
+  const [dirBusy, setDirBusy] = useState(false)
   const [aggregatedGroups, setAggregatedGroups] = useState<BdtoolAggregatedModelGroup[]>([])
+  const seatWorkspace = useStore(workbench.store, (state) => state.workspaces.find((w) => w.id === seat.workspaceId))
   const { openContextMenu } = useContextMenu()
   const { isEnabled, externalQuickPrompts } = usePluginHost()
   const modelHubEnabled = isEnabled(PLUGIN_IDS.modelHub)
@@ -654,12 +705,15 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
   const managedThinking = savedThinking || (target?.provider === 'cursor' ? undefined : defaultThinking)
   const managedModel = seat.model || (seat.externalSessionId && target?.defaultModel ? `默认 · ${target.defaultModel}` : target?.defaultModel)
   const images = draft.images ?? []
+  const contexts = draft.contexts ?? []
   const supportsImages = target?.capabilities.supportsImages === true
   const canAddImages = supportsImages && !readOnly && online
+  const canAddContexts = !readOnly && online
   const imagesPending = images.some((image) => !image.attachment)
+  const contextsPending = contexts.some((ctx) => !ctx.context && !ctx.error)
   const deliveryLocked = !!outgoing.delivery || deliveryIsLocked(transcript)
   const questionPending = pendingFollowUpQuestion(transcript)
-  const canSend = !readOnly && online && !deliveryLocked && !questionPending && !imagesPending && (!images.length || supportsImages) && (!!draft.prompt.trim() || !!images.length)
+  const canSend = !readOnly && online && !deliveryLocked && !questionPending && !imagesPending && !contextsPending && (!images.length || supportsImages) && (!!draft.prompt.trim() || !!images.length || !!contexts.length)
   const waitingJobs = outgoing.queue.filter((job) =>
     job.key !== outgoing.sending && job.key !== outgoing.awaiting?.jobKey && job.key !== outgoing.steerAwaiting?.jobKey)
   const failedJob = waitingJobs.find((job) => job.failure)
@@ -691,16 +745,76 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
   function submit() {
     if (!canSend) return
     const attachmentIds = images.flatMap((image) => image.attachment ? [image.attachment.attachmentId] : [])
+    const contextIds = contexts.flatMap((ctx) => ctx.context ? [ctx.context.contextId] : [])
     const data = { prompt: draft.prompt.trim() || undefined, model: target?.capabilities.supportsModelSelection ? model : undefined,
       thinking: target && (target.capabilities.supportsThinking || seat.thinking) ? thinking : undefined,
       ...(target?.capabilities.supportsPermissionMode ? { permissionMode } : {}),
-      attachmentIds: attachmentIds.length ? attachmentIds : undefined }
+      attachmentIds: attachmentIds.length ? attachmentIds : undefined,
+      contextIds: contextIds.length ? contextIds : undefined }
     const previous = draft.request
     const request: WorkbenchSendMessageRequest = previous && previous.prompt === data.prompt && previous.model === data.model && previous.thinking === data.thinking &&
       previous.permissionMode === data.permissionMode &&
-      JSON.stringify(previous.attachmentIds ?? []) === JSON.stringify(attachmentIds)
+      JSON.stringify(previous.attachmentIds ?? []) === JSON.stringify(attachmentIds) &&
+      JSON.stringify(previous.contextIds ?? []) === JSON.stringify(contextIds)
       ? previous : { ...data, clientRequestId: crypto.randomUUID() }
     workbench.outgoing.submit(seat.id, request, target?.capabilities.supportsSteer === true)
+  }
+
+  async function pickContextFiles() {
+    if (!canAddContexts) return
+    try {
+      const picked = await workbench.api.pickFiles()
+      if (!picked.supported) {
+        contextFilePicker.current?.click()
+        return
+      }
+      if (!picked.cancelled && picked.paths.length) {
+        await workbench.linkSeatPaths(seat.id, picked.paths, false)
+      }
+    } catch (failure) {
+      edit({ contextError: errorText(failure) })
+    }
+  }
+
+  async function pickContextFolder(bindAsWorkingDir = false) {
+    if (!canAddContexts || dirBusy) return
+    setDirBusy(true)
+    try {
+      const picked = await workbench.api.pickFolder()
+      if (!picked.supported) {
+        if (bindAsWorkingDir) {
+          setDirInputValue(seat.workingDirectory || '')
+          setDirInputOpen(true)
+        } else {
+          contextFolderPicker.current?.click()
+        }
+        return
+      }
+      if (!picked.cancelled && picked.path) {
+        if (bindAsWorkingDir) {
+          await workbench.updateSeat(seat.id, { workingDirectory: picked.path })
+        } else {
+          await workbench.linkSeatPaths(seat.id, [picked.path], true)
+        }
+      }
+    } catch (failure) {
+      edit({ contextError: errorText(failure) })
+    } finally {
+      setDirBusy(false)
+    }
+  }
+
+  async function applyWorkingDirectory(path: string) {
+    const trimmed = path.trim()
+    setDirBusy(true)
+    try {
+      await workbench.updateSeat(seat.id, { workingDirectory: trimmed || null })
+      setDirInputOpen(false)
+    } catch (failure) {
+      edit({ contextError: errorText(failure) })
+    } finally {
+      setDirBusy(false)
+    }
   }
 
   async function cancel() {
@@ -744,24 +858,69 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
       </li>)}</ol>
     </section>}
     <ErrorLine>{draft.error}</ErrorLine>
+    <SeatLinkedContextBar
+      seatId={seat.id}
+      workingDirectory={seat.workingDirectory}
+      isGeneralWorkspace={!!seatWorkspace?.isGeneral && seat.workingDirectory === seatWorkspace.rootPath}
+      linkedContexts={seat.linkedContexts}
+      disabled={!canAddContexts || dirBusy}
+      workbench={workbench}
+      onPickDirectory={() => void pickContextFolder(true)}
+    />
+    {dirInputOpen && (
+      <div className="seat-dir-editor">
+        <input
+          type="text"
+          aria-label="输入工作目录路径"
+          placeholder="输入本地目录路径（留空恢复默认）"
+          value={dirInputValue}
+          onChange={(e) => setDirInputValue(e.target.value)}
+        />
+        <button type="button" className="primary-button" disabled={dirBusy} onClick={() => void applyWorkingDirectory(dirInputValue)}>确定</button>
+        <button type="button" className="secondary-button" disabled={dirBusy} onClick={() => setDirInputOpen(false)}>取消</button>
+      </div>
+    )}
     <form className={`composer ${dragging ? 'composer-dragging' : ''} ${active ? 'composer-active' : ''}`} onSubmit={(event) => { event.preventDefault(); submit() }}
       onDragOver={(event) => {
         if (!Array.from(event.dataTransfer.types ?? []).includes('Files')) return
         event.preventDefault()
-        if (canAddImages) setDragging(true)
+        if (canAddContexts) setDragging(true)
       }} onDragLeave={(event) => {
         if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDragging(false)
       }} onDrop={(event) => {
         setDragging(false)
+        if (!canAddContexts) return
+        const items = Array.from(event.dataTransfer.items ?? [])
+        const hasEntryApi = items.some((item) => typeof (item as DataTransferItem & { webkitGetAsEntry?: unknown }).webkitGetAsEntry === 'function')
+        if (hasEntryApi) {
+          event.preventDefault()
+          event.stopPropagation()
+          void workbench.addDroppedEntries(seat.id, event.dataTransfer)
+          return
+        }
         const files = Array.from(event.dataTransfer.files ?? [])
         if (!files.length) return
         event.preventDefault()
-        if (canAddImages) void workbench.addImages(seat.id, files)
+        event.stopPropagation()
+        const imgs = files.filter(isImageFile)
+        const others = files.filter((file) => !isImageFile(file))
+        if (imgs.length && canAddImages) void workbench.addImages(seat.id, imgs)
+        if (others.length) void workbench.addContextFiles(seat.id, others)
       }}>
       {!!images.length && <DraftImages images={images} disabled={readOnly} remove={(id) => workbench.editDraft(seat.id, (draft) => ({
         ...draft, imageError: '', images: draft.images?.filter((image) => image.id !== id),
       }))} />}
+      <DraftContextChips
+        items={contexts}
+        disabled={readOnly}
+        seatId={seat.id}
+        workbench={workbench}
+        remove={(id) => workbench.editDraft(seat.id, (draft) => ({
+          ...draft, contextError: '', contexts: draft.contexts?.filter((entry) => entry.id !== id),
+        }))}
+      />
       <ErrorLine>{draft.imageError}</ErrorLine>
+      <ErrorLine>{draft.contextError}</ErrorLine>
       <textarea ref={input} rows={1} value={draft.prompt} readOnly={readOnly} aria-label="消息内容"
         placeholder={observing ? '此席位正在原生 Agent 中执行' : readOnly ? '此席位由编队或联调控制' :
           !online ? '等待网关连接…' : questionPending ? '请先回答或跳过 Agent 的提问' : '给 Agent 发消息…'} onChange={(event) => edit({ prompt: event.target.value })}
@@ -784,12 +943,15 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
           })),
         ])}
         onPaste={(event) => {
-          if (!canAddImages) return
+          if (!canAddContexts) return
           const files = Array.from(event.clipboardData.files ?? [])
           const pasted = files.length ? files : Array.from(event.clipboardData.items ?? []).flatMap((item) => item.getAsFile() ?? [])
           if (!pasted.length) return
           event.preventDefault()
-          void workbench.addImages(seat.id, pasted)
+          const imgs = pasted.filter(isImageFile)
+          const others = pasted.filter((file) => !isImageFile(file))
+          if (imgs.length && canAddImages) void workbench.addImages(seat.id, imgs)
+          if (others.length) void workbench.addContextFiles(seat.id, others)
         }}
         onKeyDown={(event) => {
           if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
@@ -805,7 +967,25 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
             event.currentTarget.value = ''
             if (canAddImages && files.length) void workbench.addImages(seat.id, files)
           }} />
+          <input ref={contextFilePicker} hidden type="file" multiple onChange={(event) => {
+            const files = Array.from(event.currentTarget.files ?? [])
+            event.currentTarget.value = ''
+            if (!canAddContexts || !files.length) return
+            const imgs = files.filter(isImageFile)
+            const others = files.filter((file) => !isImageFile(file))
+            if (imgs.length && canAddImages) void workbench.addImages(seat.id, imgs)
+            if (others.length) void workbench.addContextFiles(seat.id, others)
+          }} />
+          <input ref={contextFolderPicker} hidden type="file" {...({ webkitdirectory: '', directory: '' } as Record<string, string>)} multiple onChange={(event) => {
+            const files = Array.from(event.currentTarget.files ?? [])
+            event.currentTarget.value = ''
+            if (!canAddContexts || !files.length) return
+            const folders = groupDirectoryInputFiles(files)
+            if (folders.length) void workbench.addContextFolders(seat.id, folders)
+          }} />
           <span title={supportsImages ? undefined : '此 Agent 暂不支持图片'}><IconButton label="添加图片" disabled={!canAddImages} onClick={() => filePicker.current?.click()}><Paperclip size={15} /></IconButton></span>
+          <IconButton label="连接文件" title="选择或拖拽文件到对话" disabled={!canAddContexts} onClick={() => void pickContextFiles()}><FilePlus2 size={15} /></IconButton>
+          <IconButton label="连接文件夹" title="选择或拖拽文件夹到对话" disabled={!canAddContexts} onClick={() => void pickContextFolder(false)}><FolderPlus size={15} /></IconButton>
           {target?.capabilities.supportsModelSelection && (target.modelList.length > 0 || aggregatedGroups.some((g) => g.models.length > 0)) ? (
             <StyledSelect variant="chip" aria-label="模型" value={model} disabled={readOnly} onChange={changeModel}>
               <option value="">{target.defaultModel ? `默认模型 · ${formatModelSelectionLabel(target.defaultModel, aggregatedGroups)}` : '默认模型'}</option>

@@ -32,7 +32,9 @@ namespace BDTool.UnityCore
             string fullPath = UnityTargetResolutionHelper.ValidateAssetFilePath(
                 request.AssetPath, ".mat", out normalizedPath);
 
-            RenderPipelineAsset pipeline = QualitySettings.renderPipeline ?? GraphicsSettings.currentRenderPipeline;
+            RenderPipelineAsset pipeline = QualitySettings.renderPipeline != null
+                ? QualitySettings.renderPipeline
+                : GraphicsSettings.defaultRenderPipeline;
             string pipelineName = pipeline != null ? pipeline.GetType().Name : "Built-in";
 
             if (action == "create")

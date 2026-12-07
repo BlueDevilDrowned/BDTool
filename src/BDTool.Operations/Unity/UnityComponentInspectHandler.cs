@@ -17,10 +17,12 @@ namespace BDTool.Operations.Unity;
 
 /// <summary>
 /// unity.component.inspect：只读检视场景对象或 Prefab 资产上指定组件的序列化字段与引用目标。
+/// 支持单目标检视、nonDefaultOnly / 多关键词 propertyFilter 过滤，以及 targets[]/paths[]/componentTypes[] 批量检视。
 /// </summary>
 public sealed class UnityComponentInspectHandler : IOperationHandler
 {
     public const string StableOperationId = CapabilityIds.UnityComponentInspect;
+    private const int MaxBatchItems = 50;
 
     private static readonly string[] s_allowedProperties =
     [
@@ -31,18 +33,68 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
         "instanceId",
         "editorProcessId",
         "componentType",
+        "componentTypes",
         "componentIndex",
         "propertyFilter",
+        "nonDefaultOnly",
         "maxDepth",
         "includeArrayElements",
         "maxArrayElements",
-        "maxProperties"
+        "maxProperties",
+        "targets",
+        "paths",
+        "continueOnError"
     ];
+
+    private static readonly string[] s_targetItemAllowedProperties =
+    [
+        "scenePath",
+        "prefabPath",
+        "objectPath",
+        "globalObjectId",
+        "instanceId",
+        "editorProcessId",
+        "componentType",
+        "componentTypes",
+        "componentIndex"
+    ];
+
+    private static readonly HashSet<string> s_boilerplatePropertyNames = new(StringComparer.Ordinal)
+    {
+        "m_ObjectHideFlags",
+        "m_CorrespondingSourceObject",
+        "m_PrefabInstance",
+        "m_PrefabAsset",
+        "m_GameObject"
+    };
+
+    private static readonly HashSet<string> s_defaultValueTexts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "",
+        "null",
+        "0",
+        "false",
+        "(0, 0)",
+        "(0, 0, 0)",
+        "(0, 0, 0, 0)",
+        "(0, 0, 0, 1)",
+        "rgba(0, 0, 0, 0)",
+        "Array[0]",
+        "Nothing"
+    };
 
     private static readonly JsonSerializerOptions s_jsonOptions = new(JsonSerializerDefaults.Web)
     {
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
+
+    internal sealed record ParsedInspectRequest(
+        bool IsBatch,
+        bool NonDefaultOnly,
+        IReadOnlyList<string> PropertyFilters,
+        int RequestedMaxProperties,
+        bool ContinueOnError,
+        IReadOnlyList<UnityComponentInspectQuery> Queries);
 
     public string OperationId => StableOperationId;
 
@@ -55,10 +107,10 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
         ArgumentNullException.ThrowIfNull(context);
         cancellationToken.ThrowIfCancellationRequested();
 
-        UnityComponentInspectQuery query;
+        ParsedInspectRequest parsed;
         try
         {
-            query = ParseQuery(request.InputJson);
+            parsed = ParseRequest(request.InputJson);
         }
         catch (OperationInputException exception)
         {
@@ -68,6 +120,150 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
                 exception.Message);
         }
 
+        if (!parsed.IsBatch)
+        {
+            var singleResult = await ExecuteSingleQueryAsync(
+                parsed.Queries[0],
+                parsed.NonDefaultOnly,
+                parsed.PropertyFilters,
+                parsed.RequestedMaxProperties,
+                request,
+                context,
+                cancellationToken).ConfigureAwait(false);
+            return singleResult;
+        }
+
+        var batchItems = new List<UnityComponentInspectBatchItem>(parsed.Queries.Count);
+        var warnings = new List<KernelWarning>();
+        UnityComponentInspectData? firstSuccess = null;
+        KernelError? firstError = null;
+        var succeeded = 0;
+        var failed = 0;
+        var totalProps = 0;
+
+        foreach (var query in parsed.Queries)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var itemResult = await ExecuteSingleQueryAsync(
+                query,
+                parsed.NonDefaultOnly,
+                parsed.PropertyFilters,
+                parsed.RequestedMaxProperties,
+                request,
+                context,
+                cancellationToken).ConfigureAwait(false);
+
+            if (itemResult.Status == OperationStatus.Completed)
+            {
+                succeeded++;
+                firstSuccess ??= itemResult.Data;
+                totalProps += itemResult.Data.Properties.Count;
+                batchItems.Add(new UnityComponentInspectBatchItem
+                {
+                    Ok = true,
+                    TargetKind = itemResult.Data.TargetKind,
+                    AssetOrScenePath = itemResult.Data.AssetOrScenePath,
+                    ObjectPath = itemResult.Data.ObjectPath,
+                    ObjectName = itemResult.Data.ObjectName,
+                    ComponentType = itemResult.Data.ComponentType,
+                    ComponentShortName = itemResult.Data.ComponentShortName,
+                    ComponentIndex = itemResult.Data.ComponentIndex,
+                    GlobalObjectId = itemResult.Data.GlobalObjectId,
+                    InstanceId = itemResult.Data.InstanceId,
+                    PropertyCount = itemResult.Data.Properties.Count,
+                    Truncated = itemResult.Data.Truncated,
+                    Properties = itemResult.Data.Properties
+                });
+            }
+            else
+            {
+                failed++;
+                var err = itemResult.Errors.Count > 0
+                    ? itemResult.Errors[0]
+                    : new KernelError
+                    {
+                        Code = ErrorCodes.ExecutionFailed,
+                        Stage = "editor",
+                        Message = "组件检查失败。"
+                    };
+                firstError ??= err;
+                batchItems.Add(new UnityComponentInspectBatchItem
+                {
+                    Ok = false,
+                    TargetKind = !string.IsNullOrWhiteSpace(query.PrefabPath) ? "prefab" : "scene",
+                    AssetOrScenePath = query.PrefabPath ?? query.ScenePath ?? string.Empty,
+                    ObjectPath = query.ObjectPath ?? string.Empty,
+                    ComponentType = query.ComponentType ?? string.Empty,
+                    ComponentIndex = query.ComponentIndex ?? 0,
+                    GlobalObjectId = query.GlobalObjectId,
+                    InstanceId = query.InstanceId,
+                    ErrorCode = err.Code,
+                    ErrorMessage = err.Message
+                });
+
+                if (!parsed.ContinueOnError)
+                {
+                    break;
+                }
+            }
+        }
+
+        if (failed > 0 && succeeded > 0)
+        {
+            warnings.Add(new KernelWarning
+            {
+                Code = "BATCH_PARTIAL_FAILURE",
+                Message = $"批量组件检查共 {batchItems.Count} 项：成功 {succeeded} 项，失败 {failed} 项。"
+            });
+        }
+
+        var batchData = new UnityComponentInspectData
+        {
+            TargetKind = "batch",
+            AssetOrScenePath = firstSuccess?.AssetOrScenePath ?? string.Empty,
+            ObjectPath = "batch",
+            ObjectName = "batch",
+            ComponentType = "batch",
+            ComponentShortName = "batch",
+            PropertyCount = totalProps,
+            BatchCount = batchItems.Count,
+            SucceededCount = succeeded,
+            FailedCount = failed,
+            BatchItems = batchItems
+        };
+
+        if (succeeded == 0)
+        {
+            var result = new OperationResult<UnityComponentInspectData>
+            {
+                Status = OperationStatus.Failed,
+                Data = batchData,
+                Warnings = warnings
+            };
+            if (firstError is not null)
+            {
+                result.Errors.Add(firstError);
+            }
+            return result;
+        }
+
+        return new OperationResult<UnityComponentInspectData>
+        {
+            Status = OperationStatus.Completed,
+            Data = batchData,
+            Warnings = warnings
+        };
+    }
+
+    private static async Task<OperationResult<UnityComponentInspectData>> ExecuteSingleQueryAsync(
+        UnityComponentInspectQuery query,
+        bool nonDefaultOnly,
+        IReadOnlyList<string> propertyFilters,
+        int requestedMaxProperties,
+        OperationRequest request,
+        IOperationContext context,
+        CancellationToken cancellationToken)
+    {
         var inputJson = JsonSerializer.Serialize(query, s_jsonOptions);
         var timeoutSeconds = request.TimeoutSeconds > 0 ? request.TimeoutSeconds : 30;
         OperationHandle? handle = null;
@@ -77,7 +273,7 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
                 new EditorOperationRequest
                 {
                     ProjectPath = request.ProjectPath,
-                    OperationId = OperationId,
+                    OperationId = StableOperationId,
                     InputJson = inputJson,
                     WriteScope = new List<string>(),
                     ExpectedFingerprint = null,
@@ -113,6 +309,8 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
                 {
                     throw new JsonException("Editor 返回的组件检查结果缺少必要字段。");
                 }
+
+                ApplyPropertyFilters(data, propertyFilters, nonDefaultOnly, requestedMaxProperties);
 
                 return new OperationResult<UnityComponentInspectData>
                 {
@@ -164,6 +362,17 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
 
     internal static UnityComponentInspectQuery ParseQuery(string? inputJson)
     {
+        var parsed = ParseRequest(inputJson);
+        if (parsed.IsBatch)
+        {
+            throw new OperationInputException("ParseQuery 仅支持单目标输入。");
+        }
+
+        return parsed.Queries[0];
+    }
+
+    internal static ParsedInspectRequest ParseRequest(string? inputJson)
+    {
         using var document = OperationInputParser.ParseObject(inputJson, s_allowedProperties);
         var root = document.RootElement;
 
@@ -176,10 +385,23 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
             ? OperationInputParser.GetInt32(root, "editorProcessId", 0)
             : null;
         var componentType = OperationInputParser.GetString(root, "componentType");
+        var componentTypes = ReadStringArray(root, "componentTypes");
         int? componentIndex = root.TryGetProperty("componentIndex", out _)
             ? OperationInputParser.GetInt32(root, "componentIndex", -1)
             : null;
-        var propertyFilter = OperationInputParser.GetString(root, "propertyFilter");
+        var propertyFilters = ReadPropertyFilters(root);
+        var nonDefaultOnly = OperationInputParser.GetBoolean(root, "nonDefaultOnly", false);
+        var continueOnError = OperationInputParser.GetBoolean(root, "continueOnError", true);
+
+        if (componentType is not null && componentTypes is not null)
+        {
+            throw new OperationInputException("componentType 与 componentTypes 不能同时指定。");
+        }
+
+        if (componentType is not null && string.IsNullOrWhiteSpace(componentType))
+        {
+            throw new OperationInputException("字段 componentType 不能为空白字符串。");
+        }
 
         var maxDepth = OperationInputParser.GetInt32(root, "maxDepth", UnityComponentInspectQuery.DefaultMaxDepth);
         if (maxDepth is < 1 or > UnityComponentInspectQuery.MaximumMaxDepth)
@@ -200,6 +422,244 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
             throw new OperationInputException($"字段 maxProperties 必须在 1 到 {UnityComponentInspectQuery.MaximumMaxProperties} 之间。");
         }
 
+        var hasTargets = root.TryGetProperty("targets", out var targetsEl) && targetsEl.ValueKind != JsonValueKind.Null;
+        var hasPaths = root.TryGetProperty("paths", out var pathsEl) && pathsEl.ValueKind != JsonValueKind.Null;
+        if (hasTargets && hasPaths)
+        {
+            throw new OperationInputException("targets 与 paths 不能同时指定。");
+        }
+
+        var editorPropertyFilter = propertyFilters.Count == 1 ? propertyFilters[0] : null;
+        var editorMaxProperties = (nonDefaultOnly || propertyFilters.Count > 1)
+            ? UnityComponentInspectQuery.MaximumMaxProperties
+            : maxProperties;
+
+        var isBatch = hasTargets || hasPaths || componentTypes is not null;
+        var queries = new List<UnityComponentInspectQuery>();
+
+        if (!hasTargets && !hasPaths)
+        {
+            if (componentTypes is not null)
+            {
+                if (componentTypes.Count == 0)
+                {
+                    throw new OperationInputException("字段 componentTypes 不能为空数组。");
+                }
+
+                foreach (var ct in componentTypes)
+                {
+                    queries.Add(BuildValidatedSingleQuery(
+                        scenePath,
+                        prefabPath,
+                        objectPath,
+                        globalObjectId,
+                        instanceId,
+                        editorProcessId,
+                        ct,
+                        componentIndex,
+                        editorPropertyFilter,
+                        maxDepth,
+                        includeArrayElements,
+                        maxArrayElements,
+                        editorMaxProperties));
+                }
+            }
+            else
+            {
+                queries.Add(BuildValidatedSingleQuery(
+                    scenePath,
+                    prefabPath,
+                    objectPath,
+                    globalObjectId,
+                    instanceId,
+                    editorProcessId,
+                    componentType,
+                    componentIndex,
+                    editorPropertyFilter,
+                    maxDepth,
+                    includeArrayElements,
+                    maxArrayElements,
+                    editorMaxProperties));
+            }
+        }
+        else
+        {
+            if (objectPath is not null || globalObjectId is not null || instanceId is not null || editorProcessId.HasValue)
+            {
+                throw new OperationInputException("批量 targets/paths 模式不能同时指定顶层 objectPath、globalObjectId、instanceId 或 editorProcessId。");
+            }
+
+            var arrayEl = hasTargets ? targetsEl : pathsEl;
+            if (arrayEl.ValueKind != JsonValueKind.Array || arrayEl.GetArrayLength() == 0)
+            {
+                throw new OperationInputException(hasTargets ? "字段 targets 必须是非空数组。" : "字段 paths 必须是非空数组。");
+            }
+
+            foreach (var item in arrayEl.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String)
+                {
+                    var itemPath = item.GetString();
+                    if (string.IsNullOrWhiteSpace(itemPath))
+                    {
+                        throw new OperationInputException("批量路径数组元素不能为空白字符串。");
+                    }
+
+                    ExpandComponentQueries(
+                        queries,
+                        scenePath,
+                        prefabPath,
+                        itemPath,
+                        globalObjectId: null,
+                        instanceId: null,
+                        editorProcessId: null,
+                        componentType,
+                        componentTypes,
+                        componentIndex,
+                        editorPropertyFilter,
+                        maxDepth,
+                        includeArrayElements,
+                        maxArrayElements,
+                        editorMaxProperties);
+                }
+                else if (hasTargets && item.ValueKind == JsonValueKind.Object)
+                {
+                    EnsureAllowedObjectProperties(item, s_targetItemAllowedProperties);
+                    var itemPrefab = OperationInputParser.GetString(item, "prefabPath")?.Replace('\\', '/') ?? prefabPath;
+                    var itemScene = OperationInputParser.GetString(item, "scenePath")?.Replace('\\', '/') ?? scenePath;
+                    var itemObject = OperationInputParser.GetString(item, "objectPath");
+                    var itemGlobalId = OperationInputParser.GetString(item, "globalObjectId");
+                    var itemInstanceId = OperationInputParser.GetString(item, "instanceId");
+                    int? itemPid = item.TryGetProperty("editorProcessId", out _)
+                        ? OperationInputParser.GetInt32(item, "editorProcessId", 0)
+                        : null;
+                    var itemCompType = OperationInputParser.GetString(item, "componentType");
+                    var itemCompTypes = ReadStringArray(item, "componentTypes");
+                    if (itemCompType is not null && itemCompTypes is not null)
+                    {
+                        throw new OperationInputException("target 项中 componentType 与 componentTypes 不能同时指定。");
+                    }
+
+                    if (itemCompType is null && itemCompTypes is null)
+                    {
+                        itemCompType = componentType;
+                        itemCompTypes = componentTypes;
+                    }
+
+                    int? itemCompIndex = item.TryGetProperty("componentIndex", out _)
+                        ? OperationInputParser.GetInt32(item, "componentIndex", -1)
+                        : componentIndex;
+
+                    ExpandComponentQueries(
+                        queries,
+                        itemScene,
+                        itemPrefab,
+                        itemObject,
+                        itemGlobalId,
+                        itemInstanceId,
+                        itemPid,
+                        itemCompType,
+                        itemCompTypes,
+                        itemCompIndex,
+                        editorPropertyFilter,
+                        maxDepth,
+                        includeArrayElements,
+                        maxArrayElements,
+                        editorMaxProperties);
+                }
+                else
+                {
+                    throw new OperationInputException(hasTargets
+                        ? "targets 数组元素必须是对象或对象路径字符串。"
+                        : "paths 数组元素必须是字符串。");
+                }
+            }
+        }
+
+        if (queries.Count > MaxBatchItems)
+        {
+            throw new OperationInputException($"批量检查单次最多支持 {MaxBatchItems} 个目标/组件组合（当前 {queries.Count}）。");
+        }
+
+        return new ParsedInspectRequest(isBatch, nonDefaultOnly, propertyFilters, maxProperties, continueOnError, queries);
+    }
+
+    private static void ExpandComponentQueries(
+        List<UnityComponentInspectQuery> destination,
+        string? scenePath,
+        string? prefabPath,
+        string? objectPath,
+        string? globalObjectId,
+        string? instanceId,
+        int? editorProcessId,
+        string? componentType,
+        IReadOnlyList<string>? componentTypes,
+        int? componentIndex,
+        string? propertyFilter,
+        int maxDepth,
+        bool includeArrayElements,
+        int maxArrayElements,
+        int maxProperties)
+    {
+        if (componentTypes is not null)
+        {
+            if (componentTypes.Count == 0)
+            {
+                throw new OperationInputException("字段 componentTypes 不能为空数组。");
+            }
+
+            foreach (var ct in componentTypes)
+            {
+                destination.Add(BuildValidatedSingleQuery(
+                    scenePath,
+                    prefabPath,
+                    objectPath,
+                    globalObjectId,
+                    instanceId,
+                    editorProcessId,
+                    ct,
+                    componentIndex,
+                    propertyFilter,
+                    maxDepth,
+                    includeArrayElements,
+                    maxArrayElements,
+                    maxProperties));
+            }
+        }
+        else
+        {
+            destination.Add(BuildValidatedSingleQuery(
+                scenePath,
+                prefabPath,
+                objectPath,
+                globalObjectId,
+                instanceId,
+                editorProcessId,
+                componentType,
+                componentIndex,
+                propertyFilter,
+                maxDepth,
+                includeArrayElements,
+                maxArrayElements,
+                maxProperties));
+        }
+    }
+
+    private static UnityComponentInspectQuery BuildValidatedSingleQuery(
+        string? scenePath,
+        string? prefabPath,
+        string? objectPath,
+        string? globalObjectId,
+        string? instanceId,
+        int? editorProcessId,
+        string? componentType,
+        int? componentIndex,
+        string? propertyFilter,
+        int maxDepth,
+        bool includeArrayElements,
+        int maxArrayElements,
+        int maxProperties)
+    {
         if (componentType is not null && string.IsNullOrWhiteSpace(componentType))
         {
             throw new OperationInputException("字段 componentType 不能为空白字符串。");
@@ -298,5 +758,153 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
             MaxArrayElements = maxArrayElements,
             MaxProperties = maxProperties
         };
+    }
+
+    private static IReadOnlyList<string> ReadPropertyFilters(JsonElement root)
+    {
+        if (!root.TryGetProperty("propertyFilter", out var el) || el.ValueKind == JsonValueKind.Null)
+        {
+            return Array.Empty<string>();
+        }
+
+        if (el.ValueKind == JsonValueKind.String)
+        {
+            var value = el.GetString()?.Trim();
+            return string.IsNullOrEmpty(value) ? Array.Empty<string>() : [value];
+        }
+
+        if (el.ValueKind == JsonValueKind.Array)
+        {
+            var list = new List<string>();
+            foreach (var item in el.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(item.GetString()))
+                {
+                    throw new OperationInputException("propertyFilter 数组元素必须是非空字符串。");
+                }
+                list.Add(item.GetString()!.Trim());
+            }
+            if (list.Count > MaxBatchItems)
+            {
+                throw new OperationInputException($"propertyFilter 最多支持 {MaxBatchItems} 个过滤词。");
+            }
+            return list;
+        }
+
+        throw new OperationInputException("字段 propertyFilter 必须是字符串或字符串数组。");
+    }
+
+    private static IReadOnlyList<string>? ReadStringArray(JsonElement root, string propertyName)
+    {
+        if (!root.TryGetProperty(propertyName, out var el) || el.ValueKind == JsonValueKind.Null)
+        {
+            return null;
+        }
+
+        if (el.ValueKind != JsonValueKind.Array)
+        {
+            throw new OperationInputException($"字段 {propertyName} 必须是字符串数组。");
+        }
+
+        var list = new List<string>();
+        foreach (var item in el.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(item.GetString()))
+            {
+                throw new OperationInputException($"字段 {propertyName} 的元素必须是非空字符串。");
+            }
+            list.Add(item.GetString()!.Trim());
+        }
+        return list;
+    }
+
+    private static void ApplyPropertyFilters(
+        UnityComponentInspectData data,
+        IReadOnlyList<string> filters,
+        bool nonDefaultOnly,
+        int maxProperties)
+    {
+        if (filters.Count == 0 && !nonDefaultOnly && data.Properties.Count <= maxProperties)
+        {
+            return;
+        }
+
+        var filtered = new List<UnitySerializedPropertyEntry>(data.Properties.Count);
+        foreach (var entry in data.Properties)
+        {
+            if (filters.Count > 0 && !MatchesAnyFilter(entry, filters))
+            {
+                continue;
+            }
+
+            if (nonDefaultOnly && IsDefaultOrBoilerplateProperty(entry))
+            {
+                continue;
+            }
+
+            if (filtered.Count >= maxProperties)
+            {
+                data.Truncated = true;
+                break;
+            }
+
+            filtered.Add(entry);
+        }
+
+        data.Properties = filtered;
+        data.PropertyCount = filtered.Count;
+    }
+
+    private static bool MatchesAnyFilter(UnitySerializedPropertyEntry entry, IReadOnlyList<string> filters)
+    {
+        for (var i = 0; i < filters.Count; i++)
+        {
+            var filter = filters[i];
+            if ((entry.PropertyPath is not null && entry.PropertyPath.Contains(filter, StringComparison.OrdinalIgnoreCase))
+                || (entry.Name is not null && entry.Name.Contains(filter, StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsDefaultOrBoilerplateProperty(UnitySerializedPropertyEntry entry)
+    {
+        if (s_boilerplatePropertyNames.Contains(entry.Name) || s_boilerplatePropertyNames.Contains(entry.PropertyPath))
+        {
+            return true;
+        }
+
+        if (entry.ObjectReference is not null)
+        {
+            return false;
+        }
+
+        if (entry.IsArray)
+        {
+            return entry.ArraySize.GetValueOrDefault(0) == 0;
+        }
+
+        var value = entry.ValueText?.Trim();
+        return value is null || s_defaultValueTexts.Contains(value);
+    }
+
+    private static void EnsureAllowedObjectProperties(JsonElement element, string[] allowedProperties)
+    {
+        var allowed = new HashSet<string>(allowedProperties, StringComparer.Ordinal);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var prop in element.EnumerateObject())
+        {
+            if (!allowed.Contains(prop.Name))
+            {
+                throw new OperationInputException($"targets 元素包含未知字段：{prop.Name}");
+            }
+
+            if (!seen.Add(prop.Name))
+            {
+                throw new OperationInputException($"targets 元素包含重复字段：{prop.Name}");
+            }
+        }
     }
 }

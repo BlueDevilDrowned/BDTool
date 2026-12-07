@@ -172,9 +172,14 @@ public sealed class AgentWorkbenchService : IAgentWorkbenchService
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(onEvent);
 
-        if (string.IsNullOrWhiteSpace(request.Prompt))
+        if (string.IsNullOrWhiteSpace(request.Prompt) && request.Attachments.Count == 0)
         {
-            throw new ArgumentException("Prompt cannot be empty.", nameof(request));
+            throw new ArgumentException("Prompt cannot be empty when no attachments are provided.", nameof(request));
+        }
+
+        if (string.IsNullOrWhiteSpace(request.Prompt) && request.Attachments.Count > 0)
+        {
+            request.Prompt = "请查看并分析附带的图片、文件或文件夹内容。";
         }
 
         var normalizedRoot = PathPolicy.NormalizeProjectRoot(request.ProjectPath);
@@ -232,6 +237,15 @@ public sealed class AgentWorkbenchService : IAgentWorkbenchService
             ? request.ModelId.Trim()
             : (profile?.ModelId ?? string.Empty);
 
+        foreach (var lp in request.LinkedPaths)
+        {
+            if (!string.IsNullOrWhiteSpace(lp)
+                && !session.LinkedPaths.Contains(lp, StringComparer.OrdinalIgnoreCase))
+            {
+                session.LinkedPaths.Add(lp);
+            }
+        }
+
         var turnId = Guid.NewGuid().ToString("N")[..16];
         var userNow = DateTimeOffset.UtcNow;
         var userMessage = new AgentMessageRecord
@@ -242,7 +256,8 @@ public sealed class AgentWorkbenchService : IAgentWorkbenchService
             TimestampUtc = userNow,
             BackendId = effectiveBackendId,
             ProfileId = session.ProfileId,
-            ModelId = resolvedModelId
+            ModelId = resolvedModelId,
+            Attachments = new List<AgentAttachmentInput>(request.Attachments)
         };
 
         session.Messages.Add(userMessage);

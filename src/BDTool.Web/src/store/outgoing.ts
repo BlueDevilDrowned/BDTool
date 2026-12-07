@@ -5,7 +5,7 @@ import type {
   WorkbenchCommandReceipt, WorkbenchHistoryResponse, WorkbenchSeatSession, WorkbenchSendMessageRequest,
   WorkbenchSendMessageResponse, WorkbenchTranscriptItem,
 } from '../types/workbench'
-import type { ComposerDraft, DraftImage, WorkbenchState } from './workbenchStore'
+import type { ComposerDraft, DraftContextItem, DraftImage, WorkbenchState } from './workbenchStore'
 import type { Transcript } from './transcript'
 
 type SteerIntent = {
@@ -21,6 +21,7 @@ type MessageJob = {
   request: WorkbenchSendMessageRequest
   prompt: string
   images: DraftImage[]
+  contexts: DraftContextItem[]
   restoreDraft: boolean
   failure?: QueueFailure
 } & ({ mode: 'send'; steer?: undefined } | { mode: 'steer'; steer: SteerIntent })
@@ -76,10 +77,12 @@ function terminalFailure(receipt: WorkbenchCommandReceipt) {
 
 function optimisticItem(seatId: string, job: MessageJob): WorkbenchTranscriptItem {
   const attachments = job.images.flatMap((image) => image.attachment ? [image.attachment] : [])
+  const contextAttachments = job.contexts.flatMap((entry) => entry.context ? [entry.context] : [])
   return {
     itemId: `user:${job.request.clientRequestId}`, seatId, turnId: '', kind: 'userMessage',
     status: 'completed', text: job.request.prompt ?? '', seq: 0, updatedAt: new Date().toISOString(),
     attachments: attachments.length ? attachments : undefined,
+    contextAttachments: contextAttachments.length ? contextAttachments : undefined,
   }
 }
 
@@ -131,14 +134,14 @@ export function createOutgoing(store: StoreApi<WorkbenchState>, api: WorkbenchAp
     const draft = store.getState().drafts[seatId]
     const outgoing = store.getState().outgoing[seatId]
     if (!outgoing?.queue.some((entry) => entry.key === job.key)) return
-    const restore = job.restoreDraft && outgoing.queue.length === 1 && !draft?.prompt && !draft?.images?.length && !failure.nextTurn && !failure.blocked
+    const restore = job.restoreDraft && outgoing.queue.length === 1 && !draft?.prompt && !draft?.images?.length && !draft?.contexts?.length && !failure.nextTurn && !failure.blocked
     update(seatId, (outgoing) => ({
       ...releaseRequest(outgoing, job), info: undefined,
       optimistic: removeOptimistic(outgoing, job), queue: restore ? [] : changeJob(outgoing, { ...job, failure }),
     }), (draft) => ({
       ...draft, ...(downgrade && { permissionMode: 'full' }),
       ...(restore && {
-        prompt: job.prompt, images: job.images, error: failure.message,
+        prompt: job.prompt, images: job.images, contexts: job.contexts, error: failure.message,
         request: failure.retryWithNewId || downgrade ? undefined : job.request,
       }),
     }))
@@ -236,9 +239,9 @@ export function createOutgoing(store: StoreApi<WorkbenchState>, api: WorkbenchAp
       let response: WorkbenchSendMessageResponse
       if (initial.mode === 'steer') {
         const { expectedTurnId } = initial.steer
-        const { clientRequestId, prompt, attachmentIds } = job.request
+        const { clientRequestId, prompt, attachmentIds, contextIds } = job.request
         try {
-          response = await api.steer(seatId, { clientRequestId, prompt, attachmentIds, expectedTurnId })
+          response = await api.steer(seatId, { clientRequestId, prompt, attachmentIds, contextIds, expectedTurnId })
         } catch (error) {
           if (errorCode(error, 'steer_turn_not_ready')) {
             waitForTurn(seatId, job, observed)
@@ -370,7 +373,7 @@ export function createOutgoing(store: StoreApi<WorkbenchState>, api: WorkbenchAp
     const state = store.getState()
     const seat = state.seats.find((entry) => entry.id === seatId)
     const draft = state.drafts[seatId]
-    if (!seat || !draft || (!draft.prompt.trim() && !draft.images?.length)) return
+    if (!seat || !draft || (!draft.prompt.trim() && !draft.images?.length && !draft.contexts?.length)) return
     const outgoing = state.outgoing[seatId] ?? emptyOutgoing
     const transcript = state.transcripts[seatId]
     const receipts = transcript?.receipts ?? []
@@ -384,7 +387,7 @@ export function createOutgoing(store: StoreApi<WorkbenchState>, api: WorkbenchAp
       snapshotVersion: transcript?.snapshotVersion,
     } : undefined
     const restoreDraft = !outgoing.queue.length && (!running || !!steer?.expectedTurnId)
-    const base = { key: request.clientRequestId, request, prompt: draft.prompt, images: draft.images ?? [], restoreDraft }
+    const base = { key: request.clientRequestId, request, prompt: draft.prompt, images: draft.images ?? [], contexts: draft.contexts ?? [], restoreDraft }
     const job: MessageJob = steer ? { ...base, mode: 'steer', steer } : { ...base, mode: 'send' }
     const info = changedPermission ? '本轮使用原权限，新权限消息将在下一轮发送'
       : steerMode && !supportsSteer ? '当前 Agent 不支持引导，已加入待发送队列'
@@ -392,7 +395,7 @@ export function createOutgoing(store: StoreApi<WorkbenchState>, api: WorkbenchAp
           ? steer.initialRequestId ? '正在等待轮次启动，可用时继续引导' : '等待同步轮次，确认同轮后才会引导'
           : undefined
     update(seatId, (outgoing) => ({ ...outgoing, queue: [...outgoing.queue, job], info: info ?? outgoing.info }),
-      (draft) => ({ ...draft, prompt: '', request: undefined, images: [], imageError: '', error: '' }))
+      (draft) => ({ ...draft, prompt: '', request: undefined, images: [], imageError: '', contexts: [], contextError: '', error: '' }))
     drainQueue(seatId)
   }
 
@@ -409,7 +412,11 @@ export function createOutgoing(store: StoreApi<WorkbenchState>, api: WorkbenchAp
     const request: WorkbenchSendMessageRequest = { ...stopped.head?.request, clientRequestId: crypto.randomUUID(),
       prompt: prompt || undefined, attachmentIds: attachments.length ? attachments.map(({ attachmentId }) => attachmentId) : undefined }
     const job: MessageJob = { mode: 'send', key: request.clientRequestId, request, prompt: text,
-      images: attachments.map((attachment) => ({ id: attachment.attachmentId, fileName: attachment.fileName, attachment })), restoreDraft: false }
+      images: attachments.map((attachment) => ({ id: attachment.attachmentId, fileName: attachment.fileName, attachment })),
+      contexts: (stopped.item.contextAttachments ?? []).map((context) => ({
+        id: context.contextId, kind: context.kind, name: context.name, sizeBytes: context.sizeBytes, fileCount: context.fileCount, context,
+      })),
+      restoreDraft: false }
     update(seatId, (outgoing) => ({ ...outgoing, queue: [job, ...outgoing.queue.slice(stopped.head ? 1 : 0)], info: undefined }))
     drainQueue(seatId)
     return true

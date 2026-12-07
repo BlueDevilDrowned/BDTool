@@ -517,7 +517,9 @@ namespace BDTool.UnityCore
             List<string> changedAssets,
             string message)
         {
-            RenderPipelineAsset currentRp = GraphicsSettings.defaultRenderPipeline ?? QualitySettings.renderPipeline;
+            RenderPipelineAsset currentRp = GraphicsSettings.defaultRenderPipeline != null
+                ? GraphicsSettings.defaultRenderPipeline
+                : QualitySettings.renderPipeline;
             int qIdx = QualitySettings.GetQualityLevel();
             string qName = qIdx >= 0 && qIdx < QualitySettings.names.Length ? QualitySettings.names[qIdx] : string.Empty;
             Vector3 g = Physics.gravity;

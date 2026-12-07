@@ -548,6 +548,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         // 任何一项失败都不创建 Job，也不执行 tool call。
         var preflightStage = StatusStage;
         EditorStatus preflightStatus;
+        var probeFallback = false;
         try
         {
             if (dependencyRequest is not null)
@@ -577,14 +578,27 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                 ? true
                 : operation.ExpectedMutating;
 
-            await EnsureToolSchemaAsync(
-                    operation.ToolName,
-                    schemaExpectedMutating,
-                    projectPath,
-                    timeoutMilliseconds,
-                    cancellationToken,
-                    validateDependencySchema: dependencyRequest is not null)
-                .ConfigureAwait(false);
+            if (string.Equals(operationId, "project.probe", StringComparison.Ordinal))
+            {
+                probeFallback = !await EnsureProbeToolSchemaOrFallbackAsync(
+                        operation.ToolName,
+                        schemaExpectedMutating,
+                        projectPath,
+                        timeoutMilliseconds,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            else
+            {
+                await EnsureToolSchemaAsync(
+                        operation.ToolName,
+                        schemaExpectedMutating,
+                        projectPath,
+                        timeoutMilliseconds,
+                        cancellationToken,
+                        validateDependencySchema: dependencyRequest is not null)
+                    .ConfigureAwait(false);
+            }
             if (testsRunRequest is { WaitForCompletion: true })
             {
                 await EnsureToolSchemaAsync(
@@ -663,7 +677,8 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             testsStatusRequest,
             screenshotCaptureRequest,
             stage5Request,
-            preflightStatus.ProcessId);
+            probeFallback,
+            preflightStatus);
         return job.CreateHandle(OperationStatus.Running);
     }
 
@@ -806,8 +821,22 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         AkioTestsAndScreenshotProtocol.TestsStatusRequest? testsStatusRequest,
         AkioTestsAndScreenshotProtocol.ScreenshotCaptureRequest? screenshotCaptureRequest,
         object? stage5Request,
-        int? preflightEditorProcessId)
+        bool probeFallback,
+        EditorStatus preflightStatus)
     {
+        var preflightEditorProcessId = preflightStatus.ProcessId;
+        if (probeFallback)
+        {
+            var probeResult = await ExecuteProbeFallbackAsync(
+                    job,
+                    projectPath,
+                    preflightStatus,
+                    timeoutMilliseconds)
+                .ConfigureAwait(false);
+            job.Complete(probeResult);
+            await RetainCompletedJobAsync(job).ConfigureAwait(false);
+            return;
+        }
         if (sceneOpenRequest is not null)
         {
             var sceneResult = await ExecuteSceneOpenAsync(
@@ -974,14 +1003,20 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                     job.CancellationToken)
                 .ConfigureAwait(false);
             receivedProcessResult = true;
+            var outputJson = dependencyRequest is null
+                ? ReadExistingToolOutput(job.ToolName, processResult)
+                : AkioAssetDependenciesProtocol.ProjectOutput(
+                    processResult, dependencyRequest, ToolCallStage, job.CancellationToken);
+            if (string.Equals(job.OperationId, "project.inspect", StringComparison.Ordinal))
+            {
+                outputJson = EnrichInspectUnityVersion(outputJson, projectPath, preflightStatus.UnityVersion);
+            }
+
             result = new EditorOperationResult
             {
                 Handle = job.CreateHandle(OperationStatus.Completed),
                 Status = OperationStatus.Completed,
-                OutputJson = dependencyRequest is null
-                    ? ReadExistingToolOutput(job.ToolName, processResult)
-                    : AkioAssetDependenciesProtocol.ProjectOutput(
-                        processResult, dependencyRequest, ToolCallStage, job.CancellationToken)
+                OutputJson = outputJson
             };
         }
         catch (EditorException exception) when (dependencyRequest is not null && !receivedProcessResult)
@@ -3079,17 +3114,44 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
     {
         try
         {
-            var captureResult = await InvokeToolAsync(
-                    projectPath,
-                    timeoutMilliseconds,
-                    AkioTestsAndScreenshotProtocol.CaptureScreenshotToolName,
-                    AkioTestsAndScreenshotProtocol.CreateCaptureScreenshotToolInput(request),
-                    job.CancellationToken)
-                .ConfigureAwait(false);
-            var payloadJson = AkioTestsAndScreenshotProtocol.ParseAndSerializeScreenshotPayload(
-                captureResult,
-                request,
-                ToolCallStage);
+            string payloadJson;
+            try
+            {
+                payloadJson = await CaptureScreenshotOnceAsync(
+                        projectPath,
+                        request,
+                        timeoutMilliseconds,
+                        job.CancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (EditorException exception) when (request.IncludeUi
+                && string.Equals(request.View, "game", StringComparison.Ordinal)
+                && IsGameViewFocusFailure(exception))
+            {
+                // includeUi=true 且 Game View 未聚焦时，尽力通过菜单聚焦 Game View 并重试一次。
+                try
+                {
+                    await InvokeToolAsync(
+                            projectPath,
+                            Math.Min(timeoutMilliseconds, 10_000),
+                            "execute_menu_item",
+                            "{\"menuPath\":\"Window/General/Game\"}",
+                            job.CancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    throw exception;
+                }
+
+                payloadJson = await CaptureScreenshotOnceAsync(
+                        projectPath,
+                        request,
+                        timeoutMilliseconds,
+                        job.CancellationToken)
+                    .ConfigureAwait(false);
+            }
+
             return new EditorOperationResult
             {
                 Handle = job.CreateHandle(OperationStatus.Completed),
@@ -3112,6 +3174,243 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             var mapped = MapException(exception, ToolCallStage, job.CancellationToken, job.ToolName);
             return CreateFailedResult(job, mapped);
         }
+    }
+
+    private async Task<string> CaptureScreenshotOnceAsync(
+        string projectPath,
+        AkioTestsAndScreenshotProtocol.ScreenshotCaptureRequest request,
+        int timeoutMilliseconds,
+        CancellationToken cancellationToken)
+    {
+        var captureResult = await InvokeToolAsync(
+                projectPath,
+                timeoutMilliseconds,
+                AkioTestsAndScreenshotProtocol.CaptureScreenshotToolName,
+                AkioTestsAndScreenshotProtocol.CreateCaptureScreenshotToolInput(request),
+                cancellationToken)
+            .ConfigureAwait(false);
+        return AkioTestsAndScreenshotProtocol.ParseAndSerializeScreenshotPayload(
+            captureResult,
+            request,
+            ToolCallStage);
+    }
+
+    private static bool IsGameViewFocusFailure(EditorException exception) =>
+        string.Equals(exception.Code, ErrorCodes.PreconditionFailed, StringComparison.Ordinal)
+        && ((exception.Details.TryGetValue("upstreamCode", out var upstreamCode)
+             && string.Equals(upstreamCode, "GAME_VIEW_NOT_FOCUSED", StringComparison.OrdinalIgnoreCase))
+            || exception.Message.Contains("Focus the Game View", StringComparison.OrdinalIgnoreCase));
+
+    private async Task<EditorOperationResult> ExecuteProbeFallbackAsync(
+        EditorJob job,
+        string projectPath,
+        EditorStatus preflightStatus,
+        int timeoutMilliseconds)
+    {
+        try
+        {
+            var sceneName = string.Empty;
+            var scenePath = string.Empty;
+            var sceneIsDirty = false;
+            var rootObjectCount = 0;
+
+            var sceneInfoResult = await InvokeToolAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    AkioSceneLifecycleProtocol.GetSceneInfoToolName,
+                    "{}",
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+            using (var sceneDoc = AkioCliProtocol.ParseSuccess(sceneInfoResult, ToolCallStage))
+            {
+                if (sceneDoc.RootElement.TryGetProperty("data", out var sceneData)
+                    && sceneData.ValueKind == JsonValueKind.Object)
+                {
+                    sceneName = GetString(sceneData, "sceneName") ?? string.Empty;
+                    scenePath = GetString(sceneData, "scenePath") ?? string.Empty;
+                    sceneIsDirty = sceneData.TryGetProperty("isDirty", out var dirtyProp)
+                        && dirtyProp.ValueKind == JsonValueKind.True;
+                }
+            }
+
+            var hierarchyResult = await InvokeToolAsync(
+                    projectPath,
+                    timeoutMilliseconds,
+                    AkioGameObjectAuthoringProtocol.GetHierarchyToolName,
+                    "{\"maxDepth\":0}",
+                    job.CancellationToken)
+                .ConfigureAwait(false);
+            using (var hierarchyDoc = AkioCliProtocol.ParseSuccess(hierarchyResult, ToolCallStage))
+            {
+                if (hierarchyDoc.RootElement.TryGetProperty("data", out var hData)
+                    && hData.ValueKind == JsonValueKind.Object)
+                {
+                    if (string.IsNullOrWhiteSpace(sceneName))
+                    {
+                        sceneName = GetString(hData, "sceneName") ?? string.Empty;
+                    }
+
+                    if (hData.TryGetProperty("hierarchy", out var hArr) && hArr.ValueKind == JsonValueKind.Array)
+                    {
+                        rootObjectCount = hArr.GetArrayLength();
+                    }
+                    else
+                    {
+                        rootObjectCount = GetInt32(hData, "objectCount") ?? 0;
+                    }
+                }
+            }
+
+            var product = Path.GetFileName(projectPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            if (string.IsNullOrWhiteSpace(product))
+            {
+                product = "Unity";
+            }
+
+            var unityVersion = !string.IsNullOrWhiteSpace(preflightStatus.UnityVersion)
+                ? preflightStatus.UnityVersion
+                : ReadUnityVersionFromProjectSettings(projectPath);
+            var platform = OperatingSystem.IsWindows()
+                ? "WindowsEditor"
+                : OperatingSystem.IsMacOS()
+                    ? "OSXEditor"
+                    : "LinuxEditor";
+
+            try
+            {
+                var stateResult = await InvokeToolAsync(
+                        projectPath,
+                        timeoutMilliseconds,
+                        AkioStage5Protocol.GetEditorStateToolName,
+                        "{}",
+                        job.CancellationToken)
+                    .ConfigureAwait(false);
+                using var stateDoc = AkioCliProtocol.ParseSuccess(stateResult, ToolCallStage);
+                if (stateDoc.RootElement.TryGetProperty("data", out var stateData)
+                    && stateData.ValueKind == JsonValueKind.Object)
+                {
+                    product = GetString(stateData, "productName")
+                        ?? GetString(stateData, "product")
+                        ?? product;
+                    var stateVersion = GetString(stateData, "unityVersion");
+                    if (!string.IsNullOrWhiteSpace(stateVersion))
+                    {
+                        unityVersion = stateVersion!;
+                    }
+                    var statePlatform = GetString(stateData, "platform");
+                    if (!string.IsNullOrWhiteSpace(statePlatform))
+                    {
+                        platform = statePlatform!;
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // get_editor_state 仅用于补充环境信息；不可用时保留场景与 ProjectVersion 回退值。
+            }
+
+            var payload = JsonSerializer.Serialize(new
+            {
+                product,
+                unityVersion,
+                platform,
+                sceneName,
+                scenePath,
+                sceneIsDirty,
+                rootObjectCount,
+                observedAtUtc = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture)
+            });
+
+            return new EditorOperationResult
+            {
+                Handle = job.CreateHandle(OperationStatus.Completed),
+                Status = OperationStatus.Completed,
+                OutputJson = payload
+            };
+        }
+        catch (OperationCanceledException exception)
+        {
+            var mapped = MapException(exception, ToolCallStage, job.CancellationToken, job.ToolName);
+            return CreateCancelledResult(job, mapped);
+        }
+        catch (TimeoutException exception)
+        {
+            var mapped = MapException(exception, ToolCallStage, job.CancellationToken, job.ToolName);
+            return CreateFailedResult(job, mapped);
+        }
+        catch (Exception exception)
+        {
+            var mapped = MapException(exception, ToolCallStage, job.CancellationToken, job.ToolName);
+            return CreateFailedResult(job, mapped);
+        }
+    }
+
+    private static string EnrichInspectUnityVersion(string outputJson, string projectPath, string? preflightUnityVersion)
+    {
+        if (string.IsNullOrWhiteSpace(outputJson))
+        {
+            return outputJson;
+        }
+
+        try
+        {
+            var node = System.Text.Json.Nodes.JsonNode.Parse(outputJson) as System.Text.Json.Nodes.JsonObject;
+            if (node is null)
+            {
+                return outputJson;
+            }
+
+            var existingVersion = node["unityVersion"]?.GetValue<string>();
+            if (!string.IsNullOrWhiteSpace(existingVersion))
+            {
+                return outputJson;
+            }
+
+            var resolved = !string.IsNullOrWhiteSpace(preflightUnityVersion)
+                ? preflightUnityVersion
+                : ReadUnityVersionFromProjectSettings(projectPath);
+            if (string.IsNullOrWhiteSpace(resolved))
+            {
+                return outputJson;
+            }
+
+            node["unityVersion"] = resolved;
+            return node.ToJsonString();
+        }
+        catch
+        {
+            return outputJson;
+        }
+    }
+
+    private static string ReadUnityVersionFromProjectSettings(string projectPath)
+    {
+        if (string.IsNullOrWhiteSpace(projectPath))
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            var versionFile = Path.Combine(projectPath, "ProjectSettings", "ProjectVersion.txt");
+            if (!File.Exists(versionFile))
+            {
+                return string.Empty;
+            }
+
+            foreach (var line in File.ReadLines(versionFile))
+            {
+                if (line.StartsWith("m_EditorVersion:", StringComparison.Ordinal))
+                {
+                    return line["m_EditorVersion:".Length..].Trim();
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return string.Empty;
     }
 
     private async Task<EditorOperationResult> ExecuteStage5Async(
@@ -3617,7 +3916,46 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         }
 
         using var document = AkioCliProtocol.ParseSuccess(processResult, ToolSchemaStage);
+        ValidateToolSchemaDocument(document, toolName, expectedMutating);
+    }
 
+    private async Task<bool> EnsureProbeToolSchemaOrFallbackAsync(
+        string toolName,
+        bool expectedMutating,
+        string projectPath,
+        int timeoutMilliseconds,
+        CancellationToken cancellationToken)
+    {
+        var invocation = CreateInvocation(
+            projectPath,
+            timeoutMilliseconds,
+            "tool",
+            "schema",
+            toolName);
+        var processResult = await _runner.RunAsync(invocation, cancellationToken)
+            .ConfigureAwait(false);
+
+        var combinedOutput = (processResult.Stdout ?? string.Empty) + "\n" + (processResult.Stderr ?? string.Empty);
+        if (AkioCoreEnvelopeProtocol.IsUnknownTool(processResult, toolName)
+            || (processResult.ExitCode == 2
+                && (combinedOutput.Contains("Unknown tool", StringComparison.OrdinalIgnoreCase)
+                    || combinedOutput.Contains("not found", StringComparison.OrdinalIgnoreCase)
+                    || combinedOutput.Contains("not registered", StringComparison.OrdinalIgnoreCase)
+                    || combinedOutput.Contains(ErrorCodes.InvalidArgument, StringComparison.OrdinalIgnoreCase))))
+        {
+            return false;
+        }
+
+        using var document = AkioCliProtocol.ParseSuccess(processResult, ToolSchemaStage);
+        ValidateToolSchemaDocument(document, toolName, expectedMutating);
+        return true;
+    }
+
+    private static void ValidateToolSchemaDocument(
+        JsonDocument document,
+        string toolName,
+        bool expectedMutating)
+    {
         if (!document.RootElement.TryGetProperty("data", out var data)
             || data.ValueKind != JsonValueKind.Object)
         {

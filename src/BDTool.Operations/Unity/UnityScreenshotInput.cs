@@ -63,7 +63,7 @@ internal static class UnityScreenshotInput
             throw new OperationInputException($"字段 height 必须在 1 到 {MaxDimension} 之间。");
         }
 
-        var includeUi = OperationInputParser.GetBoolean(root, "includeUi", defaultValue: true);
+        var includeUi = OperationInputParser.GetBoolean(root, "includeUi", defaultValue: false);
         return new UnityScreenshotCaptureInput(view, source, camera, width, height, includeUi);
     }
 

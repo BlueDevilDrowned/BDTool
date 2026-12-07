@@ -43,9 +43,11 @@ public sealed class ProjectContextHandler : IOperationHandler
         ArgumentNullException.ThrowIfNull(context);
         cancellationToken.ThrowIfCancellationRequested();
 
+        bool compact;
         try
         {
-            using var input = OperationInputParser.ParseObject(request.InputJson);
+            using var input = OperationInputParser.ParseObject(request.InputJson, "compact");
+            compact = OperationInputParser.GetBoolean(input.RootElement, "compact", false);
         }
         catch (OperationInputException exception)
         {
@@ -85,7 +87,7 @@ public sealed class ProjectContextHandler : IOperationHandler
                 LargeContentThresholdBytes = ActivityPolicy.LargeContentThresholdBytes,
                 RetentionDays = ActivityPolicy.DefaultRetentionDays
             },
-            WorkflowGuidance = CreateStandardWorkflowGuidance(),
+            WorkflowGuidance = compact ? null : CreateStandardWorkflowGuidance(),
             Collaboration = await BuildCollaborationContextAsync(projectPath, cancellationToken).ConfigureAwait(false)
         };
 
@@ -132,7 +134,14 @@ public sealed class ProjectContextHandler : IOperationHandler
         try
         {
             data.Capabilities = await context.Capabilities.GetAsync(cancellationToken).ConfigureAwait(false);
-            PopulateHonestCapabilityStatuses(data);
+            if (compact)
+            {
+                ApplyCompactCapabilities(data);
+            }
+            else
+            {
+                PopulateHonestCapabilityStatuses(data);
+            }
         }
         catch (NotSupportedException)
         {
@@ -148,13 +157,20 @@ public sealed class ProjectContextHandler : IOperationHandler
             if (status is not null)
             {
                 // ready 但项目不一致时不能算已连接，否则多开 Editor 会返回错误项目的事实。
-                var projectMatches = EditorProjectMatch.Matches(
-                    data.ProjectPath,
-                    status.ProjectPath);
-                data.Editor.Connected = string.Equals(status.State, "ready", StringComparison.Ordinal)
+                var projectMatches = EditorProjectMatch.Matches(data.ProjectPath, status.ProjectPath);
+                var connected = string.Equals(status.State, "ready", StringComparison.Ordinal)
                     && projectMatches;
-                data.Editor.Status = status.State;
-                data.Editor.Message = BuildEditorMessage(status, data.ProjectPath, projectMatches);
+                var consoleStatus = connected
+                    ? await EditorConsoleStatusProbe.TryReadConsoleStatusAsync(
+                        context.Editor, data.ProjectPath, cancellationToken).ConfigureAwait(false)
+                    : null;
+                var compilationFailed = consoleStatus?.CompilationFailed == true;
+
+                data.Editor.Connected = connected;
+                data.Editor.Status = compilationFailed ? "degraded" : status.State;
+                data.Editor.Message = compilationFailed
+                    ? BuildDegradedEditorMessage(status, consoleStatus!)
+                    : BuildEditorMessage(status, data.ProjectPath, projectMatches);
                 data.Editor.UnityVersion = string.IsNullOrWhiteSpace(status.UnityVersion)
                     ? data.UnityVersion
                     : status.UnityVersion;
@@ -217,6 +233,14 @@ public sealed class ProjectContextHandler : IOperationHandler
         return string.IsNullOrWhiteSpace(status.Message)
             ? mismatch
             : mismatch + " " + status.Message;
+    }
+
+    private static string BuildDegradedEditorMessage(
+        EditorStatus status,
+        ProjectConsoleStatusData consoleStatus)
+    {
+        var baseMsg = string.IsNullOrWhiteSpace(status.Message) ? string.Empty : status.Message + " ";
+        return baseMsg + $"旧域内存运行中，代码未重新加载（compilationFailed=true, errors={consoleStatus.Errors}, warnings={consoleStatus.Warnings}）。";
     }
 
     /// <summary>
@@ -308,6 +332,7 @@ public sealed class ProjectContextHandler : IOperationHandler
                 RecommendedOperations = new List<string>
                 {
                     "workflow.verify-code-change",
+                    "workflow.verify-playmode",
                     "project.console-status",
                     "project.console-get",
                     "unity.tests.run",
@@ -373,6 +398,24 @@ public sealed class ProjectContextHandler : IOperationHandler
             RecommendedHolders = recommendedHolders,
             Guidance = guidance
         };
+    }
+
+    private static void ApplyCompactCapabilities(ProjectContextData data)
+    {
+        foreach (var provider in data.Providers)
+        {
+            provider.Capabilities.Clear();
+            provider.Limits.Clear();
+        }
+
+        var totalDeclared = data.Capabilities.Capabilities.Count;
+        data.Capabilities.Capabilities.Clear();
+        data.Capabilities.CapabilityStatuses.Clear();
+        data.Capabilities.UnverifiedCapabilities.Clear();
+        data.Capabilities.Limits.Clear();
+        data.Capabilities.Limits["compact"] = "true";
+        data.Capabilities.Limits["declaredCapabilitiesCount"] = totalDeclared.ToString();
+        data.Capabilities.Limits["capabilities.note"] = "compact=true：已省略全量能力映射表，如需核对具体能力请调用 capabilities.list(compact: true) 或 capabilities.describe。";
     }
 
     private static void PopulateHonestCapabilityStatuses(ProjectContextData data)

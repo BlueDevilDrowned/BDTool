@@ -11,11 +11,18 @@ namespace BDTool.Operations.Unity;
 /// M10 只读检查操作的严格输入解析。顶层与 selector 都拒绝未知字段、重复字段和
 /// 错误类型；预算、路径选择器与实例引用选择器在提交 Provider 之前完成校验。
 /// </summary>
+internal sealed record UnityGameObjectInspectRequest(
+    bool IsBatch,
+    bool ContinueOnError,
+    IReadOnlyList<string>? ComponentTypes,
+    IReadOnlyList<UnitySceneInspectionQuery> Queries);
+
 internal static class UnityInspectionInput
 {
+    private const int MaxBatchTargets = 50;
     private static readonly string[] s_sceneProperties = { "maxDepth", "maxObjects" };
     private static readonly string[] s_sceneWorkflowProperties = { "maxDepth", "maxObjects", "target" };
-    private static readonly string[] s_gameObjectProperties = { "target" };
+    private static readonly string[] s_gameObjectProperties = { "target", "targets", "paths", "componentTypes", "continueOnError" };
     private static readonly string[] s_projectWorkflowProperties =
     {
         "includeScene", "includeConsole", "maxDepth", "maxObjects"
@@ -35,15 +42,127 @@ internal static class UnityInspectionInput
     /// <summary>解析 GameObject 检查输入；目标必填，预算固定为单节点快照。</summary>
     public static UnitySceneInspectionQuery ParseGameObject(string? inputJson)
     {
-        using var document = OperationInputParser.ParseObject(inputJson, s_gameObjectProperties);
-        var target = ReadTarget(document.RootElement, required: true)
-            ?? throw new OperationInputException("字段 target 不能为 null。");
-        return new UnitySceneInspectionQuery
+        var parsed = ParseGameObjectRequest(inputJson);
+        if (parsed.IsBatch)
         {
-            MaxDepth = 0,
-            MaxObjects = 1,
-            Target = target
-        };
+            throw new OperationInputException("ParseGameObject 仅支持单目标输入。");
+        }
+
+        return parsed.Queries[0];
+    }
+
+    /// <summary>解析 GameObject 单目标或批量（targets[] / paths[] + componentTypes[]）检查输入。</summary>
+    public static UnityGameObjectInspectRequest ParseGameObjectRequest(string? inputJson)
+    {
+        using var document = OperationInputParser.ParseObject(inputJson, s_gameObjectProperties);
+        var root = document.RootElement;
+
+        var hasTarget = root.TryGetProperty("target", out var targetEl) && targetEl.ValueKind != JsonValueKind.Null;
+        var hasTargets = root.TryGetProperty("targets", out var targetsEl) && targetsEl.ValueKind != JsonValueKind.Null;
+        var hasPaths = root.TryGetProperty("paths", out var pathsEl) && pathsEl.ValueKind != JsonValueKind.Null;
+
+        if (root.TryGetProperty("target", out var rawTarget) && rawTarget.ValueKind == JsonValueKind.Null && !hasTargets && !hasPaths)
+        {
+            throw new OperationInputException("字段 target 不能为 null。");
+        }
+
+        if ((hasTarget ? 1 : 0) + (hasTargets ? 1 : 0) + (hasPaths ? 1 : 0) > 1)
+        {
+            throw new OperationInputException("target、targets 与 paths 不能同时指定。");
+        }
+
+        var componentTypes = ReadOptionalStringArray(root, "componentTypes");
+        var continueOnError = OperationInputParser.GetBoolean(root, "continueOnError", true);
+        var queries = new List<UnitySceneInspectionQuery>();
+
+        if (!hasTargets && !hasPaths)
+        {
+            var target = ReadTarget(root, required: true)
+                ?? throw new OperationInputException("字段 target 不能为 null。");
+            queries.Add(new UnitySceneInspectionQuery
+            {
+                MaxDepth = 0,
+                MaxObjects = 1,
+                Target = target
+            });
+            return new UnityGameObjectInspectRequest(false, continueOnError, componentTypes, queries);
+        }
+
+        var arrayEl = hasTargets ? targetsEl : pathsEl;
+        if (arrayEl.ValueKind != JsonValueKind.Array || arrayEl.GetArrayLength() == 0)
+        {
+            throw new OperationInputException(hasTargets ? "字段 targets 必须是非空数组。" : "字段 paths 必须是非空数组。");
+        }
+
+        if (arrayEl.GetArrayLength() > MaxBatchTargets)
+        {
+            throw new OperationInputException($"批量检查单次最多支持 {MaxBatchTargets} 个目标。");
+        }
+
+        var index = 0;
+        foreach (var item in arrayEl.EnumerateArray())
+        {
+            UnityObjectSelector selector;
+            if (item.ValueKind == JsonValueKind.String)
+            {
+                var path = item.GetString();
+                if (string.IsNullOrEmpty(path) || path[0] != '/')
+                {
+                    throw new OperationInputException($"字段 {(hasTargets ? "targets" : "paths")}[{index}] 必须是非空字符串，并以 / 开头。");
+                }
+                selector = new UnityObjectSelector { HierarchyPath = path };
+            }
+            else if (hasTargets && item.ValueKind == JsonValueKind.Object)
+            {
+                selector = ParseTargetElement(item, $"targets[{index}]");
+            }
+            else
+            {
+                throw new OperationInputException(hasTargets
+                    ? $"字段 targets[{index}] 必须是对象或以 / 开头的层级路径字符串。"
+                    : $"字段 paths[{index}] 必须是以 / 开头的层级路径字符串。");
+            }
+
+            queries.Add(new UnitySceneInspectionQuery
+            {
+                MaxDepth = 0,
+                MaxObjects = 1,
+                Target = selector
+            });
+            index++;
+        }
+
+        return new UnityGameObjectInspectRequest(true, continueOnError, componentTypes, queries);
+    }
+
+    private static IReadOnlyList<string>? ReadOptionalStringArray(JsonElement root, string propertyName)
+    {
+        if (!root.TryGetProperty(propertyName, out var el) || el.ValueKind == JsonValueKind.Null)
+        {
+            return null;
+        }
+
+        if (el.ValueKind != JsonValueKind.Array)
+        {
+            throw new OperationInputException($"字段 {propertyName} 必须是字符串数组。");
+        }
+
+        var list = new List<string>();
+        foreach (var item in el.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(item.GetString()))
+            {
+                throw new OperationInputException($"字段 {propertyName} 的元素必须是非空字符串。");
+            }
+            list.Add(item.GetString()!.Trim());
+        }
+
+        if (list.Count == 0)
+        {
+            throw new OperationInputException($"字段 {propertyName} 不能为空数组。");
+        }
+
+        return list;
     }
 
     /// <summary>解析场景检查工作流输入；目标可选，预算与单次 Scene 读取共享。</summary>
@@ -132,7 +251,12 @@ internal static class UnityInspectionInput
             throw new OperationInputException("字段 target 必须是对象。");
         }
 
-        EnsureUniqueProperties(value, s_targetProperties, "target");
+        return ParseTargetElement(value, "target");
+    }
+
+    private static UnityObjectSelector ParseTargetElement(JsonElement value, string fieldName)
+    {
+        EnsureUniqueProperties(value, s_targetProperties, fieldName);
         var hierarchyPath = ReadNullableString(value, "hierarchyPath");
         var instanceId = ReadNullableString(value, "instanceId");
         var editorProcessId = ReadEditorProcessId(value);

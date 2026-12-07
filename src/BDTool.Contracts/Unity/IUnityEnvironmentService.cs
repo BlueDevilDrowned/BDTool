@@ -68,6 +68,8 @@ namespace BDTool.Contracts.Unity
         public bool SetupMcpJson { get; set; } = true;
         public bool SetupGitignore { get; set; } = true;
         public bool DryRun { get; set; } = true;
+        public bool VerifyAfterInstall { get; set; } = true;
+        public bool RollbackBackup { get; set; }
     }
 
     public interface IUnityEnvironmentService

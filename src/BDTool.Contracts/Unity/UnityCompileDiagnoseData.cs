@@ -11,6 +11,8 @@ namespace BDTool.Contracts.Unity
         public string Mode { get; set; } = "auto";
         public string? EditorLogPath { get; set; }
         public int MaxDiagnostics { get; set; } = 50;
+        public bool? LiveCompilationFailed { get; set; }
+        public List<UnityCompileDiagnosticItem>? LiveConsoleDiagnostics { get; set; }
     }
 
     public sealed class UnityCompileDiagnosticItem
@@ -22,6 +24,7 @@ namespace BDTool.Contracts.Unity
         public int Column { get; set; }
         public string Message { get; set; } = string.Empty;
         public string Source { get; set; } = string.Empty;
+        public string Category { get; set; } = string.Empty;
     }
 
     public sealed class UnityCompileDiagnoseData
@@ -29,8 +32,13 @@ namespace BDTool.Contracts.Unity
         public string ProjectPath { get; set; } = string.Empty;
         public string ModeUsed { get; set; } = string.Empty;
         public bool HasErrors { get; set; }
+        public bool? EditorCompilationFailed { get; set; }
         public int ErrorCount { get; set; }
         public int WarningCount { get; set; }
+        public int AssetsErrorCount { get; set; }
+        public int PackagesErrorCount { get; set; }
+        public int OtherErrorCount { get; set; }
+        public Dictionary<string, int> ErrorCountsByScope { get; set; } = new Dictionary<string, int>();
         public string EditorLogPath { get; set; } = string.Empty;
         public string BuildCommandRan { get; set; } = string.Empty;
         public int? ExitCode { get; set; }

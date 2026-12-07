@@ -778,7 +778,7 @@ public sealed class UnityProfilerAnalyzeHandler(UnityPerformanceAnalysisService?
 public sealed class UnityTestsParsePerformanceHandler(UnityPerformanceAnalysisService? analysisService = null) : IOperationHandler
 {
     public const string StableOperationId = CapabilityIds.UnityTestsParsePerformance;
-    private static readonly string[] s_allowed = ["resultsXmlPath", "baselinePath", "regressionThresholdPercent"];
+    private static readonly string[] s_allowed = ["resultsXmlPath", "baselinePath", "regressionThresholdPercent", "thresholds"];
     private readonly UnityPerformanceAnalysisService _analysisService = analysisService ?? new UnityPerformanceAnalysisService();
 
     public string OperationId => StableOperationId;
@@ -795,6 +795,7 @@ public sealed class UnityTestsParsePerformanceHandler(UnityPerformanceAnalysisSe
         string? resultsXmlPath;
         string? baselinePath;
         double threshold = 10.0;
+        List<UnityBenchmarkThresholdRule>? thresholds = null;
         try
         {
             using var doc = OperationInputParser.ParseObject(request.InputJson, s_allowed);
@@ -808,6 +809,34 @@ public sealed class UnityTestsParsePerformanceHandler(UnityPerformanceAnalysisSe
                     throw new OperationInputException("regressionThresholdPercent 必须是非负数值。");
                 }
             }
+            if (root.TryGetProperty("thresholds", out var rulesEl) && rulesEl.ValueKind != JsonValueKind.Null)
+            {
+                if (rulesEl.ValueKind != JsonValueKind.Array)
+                {
+                    throw new OperationInputException("thresholds 必须是数组。");
+                }
+                thresholds = new List<UnityBenchmarkThresholdRule>();
+                foreach (var rEl in rulesEl.EnumerateArray())
+                {
+                    if (rEl.ValueKind != JsonValueKind.Object)
+                    {
+                        throw new OperationInputException("thresholds 元素必须是对象。");
+                    }
+                    var metric = OperationInputParser.RequireString(rEl, "metric").Trim();
+                    double? maxMean = rEl.TryGetProperty("maxMean", out var mm) && mm.ValueKind == JsonValueKind.Number && mm.TryGetDouble(out var mmv) ? mmv : null;
+                    double? maxP95 = rEl.TryGetProperty("maxP95", out var mp) && mp.ValueKind == JsonValueKind.Number && mp.TryGetDouble(out var mpv) ? mpv : null;
+                    double? maxValue = rEl.TryGetProperty("maxValue", out var mx) && mx.ValueKind == JsonValueKind.Number && mx.TryGetDouble(out var mxv) ? mxv : null;
+                    double? minMean = rEl.TryGetProperty("minMean", out var mn) && mn.ValueKind == JsonValueKind.Number && mn.TryGetDouble(out var mnv) ? mnv : null;
+                    thresholds.Add(new UnityBenchmarkThresholdRule
+                    {
+                        Metric = metric,
+                        MaxMean = maxMean,
+                        MaxP95 = maxP95,
+                        MaxValue = maxValue,
+                        MinMean = minMean
+                    });
+                }
+            }
         }
         catch (OperationInputException ex)
         {
@@ -819,6 +848,7 @@ public sealed class UnityTestsParsePerformanceHandler(UnityPerformanceAnalysisSe
             resultsXmlPath,
             baselinePath,
             threshold,
+            thresholds,
             cancellationToken).ConfigureAwait(false);
     }
 }

@@ -38,6 +38,9 @@ namespace BDTool.Contracts.Git
         public string HeadSha { get; set; } = string.Empty;
         public bool IsEmptyRepo { get; set; }
         public bool IsDirty { get; set; }
+        public int TotalFileCount { get; set; }
+        public bool FilesTruncated { get; set; }
+        public bool Compact { get; set; }
         public List<GitStatusFileEntry> Files { get; set; } = new List<GitStatusFileEntry>();
         public string Message { get; set; } = string.Empty;
     }
