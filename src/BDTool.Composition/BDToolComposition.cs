@@ -202,6 +202,10 @@ public static class BDToolComposition
         var initialEditorDescriptor = editor is null
             ? null
             : editor.DescribeAsync(CancellationToken.None).GetAwaiter().GetResult();
+        if (initialEditorDescriptor is not null && !string.IsNullOrWhiteSpace(projectPath) && Directory.Exists(projectPath))
+        {
+            initialEditorDescriptor = CalibrateDescriptorFromLocalPackages(initialEditorDescriptor, projectPath);
+        }
         var editorSlot = new RuntimeEditorProviderSlot(
             workspaceProvider,
             options,
@@ -334,6 +338,8 @@ public static class BDToolComposition
         handlers.Register(new WorkspaceListHandler());
         handlers.Register(new WorkspaceMoveHandler(leaseService));
         handlers.Register(new WorkspaceDeleteHandler(leaseService));
+        handlers.Register(new WorkspaceExecHandler());
+        handlers.Register(new UnityAssetImportExternalHandler(leaseService));
         var symbolService = new BDTool.Core.Workspace.CSharpSymbolService();
         handlers.Register(new WorkspaceSymbolsHandler(symbolService));
         handlers.Register(new WorkspaceRenameSymbolHandler(symbolService, leaseService));
@@ -353,6 +359,8 @@ public static class BDToolComposition
         handlers.Register(new BDTool.Operations.Formation.FormationTaskUpdateHandler(formationFactory));
         handlers.Register(new BDTool.Operations.Formation.FormationTaskProgressHandler(formationFactory));
         handlers.Register(new BDTool.Operations.Formation.FormationRenewHandler(formationFactory));
+        handlers.Register(new BDTool.Operations.Formation.FormationPauseHandler(formationFactory));
+        handlers.Register(new BDTool.Operations.Formation.FormationResumeHandler(formationFactory));
         handlers.Register(new BDTool.Operations.Formation.FormationCloseHandler(formationFactory, leaseService));
         handlers.Register(new BDTool.Operations.Formation.FormationTaskClaimHandler(formationFactory));
         handlers.Register(new BDTool.Operations.Formation.FormationTaskSubmitHandler(formationFactory));
@@ -961,6 +969,150 @@ public static class BDToolComposition
             : full;
     }
 
+    private const string BundledUnityPluginVersion = "0.3.2";
+
+    private static ProviderDescriptor CalibrateDescriptorFromLocalPackages(
+        ProviderDescriptor descriptor,
+        string projectPath)
+    {
+        if (string.IsNullOrWhiteSpace(projectPath)
+            || !Directory.Exists(projectPath)
+            || (!string.Equals(descriptor.Id, "akio", StringComparison.Ordinal)
+                && !string.Equals(descriptor.Id, "composite", StringComparison.Ordinal)))
+        {
+            return descriptor;
+        }
+
+        var coreVersion = TryReadLocalPackageJsonVersion(projectPath, UnityPackageManagerService.BdtoolCorePackage);
+        var adapterVersion = TryReadLocalPackageJsonVersion(projectPath, UnityPackageManagerService.BdtoolAkioAdapterPackage);
+
+        Dictionary<string, bool>? calibratedCaps = null;
+        var adapterToolsDir = Path.Combine(projectPath, "Packages", UnityPackageManagerService.BdtoolAkioAdapterPackage, "Editor", "Tools");
+        var toolsDirExists = Directory.Exists(adapterToolsDir);
+        var isPreStage26Version = !string.IsNullOrWhiteSpace(adapterVersion)
+            && Version.TryParse(adapterVersion, out var parsedAdapterVer)
+            && parsedAdapterVer < new Version(0, 3, 1);
+
+        void MarkUnsupported(params string[] ids)
+        {
+            calibratedCaps ??= new Dictionary<string, bool>(StringComparer.Ordinal);
+            foreach (var id in ids)
+            {
+                if (descriptor.Capabilities.ContainsKey(id))
+                {
+                    calibratedCaps[id] = false;
+                }
+            }
+        }
+
+        if (isPreStage26Version || (toolsDirExists && !File.Exists(Path.Combine(adapterToolsDir, "CoreStage26Tools.cs"))))
+        {
+            MarkUnsupported(
+                CapabilityIds.UnityEditorControl,
+                CapabilityIds.UnityShaderManage,
+                CapabilityIds.UnityRenderSettings,
+                CapabilityIds.UnityAssetCreate,
+                CapabilityIds.UnityPrefabVariant,
+                CapabilityIds.UnityBurstInspect,
+                CapabilityIds.UnityEcsInspect,
+                CapabilityIds.UnityProfilerAnalyze);
+        }
+
+        if (toolsDirExists)
+        {
+            if (!File.Exists(Path.Combine(adapterToolsDir, "CoreConsoleTools.cs")))
+            {
+                MarkUnsupported(CapabilityIds.EditorConsoleStatus, CapabilityIds.EditorConsoleGet, CapabilityIds.EditorConsoleClear);
+            }
+            if (!File.Exists(Path.Combine(adapterToolsDir, "CoreStage15Tools.cs")))
+            {
+                MarkUnsupported(CapabilityIds.UnityRuntimeInteract, CapabilityIds.UnityEditorMenu);
+            }
+            if (!File.Exists(Path.Combine(adapterToolsDir, "CoreStage14Tools.cs")))
+            {
+                MarkUnsupported(CapabilityIds.UnityTimelineManage, CapabilityIds.UnityAddressablesBuild, CapabilityIds.UnityVfxManage, CapabilityIds.UnityInputManage, CapabilityIds.UnitySceneModify);
+            }
+            if (!File.Exists(Path.Combine(adapterToolsDir, "CoreStage13Tools.cs")))
+            {
+                MarkUnsupported(CapabilityIds.UnityComponentAddGeneric, CapabilityIds.UnitySerializedWrite, CapabilityIds.UnityMaterialManage, CapabilityIds.UnityScriptableObjectManage, CapabilityIds.UnityUiManage, CapabilityIds.UnityAssetImporter, CapabilityIds.UnityAssetUsages, CapabilityIds.UnityAssetRefactor);
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(coreVersion)
+            && string.IsNullOrWhiteSpace(adapterVersion)
+            && calibratedCaps is null)
+        {
+            return descriptor;
+        }
+
+        return MergeAkioProbeSnapshot(descriptor, coreVersion, adapterVersion, calibratedCaps);
+    }
+
+    private static ProviderDescriptor MergeAkioProbeSnapshot(
+        ProviderDescriptor baseDescriptor,
+        string? coreVersion,
+        string? adapterVersion,
+        IReadOnlyDictionary<string, bool>? probedCapabilities)
+    {
+        var mergedCaps = new Dictionary<string, bool>(baseDescriptor.Capabilities, StringComparer.Ordinal);
+        if (probedCapabilities is not null)
+        {
+            foreach (var (cap, supported) in probedCapabilities)
+            {
+                mergedCaps[cap] = supported;
+            }
+        }
+
+        var mergedLimits = new Dictionary<string, string>(baseDescriptor.Limits, StringComparer.Ordinal);
+        if (!string.IsNullOrWhiteSpace(coreVersion))
+        {
+            mergedLimits["installedCoreVersion"] = coreVersion;
+        }
+
+        if (!string.IsNullOrWhiteSpace(adapterVersion))
+        {
+            mergedLimits["installedAdapterVersion"] = adapterVersion;
+        }
+
+        if (!string.IsNullOrWhiteSpace(coreVersion) || !string.IsNullOrWhiteSpace(adapterVersion))
+        {
+            mergedLimits["bundledPluginVersion"] = BundledUnityPluginVersion;
+        }
+
+        return new ProviderDescriptor
+        {
+            Id = baseDescriptor.Id,
+            DisplayName = baseDescriptor.DisplayName,
+            Kind = baseDescriptor.Kind,
+            ContractVersion = baseDescriptor.ContractVersion,
+            ImplementationVersion = baseDescriptor.ImplementationVersion,
+            UnityRange = baseDescriptor.UnityRange,
+            Capabilities = mergedCaps,
+            Limits = mergedLimits
+        };
+    }
+
+    private static string? TryReadLocalPackageJsonVersion(string projectPath, string packageName)
+    {
+        try
+        {
+            var pkgJsonPath = Path.Combine(projectPath, "Packages", packageName, "package.json");
+            if (!File.Exists(pkgJsonPath))
+            {
+                return null;
+            }
+
+            using var doc = JsonDocument.Parse(File.ReadAllText(pkgJsonPath));
+            return doc.RootElement.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.String
+                ? v.GetString()
+                : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private readonly record struct EditorProjectSignals(
         bool HasAkioPackage,
         bool HasOfficialPackage,
@@ -1218,6 +1370,32 @@ public static class BDToolComposition
                 try
                 {
                     var descriptor = await candidateKernel.DescribeAsync(cancellationToken).ConfigureAwait(false);
+                    if (candidateKernel is AkioEditorKernel akioKernel)
+                    {
+                        try
+                        {
+                            var probe = await akioKernel.ProbeCapabilitiesAsync(effectiveProjectPath, cancellationToken)
+                                .ConfigureAwait(false);
+                            var coreVersion = probe.CoreVersion
+                                ?? TryReadLocalPackageJsonVersion(effectiveProjectPath, UnityPackageManagerService.BdtoolCorePackage);
+                            var adapterVersion = probe.AdapterVersion
+                                ?? TryReadLocalPackageJsonVersion(effectiveProjectPath, UnityPackageManagerService.BdtoolAkioAdapterPackage);
+                            descriptor = MergeAkioProbeSnapshot(descriptor, coreVersion, adapterVersion, probe.Capabilities);
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch
+                        {
+                            descriptor = CalibrateDescriptorFromLocalPackages(descriptor, effectiveProjectPath);
+                        }
+                    }
+                    else
+                    {
+                        descriptor = CalibrateDescriptorFromLocalPackages(descriptor, effectiveProjectPath);
+                    }
+
                     var status = await candidateKernel.GetStatusAsync(
                         new EditorStatusRequest { ProjectPath = effectiveProjectPath },
                         cancellationToken).ConfigureAwait(false);
@@ -1262,6 +1440,14 @@ public static class BDToolComposition
                         akioEntry.Kernel,
                         akioEntry.Descriptor);
                     var compositeDesc = await composite.DescribeAsync(cancellationToken).ConfigureAwait(false);
+                    foreach (var limitKey in new[] { "installedCoreVersion", "installedAdapterVersion", "bundledPluginVersion" })
+                    {
+                        if (akioEntry.Descriptor.Limits.TryGetValue(limitKey, out var limitVal)
+                            && !string.IsNullOrWhiteSpace(limitVal))
+                        {
+                            compositeDesc.Limits[limitKey] = limitVal;
+                        }
+                    }
                     var compositeStatus = await composite.GetStatusAsync(
                         new EditorStatusRequest { ProjectPath = effectiveProjectPath },
                         cancellationToken).ConfigureAwait(false);

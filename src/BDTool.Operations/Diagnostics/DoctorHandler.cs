@@ -114,18 +114,28 @@ public sealed class DoctorHandler : IOperationHandler
             cancellationToken).ConfigureAwait(false);
         var result = new OperationResult<DoctorReport> { Data = report };
 
+        var pluginMismatch = TryDescribePluginVersionMismatch(currentProviders);
         var driftCheck = report.Checks.Find(check => check.Id == "integration.drift");
         if (driftCheck is not null && driftCheck.Status == DoctorCheckStatuses.Warn)
         {
-            var needsPluginSync = snapshot.IntegrationDrift?.PluginsAligned == false;
+            var needsPluginSync = snapshot.IntegrationDrift?.PluginsAligned == false || pluginMismatch is not null;
+            var pluginHint = pluginMismatch is null ? string.Empty : $"（{pluginMismatch}）";
             result.Next = new NextAction
             {
                 Command = needsPluginSync
                     ? "bdtool run project.bootstrap --input-json '{\"installPlugins\":true,\"dryRun\":false}'"
                     : "bdtool run project.bootstrap --input-json '{\"installPlugins\":false,\"dryRun\":false}'",
                 Description = needsPluginSync
-                    ? "检测到项目 Unity 插件包或接入配置存在漂移，建议运行 project.bootstrap（installPlugins=true, dryRun=false）一键备份并同步更新。"
+                    ? $"检测到项目 Unity 插件包或接入配置存在漂移{pluginHint}，建议运行 project.bootstrap（installPlugins=true, dryRun=false）一键备份并同步更新。"
                     : "检测到项目接入配置或 Skills/Agents 存在漂移，建议仅同步接入配置与 Skills/Agents（不改动 UPM 插件依赖）。"
+            };
+        }
+        else if (pluginMismatch is not null)
+        {
+            result.Next = new NextAction
+            {
+                Command = "bdtool run project.bootstrap --input-json '{\"installPlugins\":true,\"dryRun\":false}'",
+                Description = $"{pluginMismatch}，建议运行 project.bootstrap（installPlugins=true, dryRun=false）一键备份并同步更新。"
             };
         }
         else if (string.Equals(report.Unity.Integration, "degraded", StringComparison.Ordinal))
@@ -278,15 +288,24 @@ public sealed class DoctorHandler : IOperationHandler
                     && consoleStatus.Errors > 0
                     && consoleStatus.CompilationFailed != false;
                 var isDegraded = compilationFailed || hasConsoleErrors;
+                var detail = compilationFailed
+                    ? BuildDegradedEditorDetail(editorStatus, requestedProjectPath, consoleStatus!)
+                    : hasConsoleErrors
+                        ? BuildConsoleErrorsEditorDetail(editorStatus, requestedProjectPath, consoleStatus!)
+                        : BuildEditorDetail(editorStatus, requestedProjectPath, projectMatches);
+                var pluginMismatch = (connected || canProbeConsole)
+                    ? TryDescribePluginVersionMismatch(currentProviders)
+                    : null;
+                if (!string.IsNullOrWhiteSpace(pluginMismatch))
+                {
+                    detail += "; " + pluginMismatch;
+                }
+
                 report.Unity = new UnityConnectionReport
                 {
                     Connected = connected,
                     Integration = isDegraded ? "degraded" : editorStatus.State,
-                    Detail = compilationFailed
-                        ? BuildDegradedEditorDetail(editorStatus, requestedProjectPath, consoleStatus!)
-                        : hasConsoleErrors
-                            ? BuildConsoleErrorsEditorDetail(editorStatus, requestedProjectPath, consoleStatus!)
-                            : BuildEditorDetail(editorStatus, requestedProjectPath, projectMatches)
+                    Detail = detail
                 };
                 report.Checks.Add(Check(
                     "unity.connection",
@@ -733,6 +752,51 @@ public sealed class DoctorHandler : IOperationHandler
 
         builder.Append('}');
         return builder.ToString();
+    }
+
+    private static string? TryDescribePluginVersionMismatch(IReadOnlyList<ProviderDescriptor> providers)
+    {
+        foreach (var provider in providers)
+        {
+            if (!string.Equals(provider.Kind, ProviderKinds.Editor, StringComparison.Ordinal)
+                || provider.Limits is null)
+            {
+                continue;
+            }
+
+            if (!provider.Limits.TryGetValue("bundledPluginVersion", out var bundled)
+                || string.IsNullOrWhiteSpace(bundled))
+            {
+                continue;
+            }
+
+            var hasCore = provider.Limits.TryGetValue("installedCoreVersion", out var coreVer)
+                && !string.IsNullOrWhiteSpace(coreVer);
+            var hasAdapter = provider.Limits.TryGetValue("installedAdapterVersion", out var adapterVer)
+                && !string.IsNullOrWhiteSpace(adapterVer);
+
+            var coreMismatch = hasCore && !string.Equals(coreVer, bundled, StringComparison.OrdinalIgnoreCase);
+            var adapterMismatch = hasAdapter && !string.Equals(adapterVer, bundled, StringComparison.OrdinalIgnoreCase);
+            if (!coreMismatch && !adapterMismatch)
+            {
+                continue;
+            }
+
+            var parts = new List<string>(2);
+            if (coreMismatch)
+            {
+                parts.Add($"ai-core={coreVer}");
+            }
+
+            if (adapterMismatch)
+            {
+                parts.Add($"ai-adapter-akio={adapterVer}");
+            }
+
+            return $"Unity 插件版本与客户端内置 {bundled} 不一致（{string.Join(", ", parts)}）";
+        }
+
+        return null;
     }
 
     private static DoctorCheck Check(string id, string title, string status, string detail) =>

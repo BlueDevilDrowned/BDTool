@@ -240,8 +240,18 @@ public sealed class FileWorkspaceLeaseService : IWorkspaceLeaseService
             return true;
         }
 
-        return a.StartsWith(b + "/", cmp) || b.StartsWith(a + "/", cmp);
+        if (a.StartsWith(b + "/", cmp) || b.StartsWith(a + "/", cmp))
+        {
+            return true;
+        }
+
+        return IsMetaSiblingOf(a, b, cmp) || IsMetaSiblingOf(b, a, cmp);
     }
+
+    private static bool IsMetaSiblingOf(string candidateMeta, string target, StringComparison cmp) =>
+        target.Length > 0
+        && candidateMeta.EndsWith(".meta", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(candidateMeta, target + ".meta", cmp);
 
     private static async Task<List<WorkspaceLeaseEntry>> ReadAndPruneAsync(
         string leaseFile,

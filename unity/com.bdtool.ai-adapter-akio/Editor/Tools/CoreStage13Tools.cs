@@ -54,6 +54,7 @@ namespace BDTool.UnityAdapter.Akio
                 return Ok(new GenericComponentAddService().Add(req));
             }
             catch (UnityCoreException ex) { return CoreErrorMapper.ToEnvelope(ex); }
+            catch (Exception ex) { return CoreErrorMapper.ToUnexpectedEnvelope(ex); }
         }
 
         [UnityCliTool(
@@ -69,6 +70,7 @@ namespace BDTool.UnityAdapter.Akio
                 return Ok(new SerializedPropertyWriteService().Write(req));
             }
             catch (UnityCoreException ex) { return CoreErrorMapper.ToEnvelope(ex); }
+            catch (Exception ex) { return CoreErrorMapper.ToUnexpectedEnvelope(ex); }
         }
 
         [UnityCliTool(
@@ -84,6 +86,7 @@ namespace BDTool.UnityAdapter.Akio
                 return Ok(new MaterialManageService().Execute(req));
             }
             catch (UnityCoreException ex) { return CoreErrorMapper.ToEnvelope(ex); }
+            catch (Exception ex) { return CoreErrorMapper.ToUnexpectedEnvelope(ex); }
         }
 
         [UnityCliTool(
@@ -99,6 +102,7 @@ namespace BDTool.UnityAdapter.Akio
                 return Ok(new ScriptableObjectManageService().Execute(req));
             }
             catch (UnityCoreException ex) { return CoreErrorMapper.ToEnvelope(ex); }
+            catch (Exception ex) { return CoreErrorMapper.ToUnexpectedEnvelope(ex); }
         }
 
         [UnityCliTool(
@@ -114,6 +118,7 @@ namespace BDTool.UnityAdapter.Akio
                 return Ok(new UiManageService().Execute(req));
             }
             catch (UnityCoreException ex) { return CoreErrorMapper.ToEnvelope(ex); }
+            catch (Exception ex) { return CoreErrorMapper.ToUnexpectedEnvelope(ex); }
         }
 
         [UnityCliTool(
@@ -129,6 +134,7 @@ namespace BDTool.UnityAdapter.Akio
                 return Ok(new AnimatorControllerService().Execute(req));
             }
             catch (UnityCoreException ex) { return CoreErrorMapper.ToEnvelope(ex); }
+            catch (Exception ex) { return CoreErrorMapper.ToUnexpectedEnvelope(ex); }
         }
 
         [UnityCliTool(
@@ -144,6 +150,7 @@ namespace BDTool.UnityAdapter.Akio
                 return Ok(new AssetPipelineService().ManageImporter(req));
             }
             catch (UnityCoreException ex) { return CoreErrorMapper.ToEnvelope(ex); }
+            catch (Exception ex) { return CoreErrorMapper.ToUnexpectedEnvelope(ex); }
         }
 
         [UnityCliTool(
@@ -166,6 +173,7 @@ namespace BDTool.UnityAdapter.Akio
                 return Ok(new AssetPipelineService().FindUsages(req));
             }
             catch (UnityCoreException ex) { return CoreErrorMapper.ToEnvelope(ex); }
+            catch (Exception ex) { return CoreErrorMapper.ToUnexpectedEnvelope(ex); }
         }
 
         [UnityCliTool(
@@ -181,6 +189,7 @@ namespace BDTool.UnityAdapter.Akio
                 return Ok(new AssetPipelineService().RefactorAsset(req));
             }
             catch (UnityCoreException ex) { return CoreErrorMapper.ToEnvelope(ex); }
+            catch (Exception ex) { return CoreErrorMapper.ToUnexpectedEnvelope(ex); }
         }
     }
 }

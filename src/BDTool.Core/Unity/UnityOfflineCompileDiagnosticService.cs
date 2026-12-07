@@ -354,6 +354,135 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
         int maxDiagnostics,
         CancellationToken cancellationToken)
     {
+        if (!targetPath.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
+        {
+            var single = await DiagnoseSingleDotnetTargetAsync(projectRoot, targetPath, maxDiagnostics, cancellationToken)
+                .ConfigureAwait(false);
+            return single.Result;
+        }
+
+        var csprojTargets = ResolveTargetCsprojs(projectRoot, targetPath);
+        if (csprojTargets.Count <= 1)
+        {
+            var single = await DiagnoseSingleDotnetTargetAsync(projectRoot, targetPath, maxDiagnostics, cancellationToken)
+                .ConfigureAwait(false);
+            return single.Result;
+        }
+
+        var first = await DiagnoseSingleDotnetTargetAsync(projectRoot, csprojTargets[0], maxDiagnostics, cancellationToken)
+            .ConfigureAwait(false);
+        if (first.UsedCscFallback
+            || first.Result.Status != OperationStatus.Completed
+            || first.Result.Data is null)
+        {
+            return first.Result;
+        }
+
+        var aggregatedDiagnostics = new List<UnityCompileDiagnosticItem>(maxDiagnostics);
+        var seenDiagKeys = new HashSet<string>(StringComparer.Ordinal);
+        var totalErrors = 0;
+        var totalWarnings = 0;
+        var lastNonZeroExitCode = first.Result.Data.ExitCode is > 0 or < 0 ? first.Result.Data.ExitCode : null;
+        var commandsRan = new List<string>();
+
+        void MergeOutcome(UnityCompileDiagnoseData data)
+        {
+            if (!string.IsNullOrWhiteSpace(data.BuildCommandRan))
+            {
+                commandsRan.Add(data.BuildCommandRan);
+            }
+
+            if (data.ExitCode is not null and not 0)
+            {
+                lastNonZeroExitCode = data.ExitCode;
+            }
+
+            foreach (var item in data.Diagnostics)
+            {
+                var key = $"{item.Severity}|{item.Code}|{item.File}|{item.Line}|{item.Column}|{item.Message}";
+                if (!seenDiagKeys.Add(key))
+                {
+                    continue;
+                }
+
+                if (string.Equals(item.Severity, "error", StringComparison.OrdinalIgnoreCase))
+                {
+                    totalErrors++;
+                }
+                else if (string.Equals(item.Severity, "warning", StringComparison.OrdinalIgnoreCase))
+                {
+                    totalWarnings++;
+                }
+
+                if (aggregatedDiagnostics.Count < maxDiagnostics)
+                {
+                    aggregatedDiagnostics.Add(item);
+                }
+            }
+
+            var parsedErrs = data.Diagnostics.Count(d => string.Equals(d.Severity, "error", StringComparison.OrdinalIgnoreCase));
+            if (data.ErrorCount > parsedErrs)
+            {
+                totalErrors += data.ErrorCount - parsedErrs;
+            }
+
+            var parsedWarns = data.Diagnostics.Count(d => string.Equals(d.Severity, "warning", StringComparison.OrdinalIgnoreCase));
+            if (data.WarningCount > parsedWarns)
+            {
+                totalWarnings += data.WarningCount - parsedWarns;
+            }
+        }
+
+        MergeOutcome(first.Result.Data);
+
+        for (var i = 1; i < csprojTargets.Count; i++)
+        {
+            var next = await DiagnoseSingleDotnetTargetAsync(projectRoot, csprojTargets[i], maxDiagnostics, cancellationToken)
+                .ConfigureAwait(false);
+            if (next.Result.Status != OperationStatus.Completed || next.Result.Data is null)
+            {
+                continue;
+            }
+
+            MergeOutcome(next.Result.Data);
+        }
+
+        var exitCode = lastNonZeroExitCode ?? 0;
+        var hasErrors = totalErrors > 0 || exitCode != 0;
+        var summary = totalErrors > 0
+            ? $"离线 dotnet build（多工程 {csprojTargets.Count} 个 .csproj）检测到 {totalErrors} 个编译错误、{totalWarnings} 个警告（退出码={exitCode}，返回 {aggregatedDiagnostics.Count} 条明细）。"
+            : exitCode == 0
+                ? $"离线 dotnet build（多工程 {csprojTargets.Count} 个 .csproj）编译通过（警告={totalWarnings}）。"
+                : $"离线 dotnet build（多工程 {csprojTargets.Count} 个 .csproj）退出码={exitCode}，未解析到标准 CS 诊断（警告={totalWarnings}）。";
+
+        return new OperationResult<UnityCompileDiagnoseData>
+        {
+            Status = OperationStatus.Completed,
+            Data = new UnityCompileDiagnoseData
+            {
+                ProjectPath = projectRoot,
+                ModeUsed = "dotnet",
+                HasErrors = hasErrors,
+                ErrorCount = totalErrors,
+                WarningCount = totalWarnings,
+                BuildCommandRan = string.Join(" ; ", commandsRan),
+                ExitCode = exitCode,
+                Diagnostics = aggregatedDiagnostics,
+                Summary = summary
+            }
+        };
+    }
+
+    private sealed record SingleDotnetTargetOutcome(
+        OperationResult<UnityCompileDiagnoseData> Result,
+        bool UsedCscFallback);
+
+    private async Task<SingleDotnetTargetOutcome> DiagnoseSingleDotnetTargetAsync(
+        string projectRoot,
+        string targetPath,
+        int maxDiagnostics,
+        CancellationToken cancellationToken)
+    {
         var targetFileName = Path.GetFileName(targetPath);
         var commandDisplay = $"dotnet build \"{targetFileName}\" --no-restore --nologo -v q";
 
@@ -368,7 +497,7 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
                 firstRun.ErrorResult.Data.BuildCommandRan = commandDisplay;
             }
 
-            return firstRun.ErrorResult;
+            return new SingleDotnetTargetOutcome(firstRun.ErrorResult, false);
         }
 
         var combinedText = firstRun.Stdout + "\n" + firstRun.Stderr;
@@ -422,7 +551,7 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
                     .ConfigureAwait(false);
                 if (cscFallback is not null)
                 {
-                    return cscFallback;
+                    return new SingleDotnetTargetOutcome(cscFallback, true);
                 }
             }
         }
@@ -434,22 +563,24 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
                 ? $"离线 dotnet build 编译通过（警告={warningCount}）。"
                 : $"离线 dotnet build 退出码={exitCode}，未解析到标准 CS 诊断（警告={warningCount}）。";
 
-        return new OperationResult<UnityCompileDiagnoseData>
-        {
-            Status = OperationStatus.Completed,
-            Data = new UnityCompileDiagnoseData
+        return new SingleDotnetTargetOutcome(
+            new OperationResult<UnityCompileDiagnoseData>
             {
-                ProjectPath = projectRoot,
-                ModeUsed = "dotnet",
-                HasErrors = hasErrors,
-                ErrorCount = errorCount,
-                WarningCount = warningCount,
-                BuildCommandRan = commandDisplay,
-                ExitCode = exitCode,
-                Diagnostics = diagnostics,
-                Summary = summary
-            }
-        };
+                Status = OperationStatus.Completed,
+                Data = new UnityCompileDiagnoseData
+                {
+                    ProjectPath = projectRoot,
+                    ModeUsed = "dotnet",
+                    HasErrors = hasErrors,
+                    ErrorCount = errorCount,
+                    WarningCount = warningCount,
+                    BuildCommandRan = commandDisplay,
+                    ExitCode = exitCode,
+                    Diagnostics = diagnostics,
+                    Summary = summary
+                }
+            },
+            false);
     }
 
     private sealed record DotnetRunOutcome(int ExitCode, string Stdout, string Stderr, OperationResult<UnityCompileDiagnoseData>? ErrorResult);
@@ -975,10 +1106,34 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
         if (targetPath.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
         {
             AddIfExists(targetPath);
-            return results;
+            // 当项目根目录不存在 .sln/.slnx 时，一并纳入同级 .csproj（如 .asmdef 与 *-Editor.csproj）
         }
+        else if (targetPath.EndsWith(".slnx", StringComparison.OrdinalIgnoreCase) && File.Exists(targetPath))
+        {
+            try
+            {
+                var slnxDir = Path.GetDirectoryName(targetPath) ?? projectRoot;
+                var doc = XDocument.Load(targetPath);
+                foreach (var projEl in doc.Descendants()
+                             .Where(e => string.Equals(e.Name.LocalName, "Project", StringComparison.OrdinalIgnoreCase)))
+                {
+                    var pathAttr = projEl.Attributes()
+                        .FirstOrDefault(a => string.Equals(a.Name.LocalName, "Path", StringComparison.OrdinalIgnoreCase))
+                        ?.Value;
+                    if (string.IsNullOrWhiteSpace(pathAttr))
+                    {
+                        continue;
+                    }
 
-        if (targetPath.EndsWith(".sln", StringComparison.OrdinalIgnoreCase) && File.Exists(targetPath))
+                    var rel = pathAttr.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar);
+                    AddIfExists(Path.IsPathRooted(rel) ? rel : Path.Combine(slnxDir, rel));
+                }
+            }
+            catch
+            {
+            }
+        }
+        else if (targetPath.EndsWith(".sln", StringComparison.OrdinalIgnoreCase) && File.Exists(targetPath))
         {
             try
             {
@@ -1108,6 +1263,16 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
                 var preferred = slnFiles.FirstOrDefault(p =>
                     string.Equals(Path.GetFileNameWithoutExtension(p), projectName, StringComparison.OrdinalIgnoreCase));
                 return preferred ?? slnFiles[0];
+            }
+
+            var slnxFiles = Directory.EnumerateFiles(projectRoot, "*.slnx", SearchOption.TopDirectoryOnly)
+                .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (slnxFiles.Count > 0)
+            {
+                var preferred = slnxFiles.FirstOrDefault(p =>
+                    string.Equals(Path.GetFileNameWithoutExtension(p), projectName, StringComparison.OrdinalIgnoreCase));
+                return preferred ?? slnxFiles[0];
             }
 
             var csprojFiles = Directory.EnumerateFiles(projectRoot, "Assembly-CSharp*.csproj", SearchOption.TopDirectoryOnly)

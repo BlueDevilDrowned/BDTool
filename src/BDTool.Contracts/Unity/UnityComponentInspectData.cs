@@ -51,6 +51,12 @@ namespace BDTool.Contracts.Unity
         [System.Text.Json.Serialization.JsonIgnore(
             Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
 #endif
+        public bool? Compact { get; set; }
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
         public int? BatchCount { get; set; }
 
 #if NET10_0
@@ -101,7 +107,13 @@ namespace BDTool.Contracts.Unity
     {
         public string PropertyPath { get; set; } = string.Empty;
         public string Name { get; set; } = string.Empty;
-        public string DisplayName { get; set; } = string.Empty;
+
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
+        public string? DisplayName { get; set; } = string.Empty;
+
         public string PropertyType { get; set; } = string.Empty;
         public int Depth { get; set; }
         public bool IsArray { get; set; }

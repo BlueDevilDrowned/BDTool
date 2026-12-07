@@ -114,8 +114,22 @@ internal static class AkioCliProtocol
             details["upstreamCode"] = upstreamCode;
         }
 
+        var upstreamMessage = reason is "empty_stdout" or "invalid_json" or "non_object_json"
+            ? null
+            : TryExtractUpstreamMessage(stdout);
+        if (!string.IsNullOrWhiteSpace(upstreamMessage))
+        {
+            details["upstreamMessage"] = upstreamMessage;
+        }
+
         var code = MapUpstreamCode(upstreamCode, result.ExitCode);
-        return new EditorException(code, CreateMessage(code), details);
+        var baseMsg = CreateMessage(code);
+        var message = code != ErrorCodes.EditorNotFound && !string.IsNullOrWhiteSpace(upstreamMessage)
+            ? (!string.IsNullOrWhiteSpace(upstreamCode)
+                ? $"{baseMsg}（{upstreamCode}: {upstreamMessage}）"
+                : $"{baseMsg}（{upstreamMessage}）")
+            : baseMsg;
+        return new EditorException(code, message, details);
     }
 
     /// <summary>缺少协议字段时使用的本地结构失败，不伪造上游进程诊断。</summary>
@@ -128,6 +142,81 @@ internal static class AkioCliProtocol
                 ["stage"] = stage,
                 ["reason"] = reason
             });
+
+    private static string? TryExtractUpstreamMessage(string stdout)
+    {
+        var payload = StripBom(stdout);
+        if (string.IsNullOrWhiteSpace(payload))
+        {
+            return null;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(payload);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            string? rawMessage = null;
+            if (root.TryGetProperty("errors", out var errors) && errors.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in errors.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.Object)
+                    {
+                        var candidate = GetString(item, "message");
+                        if (!string.IsNullOrWhiteSpace(candidate))
+                        {
+                            rawMessage = candidate;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(rawMessage)
+                && root.TryGetProperty("data", out var data)
+                && data.ValueKind == JsonValueKind.Object)
+            {
+                if (data.TryGetProperty("error", out var error))
+                {
+                    if (error.ValueKind == JsonValueKind.Object)
+                    {
+                        rawMessage = GetString(error, "message");
+                    }
+                    else if (error.ValueKind == JsonValueKind.String)
+                    {
+                        rawMessage = error.GetString();
+                    }
+                }
+
+                if (string.IsNullOrWhiteSpace(rawMessage))
+                {
+                    rawMessage = GetString(data, "errorMessage");
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(rawMessage))
+            {
+                rawMessage = GetString(root, "message");
+            }
+
+            if (string.IsNullOrWhiteSpace(rawMessage))
+            {
+                return null;
+            }
+
+            var trimmed = rawMessage.Trim();
+            return trimmed.Length > 500 ? trimmed[..500] : trimmed;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
 
     private static string StripBom(string? value)
     {

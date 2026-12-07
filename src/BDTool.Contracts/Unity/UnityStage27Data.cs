@@ -25,6 +25,7 @@ namespace BDTool.Contracts.Unity
         public List<WorkflowVerifyStepData> Steps { get; set; } = new List<WorkflowVerifyStepData>();
         public List<ProjectConsoleLogEntry> ConsoleErrors { get; set; } = new List<ProjectConsoleLogEntry>();
         public UnityCompileDiagnoseData? CompileDiagnose { get; set; }
+        public UnityTestsParsePerformanceData? PerformanceResult { get; set; }
     }
 
     public sealed class WorkflowVerifyPlayModeData

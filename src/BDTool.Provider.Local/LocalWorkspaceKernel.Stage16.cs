@@ -738,6 +738,7 @@ public sealed partial class LocalWorkspaceKernel
     {
         cancellationToken.ThrowIfCancellationRequested();
         var subdirs = new List<(string Abs, string Rel)>();
+        var matchBasename = recursive && !glob.Pattern.Contains('/', StringComparison.Ordinal);
 
         foreach (var entryPath in Directory.EnumerateFileSystemEntries(currentDirectory, "*", s_listEnumerationOptions))
         {
@@ -760,7 +761,7 @@ public sealed partial class LocalWorkspaceKernel
                     continue;
                 }
 
-                if (includeDirectories && glob.IsMatch(rel))
+                if (includeDirectories && (glob.IsMatch(rel) || (matchBasename && glob.IsMatch(name))))
                 {
                     entries.Add(new WorkspaceListEntry
                     {
@@ -781,7 +782,7 @@ public sealed partial class LocalWorkspaceKernel
                     subdirs.Add((entryPath, rel));
                 }
             }
-            else if (includeFiles && glob.IsMatch(rel))
+            else if (includeFiles && (glob.IsMatch(rel) || (matchBasename && glob.IsMatch(name))))
             {
                 var info = new FileInfo(entryPath);
                 entries.Add(new WorkspaceListEntry

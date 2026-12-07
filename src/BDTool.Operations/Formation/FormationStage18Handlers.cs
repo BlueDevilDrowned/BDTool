@@ -25,7 +25,7 @@ public sealed class FormationStatusHandler(
     IGitWorkspaceService? gitService = null) : IOperationHandler
 {
     public const string StableOperationId = CapabilityIds.FormationStatus;
-    private static readonly string[] s_allowed = ["formationId", "includeTraces", "autoConvergeTimeouts"];
+    private static readonly string[] s_allowed = ["formationId", "includeTraces", "autoConvergeTimeouts", "compact", "includeCompleted"];
     private readonly IFormationServiceFactory _factory = formationFactory ?? throw new ArgumentNullException(nameof(formationFactory));
     private readonly IWorkspaceLeaseService _leases = leaseService ?? throw new ArgumentNullException(nameof(leaseService));
     private readonly IGitWorkspaceService? _git = gitService;
@@ -40,12 +40,16 @@ public sealed class FormationStatusHandler(
         string? formationId;
         bool includeTraces;
         bool autoConvergeTimeouts;
+        bool compact;
+        bool includeCompleted;
         try
         {
             using var doc = OperationInputParser.ParseObject(request.InputJson, s_allowed);
             formationId = OperationInputParser.GetNullableString(doc.RootElement, "formationId")?.Trim();
             includeTraces = OperationInputParser.GetBoolean(doc.RootElement, "includeTraces", true);
             autoConvergeTimeouts = OperationInputParser.GetBoolean(doc.RootElement, "autoConvergeTimeouts", true);
+            compact = OperationInputParser.GetBoolean(doc.RootElement, "compact", false);
+            includeCompleted = OperationInputParser.GetBoolean(doc.RootElement, "includeCompleted", !compact);
         }
         catch (OperationInputException ex)
         {
@@ -109,19 +113,9 @@ public sealed class FormationStatusHandler(
             }
         }
 
-        var leasesRes = await _leases.ExecuteAsync(new WorkspaceLeaseRequest
-        {
-            ProjectPath = request.ProjectPath,
-            Action = "list",
-            DryRun = true
-        }, cancellationToken).ConfigureAwait(false);
-
-        var traces = includeTraces
-            ? formations.SelectMany(FormationCollaborationTraceBuilder.BuildTrace).OrderBy(e => e.Timestamp).ToList()
-            : new List<FormationCollaborationEvent>();
-
-        var recommendedHolders = FormationWorkspaceScopeGuard.BuildRecommendedHolders(formations);
-        var (uncommittedCount, dirtySummary) = await InspectGitDirtySummaryAsync(request.ProjectPath, cancellationToken).ConfigureAwait(false);
+        var completedCount = formations.Count(f => IsFinishedStatus(f.Status));
+        var pausedCount = formations.Count(f =>
+            string.Equals(f.Status, FormationStatuses.Paused, StringComparison.OrdinalIgnoreCase));
         var staleTimedOutIds = formations
             .Where(f => string.Equals(f.Status, FormationStatuses.TimedOut, StringComparison.OrdinalIgnoreCase))
             .Select(f => f.Id)
@@ -135,6 +129,68 @@ public sealed class FormationStatusHandler(
             });
         }
 
+        var finishedUnarchivedIds = formations
+            .Where(f => string.Equals(f.Status, FormationStatuses.Completed, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(f.Status, FormationStatuses.Cancelled, StringComparison.OrdinalIgnoreCase))
+            .Select(f => f.Id)
+            .ToList();
+        if (finishedUnarchivedIds.Count > 0)
+        {
+            warnings.Add(new KernelWarning
+            {
+                Code = "FORMATION_CLEANUP_HINT",
+                Message = $"存在 {finishedUnarchivedIds.Count} 个已完成/已取消编队（{string.Join(", ", finishedUnarchivedIds)}）：可调用 formation.close(mode=\"archive\") 归档清理。"
+            });
+        }
+
+        if (!includeCompleted)
+        {
+            formations = formations.Where(f => !IsFinishedStatus(f.Status)).ToList();
+        }
+
+        var leasesRes = await _leases.ExecuteAsync(new WorkspaceLeaseRequest
+        {
+            ProjectPath = request.ProjectPath,
+            Action = "list",
+            DryRun = true
+        }, cancellationToken).ConfigureAwait(false);
+
+        var traces = includeTraces && !compact
+            ? formations.SelectMany(FormationCollaborationTraceBuilder.BuildTrace).OrderBy(e => e.Timestamp).ToList()
+            : new List<FormationCollaborationEvent>();
+
+        var recommendedHolders = compact
+            ? new List<BDTool.Contracts.Projects.FormationRecommendedHolderData>()
+            : FormationWorkspaceScopeGuard.BuildRecommendedHolders(formations);
+        var (uncommittedCount, dirtySummary) = await InspectGitDirtySummaryAsync(request.ProjectPath, cancellationToken).ConfigureAwait(false);
+
+        if (compact)
+        {
+            foreach (var formation in formations)
+            {
+                formation.RequestReceipts.Clear();
+                formation.SessionAuthorizations.Clear();
+                formation.Artifacts.Clear();
+                foreach (var task in formation.Tasks)
+                {
+                    task.Instructions = string.Empty;
+                    task.Acceptance = string.Empty;
+                    task.Attempts.Clear();
+                    task.Submissions.Clear();
+                    task.Reviews.Clear();
+                    task.Checkpoints.Clear();
+                }
+            }
+        }
+
+        var statusMessage = timedOutFormationIds.Count > 0
+            ? $"共查询到 {formations.Count} 个编队（已自动超时收敛 {timedOutFormationIds.Count} 个），{leasesRes.Leases.Count} 条活跃写租约。"
+            : $"共查询到 {formations.Count} 个编队，{leasesRes.Leases.Count} 条活跃写租约。";
+        if (completedCount > 0 || pausedCount > 0)
+        {
+            statusMessage += $"（已完成/已归档={completedCount}，已暂停={pausedCount}）";
+        }
+
         return new OperationResult<FormationStatusOperationData>
         {
             Status = OperationStatus.Completed,
@@ -143,6 +199,8 @@ public sealed class FormationStatusHandler(
             {
                 FormationId = formationId,
                 ActiveFormationCount = formations.Count(f => string.Equals(f.Status, FormationStatuses.InProgress, StringComparison.OrdinalIgnoreCase)),
+                CompletedCount = completedCount,
+                PausedCount = pausedCount,
                 Formations = formations,
                 ActiveLeases = leasesRes.Leases,
                 CollaborationTrace = traces,
@@ -150,12 +208,15 @@ public sealed class FormationStatusHandler(
                 RecommendedHolders = recommendedHolders,
                 UncommittedChangesCount = uncommittedCount,
                 WorkspaceDirtySummary = dirtySummary,
-                Message = timedOutFormationIds.Count > 0
-                    ? $"共查询到 {formations.Count} 个编队（已自动超时收敛 {timedOutFormationIds.Count} 个），{leasesRes.Leases.Count} 条活跃写租约。"
-                    : $"共查询到 {formations.Count} 个编队，{leasesRes.Leases.Count} 条活跃写租约。"
+                Message = statusMessage
             }
         };
     }
+
+    private static bool IsFinishedStatus(string? status) =>
+        string.Equals(status, FormationStatuses.Completed, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(status, FormationStatuses.Cancelled, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(status, FormationStatuses.Archived, StringComparison.OrdinalIgnoreCase);
 
     private async Task<(int Count, string Summary)> InspectGitDirtySummaryAsync(string projectPath, CancellationToken cancellationToken)
     {

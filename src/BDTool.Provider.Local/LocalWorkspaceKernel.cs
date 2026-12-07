@@ -314,7 +314,31 @@ public sealed partial class LocalWorkspaceKernel : IWorkspaceKernel, IWorkspaceE
         WorkspaceWalkResult walk;
         try
         {
-            walk = WorkspaceFileWalker.Walk(projectRoot, glob, cancellationToken);
+            if (!string.IsNullOrWhiteSpace(request.RelativePath))
+            {
+                var subLoc = ResolvePath(projectRoot, request.RelativePath);
+                if (!Directory.Exists(subLoc.AbsolutePath))
+                {
+                    throw WorkspaceErrors.NotFound(
+                        "目标目录不存在。",
+                        ("relativePath", subLoc.RelativePath));
+                }
+
+                try
+                {
+                    PathPolicy.EnsureNoReparsePoint(projectRoot, subLoc.AbsolutePath);
+                }
+                catch (PathPolicyException exception)
+                {
+                    throw WorkspaceErrors.FromPathPolicy(exception, projectRoot, subLoc.RelativePath);
+                }
+
+                walk = WalkSearchSubdirectory(subLoc.AbsolutePath, subLoc.RelativePath, glob, cancellationToken);
+            }
+            else
+            {
+                walk = WorkspaceFileWalker.Walk(projectRoot, glob, cancellationToken);
+            }
         }
         catch (UnauthorizedAccessException exception)
         {
@@ -1110,6 +1134,106 @@ public sealed partial class LocalWorkspaceKernel : IWorkspaceKernel, IWorkspaceE
         return comparison != 0
             ? comparison
             : StringComparer.Ordinal.Compare(left.Line, right.Line);
+    }
+
+    private static WorkspaceWalkResult WalkSearchSubdirectory(
+        string startDir,
+        string rootRelativePrefix,
+        WorkspaceGlob glob,
+        CancellationToken cancellationToken)
+    {
+        var files = new List<WorkspaceWalkedFile>();
+        var skippedReparse = 0;
+        WalkSearchSubdirectoryCore(
+            startDir,
+            rootRelativePrefix,
+            string.Empty,
+            glob,
+            files,
+            ref skippedReparse,
+            cancellationToken);
+        files.Sort((left, right) =>
+        {
+            var comparison = StringComparer.OrdinalIgnoreCase.Compare(left.RelativePath, right.RelativePath);
+            return comparison != 0
+                ? comparison
+                : StringComparer.Ordinal.Compare(left.RelativePath, right.RelativePath);
+        });
+        return new WorkspaceWalkResult(files, skippedReparse);
+    }
+
+    private static void WalkSearchSubdirectoryCore(
+        string currentDirectory,
+        string projectRelativePrefix,
+        string subRelativePrefix,
+        WorkspaceGlob glob,
+        List<WorkspaceWalkedFile> files,
+        ref int skippedReparse,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var enumOptions = new EnumerationOptions
+        {
+            AttributesToSkip = 0,
+            IgnoreInaccessible = false,
+            RecurseSubdirectories = false,
+            ReturnSpecialDirectories = false
+        };
+
+        var filePaths = new List<string>(Directory.EnumerateFiles(currentDirectory, "*", enumOptions));
+        filePaths.Sort((left, right) => StringComparer.OrdinalIgnoreCase.Compare(
+            Path.GetFileName(left),
+            Path.GetFileName(right)));
+
+        foreach (var filePath in filePaths)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var name = Path.GetFileName(filePath);
+            var projectRel = projectRelativePrefix + "/" + name;
+            var subRel = subRelativePrefix.Length == 0 ? name : subRelativePrefix + "/" + name;
+            if (!glob.IsMatch(projectRel) && !glob.IsMatch(subRel))
+            {
+                continue;
+            }
+
+            if (PathPolicy.IsReparsePoint(filePath))
+            {
+                skippedReparse++;
+                continue;
+            }
+
+            files.Add(new WorkspaceWalkedFile(filePath, projectRel));
+        }
+
+        var dirPaths = new List<string>(Directory.EnumerateDirectories(currentDirectory, "*", enumOptions));
+        dirPaths.Sort((left, right) => StringComparer.OrdinalIgnoreCase.Compare(
+            Path.GetFileName(left),
+            Path.GetFileName(right)));
+
+        foreach (var dirPath in dirPaths)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var dirName = Path.GetFileName(dirPath);
+            if (s_listExcludedDirectories.Contains(dirName))
+            {
+                continue;
+            }
+
+            if (PathPolicy.IsReparsePoint(dirPath))
+            {
+                skippedReparse++;
+                continue;
+            }
+
+            WalkSearchSubdirectoryCore(
+                dirPath,
+                projectRelativePrefix + "/" + dirName,
+                subRelativePrefix.Length == 0 ? dirName : subRelativePrefix + "/" + dirName,
+                glob,
+                files,
+                ref skippedReparse,
+                cancellationToken);
+        }
     }
 
     private static WorkspaceFileFingerprint MissingFingerprint(string relativePath)

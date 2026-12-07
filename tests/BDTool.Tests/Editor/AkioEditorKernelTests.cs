@@ -80,7 +80,7 @@ public sealed class AkioEditorKernelTests
         Assert.Equal("akio", descriptor.Id);
         Assert.Equal(ProviderKinds.Editor, descriptor.Kind);
         Assert.Equal(BDToolContract.Version, descriptor.ContractVersion);
-        Assert.Equal("0.3.0", descriptor.ImplementationVersion);
+        Assert.Equal("0.3.2", descriptor.ImplementationVersion);
         Assert.True(descriptor.Capabilities[CapabilityIds.EditorStatus]);
         Assert.True(descriptor.Capabilities[CapabilityIds.EditorToolRead]);
         Assert.True(descriptor.Capabilities[CapabilityIds.EditorToolWrite]);
@@ -874,6 +874,262 @@ public sealed class AkioEditorKernelTests
 
         Assert.Equal(ErrorCodes.CapabilityUnsupported, exception.Code);
         Assert.Equal(0, calls);
+    }
+
+    [Fact]
+    public async Task SubmitToolCall_SurfacesStructuredUpstreamMessageForCustomToolFailed()
+    {
+        var longDetail = new string('x', 550);
+        using var kernel = CreateReadOnlyToolKernel(
+            "get_hierarchy",
+            (_, _) => Task.FromResult(new UnityCliProcessResult
+            {
+                ExitCode = 6,
+                Stdout = $$"""
+                {
+                  "success": false,
+                  "data": null,
+                  "errors": [
+                    {
+                      "code": "CUSTOM_TOOL_FAILED",
+                      "message": "  AmbiguousMatchException: {{longDetail}}  "
+                    }
+                  ]
+                }
+                """,
+                Stderr = "raw stderr secret"
+            }));
+
+        var handle = await kernel.SubmitAsync(
+            new EditorOperationRequest
+            {
+                OperationId = "project.inspect",
+                ProjectPath = TestProjectPath
+            },
+            CancellationToken.None);
+        var result = await WaitForTerminalAsync(kernel, handle);
+
+        Assert.Equal(OperationStatus.Failed, result.Status);
+        var error = Assert.Single(result.Errors);
+        Assert.Equal(ErrorCodes.ExecutionFailed, error.Code);
+        Assert.Equal("CUSTOM_TOOL_FAILED", error.Details["upstreamCode"]);
+        Assert.True(error.Details.TryGetValue("upstreamMessage", out var upstreamMessage));
+        Assert.Equal(500, upstreamMessage!.Length);
+        Assert.StartsWith("AmbiguousMatchException:", upstreamMessage, StringComparison.Ordinal);
+        Assert.Contains("CUSTOM_TOOL_FAILED:", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("raw stderr secret", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task SubmitProbe_FallsBackWhenExitCode2HasNoToolSchemaData()
+    {
+        var toolCalls = new List<string>();
+        using var kernel = CreateKernel((invocation, _) =>
+        {
+            if (HasSequence(invocation, "editor", "status"))
+            {
+                return Task.FromResult(Success(ReadyData));
+            }
+
+            if (HasSequence(invocation, "tool", "schema", "bdtool_read_only_probe"))
+            {
+                return Task.FromResult(new UnityCliProcessResult
+                {
+                    ExitCode = 2,
+                    Stdout = """{"success":false,"errors":[{"code":"TOOL_MISSING","message":"custom phrasing without standard keywords"}]}"""
+                });
+            }
+
+            if (HasSequence(invocation, "tool", "call", "get_scene_info"))
+            {
+                toolCalls.Add("get_scene_info");
+                return Task.FromResult(Success("""{"sceneName":"Main","scenePath":"Assets/Scenes/Main.unity","isDirty":false}"""));
+            }
+
+            if (HasSequence(invocation, "tool", "call", "get_hierarchy"))
+            {
+                toolCalls.Add("get_hierarchy");
+                return Task.FromResult(Success("""{"hierarchy":[{"name":"Camera"}],"sceneName":"Main"}"""));
+            }
+
+            if (HasSequence(invocation, "tool", "call", "get_editor_state"))
+            {
+                toolCalls.Add("get_editor_state");
+                return Task.FromResult(Success("""{"isPlaying":false}"""));
+            }
+
+            throw new InvalidOperationException("意外的 unity-cli 调用: " + string.Join(" ", invocation.Arguments));
+        });
+
+        var handle = await kernel.SubmitAsync(
+            new EditorOperationRequest
+            {
+                OperationId = "project.probe",
+                ProjectPath = TestProjectPath
+            },
+            CancellationToken.None);
+        var result = await WaitForTerminalAsync(kernel, handle);
+
+        Assert.Equal(OperationStatus.Completed, result.Status);
+        Assert.Contains("get_scene_info", toolCalls);
+        Assert.Contains("get_hierarchy", toolCalls);
+        Assert.Contains("\"sceneName\":\"Main\"", result.OutputJson, StringComparison.Ordinal);
+        Assert.Contains("\"rootObjectCount\":1", result.OutputJson, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Submit_CachesValidatedToolSchemaAcrossRepeatedCalls()
+    {
+        var schemaCalls = 0;
+        var toolCalls = 0;
+        using var kernel = CreateReadOnlyToolKernel(
+            "bdtool_core_read",
+            (_, _) =>
+            {
+                toolCalls++;
+                return Task.FromResult(Success("""{"exists":true}"""));
+            },
+            schemaCall: _ => schemaCalls++);
+
+        var request = new EditorOperationRequest
+        {
+            ProjectPath = TestProjectPath,
+            OperationId = "project.asset-snapshot",
+            InputJson = """{"assetPath":"Assets/Test.prefab"}"""
+        };
+
+        var handle1 = await kernel.SubmitAsync(request, CancellationToken.None);
+        var result1 = await WaitForTerminalAsync(kernel, handle1);
+        var handle2 = await kernel.SubmitAsync(request, CancellationToken.None);
+        var result2 = await WaitForTerminalAsync(kernel, handle2);
+
+        Assert.Equal(OperationStatus.Completed, result1.Status);
+        Assert.Equal(OperationStatus.Completed, result2.Status);
+        Assert.Equal(2, toolCalls);
+        Assert.Equal(1, schemaCalls);
+    }
+
+    [Fact]
+    public async Task ProbeCapabilities_MarksMissingCapabilitiesFalseFor030Plugin()
+    {
+        var tempRoot = Path.Combine(
+            Path.GetTempPath(),
+            "BDTool.Tests",
+            nameof(ProbeCapabilities_MarksMissingCapabilitiesFalseFor030Plugin) + "-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var coreDir = Path.Combine(tempRoot, "Packages", "com.bdtool.ai-core");
+            var adapterDir = Path.Combine(tempRoot, "Packages", "com.bdtool.ai-adapter-akio");
+            Directory.CreateDirectory(coreDir);
+            Directory.CreateDirectory(adapterDir);
+            await File.WriteAllTextAsync(
+                Path.Combine(coreDir, "package.json"),
+                """{"name":"com.bdtool.ai-core","version":"0.3.0"}""");
+            await File.WriteAllTextAsync(
+                Path.Combine(adapterDir, "package.json"),
+                """{"name":"com.bdtool.ai-adapter-akio","version":"0.3.0"}""");
+
+            using var kernel = CreateKernel(
+                (_, _) => throw new InvalidOperationException("0.3.0 降级探测不应强依赖在线进程。"),
+                projectPath: tempRoot);
+
+            var snapshot = await kernel.ProbeCapabilitiesAsync(tempRoot, CancellationToken.None);
+
+            Assert.Equal("0.3.0", snapshot.CoreVersion);
+            Assert.Equal("0.3.0", snapshot.AdapterVersion);
+            Assert.True(snapshot.Capabilities[CapabilityIds.EditorStatus]);
+            Assert.True(snapshot.Capabilities[CapabilityIds.UnitySceneOpen]);
+            Assert.False(snapshot.Capabilities[CapabilityIds.UnityEcsInspect]);
+            Assert.False(snapshot.Capabilities[CapabilityIds.UnityProfilerAnalyze]);
+            Assert.False(snapshot.Capabilities[CapabilityIds.UnityComponentAddGeneric]);
+            Assert.False(snapshot.Capabilities[CapabilityIds.UnitySceneModify]);
+            Assert.False(snapshot.Capabilities[CapabilityIds.UnityRuntimeInteract]);
+            Assert.False(snapshot.Capabilities[CapabilityIds.EditorConsoleStatus]);
+            Assert.False(snapshot.Capabilities[CapabilityIds.UnitySceneInspect]);
+            Assert.False(snapshot.Capabilities[CapabilityIds.UnityComponentInspect]);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                Directory.Delete(tempRoot, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ProbeCapabilities_ProbesUnknownToolsWhen032EditorIsReachable()
+    {
+        var tempRoot = Path.Combine(
+            Path.GetTempPath(),
+            "BDTool.Tests",
+            nameof(ProbeCapabilities_ProbesUnknownToolsWhen032EditorIsReachable) + "-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var coreDir = Path.Combine(tempRoot, "Packages", "com.bdtool.ai-core");
+            var adapterDir = Path.Combine(tempRoot, "Packages", "com.bdtool.ai-adapter-akio");
+            Directory.CreateDirectory(coreDir);
+            Directory.CreateDirectory(adapterDir);
+            await File.WriteAllTextAsync(
+                Path.Combine(coreDir, "package.json"),
+                """{"name":"com.bdtool.ai-core","version":"0.3.2"}""");
+            await File.WriteAllTextAsync(
+                Path.Combine(adapterDir, "package.json"),
+                """{"name":"com.bdtool.ai-adapter-akio","version":"0.3.2"}""");
+
+            var readyJson =
+                $$"""
+                {
+                  "state": "ready",
+                  "projectPath": {{System.Text.Json.JsonSerializer.Serialize(tempRoot)}},
+                  "pid": 1234,
+                  "editor": { "isPlaying": false }
+                }
+                """;
+
+            using var kernel = CreateKernel((invocation, _) =>
+            {
+                if (HasSequence(invocation, "editor", "status"))
+                {
+                    return Task.FromResult(Success(readyJson));
+                }
+
+                if (HasSequence(invocation, "tool", "schema", "bdtool_core_ecs_inspect"))
+                {
+                    return Task.FromResult(new UnityCliProcessResult
+                    {
+                        ExitCode = 2,
+                        Stdout = """{"success":false,"errors":[{"code":"INVALID_ARGUMENT","message":"INVALID_ARGUMENT: Unknown tool `bdtool_core_ecs_inspect`."}]}"""
+                    });
+                }
+
+                if (HasSequence(invocation, "tool", "schema"))
+                {
+                    var toolName = invocation.Arguments[^1];
+                    return Task.FromResult(Success(System.Text.Json.JsonSerializer.Serialize(
+                        new { name = toolName, mutating = false, params_schema = new { } })));
+                }
+
+                throw new InvalidOperationException("意外调用: " + string.Join(" ", invocation.Arguments));
+            }, projectPath: tempRoot);
+
+            var snapshot = await kernel.ProbeCapabilitiesAsync(tempRoot, CancellationToken.None);
+
+            Assert.Equal("0.3.2", snapshot.CoreVersion);
+            Assert.Equal("0.3.2", snapshot.AdapterVersion);
+            Assert.False(snapshot.Capabilities[CapabilityIds.UnityEcsInspect]);
+            Assert.False(snapshot.Capabilities[CapabilityIds.UnityProfilerAnalyze]);
+            Assert.True(snapshot.Capabilities[CapabilityIds.UnitySceneInspect]);
+            Assert.True(snapshot.Capabilities[CapabilityIds.EditorConsoleStatus]);
+            Assert.True(snapshot.Capabilities[CapabilityIds.UnityComponentInspect]);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                Directory.Delete(tempRoot, recursive: true);
+            }
+        }
     }
 
     /// <summary>模拟 Handler 的单资产绑定；反例可以显式替换声明的范围。</summary>

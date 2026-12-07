@@ -6,6 +6,7 @@ namespace BDTool.Contracts.Formation
     public static class FormationStatuses
     {
         public const string InProgress = "InProgress";
+        public const string Paused = "Paused";
         public const string CancelRequested = "CancelRequested";
         public const string Blocked = "Blocked";
         public const string Completed = "Completed";
@@ -15,7 +16,7 @@ namespace BDTool.Contracts.Formation
 
         public static readonly IReadOnlyList<string> All = new[]
         {
-            InProgress, CancelRequested, Blocked, Completed, Cancelled, TimedOut, Archived
+            InProgress, Paused, CancelRequested, Blocked, Completed, Cancelled, TimedOut, Archived
         };
     }
 
@@ -123,6 +124,8 @@ namespace BDTool.Contracts.Formation
         public const string CancelTask = "formation.task.cancel";
         public const string ConfirmTaskCancellation = "formation.task.cancel-confirm";
         public const string CancelFormation = "formation.cancel";
+        public const string PauseFormation = "formation.pause";
+        public const string ResumeFormation = "formation.resume";
         public const string TimeoutFormation = "formation.timeout";
         public const string ArchiveFormation = "formation.archive";
     }

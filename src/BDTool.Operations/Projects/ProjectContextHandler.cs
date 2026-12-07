@@ -88,7 +88,8 @@ public sealed class ProjectContextHandler : IOperationHandler
                 RetentionDays = ActivityPolicy.DefaultRetentionDays
             },
             WorkflowGuidance = compact ? null : CreateStandardWorkflowGuidance(),
-            Collaboration = await BuildCollaborationContextAsync(projectPath, cancellationToken).ConfigureAwait(false)
+            Collaboration = await BuildCollaborationContextAsync(projectPath, cancellationToken).ConfigureAwait(false),
+            AuthorizedExternalRoots = ExternalReadRootsStore.LoadAuthorizedRoots(projectPath).ToList()
         };
 
         try

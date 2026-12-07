@@ -109,5 +109,13 @@ namespace BDTool.Contracts.Formation
         Task<OperationResult<FormationCommandData>> RenewFormationAsync(
             RenewFormationRequest request,
             CancellationToken cancellationToken);
+
+        Task<OperationResult<FormationCommandData>> PauseFormationAsync(
+            TaskCommandRequest request,
+            CancellationToken cancellationToken);
+
+        Task<OperationResult<FormationCommandData>> ResumeFormationAsync(
+            TaskCommandRequest request,
+            CancellationToken cancellationToken);
     }
 }

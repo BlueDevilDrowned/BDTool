@@ -21,7 +21,7 @@ namespace BDTool.Operations.Jobs;
 
 internal static class JobInputParser
 {
-    private static readonly string[] s_listProperties = ["operationId", "status", "offset", "limit"];
+    private static readonly string[] s_listProperties = ["operationId", "status", "offset", "limit", "includeNoise"];
     private static readonly string[] s_idProperties = ["jobId"];
 
     public static JobQuery ParseList(string? inputJson)
@@ -60,12 +60,15 @@ internal static class JobInputParser
             throw new OperationInputException($"字段 limit 必须在 1 到 {JobQuery.MaxLimit} 之间。");
         }
 
+        var includeNoise = OperationInputParser.GetBoolean(root, "includeNoise", false);
+
         return new JobQuery
         {
             OperationId = operationId,
             Status = status,
             Offset = offset,
-            Limit = limit
+            Limit = limit,
+            IncludeNoise = includeNoise
         };
     }
 

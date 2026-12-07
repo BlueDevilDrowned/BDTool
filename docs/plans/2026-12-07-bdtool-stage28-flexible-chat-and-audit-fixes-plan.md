@@ -109,3 +109,66 @@
 2. **Subagent 2（编译诊断 + 健康联动 + Benchmark/Profiler 解析）**：`DoctorHandler.cs`、`UnityCompileDiagnoseHandler.cs`、`UnityOfflineCompileDiagnosticService.cs`、`CompositeEditorKernel.cs`、`UnityPerformanceAnalysisService.cs`、新增 `Stage28ReAuditFixesTests.cs`。
 3. **Subagent 3（单 IPC 批量组件检视）**：`ComponentInspectionModels.cs`、`ComponentSerializationInspectionService.cs`、`CoreComponentInspectTool.cs`、`AkioComponentInspectProtocol.cs`、`AkioEditorKernel.cs`、`OfficialComponentInspectProtocol.cs`、`UnityComponentInspectHandler.cs`、新增 `Stage28BatchComponentInspectTests.cs`。
 4. **主控（Catalog、集成构建、全量验证与提交发版 `v1.3.9`）**。
+
+---
+
+## Stage 28.3 & 28.4：`v1.3.9` 复审缺陷修复与客户端/工具链架构增强（目标版本 `v1.3.10` / 插件 `0.3.2`）
+
+本轮合并解决 `v1.3.9` 实测复审暴露的 **9 项核心缺陷与工作流增强**，以及**客户端权限边界、真实能力握手、命令执行与大输出可读性**等系统性改进。
+
+### 一、Unity Core、Akio 桥接与契约修补
+1. **`unity.ecs.inspect` 与 `CoreStage*Tools` 异常安全**：
+   - 修复 `EcsInspectService.Execute`（`Stage26UnityServices.cs`）反射遍历 `World.All` / `Systems` / `EntityManager.GetAllEntities(Allocator)` / `SubScene` 时的重载歧义与未捕获异常；隔离单个 World/System/SubScene 反射异常并兼容无 `Unity.Collections` 编译期强绑定。
+   - 在 `CoreErrorMapper.cs` 增加 `ToUnexpectedEnvelope(Exception)`，在 `CoreStage26Tools.cs`（及 `CoreStage13Tools.cs` / `CoreStage14Tools.cs` / `CoreStage15Tools.cs`）统一兜底 `catch (Exception)` 返回结构化 JSON 错误信封，杜绝 `CUSTOM_TOOL_FAILED` (`exitCode: 6`)。
+2. **`unity.profiler.analyze(mode: "live")` 采样真实化与 EditMode 门禁**：
+   - 修复 `ProfilerAnalyzeService.ExecuteLive` 将 `MonoUsed` / `TotalAllocatedMemory` KB 混入 `TotalGcAllocKb` 与 `TopMarkers[].TotalMs` 的错误；改用真实每帧 GC 分配采样（`ProfilerRecorder` / `GC.GetTotalAllocatedBytes` 增量），将堆内存指标独立为 `HeapMonoUsedKb` / `TotalAllocatedMemoryKb`（[JsonIgnore(WhenWritingNull)]）。
+   - 在 EditMode（`!EditorApplication.isPlaying`）明确标记 `LiveSamplingValid = false`、`IsPlaying = false`、`ThresholdPassed = false` 并附加违规说明与警告，提示改用 `mode: "file"` 或 PlayMode（`workflow.verify-playmode`）。
+3. **Akio `project.probe` 回退与错误明细透传、Schema 缓存提速**：
+   - 修复 `AkioEditorKernel.EnsureProbeToolSchemaOrFallbackAsync`：当 `unity-cli tool schema bdtool_read_only_probe` 返回 `exitCode: 2`（无该工具）时正确回退 `ExecuteProbeFallbackAsync`，避免无参调用 `project.probe` 报 `INVALID_ARGUMENT`。
+   - `AkioCliProtocol.CreateProtocolFailure` 提取结构化 JSON 中的 `errors[].message` / `data.error.message` / `data.errorMessage` 到 `upstreamMessage`（截断至 500 字符）并拼入错误消息，同时不泄露原始 stdout/stderr 敏感日志（保持既有脱敏单测通过）。
+   - 在 `AkioEditorKernel` 中按 `(projectPath, toolName, expectedMutating)` 缓存 `tool schema` 校验结果（短 TTL 60s，PID 变更或重载时自动失效），显著降低高频工具调用的 `unity-cli` 子进程开销。
+4. **插件版本升级至 `0.3.2`**：
+   - 同步升级 `unity/com.bdtool.ai-core/package.json`、`unity/com.bdtool.ai-adapter-akio/package.json` 与 `AkioEditorKernel.ImplementationVersion` 至 `0.3.2`，并清理 Unity 7000 API 告警。
+
+### 二、编译诊断、Benchmark 对齐、真实能力握手与版本同步
+1. **`unity.compile.diagnose` 支持 `.slnx`、多 `.csproj` 与准确 `editorCompilationFailed`**：
+   - `UnityOfflineCompileDiagnosticService.FindDotnetBuildTarget` 与 `ResolveTargetCsprojs` 增加 Unity 7000 `.slnx` 解析支持；在无 `.sln`/`.slnx` 或 `Assembly-CSharp.csproj` 为空时，按依赖图编译项目根目录下全部 `.csproj`（包含 `.asmdef` 与 `*-Editor.csproj`）。
+   - `UnityCompileDiagnoseHandler` 在 `degraded` 态下准确回填 `LiveCompilationFailed = true`（而非 `null`）。
+2. **`unity.tests.parse-performance` Markdown 列对齐**：
+   - `UnityPerformanceAnalysisService.ParseMarkdownBenchmarkResults` 精确识别 `min`、`p50`/`median`/`medianp50`、`p99`、`stddev`、`samples`/`samplecount` 列，不再用 `mean` 覆盖 `min`/`medianP50` 或用 `max` 覆盖 `p99`。
+3. **连接期真实能力握手与版本同步**：
+   - 在 `AkioEditorKernel` 增加连接期已安装插件包/工具探测接口（`ProbeCapabilitiesAsync`），并在 `BDToolComposition.RuntimeEditorProviderSlot` 连接/装配时动态校准 `ProviderDescriptor.Capabilities`（缺失工具标为 `false`，使 `capabilities.list(status: "unsupported")` 如实返回不支持项而非空数组）及报告插件版本漂移提示。
+   - 在 `CapabilityRegistryFactory` 为 `unity.profiler.analyze` 补充 `modes` 限制说明（区分 `file` 离线可用与 `live` 需 Editor PlayMode）。
+   - 统一 `BDToolIdentity.Version` 与 `Directory.Build.props` 至 `1.3.10`，并对齐 `BDToolIdentityTests` / CLI / MCP 版本测试。
+
+### 三、Agent DX、Formation 增强与受控新工具
+1. **`workspace.list` / `workspace.search` 过滤一致性**：
+   - `LocalWorkspaceKernel.Stage16` 在 `workspace.list(recursive: true)` 且 `glob` 为无 `/` 的单段文件名通配（如 `*.cs`）时按文件名匹配子目录条目（与 `WorkspaceGlob` 协同）；`workspace.search` 增加可选 `relativePath` 目录限定参数，并更新 `catalog/operations.json` `notes`。
+2. **`unity.component.inspect` `compact: true` 模式**：
+   - 支持 `compact: true` 精简属性字段（省略重复 `TargetKind`/`AssetOrScenePath` 与冗余 `Name`/`DisplayName`/默认 `Depth`/`IsArray`），大幅压缩 `targets[]` 批量响应体积。
+3. **`formation.status` 紧凑/归档提示、`formation.pause` / `formation.resume` 与 `.meta` 租约**：
+   - `formation.status` 增加 `compact`（默认 `false`）与 `includeCompleted`（非 `compact` 时默认 `true`，`compact: true` 时默认 `false`），并在存在已完成/超时编队时给出 `formation.close` 清理提示。
+   - 新增 `FormationStatuses.Paused`、`formation.pause` 与 `formation.resume` 能力（支持临时挂起编队以插入紧急修环境/修材质任务并恢复）。
+   - 修复 `FormationWorkspaceScopeGuard` 与 `FileWorkspaceLeaseService`：路径或目录租约/写入范围自动覆盖同级 `.meta` 文件（`scope + ".meta"`），消除新建目录或资产时的 `.meta` 拦截。
+4. **`job.list` 噪音过滤**：
+   - 默认过滤历史上遗留的已终态非异步/预检失败噪音 Job（支持 `includeNoise: true` 显式回看全量）。
+5. **`workflow.verify-code-change` 联动 `tests.parse-performance`**：
+   - 新增可选 `parsePerformance`、`resultsXmlPath`、`baselinePath`、`regressionThresholdPercent` 参数，在测试通过后自动串联性能报告解析与基线回归判定。
+6. **新增受控通道工具**：
+   - **`workspace.exec`**：受 `PathPolicy` 与 `dryRun: true` 默认预检及工作台确认门禁保护的工作区命令/脚本执行工具，支持超时控制与大输出自动转存至 `.bdtool/state/tool-outputs/`。
+   - **`unity.asset.import-external`**：配合已授权外部只读目录（`.bdtool/state/external-read-roots.json`），提供默认 `dryRun: true` 预检、`.meta` GUID 冲突检测与默认“仅补缺不覆盖”（`overwrite: false`）的外部资产受控导入。
+
+### 四、桌面端 / Web 工作台体验增强（`BDTool.Orchestration/Workbench` & `BDTool.Web`）
+1. **大输出截断落盘至项目工作区（`.bdtool/state/tool-outputs/`）**：
+   - 修改 `GatewayToolBridge.BuildConciseResultJson`：当工具返回超过 `_maxResultChars` 时，将完整 JSON 原子写入 `<projectPath>/.bdtool/state/tool-outputs/<timestamp>-<callId>.json`，并在截断信封中返回 `fullOutputPath`，AI 可直接调用 `workspace.read` 分段读取，不再丢弃中间字段。
+2. **外部只读目录授权同步（桌面端 UI ↔ `.bdtool/state/external-read-roots.json`）**：
+   - 在 `WorkbenchLoopbackGateway` / `WorkbenchWorkspaceStore` 中将用户在 `WorkspaceDialogs` 添加的辅助目录（`RootPaths[1..]`）与显式连接的上下文文件夹同步写入主项目的 `.bdtool/state/external-read-roots.json`（只读外部源），并在 `WorkspaceDialogs.tsx` 中清晰提示其只读与 `unity.asset.import-external` 可用性。
+3. **多席位子智能体派发支持（Workbench 原生多席位协同）**：
+   - 在 `WorkbenchLoopbackGateway` 与 `DirectLlmAgentRunner` 中接入基于工作台席位/会话的受控子智能体派发通道（`subagent__dispatch` / `FormationWorkspaceScopeGuard` 运行时开关），使拥有多 Model Profile / 多席位的编队能够真实触发独立上下文的 Executor / Reviewer 轮次。
+
+### Stage 28.3 & 28.4 并行分工（无文件重叠）
+- **Subagent 1（Unity Core & Akio 桥接）**：`unity/com.bdtool.ai-core/**`、`unity/com.bdtool.ai-adapter-akio/**`、`src/BDTool.Contracts/Unity/UnityStage26Data.cs`、`src/BDTool.Provider.Akio/AkioCliProtocol.cs`、`src/BDTool.Provider.Akio/AkioEditorKernel.cs`、`tests/BDTool.Tests/Editor/AkioEditorKernelTests.cs`。
+- **Subagent 2（编译诊断 + Benchmark + 能力握手 + 版本同步）**：`Directory.Build.props`、`src/BDTool.Core/BDToolIdentity.cs`、`src/BDTool.Core/Unity/UnityOfflineCompileDiagnosticService.cs`、`src/BDTool.Core/Unity/UnityPerformanceAnalysisService.cs`、`src/BDTool.Core/Capabilities/CapabilityRegistryFactory.cs`、`src/BDTool.Operations/Unity/UnityCompileDiagnoseHandler.cs`、`src/BDTool.Operations/Unity/UnityStage26Handlers.cs`、`src/BDTool.Operations/Diagnostics/DoctorHandler.cs`、`src/BDTool.Composition/BDToolComposition.cs`。
+- **Subagent 3（Agent DX + Formation + 新工具）**：`src/BDTool.Contracts/Capabilities/ProviderDescriptor.cs`（仅 `CapabilityIds`）、`src/BDTool.Contracts/Formation/**`、`src/BDTool.Contracts/Workspace/IWorkspaceKernel.cs`、`src/BDTool.Contracts/Unity/UnityComponentInspectData.cs`、`src/BDTool.Contracts/Unity/UnityStage27Data.cs`、`src/BDTool.Contracts/Jobs/JobModels.cs`、`src/BDTool.Provider.Local/**`、`src/BDTool.Core/Workspace/**`、`src/BDTool.Core/Formation/**`、`src/BDTool.Orchestration/FormationStateMachine.cs`、`src/BDTool.Orchestration/FileFormationService.cs`、`src/BDTool.Operations/Workspace/**`、`src/BDTool.Operations/Formation/**`、`src/BDTool.Operations/Jobs/**`、`src/BDTool.Operations/Unity/UnityComponentInspectHandler.cs`、`src/BDTool.Operations/Unity/VerifyCodeChangeWorkflowHandler.cs`、`src/BDTool.Operations/Unity/UnityAssetImportExternalHandler.cs`、`src/BDTool.Operations/Projects/ProjectContextHandler.cs`。
+- **Subagent 4（Workbench 截断落盘 + 外部只读目录同步 + 子智能体派发 + Web UI）**：`src/BDTool.Orchestration/Workbench/**`、`src/BDTool.Web/**`。
+- **主控（Catalog 注册、版本测试对齐、全量编译验证、提交发版 `v1.3.10`）**。

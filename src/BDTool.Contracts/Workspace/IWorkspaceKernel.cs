@@ -44,6 +44,7 @@ namespace BDTool.Contracts.Workspace
     public sealed class WorkspaceSearchRequest
     {
         public string ProjectPath { get; set; } = string.Empty;
+        public string RelativePath { get; set; } = string.Empty;
         public string Query { get; set; } = string.Empty;
         public string Glob { get; set; } = "**/*";
         public int MaxResults { get; set; } = 200;

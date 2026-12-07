@@ -126,6 +126,7 @@ public sealed class WorkspaceSearchHandler : IOperationHandler
                 request.InputJson,
                 "query",
                 "glob",
+                "relativePath",
                 "maxResults",
                 "regex",
                 "ignoreCase",
@@ -133,6 +134,7 @@ public sealed class WorkspaceSearchHandler : IOperationHandler
             workspaceRequest = new WorkspaceSearchRequest
             {
                 ProjectPath = request.ProjectPath,
+                RelativePath = OperationInputParser.GetNullableString(input.RootElement, "relativePath") ?? string.Empty,
                 Query = OperationInputParser.RequireString(input.RootElement, "query"),
                 Glob = OperationInputParser.GetString(input.RootElement, "glob") ?? "**/*",
                 MaxResults = OperationInputParser.GetInt32(input.RootElement, "maxResults", 200),

@@ -44,6 +44,7 @@ namespace BDTool.Contracts.Jobs
         public OperationStatus? Status { get; set; }
         public int Offset { get; set; }
         public int Limit { get; set; } = DefaultLimit;
+        public bool IncludeNoise { get; set; } = false;
     }
 
     /// <summary>Job 分页查询结果。</summary>

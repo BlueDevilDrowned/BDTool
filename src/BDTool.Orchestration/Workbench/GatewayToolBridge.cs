@@ -404,7 +404,7 @@ public sealed class GatewayToolBridge
             record.ErrorCode = result.Errors[0].Code;
         }
 
-        var payloadJson = BuildConciseResultJson(result, activityId);
+        var payloadJson = BuildConciseResultJson(result, activityId, projectPath, record.CallId);
         record.ResultSummary = BuildRecordSummary(result, payloadJson);
 
         return new GatewayToolExecutionResult
@@ -446,7 +446,11 @@ public sealed class GatewayToolBridge
         return null;
     }
 
-    private string BuildConciseResultJson(OperationResult result, string activityId)
+    private string BuildConciseResultJson(
+        OperationResult result,
+        string activityId,
+        string? projectPath = null,
+        string? callId = null)
     {
         var envelope = new JsonObject
         {
@@ -489,13 +493,21 @@ public sealed class GatewayToolBridge
             return json;
         }
 
+        var fullOutputPath = TryPersistFullOutput(projectPath, callId, json);
+        var previewLen = Math.Min(json.Length, Math.Max(256, _maxResultChars - 512));
         var truncatedEnvelope = new JsonObject
         {
             ["status"] = result.Status.ToString().ToLowerInvariant(),
             ["activityId"] = activityId,
             ["truncated"] = true,
-            ["preview"] = json[..Math.Max(256, _maxResultChars - 256)] + "..."
+            ["preview"] = json[..previewLen] + "..."
         };
+
+        if (!string.IsNullOrWhiteSpace(fullOutputPath))
+        {
+            truncatedEnvelope["fullOutputPath"] = fullOutputPath;
+            truncatedEnvelope["note"] = "输出已截断，完整结果已保存至 fullOutputPath，可使用 workspace.read 分段读取。";
+        }
 
         if (envelope.TryGetPropertyValue("errors", out var errNode) && errNode is not null)
         {
@@ -503,6 +515,69 @@ public sealed class GatewayToolBridge
         }
 
         return truncatedEnvelope.ToJsonString(s_jsonOptions);
+    }
+
+    private static string? TryPersistFullOutput(string? projectPath, string? callId, string fullJson)
+    {
+        if (string.IsNullOrWhiteSpace(projectPath) || !Directory.Exists(projectPath))
+        {
+            return null;
+        }
+
+        string? tempPath = null;
+        try
+        {
+            var sanitizedCallId = SanitizeCallId(callId);
+            var fileName = $"{DateTimeOffset.UtcNow:yyyyMMddTHHmmssfffZ}-{sanitizedCallId}.json";
+            var outputsDir = Path.Combine(projectPath, ".bdtool", "state", "tool-outputs");
+            Directory.CreateDirectory(outputsDir);
+            var fullPath = Path.Combine(outputsDir, fileName);
+            tempPath = Path.Combine(outputsDir, $".{fileName}.{Guid.NewGuid():N}.tmp");
+            File.WriteAllText(tempPath, fullJson, new UTF8Encoding(false));
+            File.Move(tempPath, fullPath, overwrite: true);
+            tempPath = null;
+            return $".bdtool/state/tool-outputs/{fileName}";
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            if (tempPath is not null)
+            {
+                try { File.Delete(tempPath); } catch { }
+            }
+        }
+    }
+
+    private static string SanitizeCallId(string? callId)
+    {
+        if (string.IsNullOrWhiteSpace(callId))
+        {
+            return "call";
+        }
+
+        var sb = new StringBuilder(Math.Min(callId.Length, 64));
+        foreach (var ch in callId)
+        {
+            if (sb.Length >= 64)
+            {
+                break;
+            }
+
+            if (char.IsAsciiLetterOrDigit(ch) || ch is '_' or '-')
+            {
+                sb.Append(ch);
+            }
+            else
+            {
+                sb.Append('_');
+            }
+        }
+
+        var sanitized = sb.ToString().Trim('_');
+        return string.IsNullOrEmpty(sanitized) ? "call" : sanitized;
     }
 
     private static string BuildRecordSummary(OperationResult result, string payloadJson)

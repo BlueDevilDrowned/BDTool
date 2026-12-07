@@ -1,7 +1,6 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
-using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -873,19 +872,31 @@ namespace BDTool.UnityCore
                     try { types = asm.GetTypes(); } catch { continue; }
                     foreach (Type t in types)
                     {
-                        if (t.GetCustomAttribute(burstAttrType, false) is object typeAttr)
+                        try
                         {
-                            jobs.Add(CreateBurstModel(t.FullName ?? t.Name, "(type)", asmName, typeAttr));
-                            if (jobs.Count >= max) break;
-                        }
-
-                        foreach (MethodInfo m in t.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance | BindingFlags.DeclaredOnly))
-                        {
-                            if (m.GetCustomAttribute(burstAttrType, false) is object methodAttr)
+                            if (t.GetCustomAttribute(burstAttrType, false) is object typeAttr)
                             {
-                                jobs.Add(CreateBurstModel(t.FullName ?? t.Name, m.Name, asmName, methodAttr));
+                                jobs.Add(CreateBurstModel(t.FullName ?? t.Name, "(type)", asmName, typeAttr));
                                 if (jobs.Count >= max) break;
                             }
+
+                            foreach (MethodInfo m in t.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance | BindingFlags.DeclaredOnly))
+                            {
+                                try
+                                {
+                                    if (m.GetCustomAttribute(burstAttrType, false) is object methodAttr)
+                                    {
+                                        jobs.Add(CreateBurstModel(t.FullName ?? t.Name, m.Name, asmName, methodAttr));
+                                        if (jobs.Count >= max) break;
+                                    }
+                                }
+                                catch
+                                {
+                                }
+                            }
+                        }
+                        catch
+                        {
                         }
 
                         if (jobs.Count >= max) break;
@@ -929,8 +940,14 @@ namespace BDTool.UnityCore
         {
             foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
             {
-                Type t = asm.GetType(fullName, false);
-                if (t != null) return t;
+                try
+                {
+                    Type t = asm.GetType(fullName, false);
+                    if (t != null) return t;
+                }
+                catch
+                {
+                }
             }
             return null;
         }
@@ -963,62 +980,153 @@ namespace BDTool.UnityCore
             var subScenes = new List<EcsSubSceneInfoModel>();
             int max = request.MaxResults <= 0 ? 100 : Math.Min(request.MaxResults, 500);
 
-            if (worldType.GetProperty("All", BindingFlags.Public | BindingFlags.Static)?.GetValue(null) is IEnumerable allWorlds)
+            IEnumerable allWorlds = null;
+            try
+            {
+                allWorlds = worldType.GetProperty("All", BindingFlags.Public | BindingFlags.Static)?.GetValue(null) as IEnumerable;
+            }
+            catch
+            {
+            }
+
+            if (allWorlds != null)
             {
                 foreach (object world in allWorlds)
                 {
                     if (world == null) continue;
-                    string wName = worldType.GetProperty("Name")?.GetValue(world) as string ?? string.Empty;
-                    if (!string.IsNullOrWhiteSpace(request.WorldName)
-                        && !string.Equals(wName, request.WorldName.Trim(), StringComparison.OrdinalIgnoreCase))
+
+                    string wName = string.Empty;
+                    bool isCreated = false;
+                    try
+                    {
+                        Type currentWorldType = world.GetType();
+                        wName = currentWorldType.GetProperty("Name", BindingFlags.Public | BindingFlags.Instance)?.GetValue(world) as string ?? string.Empty;
+                        if (!string.IsNullOrWhiteSpace(request.WorldName)
+                            && !string.Equals(wName, request.WorldName.Trim(), StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        isCreated = currentWorldType.GetProperty("IsCreated", BindingFlags.Public | BindingFlags.Instance)?.GetValue(world) is bool c && c;
+                    }
+                    catch
                     {
                         continue;
                     }
 
-                    bool isCreated = worldType.GetProperty("IsCreated")?.GetValue(world) is bool c && c;
                     int sysCount = 0;
-                    if (worldType.GetProperty("Systems")?.GetValue(world) is IEnumerable sysEnum)
-                    {
-                        foreach (object sys in sysEnum)
-                        {
-                            sysCount++;
-                            if (action == "systems" && systems.Count < max && sys != null)
-                            {
-                                bool enabled = sys.GetType().GetProperty("Enabled")?.GetValue(sys) is bool e && e;
-                                systems.Add(new EcsSystemInfoModel
-                                {
-                                    WorldName = wName,
-                                    SystemName = sys.GetType().FullName ?? sys.GetType().Name,
-                                    Enabled = enabled
-                                });
-                            }
-                        }
-                    }
-
-                    int entityCount = 0;
-                    int archetypeCount = 0;
                     try
                     {
-                        object em = worldType.GetProperty("EntityManager")?.GetValue(world);
-                        if (em != null)
+                        if (world.GetType().GetProperty("Systems", BindingFlags.Public | BindingFlags.Instance)?.GetValue(world) is IEnumerable sysEnum)
                         {
-                            MethodInfo getAllQueries = em.GetType().GetMethod("GetAllEntities", BindingFlags.Public | BindingFlags.Instance);
-                            if (getAllQueries != null && getAllQueries.GetParameters().Length <= 1)
+                            foreach (object sys in sysEnum)
                             {
-                                object[] args = getAllQueries.GetParameters().Length == 1
-                                    ? new object[] { Unity.Collections.Allocator.Temp }
-                                    : Array.Empty<object>();
-                                object nativeArr = getAllQueries.Invoke(em, args);
-                                if (nativeArr != null)
+                                if (sys == null) continue;
+                                sysCount++;
+                                if (action == "systems" && systems.Count < max)
                                 {
-                                    entityCount = (int)(nativeArr.GetType().GetProperty("Length")?.GetValue(nativeArr) ?? 0);
-                                    (nativeArr as IDisposable)?.Dispose();
+                                    string sysName = string.Empty;
+                                    bool enabled = true;
+                                    try
+                                    {
+                                        Type sysType = sys.GetType();
+                                        sysName = sysType.FullName ?? sysType.Name;
+                                        PropertyInfo enabledProp = sysType.GetProperty("Enabled", BindingFlags.Public | BindingFlags.Instance);
+                                        if (enabledProp != null && enabledProp.GetValue(sys) is bool e)
+                                        {
+                                            enabled = e;
+                                        }
+                                    }
+                                    catch
+                                    {
+                                        enabled = true;
+                                    }
+
+                                    systems.Add(new EcsSystemInfoModel
+                                    {
+                                        WorldName = wName,
+                                        SystemName = string.IsNullOrEmpty(sysName) ? "(unknown)" : sysName,
+                                        Enabled = enabled
+                                    });
                                 }
                             }
                         }
                     }
                     catch
                     {
+                    }
+
+                    int entityCount = 0;
+                    int archetypeCount = 0;
+                    if (isCreated)
+                    {
+                        try
+                        {
+                            object em = world.GetType().GetProperty("EntityManager", BindingFlags.Public | BindingFlags.Instance)?.GetValue(world);
+                            if (em != null)
+                            {
+                                Type emType = em.GetType();
+                                try
+                                {
+                                    if (emType.GetProperty("NumberOfArchetypes", BindingFlags.Public | BindingFlags.Instance)?.GetValue(em) is int archCount)
+                                    {
+                                        archetypeCount = archCount;
+                                    }
+                                }
+                                catch
+                                {
+                                }
+
+                                try
+                                {
+                                    _ = emType.GetProperty("EntityCapacity", BindingFlags.Public | BindingFlags.Instance)?.GetValue(em);
+                                }
+                                catch
+                                {
+                                }
+
+                                try
+                                {
+                                    MethodInfo[] methods = emType.GetMethods(BindingFlags.Public | BindingFlags.Instance);
+                                    MethodInfo getAllEntities = methods.FirstOrDefault(m =>
+                                        m.Name == "GetAllEntities"
+                                        && m.GetParameters().Length == 1
+                                        && m.GetParameters()[0].ParameterType.FullName == "Unity.Collections.Allocator")
+                                        ?? methods.FirstOrDefault(m =>
+                                            m.Name == "GetAllEntities"
+                                            && m.GetParameters().Length == 0);
+
+                                    if (getAllEntities != null)
+                                    {
+                                        ParameterInfo[] ps = getAllEntities.GetParameters();
+                                        object[] args = ps.Length == 1
+                                            ? new object[] { Enum.Parse(ps[0].ParameterType, "Temp") }
+                                            : Array.Empty<object>();
+                                        object nativeArr = getAllEntities.Invoke(em, args);
+                                        if (nativeArr != null)
+                                        {
+                                            try
+                                            {
+                                                if (nativeArr.GetType().GetProperty("Length", BindingFlags.Public | BindingFlags.Instance)?.GetValue(nativeArr) is int len)
+                                                {
+                                                    entityCount = len;
+                                                }
+                                            }
+                                            finally
+                                            {
+                                                (nativeArr as IDisposable)?.Dispose();
+                                            }
+                                        }
+                                    }
+                                }
+                                catch
+                                {
+                                }
+                            }
+                        }
+                        catch
+                        {
+                        }
                     }
 
                     worlds.Add(new EcsWorldInfoModel
@@ -1034,24 +1142,37 @@ namespace BDTool.UnityCore
 
             if (action == "subscenes")
             {
-                Type subSceneType = BurstInspectService.FindType("Unity.Scenes.SubScene");
-                if (subSceneType != null)
+                try
                 {
-                    UnityEngine.Object[] found = UnityEngine.Object.FindObjectsByType(subSceneType, FindObjectsSortMode.None);
-                    foreach (UnityEngine.Object obj in found.Take(max))
+                    Type subSceneType = BurstInspectService.FindType("Unity.Scenes.SubScene");
+                    if (subSceneType != null && typeof(UnityEngine.Object).IsAssignableFrom(subSceneType))
                     {
-                        var comp = obj as Component;
-                        var sceneAsset = subSceneType.GetProperty("SceneAsset")?.GetValue(obj) as SceneAsset;
-                        bool autoLoad = subSceneType.GetField("AutoLoadScene")?.GetValue(obj) is bool a && a;
-                        bool isLoaded = subSceneType.GetProperty("IsLoaded")?.GetValue(obj) is bool l && l;
-                        subScenes.Add(new EcsSubSceneInfoModel
+                        UnityEngine.Object[] found = UnityEngine.Object.FindObjectsByType(subSceneType, FindObjectsSortMode.None);
+                        foreach (UnityEngine.Object obj in found.Take(max))
                         {
-                            Name = comp != null ? comp.gameObject.name : obj.name,
-                            SceneAssetPath = sceneAsset != null ? AssetDatabase.GetAssetPath(sceneAsset) : string.Empty,
-                            AutoLoadScene = autoLoad,
-                            IsLoaded = isLoaded
-                        });
+                            if (obj == null) continue;
+                            try
+                            {
+                                var comp = obj as Component;
+                                var sceneAsset = subSceneType.GetProperty("SceneAsset", BindingFlags.Public | BindingFlags.Instance)?.GetValue(obj) as SceneAsset;
+                                bool autoLoad = subSceneType.GetField("AutoLoadScene", BindingFlags.Public | BindingFlags.Instance)?.GetValue(obj) is bool a && a;
+                                bool isLoaded = subSceneType.GetProperty("IsLoaded", BindingFlags.Public | BindingFlags.Instance)?.GetValue(obj) is bool l && l;
+                                subScenes.Add(new EcsSubSceneInfoModel
+                                {
+                                    Name = comp != null ? comp.gameObject.name : obj.name,
+                                    SceneAssetPath = sceneAsset != null ? AssetDatabase.GetAssetPath(sceneAsset) : string.Empty,
+                                    AutoLoadScene = autoLoad,
+                                    IsLoaded = isLoaded
+                                });
+                            }
+                            catch
+                            {
+                            }
+                        }
                     }
+                }
+                catch
+                {
                 }
             }
 
@@ -1069,12 +1190,17 @@ namespace BDTool.UnityCore
 
     public sealed class ProfilerAnalyzeService
     {
+        private const string EditModeSamplingMessage =
+            "Unity Editor 当前处于 EditMode（isPlaying=false），无法采集真实 PlayMode 帧时与每帧 GC 分配；请改用 mode='file' 分析 Profiler 快照或使用 workflow.verify-playmode。";
+
         public ProfilerAnalyzeResult ExecuteLive(ProfilerAnalyzeRequest request)
         {
             if (request == null) throw new ArgumentNullException(nameof(request));
             double totalAllocKb = Profiler.GetTotalAllocatedMemoryLong() / 1024.0;
             double monoUsedKb = Profiler.GetMonoUsedSizeLong() / 1024.0;
             double dtMs = Math.Max(0.1, Time.unscaledDeltaTime * 1000.0);
+            double gcFrameKb = TrySampleGcAllocInFrameKb();
+            bool isPlaying = EditorApplication.isPlaying;
 
             var result = new ProfilerAnalyzeResult
             {
@@ -1087,21 +1213,34 @@ namespace BDTool.UnityCore
                 P95FrameMs = Math.Round(dtMs, 4),
                 P99FrameMs = Math.Round(dtMs, 4),
                 AverageFps = Math.Round(1000.0 / dtMs, 2),
-                TotalGcAllocKb = Math.Round(monoUsedKb, 2),
+                TotalGcAllocKb = Math.Round(gcFrameKb, 3),
+                IsPlaying = isPlaying,
+                LiveSamplingValid = isPlaying,
+                HeapMonoUsedKb = Math.Round(monoUsedKb, 2),
+                TotalAllocatedMemoryKb = Math.Round(totalAllocKb, 2),
                 TopMarkers = new List<ProfilerMarkerSummaryModel>
                 {
                     new ProfilerMarkerSummaryModel
                     {
-                        Name = "Unity.TotalAllocatedMemoryKB",
-                        TotalMs = Math.Round(totalAllocKb, 2),
-                        SelfMs = 0,
+                        Name = "Unity.MainThreadFrameTimeMs",
+                        TotalMs = Math.Round(dtMs, 4),
+                        SelfMs = Math.Round(dtMs, 4),
                         Calls = 1,
-                        GcAllocKb = Math.Round(monoUsedKb, 2)
+                        GcAllocKb = Math.Round(gcFrameKb, 3)
                     }
-                },
-                ThresholdPassed = true,
-                Message = $"已采集实时 Editor Profiler 快照（Frame={dtMs:F2}ms, MonoUsed={monoUsedKb:F1}KB, TotalAlloc={totalAllocKb:F1}KB）。"
+                }
             };
+
+            if (!isPlaying)
+            {
+                result.ThresholdPassed = false;
+                result.ThresholdViolations.Add(EditModeSamplingMessage);
+                result.Message = EditModeSamplingMessage;
+                return result;
+            }
+
+            result.ThresholdPassed = true;
+            result.Message = $"已采集 PlayMode 实时 Profiler 快照（Frame={dtMs:F2}ms, GcFrame={gcFrameKb:F3}KB, HeapMonoUsed={monoUsedKb:F1}KB, TotalAlloc={totalAllocKb:F1}KB）。";
 
             if (request.MaxP95FrameMs.HasValue && result.P95FrameMs > request.MaxP95FrameMs.Value)
             {
@@ -1116,6 +1255,85 @@ namespace BDTool.UnityCore
             }
 
             return result;
+        }
+
+        private static double TrySampleGcAllocInFrameKb()
+        {
+            try
+            {
+                Type recorderType = BurstInspectService.FindType("Unity.Profiling.ProfilerRecorder");
+                Type categoryType = BurstInspectService.FindType("Unity.Profiling.ProfilerCategory");
+                if (recorderType == null || categoryType == null)
+                {
+                    return 0.0;
+                }
+
+                object memoryCategory = categoryType.GetProperty("Memory", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
+                if (memoryCategory == null)
+                {
+                    return 0.0;
+                }
+
+                MethodInfo startNew = recorderType
+                    .GetMethods(BindingFlags.Public | BindingFlags.Static)
+                    .Where(m => m.Name == "StartNew")
+                    .OrderBy(m => m.GetParameters().Length)
+                    .FirstOrDefault(m =>
+                    {
+                        ParameterInfo[] ps = m.GetParameters();
+                        if (ps.Length < 2) return false;
+                        if (ps[0].ParameterType != categoryType || ps[1].ParameterType != typeof(string)) return false;
+                        for (int i = 2; i < ps.Length; i++)
+                        {
+                            if (!ps[i].IsOptional) return false;
+                        }
+                        return true;
+                    });
+                if (startNew == null)
+                {
+                    return 0.0;
+                }
+
+                ParameterInfo[] parameters = startNew.GetParameters();
+                object[] args = new object[parameters.Length];
+                args[0] = memoryCategory;
+                args[1] = "GC Allocated In Frame";
+                for (int i = 2; i < parameters.Length; i++)
+                {
+                    args[i] = parameters[i].HasDefaultValue ? parameters[i].DefaultValue : Type.Missing;
+                }
+
+                object recorder = startNew.Invoke(null, args);
+                if (recorder == null)
+                {
+                    return 0.0;
+                }
+
+                try
+                {
+                    PropertyInfo validProp = recorderType.GetProperty("Valid", BindingFlags.Public | BindingFlags.Instance);
+                    if (validProp?.GetValue(recorder) is bool isValid && !isValid)
+                    {
+                        return 0.0;
+                    }
+
+                    PropertyInfo lastValProp = recorderType.GetProperty("LastValue", BindingFlags.Public | BindingFlags.Instance);
+                    object rawVal = lastValProp?.GetValue(recorder);
+                    if (rawVal is long lv && lv >= 0)
+                    {
+                        return lv / 1024.0;
+                    }
+                }
+                finally
+                {
+                    (recorder as IDisposable)?.Dispose();
+                }
+            }
+            catch
+            {
+            }
+
+            return 0.0;
         }
     }
 }

@@ -1,3 +1,4 @@
+using System;
 using BDTool.UnityCore;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -53,6 +54,7 @@ namespace BDTool.UnityAdapter.Akio
                 return Ok(new RuntimeInteractService().Execute(req));
             }
             catch (UnityCoreException ex) { return CoreErrorMapper.ToEnvelope(ex); }
+            catch (Exception ex) { return CoreErrorMapper.ToUnexpectedEnvelope(ex); }
         }
 
         [UnityCliTool(
@@ -68,6 +70,7 @@ namespace BDTool.UnityAdapter.Akio
                 return Ok(new EditorMenuService().Execute(req));
             }
             catch (UnityCoreException ex) { return CoreErrorMapper.ToEnvelope(ex); }
+            catch (Exception ex) { return CoreErrorMapper.ToUnexpectedEnvelope(ex); }
         }
     }
 }

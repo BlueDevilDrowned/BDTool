@@ -752,6 +752,14 @@ public sealed class UnityProfilerAnalyzeHandler(UnityPerformanceAnalysisService?
                 var liveRes = await UnityStage13HandlerSupport.SubmitAndPollAsync<UnityProfilerAnalyzeData>(
                     OperationId, projectRoot, payload, mutating: false, dryRun: true, Array.Empty<string>(), request, context,
                     null, null, cancellationToken).ConfigureAwait(false);
+                if (liveRes.Status == OperationStatus.Completed && liveRes.Data is { LiveSamplingValid: false })
+                {
+                    liveRes.Warnings.Add(new KernelWarning
+                    {
+                        Code = "PROFILER_EDITMODE_INVALID_SAMPLE",
+                        Message = "当前 Unity Editor 处于 EditMode，实时 Profiler 采样无效（LiveSamplingValid=false）；建议改用 mode=\"file\" 分析离线快照，或调用 workflow.verify-playmode 在 PlayMode 下采集。"
+                    });
+                }
                 if (liveRes.Status == OperationStatus.Completed || mode == "live")
                 {
                     return liveRes;

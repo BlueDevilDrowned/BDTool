@@ -151,11 +151,15 @@ public static class CapabilityRegistryFactory
         Definition(CapabilityIds.WorkspaceMove, "Workspace move", "workspace", "modify", "在工作区内安全移动或重命名文件/目录，支持 CAS、dryRun 与 Unity .meta 联动提醒。", CapabilityEffects.Write, CapabilityRiskLevels.R2, ProviderKinds.Workspace, CapabilityIds.WorkspaceWrite, supportsDryRun: true),
         Definition(CapabilityIds.WorkspaceDelete, "Workspace delete", "workspace", "delete", "在工作区内安全删除文件/目录，支持 CAS、dryRun、.meta 联动与 .bdtool/trash 回收备份。", CapabilityEffects.Write, CapabilityRiskLevels.R2, ProviderKinds.Workspace, CapabilityIds.WorkspaceWrite, supportsDryRun: true),
         Definition(CapabilityIds.WorkspaceLease, "Workspace write lease", "workspace", "lease", "多 Agent 并行工作时按路径或目录申请/续约/释放/检查短期文件写租约，防止并发覆盖。", CapabilityEffects.Write, CapabilityRiskLevels.R1, ProviderKinds.Workspace, CapabilityIds.WorkspaceWrite, supportsDryRun: true),
+        Definition(CapabilityIds.WorkspaceExec, "Workspace execute command", "workspace", "execute", "在项目边界内受控执行命令行工具（默认 dryRun 预检，超长输出落盘 .bdtool/state/tool-outputs/）。", CapabilityEffects.Write, CapabilityRiskLevels.R2, ProviderKinds.Workspace, CapabilityIds.WorkspaceWrite, supportsDryRun: true),
+        Definition(CapabilityIds.UnityAssetImportExternal, "Import assets from authorized external root", "asset", "import", "从用户已授权的外部只读目录安全预览并拷贝资产及 .meta 至项目 Assets/（默认仅补缺不覆盖并检查 GUID 冲突）。", CapabilityEffects.Write, CapabilityRiskLevels.R2, ProviderKinds.Workspace, CapabilityIds.WorkspaceWrite, supportsDryRun: true),
         Definition(CapabilityIds.FormationStatus, "Inspect Formation status & trace", "formation", "inspect", "查询当前工作区活跃编队、席位角色、任务状态、持有租约与 AI 间协作轨迹。", CapabilityEffects.Read, CapabilityRiskLevels.R0, ProviderKinds.Workspace, CapabilityIds.WorkspaceRead),
         Definition(CapabilityIds.FormationSeatUpdate, "Update Formation seat", "formation", "modify", "增量修改已有编队席位的模型元数据、访问模式或扩充 writePaths。", CapabilityEffects.Write, CapabilityRiskLevels.R1, ProviderKinds.Workspace, CapabilityIds.WorkspaceWrite),
         Definition(CapabilityIds.FormationTaskUpdate, "Update Formation task", "formation", "modify", "增量调整未完结任务的指令、验收、席位、依赖关系或 writePaths。", CapabilityEffects.Write, CapabilityRiskLevels.R1, ProviderKinds.Workspace, CapabilityIds.WorkspaceWrite),
         Definition(CapabilityIds.FormationTaskProgress, "Record Formation task checkpoint", "formation", "progress", "持久化任务中间检查点，支持单轮工具上限中断后无损续接。", CapabilityEffects.Write, CapabilityRiskLevels.R0, ProviderKinds.Workspace, CapabilityIds.WorkspaceWrite, supportsDryRun: true),
         Definition(CapabilityIds.FormationRenew, "Renew Formation timeout", "formation", "renew", "延长活跃编队超时时间或恢复已 TimedOut 的编队。", CapabilityEffects.Write, CapabilityRiskLevels.R1, ProviderKinds.Workspace, CapabilityIds.WorkspaceWrite, supportsDryRun: true),
+        Definition(CapabilityIds.FormationPause, "Pause Formation", "formation", "pause", "临时暂停活跃编队（Paused），暂缓写范围拦截以便紧急人工或单通道修复。", CapabilityEffects.Write, CapabilityRiskLevels.R1, ProviderKinds.Workspace, CapabilityIds.WorkspaceWrite, supportsDryRun: true),
+        Definition(CapabilityIds.FormationResume, "Resume Formation", "formation", "resume", "将已暂停的编队（Paused）恢复为 InProgress。", CapabilityEffects.Write, CapabilityRiskLevels.R1, ProviderKinds.Workspace, CapabilityIds.WorkspaceWrite, supportsDryRun: true),
         Definition(CapabilityIds.FormationTaskClaim, "Claim Formation task", "formation", "claim", "由 Executor 席位认领 Ready 或 NeedsRework 编队任务进入执行状态。", CapabilityEffects.Write, CapabilityRiskLevels.R1, ProviderKinds.Workspace, CapabilityIds.WorkspaceWrite, supportsDryRun: true),
         Definition(CapabilityIds.FormationTaskSubmit, "Submit Formation task", "formation", "submit", "由 Executor 席位提交任务摘要、变更路径与未验证项并流转至 Reviewer。", CapabilityEffects.Write, CapabilityRiskLevels.R1, ProviderKinds.Workspace, CapabilityIds.WorkspaceWrite, supportsDryRun: true),
         Definition(CapabilityIds.FormationTaskReview, "Review Formation task", "formation", "review", "由 Reviewer 席位对提交的编队任务执行结构化验收或退回返工。", CapabilityEffects.Write, CapabilityRiskLevels.R2, ProviderKinds.Workspace, CapabilityIds.WorkspaceWrite, supportsDryRun: true),
@@ -278,7 +282,25 @@ public static class CapabilityRegistryFactory
         Definition(CapabilityIds.UnityPrefabVariant, "Create and inspect Prefab Variants", "prefab", "variant", "基于基础 Prefab 创建 Prefab Variant，或检视继承链与属性覆盖清单。", CapabilityEffects.Write, CapabilityRiskLevels.R2, ProviderKinds.Editor, CapabilityIds.UnityPrefabVariant, requiresEditor: true, supportsDryRun: true),
         Definition(CapabilityIds.UnityBurstInspect, "Inspect Unity Burst configuration and jobs", "diagnostics", "burst", "反射扫描 Burst 编译选项与 [BurstCompile] Job（未安装时安全降级）。", CapabilityEffects.Read, CapabilityRiskLevels.R0, ProviderKinds.Editor, CapabilityIds.UnityBurstInspect, requiresEditor: true),
         Definition(CapabilityIds.UnityEcsInspect, "Inspect Unity Entities Worlds and SubScenes", "diagnostics", "ecs", "反射扫描 Entities World、System 与 SubScene 状态（未安装时安全降级）。", CapabilityEffects.Read, CapabilityRiskLevels.R0, ProviderKinds.Editor, CapabilityIds.UnityEcsInspect, requiresEditor: true),
-        Definition(CapabilityIds.UnityProfilerAnalyze, "Analyze Unity Profiler frames and thresholds", "diagnostics", "profile", "在线采集或离线解析 Profiler 快照并计算 P50/P95/P99 与 GC 阈值。", CapabilityEffects.Read, CapabilityRiskLevels.R0, ProviderKinds.Workspace, CapabilityIds.WorkspaceRead),
+        Definition(
+            CapabilityIds.UnityProfilerAnalyze,
+            "Analyze Unity Profiler frames and thresholds",
+            "diagnostics",
+            "profile",
+            "在线采集或离线解析 Profiler 快照并计算 P50/P95/P99 与 GC 阈值（mode='file' 离线基于 workspace.read 解析快照；mode='live' 需 Unity Editor 就绪且建议处于 PlayMode）。",
+            CapabilityEffects.Read,
+            CapabilityRiskLevels.R0,
+            ProviderKinds.Workspace,
+            CapabilityIds.WorkspaceRead,
+            requiresEditor: false,
+            requiresPlayMode: false) with
+        {
+            Preconditions = new[]
+            {
+                "mode='file'：仅需 workspace.read 离线读取 Profiler JSON/CSV 快照文件。",
+                "mode='live'：需要 Unity Editor 在线就绪且建议处于 PlayMode（EditMode 下可能产生无效样本，可改用 workflow.verify-playmode）。"
+            }
+        },
         Definition(CapabilityIds.UnityTestsParsePerformance, "Parse Unity Test Runner performance metrics", "tests", "analyze", "解析 NUnit XML / Performance Testing 报告并对比基线回归。", CapabilityEffects.Read, CapabilityRiskLevels.R0, ProviderKinds.Workspace, CapabilityIds.WorkspaceRead),
         Definition("workflow.verify-playmode", "Verify PlayMode runtime & performance workflow", "runtime", "verify", "一键进入 PlayMode、稳态等待、采集 Profiler 快照与 Game View 截图、校验 Console 与可选 Benchmark 门禁并退出 PlayMode。", CapabilityEffects.Observe, CapabilityRiskLevels.R1, ProviderKinds.Editor, CapabilityIds.UnityRuntimePlayMode, requiresEditor: true, supportsDryRun: false) with
         {

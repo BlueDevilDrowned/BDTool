@@ -570,18 +570,28 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 break;
 
             case ["workspaces"] when method == "GET":
-                result = _store.ListWorkspaces();
+                result = _store.ListWorkspaces().Select(ToWorkspaceWireDto).ToList();
                 break;
 
             case ["workspaces"] when method == "POST":
                 var wsBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
-                var rootPath = RequiredText(wsBody, "rootPath");
+                var createRootPaths = ReadOptionalStringArray(wsBody, "rootPaths");
+                var rootPath = OptionalText(wsBody, "rootPath")
+                    ?? createRootPaths.FirstOrDefault()
+                    ?? throw BadRequest("缺少必填字段：rootPath");
                 if (!Directory.Exists(rootPath))
                 {
                     throw BadRequest("工作区目录不存在：" + rootPath);
                 }
 
-                result = await EnsureWorkspaceRegisteredAsync(rootPath, OptionalText(wsBody, "name"), _options.InitialProviderId, cancellationToken).ConfigureAwait(false);
+                var normalizedCreateRoots = createRootPaths.Count > 0 ? createRootPaths : [rootPath];
+                var createdWs = await EnsureWorkspaceRegisteredAsync(
+                    rootPath,
+                    OptionalText(wsBody, "name"),
+                    _options.InitialProviderId,
+                    cancellationToken,
+                    normalizedCreateRoots).ConfigureAwait(false);
+                result = ToWorkspaceWireDto(createdWs);
                 status = 201;
                 break;
 
@@ -621,7 +631,24 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
 
             case ["workspaces", var wsId] when method == "PATCH":
                 var wsPatch = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
-                result = _store.UpdateWorkspace(wsId, OptionalText(wsPatch, "name"), OptionalBool(wsPatch, "pinned"));
+                IReadOnlyList<string>? patchRootPaths = null;
+                if (wsPatch.ValueKind == JsonValueKind.Object
+                    && wsPatch.TryGetProperty("rootPaths", out var patchRootsEl)
+                    && patchRootsEl.ValueKind == JsonValueKind.Array)
+                {
+                    var parsedRoots = ReadOptionalStringArray(wsPatch, "rootPaths");
+                    if (parsedRoots.Count == 0)
+                    {
+                        throw BadRequest("工作区至少需要一个目录");
+                    }
+                    if (!Directory.Exists(parsedRoots[0]))
+                    {
+                        throw BadRequest("工作区主目录不存在：" + parsedRoots[0]);
+                    }
+                    patchRootPaths = parsedRoots;
+                }
+                var updatedWs = _store.UpdateWorkspace(wsId, OptionalText(wsPatch, "name"), OptionalBool(wsPatch, "pinned"), patchRootPaths);
+                result = ToWorkspaceWireDto(updatedWs);
                 break;
 
             case ["workspaces", var wsId] when method == "DELETE":
@@ -834,6 +861,8 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                         updatedSeatAfterLink = BindSeatContext(seatId, linked);
                     }
                 }
+                var linkedSeat = RequireSeat(seatId);
+                _store.SyncWorkspaceExternalReadRoots(linkedSeat.WorkspaceId, linkPaths);
                 result = new { items = linkedItems, seat = updatedSeatAfterLink };
                 status = 201;
                 break;
@@ -1017,14 +1046,29 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         _ => true
     };
 
+    private object ToWorkspaceWireDto(WorkbenchWorkspaceDto ws) => new
+    {
+        ws.Id,
+        ws.Name,
+        ws.RootPath,
+        RootPaths = _store.GetWorkspaceRootPaths(ws.Id),
+        ws.IsGitRepository,
+        ws.DefaultBranch,
+        ws.Pinned,
+        ws.CreatedAt,
+        ws.UpdatedAt,
+        ws.IsGeneral
+    };
+
     private async Task<WorkbenchWorkspaceDto> EnsureWorkspaceRegisteredAsync(
         string rootPath,
         string? name,
         string? providerId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyList<string>? rootPaths = null)
     {
         var probe = await _git.ProbeRepositoryAsync(rootPath, cancellationToken).ConfigureAwait(false);
-        var workspace = _store.UpsertWorkspace(rootPath, name, probe.IsGitRepository, probe.DefaultBranch);
+        var workspace = _store.UpsertWorkspace(rootPath, name, probe.IsGitRepository, probe.DefaultBranch, rootPaths: rootPaths);
         if (!string.IsNullOrWhiteSpace(providerId))
         {
             _workspaceProviders[workspace.Id] = providerId.Trim().ToLowerInvariant();
@@ -1333,7 +1377,10 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         }
     }
 
-    private object QueueMessage(string seatId, JsonElement body)
+    private object QueueMessage(string seatId, JsonElement body) =>
+        QueueMessageWithTurn(seatId, body).Response;
+
+    private (object Response, Task? Completion, string TurnId) QueueMessageWithTurn(string seatId, JsonElement body)
     {
         var clientRequestId = RequiredText(body, "clientRequestId");
         var prompt = OptionalText(body, "prompt") ?? string.Empty;
@@ -1355,7 +1402,8 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             var seat = RequireSeat(seatId);
             if (_store.FindReceipt(seatId, clientRequestId) is { } existingReceipt)
             {
-                return new { receipt = existingReceipt, seat = WithActiveTurn(seat) };
+                var existingTurn = _activeTurns.GetValueOrDefault(seatId);
+                return (new { receipt = existingReceipt, seat = WithActiveTurn(seat) }, existingTurn?.Completion, existingReceipt.TurnId ?? string.Empty);
             }
 
             if (_activeTurns.ContainsKey(seatId))
@@ -1492,6 +1540,14 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             var effectiveProjectPath = !string.IsNullOrWhiteSpace(seat.WorkingDirectory) && Directory.Exists(seat.WorkingDirectory)
                 ? seat.WorkingDirectory
                 : workspace.RootPath;
+            var distinctLinkedPaths = linkedPaths
+                .Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
+                .ToList();
+            if (distinctLinkedPaths.Count > 0)
+            {
+                _store.SyncWorkspaceExternalReadRoots(workspace.Id, distinctLinkedPaths);
+            }
+
             var turnRequest = new AgentTurnRequest
             {
                 SessionId = seat.Id,
@@ -1502,13 +1558,13 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 ModelId = resolvedModelId ?? string.Empty,
                 PermissionMode = WorkbenchWorkspaceStore.MapWireToPermission(effectivePermission),
                 Attachments = turnAttachments,
-                LinkedPaths = linkedPaths.Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal).ToList(),
+                LinkedPaths = distinctLinkedPaths,
                 IsGeneralWorkspace = workspace.IsGeneral && string.Equals(effectiveProjectPath, workspace.RootPath, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal),
                 ActiveProviderId = activeProviderId
             };
 
             turn.Completion = Task.Run(() => ExecuteTurnAsync(seatId, turn, turnRequest));
-            return new { receipt, seat = WithActiveTurn(runningSeat) };
+            return (new { receipt, seat = WithActiveTurn(runningSeat) }, turn.Completion, turnId);
         }
     }
 
@@ -1545,6 +1601,10 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             var services = ResolveWorkspaceServices(
                 _store.FindSeat(seatId)?.WorkspaceId);
             var workbench = services.AgentWorkbench ?? _agentWorkbench;
+            using var subagentScope = s_subagentDispatchDepth.Value < MaxSubagentDispatchDepth
+                ? DirectLlmAgentRunner.BeginSubagentScope((targetSeatId, subPrompt, subRole, ct) =>
+                    DispatchSubagentFromTurnAsync(seatId, targetSeatId, subPrompt, subRole, ct))
+                : null;
             var sessionResult = await workbench.RunTurnAsync(
                 turnRequest,
                 streamEvent =>

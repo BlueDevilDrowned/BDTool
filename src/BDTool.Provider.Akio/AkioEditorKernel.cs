@@ -94,11 +94,82 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
     /// <summary>一个操作声明对应的上游工具及其是否允许写入。</summary>
     private sealed record OperationTool(string ToolName, bool ExpectedMutating);
     private sealed record Stage67Dispatch(string OperationId, string InputJson);
+    private sealed record SchemaCacheKey(
+        string ProjectPath,
+        string ToolName,
+        bool ExpectedMutating,
+        bool ValidateDependencySchema);
+
+    public sealed record AkioPluginProbeSnapshot(
+        string? CoreVersion,
+        string? AdapterVersion,
+        IReadOnlyDictionary<string, bool> Capabilities);
+
+    private static readonly TimeSpan SchemaCacheTtl = TimeSpan.FromSeconds(60);
+    private static readonly Version MinFullAdapterVersion = new(0, 3, 1);
+
+    private static readonly string[] CoreConsoleCapabilities =
+    [
+        CapabilityIds.EditorConsoleStatus,
+        CapabilityIds.EditorConsoleGet,
+        CapabilityIds.EditorConsoleClear
+    ];
+
+    private static readonly string[] CoreSceneInspectCapabilities =
+    [
+        CapabilityIds.UnitySceneInspect
+    ];
+
+    private static readonly string[] CoreComponentInspectCapabilities =
+    [
+        CapabilityIds.UnityComponentInspect
+    ];
+
+    private static readonly string[] CoreStage13Capabilities =
+    [
+        CapabilityIds.UnityComponentAddGeneric,
+        CapabilityIds.UnitySerializedWrite,
+        CapabilityIds.UnityMaterialManage,
+        CapabilityIds.UnityScriptableObjectManage,
+        CapabilityIds.UnityUiManage,
+        CapabilityIds.UnityAnimatorController,
+        CapabilityIds.UnityAssetImporter,
+        CapabilityIds.UnityAssetUsages,
+        CapabilityIds.UnityAssetRefactor
+    ];
+
+    private static readonly string[] CoreStage14Capabilities =
+    [
+        CapabilityIds.UnityAddressablesBuild,
+        CapabilityIds.UnityInputManage,
+        CapabilityIds.UnityTimelineManage,
+        CapabilityIds.UnityVfxManage,
+        CapabilityIds.UnitySceneModify
+    ];
+
+    private static readonly string[] CoreStage15Capabilities =
+    [
+        CapabilityIds.UnityRuntimeInteract,
+        CapabilityIds.UnityEditorMenu
+    ];
+
+    private static readonly string[] CoreStage26Capabilities =
+    [
+        CapabilityIds.UnityEditorControl,
+        CapabilityIds.UnityShaderManage,
+        CapabilityIds.UnityRenderSettings,
+        CapabilityIds.UnityAssetCreate,
+        CapabilityIds.UnityPrefabVariant,
+        CapabilityIds.UnityBurstInspect,
+        CapabilityIds.UnityEcsInspect,
+        CapabilityIds.UnityProfilerAnalyze
+    ];
 
     private readonly AkioEditorOptions _options;
     private readonly IUnityCliProcessRunner _runner;
     private readonly ConcurrentDictionary<string, EditorJob> _jobs =
         new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<SchemaCacheKey, DateTimeOffset> _validatedSchemas = new();
     private int _disposed;
 
     public AkioEditorKernel(
@@ -150,70 +221,8 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             DisplayName = "Akio Unity Editor",
             Kind = ProviderKinds.Editor,
             ContractVersion = BDToolContract.Version,
-            ImplementationVersion = "0.3.0",
-            Capabilities = new Dictionary<string, bool>(StringComparer.Ordinal)
-            {
-                [CapabilityIds.EditorStatus] = true,
-                [CapabilityIds.EditorToolRead] = true,
-                [CapabilityIds.EditorToolWrite] = true,
-                [CapabilityIds.EditorConsoleStatus] = true,
-                [CapabilityIds.EditorConsoleGet] = true,
-                [CapabilityIds.EditorConsoleClear] = true,
-                [CapabilityIds.UnityAssetDependencies] = true,
-                [CapabilityIds.UnitySceneInspect] = true,
-                [CapabilityIds.UnityComponentInspect] = true,
-                [CapabilityIds.UnityComponentAddGeneric] = true,
-                [CapabilityIds.UnitySerializedWrite] = true,
-                [CapabilityIds.UnityMaterialManage] = true,
-                [CapabilityIds.UnityScriptableObjectManage] = true,
-                [CapabilityIds.UnityUiManage] = true,
-                [CapabilityIds.UnityAssetImporter] = true,
-                [CapabilityIds.UnityAssetUsages] = true,
-                [CapabilityIds.UnityAssetRefactor] = true,
-                [CapabilityIds.UnityPrefabInspect] = true,
-                [CapabilityIds.UnityPrefabPatch] = true,
-                [CapabilityIds.UnityPrefabCreate] = true,
-                [CapabilityIds.UnityPrefabInstantiate] = true,
-                [CapabilityIds.UnityPrefabApplyInstance] = true,
-                [CapabilityIds.UnityPrefabRevertInstance] = true,
-                [CapabilityIds.UnityComponentModify] = true,
-                [CapabilityIds.UnityComponentAdd] = true,
-                [CapabilityIds.UnitySceneOpen] = true,
-                [CapabilityIds.UnitySceneSave] = true,
-                [CapabilityIds.UnitySceneModify] = true,
-                [CapabilityIds.UnityGameObjectCreate] = true,
-                [CapabilityIds.UnityGameObjectModify] = true,
-                [CapabilityIds.UnityGameObjectDelete] = true,
-                [CapabilityIds.UnityTestsRun] = true,
-                [CapabilityIds.UnityTestsStatus] = true,
-                [CapabilityIds.UnityScreenshotCapture] = true,
-                [CapabilityIds.UnityBuildValidate] = true,
-                [CapabilityIds.UnityBuildStatus] = true,
-                [CapabilityIds.UnityAnimatorController] = true,
-                [CapabilityIds.UnityProfilerSnapshot] = true,
-                [CapabilityIds.UnityRuntimePlayMode] = true,
-                [CapabilityIds.UnityRuntimeInteract] = true,
-                [CapabilityIds.UnityEditorMenu] = true,
-                [CapabilityIds.UnityProjectSettings] = true,
-                [CapabilityIds.UnityScriptRecompile] = true,
-                [CapabilityIds.UnityScriptAttach] = true,
-                [CapabilityIds.UnityAssetFind] = true,
-                [CapabilityIds.UnityGameObjectComponentRemove] = true,
-                [CapabilityIds.UnityTimelineManage] = true,
-                [CapabilityIds.UnityAddressablesBuild] = true,
-                [CapabilityIds.UnityVfxManage] = true,
-                [CapabilityIds.UnityInputManage] = true,
-                [CapabilityIds.UnityEditorControl] = true,
-                [CapabilityIds.UnityShaderManage] = true,
-                [CapabilityIds.UnityRenderSettings] = true,
-                [CapabilityIds.UnityAssetCreate] = true,
-                [CapabilityIds.UnityPrefabVariant] = true,
-                [CapabilityIds.UnityBurstInspect] = true,
-                [CapabilityIds.UnityEcsInspect] = true,
-                [CapabilityIds.UnityProfilerAnalyze] = true,
-                [CapabilityIds.EditorJob] = true,
-                [CapabilityIds.EditorCancel] = true
-            },
+            ImplementationVersion = "0.3.2",
+            Capabilities = CreateDefaultCapabilities(),
             Limits = new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 ["maxTimeoutMilliseconds"] =
@@ -222,6 +231,283 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                     _options.CompletedJobRetentionMilliseconds.ToString(CultureInfo.InvariantCulture)
             }
         });
+    }
+
+    public async Task<AkioPluginProbeSnapshot> ProbeCapabilitiesAsync(
+        string projectPath,
+        CancellationToken cancellationToken)
+    {
+        ThrowIfDisposed();
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var resolvedProjectPath = NormalizeProjectPath(
+            string.IsNullOrWhiteSpace(projectPath) ? _options.ProjectPath : projectPath);
+        var coreVersion = TryReadPackageVersion(
+            Path.Combine(resolvedProjectPath, "Packages", "com.bdtool.ai-core", "package.json"));
+        var adapterVersion = TryReadPackageVersion(
+            Path.Combine(resolvedProjectPath, "Packages", "com.bdtool.ai-adapter-akio", "package.json"));
+
+        var capabilities = CreateDefaultCapabilities();
+        var hasCore = TryParseSemVer(coreVersion, out var coreSemVer);
+        var hasAdapter = TryParseSemVer(adapterVersion, out var adapterSemVer);
+
+        if ((hasAdapter && adapterSemVer! < MinFullAdapterVersion)
+            || (hasCore && coreSemVer! < MinFullAdapterVersion))
+        {
+            DisableCoreAdapterCapabilities(capabilities);
+            return new AkioPluginProbeSnapshot(coreVersion, adapterVersion, capabilities);
+        }
+
+        var shortTimeoutMs = Math.Min(_options.DefaultTimeoutMilliseconds, 5000);
+        var editorReachable = false;
+        try
+        {
+            var status = await QueryStatusAsync(
+                    resolvedProjectPath,
+                    shortTimeoutMs,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            editorReachable = string.Equals(status.State, "ready", StringComparison.Ordinal);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            editorReachable = false;
+        }
+
+        if (!editorReachable)
+        {
+            if (coreVersion is null && adapterVersion is null)
+            {
+                DisableCoreAdapterCapabilities(capabilities);
+            }
+
+            return new AkioPluginProbeSnapshot(coreVersion, adapterVersion, capabilities);
+        }
+
+        await ProbeToolAvailabilityAsync(
+                resolvedProjectPath,
+                shortTimeoutMs,
+                AkioStage26Protocol.EcsInspectToolName,
+                capabilities,
+                CoreStage26Capabilities,
+                cancellationToken)
+            .ConfigureAwait(false);
+        await ProbeToolAvailabilityAsync(
+                resolvedProjectPath,
+                shortTimeoutMs,
+                AkioSceneInspectionProtocol.ToolName,
+                capabilities,
+                CoreSceneInspectCapabilities,
+                cancellationToken)
+            .ConfigureAwait(false);
+        await ProbeToolAvailabilityAsync(
+                resolvedProjectPath,
+                shortTimeoutMs,
+                AkioConsoleProtocol.StatusToolName,
+                capabilities,
+                CoreConsoleCapabilities,
+                cancellationToken)
+            .ConfigureAwait(false);
+        await ProbeToolAvailabilityAsync(
+                resolvedProjectPath,
+                shortTimeoutMs,
+                AkioComponentInspectProtocol.ToolName,
+                capabilities,
+                CoreComponentInspectCapabilities,
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        if (coreVersion is null && adapterVersion is null)
+        {
+            await ProbeToolAvailabilityAsync(
+                    resolvedProjectPath,
+                    shortTimeoutMs,
+                    AkioStage13Protocol.GenericComponentAddToolName,
+                    capabilities,
+                    CoreStage13Capabilities,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            await ProbeToolAvailabilityAsync(
+                    resolvedProjectPath,
+                    shortTimeoutMs,
+                    AkioStage14Protocol.SceneModifyToolName,
+                    capabilities,
+                    CoreStage14Capabilities,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            await ProbeToolAvailabilityAsync(
+                    resolvedProjectPath,
+                    shortTimeoutMs,
+                    AkioStage15Protocol.RuntimeInteractToolName,
+                    capabilities,
+                    CoreStage15Capabilities,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        return new AkioPluginProbeSnapshot(coreVersion, adapterVersion, capabilities);
+    }
+
+    private static Dictionary<string, bool> CreateDefaultCapabilities() =>
+        new(StringComparer.Ordinal)
+        {
+            [CapabilityIds.EditorStatus] = true,
+            [CapabilityIds.EditorToolRead] = true,
+            [CapabilityIds.EditorToolWrite] = true,
+            [CapabilityIds.EditorConsoleStatus] = true,
+            [CapabilityIds.EditorConsoleGet] = true,
+            [CapabilityIds.EditorConsoleClear] = true,
+            [CapabilityIds.UnityAssetDependencies] = true,
+            [CapabilityIds.UnitySceneInspect] = true,
+            [CapabilityIds.UnityComponentInspect] = true,
+            [CapabilityIds.UnityComponentAddGeneric] = true,
+            [CapabilityIds.UnitySerializedWrite] = true,
+            [CapabilityIds.UnityMaterialManage] = true,
+            [CapabilityIds.UnityScriptableObjectManage] = true,
+            [CapabilityIds.UnityUiManage] = true,
+            [CapabilityIds.UnityAssetImporter] = true,
+            [CapabilityIds.UnityAssetUsages] = true,
+            [CapabilityIds.UnityAssetRefactor] = true,
+            [CapabilityIds.UnityPrefabInspect] = true,
+            [CapabilityIds.UnityPrefabPatch] = true,
+            [CapabilityIds.UnityPrefabCreate] = true,
+            [CapabilityIds.UnityPrefabInstantiate] = true,
+            [CapabilityIds.UnityPrefabApplyInstance] = true,
+            [CapabilityIds.UnityPrefabRevertInstance] = true,
+            [CapabilityIds.UnityComponentModify] = true,
+            [CapabilityIds.UnityComponentAdd] = true,
+            [CapabilityIds.UnitySceneOpen] = true,
+            [CapabilityIds.UnitySceneSave] = true,
+            [CapabilityIds.UnitySceneModify] = true,
+            [CapabilityIds.UnityGameObjectCreate] = true,
+            [CapabilityIds.UnityGameObjectModify] = true,
+            [CapabilityIds.UnityGameObjectDelete] = true,
+            [CapabilityIds.UnityTestsRun] = true,
+            [CapabilityIds.UnityTestsStatus] = true,
+            [CapabilityIds.UnityScreenshotCapture] = true,
+            [CapabilityIds.UnityBuildValidate] = true,
+            [CapabilityIds.UnityBuildStatus] = true,
+            [CapabilityIds.UnityAnimatorController] = true,
+            [CapabilityIds.UnityProfilerSnapshot] = true,
+            [CapabilityIds.UnityRuntimePlayMode] = true,
+            [CapabilityIds.UnityRuntimeInteract] = true,
+            [CapabilityIds.UnityEditorMenu] = true,
+            [CapabilityIds.UnityProjectSettings] = true,
+            [CapabilityIds.UnityScriptRecompile] = true,
+            [CapabilityIds.UnityScriptAttach] = true,
+            [CapabilityIds.UnityAssetFind] = true,
+            [CapabilityIds.UnityGameObjectComponentRemove] = true,
+            [CapabilityIds.UnityTimelineManage] = true,
+            [CapabilityIds.UnityAddressablesBuild] = true,
+            [CapabilityIds.UnityVfxManage] = true,
+            [CapabilityIds.UnityInputManage] = true,
+            [CapabilityIds.UnityEditorControl] = true,
+            [CapabilityIds.UnityShaderManage] = true,
+            [CapabilityIds.UnityRenderSettings] = true,
+            [CapabilityIds.UnityAssetCreate] = true,
+            [CapabilityIds.UnityPrefabVariant] = true,
+            [CapabilityIds.UnityBurstInspect] = true,
+            [CapabilityIds.UnityEcsInspect] = true,
+            [CapabilityIds.UnityProfilerAnalyze] = true,
+            [CapabilityIds.EditorJob] = true,
+            [CapabilityIds.EditorCancel] = true
+        };
+
+    private static void DisableCoreAdapterCapabilities(Dictionary<string, bool> capabilities)
+    {
+        DisableCapabilities(capabilities, CoreConsoleCapabilities);
+        DisableCapabilities(capabilities, CoreSceneInspectCapabilities);
+        DisableCapabilities(capabilities, CoreComponentInspectCapabilities);
+        DisableCapabilities(capabilities, CoreStage13Capabilities);
+        DisableCapabilities(capabilities, CoreStage14Capabilities);
+        DisableCapabilities(capabilities, CoreStage15Capabilities);
+        DisableCapabilities(capabilities, CoreStage26Capabilities);
+    }
+
+    private static void DisableCapabilities(Dictionary<string, bool> capabilities, IReadOnlyList<string> keys)
+    {
+        foreach (var key in keys)
+        {
+            capabilities[key] = false;
+        }
+    }
+
+    private async Task ProbeToolAvailabilityAsync(
+        string projectPath,
+        int timeoutMilliseconds,
+        string toolName,
+        Dictionary<string, bool> capabilities,
+        IReadOnlyList<string> targetCapabilities,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var invocation = CreateInvocation(
+                projectPath,
+                timeoutMilliseconds,
+                "tool",
+                "schema",
+                toolName);
+            var processResult = await _runner.RunAsync(invocation, cancellationToken)
+                .ConfigureAwait(false);
+            if (AkioCoreEnvelopeProtocol.IsUnknownTool(processResult, toolName)
+                || (processResult.ExitCode != 0 && !HasToolSchemaData(processResult.Stdout, toolName)))
+            {
+                DisableCapabilities(capabilities, targetCapabilities);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+        }
+    }
+
+    private static string? TryReadPackageVersion(string packageJsonPath)
+    {
+        try
+        {
+            if (!File.Exists(packageJsonPath))
+            {
+                return null;
+            }
+
+            using var doc = JsonDocument.Parse(File.ReadAllText(packageJsonPath));
+            if (doc.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                var version = GetString(doc.RootElement, "version");
+                return string.IsNullOrWhiteSpace(version) ? null : version.Trim();
+            }
+        }
+        catch
+        {
+        }
+
+        return null;
+    }
+
+    private static bool TryParseSemVer(string? rawVersion, out Version? version)
+    {
+        version = null;
+        if (string.IsNullOrWhiteSpace(rawVersion))
+        {
+            return false;
+        }
+
+        var trimmed = rawVersion.Trim();
+        var dashIndex = trimmed.IndexOf('-');
+        if (dashIndex >= 0)
+        {
+            trimmed = trimmed[..dashIndex];
+        }
+
+        return Version.TryParse(trimmed, out version);
     }
 
     public async Task<EditorStatus> GetStatusAsync(
@@ -800,6 +1086,8 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         {
             job.TryRequestCancellation();
         }
+
+        _validatedSchemas.Clear();
     }
 
     private void ThrowIfDisposed()
@@ -3863,6 +4151,13 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         CancellationToken cancellationToken,
         bool validateDependencySchema)
     {
+        var cacheKey = new SchemaCacheKey(projectPath, toolName, expectedMutating, validateDependencySchema);
+        var now = DateTimeOffset.UtcNow;
+        if (_validatedSchemas.TryGetValue(cacheKey, out var expiresAt) && expiresAt > now)
+        {
+            return;
+        }
+
         var invocation = CreateInvocation(
             projectPath,
             timeoutMilliseconds,
@@ -3874,6 +4169,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         if (validateDependencySchema)
         {
             AkioAssetDependenciesProtocol.ValidateSchema(processResult, ToolSchemaStage);
+            _validatedSchemas[cacheKey] = DateTimeOffset.UtcNow + SchemaCacheTtl;
             return;
         }
 
@@ -3935,6 +4231,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
 
         using var document = AkioCliProtocol.ParseSuccess(processResult, ToolSchemaStage);
         ValidateToolSchemaDocument(document, toolName, expectedMutating);
+        _validatedSchemas[cacheKey] = DateTimeOffset.UtcNow + SchemaCacheTtl;
     }
 
     private async Task<bool> EnsureProbeToolSchemaOrFallbackAsync(
@@ -3944,6 +4241,13 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         int timeoutMilliseconds,
         CancellationToken cancellationToken)
     {
+        var cacheKey = new SchemaCacheKey(projectPath, toolName, expectedMutating, false);
+        var now = DateTimeOffset.UtcNow;
+        if (_validatedSchemas.TryGetValue(cacheKey, out var expiresAt) && expiresAt > now)
+        {
+            return true;
+        }
+
         var invocation = CreateInvocation(
             projectPath,
             timeoutMilliseconds,
@@ -3953,20 +4257,38 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         var processResult = await _runner.RunAsync(invocation, cancellationToken)
             .ConfigureAwait(false);
 
-        var combinedOutput = (processResult.Stdout ?? string.Empty) + "\n" + (processResult.Stderr ?? string.Empty);
         if (AkioCoreEnvelopeProtocol.IsUnknownTool(processResult, toolName)
-            || (processResult.ExitCode == 2
-                && (combinedOutput.Contains("Unknown tool", StringComparison.OrdinalIgnoreCase)
-                    || combinedOutput.Contains("not found", StringComparison.OrdinalIgnoreCase)
-                    || combinedOutput.Contains("not registered", StringComparison.OrdinalIgnoreCase)
-                    || combinedOutput.Contains(ErrorCodes.InvalidArgument, StringComparison.OrdinalIgnoreCase))))
+            || (processResult.ExitCode == 2 && !HasToolSchemaData(processResult.Stdout, toolName)))
         {
             return false;
         }
 
         using var document = AkioCliProtocol.ParseSuccess(processResult, ToolSchemaStage);
         ValidateToolSchemaDocument(document, toolName, expectedMutating);
+        _validatedSchemas[cacheKey] = DateTimeOffset.UtcNow + SchemaCacheTtl;
         return true;
+    }
+
+    private static bool HasToolSchemaData(string? stdout, string toolName)
+    {
+        if (string.IsNullOrWhiteSpace(stdout))
+        {
+            return false;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(stdout.Trim().TrimStart('\uFEFF'));
+            var root = document.RootElement;
+            return root.ValueKind == JsonValueKind.Object
+                && root.TryGetProperty("data", out var data)
+                && data.ValueKind == JsonValueKind.Object
+                && string.Equals(GetString(data, "name"), toolName, StringComparison.Ordinal);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     private static void ValidateToolSchemaDocument(

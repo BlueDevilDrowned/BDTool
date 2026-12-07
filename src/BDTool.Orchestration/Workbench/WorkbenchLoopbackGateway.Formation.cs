@@ -11,6 +11,9 @@ namespace BDTool.Orchestration.Workbench;
 
 public sealed partial class WorkbenchLoopbackGateway
 {
+    private const int MaxSubagentDispatchDepth = 2;
+    private static readonly TimeSpan SubagentTurnTimeout = TimeSpan.FromMinutes(3);
+    private static readonly AsyncLocal<int> s_subagentDispatchDepth = new();
     private readonly FileWorkspaceLeaseService _leaseService = new();
 
     private async Task<WorkbenchSeatSubagentsResponseDto> ReadSeatSubagentsAsync(
@@ -511,6 +514,287 @@ public sealed partial class WorkbenchLoopbackGateway
         }
 
         return QueueMessage(targetSeatId, body);
+    }
+
+    private async Task<string> DispatchSubagentFromTurnAsync(
+        string callerSeatId,
+        string requestedSeatId,
+        string prompt,
+        string? role,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(prompt))
+        {
+            return JsonSerializer.Serialize(new { status = "failed", error = "prompt 不能为空" }, WorkbenchJson.Options);
+        }
+
+        if (s_subagentDispatchDepth.Value >= MaxSubagentDispatchDepth)
+        {
+            return JsonSerializer.Serialize(new
+            {
+                status = "failed",
+                error = "已达到子智能体最大嵌套深度限制"
+            }, WorkbenchJson.Options);
+        }
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(SubagentTurnTimeout);
+
+        WorkbenchSeatSessionDto? targetSeat = null;
+        try
+        {
+            targetSeat = await ResolveOrCreateSubagentTargetSeatAsync(
+                callerSeatId,
+                requestedSeatId,
+                role,
+                timeoutCts.Token).ConfigureAwait(false);
+
+            if (string.Equals(targetSeat.Id, callerSeatId, StringComparison.Ordinal))
+            {
+                return JsonSerializer.Serialize(new
+                {
+                    status = "failed",
+                    seatId = targetSeat.Id,
+                    error = "不能将子任务派发给当前正在执行的席位自身"
+                }, WorkbenchJson.Options);
+            }
+
+            var requestBody = JsonSerializer.SerializeToElement(new
+            {
+                clientRequestId = "sub-" + Guid.NewGuid().ToString("N")[..12],
+                prompt
+            });
+
+            Task? completion;
+            string turnId;
+            var previousDepth = s_subagentDispatchDepth.Value;
+            s_subagentDispatchDepth.Value = previousDepth + 1;
+            try
+            {
+                (_, completion, turnId) = QueueMessageWithTurn(targetSeat.Id, requestBody);
+            }
+            finally
+            {
+                s_subagentDispatchDepth.Value = previousDepth;
+            }
+
+            if (completion is not null)
+            {
+                await completion.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+            }
+
+            List<WorkbenchTranscriptItemDto> items;
+            List<WorkbenchCommandReceiptDto> receipts;
+            WorkbenchSeatSessionDto latestSeat;
+            lock (_seatGate)
+            {
+                items = _store.ListItems(targetSeat.Id);
+                receipts = _store.ListReceipts(targetSeat.Id);
+                latestSeat = _store.FindSeat(targetSeat.Id) ?? targetSeat;
+            }
+
+            var receipt = receipts.LastOrDefault(r => string.Equals(r.TurnId, turnId, StringComparison.Ordinal));
+            var assistantMessage = items.LastOrDefault(i =>
+                string.Equals(i.TurnId, turnId, StringComparison.Ordinal)
+                && string.Equals(i.Kind, "assistantMessage", StringComparison.Ordinal));
+            var errorItem = items.LastOrDefault(i =>
+                string.Equals(i.TurnId, turnId, StringComparison.Ordinal)
+                && string.Equals(i.Kind, "systemNotice", StringComparison.Ordinal)
+                && string.Equals(i.Status, "failed", StringComparison.Ordinal));
+
+            var terminalState = receipt?.State ?? "completed";
+            var isFailed = !string.Equals(terminalState, "completed", StringComparison.OrdinalIgnoreCase);
+            var errorMessage = isFailed
+                ? (!string.IsNullOrWhiteSpace(receipt?.ErrorMessage) ? receipt.ErrorMessage : errorItem?.Text)
+                : null;
+
+            return JsonSerializer.Serialize(new
+            {
+                status = isFailed ? "failed" : "completed",
+                seatId = latestSeat.Id,
+                sessionId = !string.IsNullOrWhiteSpace(latestSeat.ExternalSessionId) ? latestSeat.ExternalSessionId : latestSeat.Id,
+                turnId,
+                role = !string.IsNullOrWhiteSpace(role) ? role.Trim() : latestSeat.FormationMemberId,
+                model = latestSeat.Model,
+                output = assistantMessage?.Text ?? string.Empty,
+                error = errorMessage
+            }, WorkbenchJson.Options);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
+        {
+            return JsonSerializer.Serialize(new
+            {
+                status = "failed",
+                seatId = targetSeat?.Id,
+                sessionId = targetSeat?.ExternalSessionId ?? targetSeat?.Id,
+                error = $"子智能体席位执行超时（>{SubagentTurnTimeout.TotalSeconds:F0}s）"
+            }, WorkbenchJson.Options);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return JsonSerializer.Serialize(new
+            {
+                status = "failed",
+                seatId = targetSeat?.Id,
+                sessionId = targetSeat?.ExternalSessionId ?? targetSeat?.Id,
+                error = ex.Message
+            }, WorkbenchJson.Options);
+        }
+    }
+
+    private async Task<WorkbenchSeatSessionDto> ResolveOrCreateSubagentTargetSeatAsync(
+        string callerSeatId,
+        string requestedSeatId,
+        string? role,
+        CancellationToken cancellationToken)
+    {
+        WorkbenchSeatSessionDto callerSeat;
+        WorkbenchThreadGroupDto? group;
+        WorkbenchWorkspaceDto workspace;
+        List<WorkbenchSeatSessionDto> groupSeats;
+        HashSet<string> runningSeatIds;
+
+        lock (_seatGate)
+        {
+            callerSeat = RequireSeat(callerSeatId);
+            group = _store.FindGroup(callerSeat.GroupId);
+            workspace = RequireWorkspace(callerSeat.WorkspaceId);
+            groupSeats = group is not null ? _store.ListSeats(group.Id) : [];
+            runningSeatIds = _activeTurns.Keys.ToHashSet(StringComparer.Ordinal);
+        }
+
+        var trimmedRequested = requestedSeatId?.Trim() ?? string.Empty;
+        var trimmedRole = string.IsNullOrWhiteSpace(role) ? null : role.Trim();
+
+        // 1. Direct match against existing Workbench seats in the group (or workspace)
+        if (!string.IsNullOrWhiteSpace(trimmedRequested))
+        {
+            var directMatch = groupSeats.FirstOrDefault(s =>
+                !string.Equals(s.Id, callerSeatId, StringComparison.Ordinal)
+                && (string.Equals(s.Id, trimmedRequested, StringComparison.Ordinal)
+                    || MatchesSeatIdentity(s.FormationMemberId, trimmedRequested)));
+            if (directMatch is not null)
+            {
+                return directMatch;
+            }
+
+            if (string.Equals(trimmedRequested, callerSeatId, StringComparison.Ordinal))
+            {
+                return callerSeat;
+            }
+
+            var workspaceSeat = _store.FindSeat(trimmedRequested);
+            if (workspaceSeat is not null && string.Equals(workspaceSeat.WorkspaceId, workspace.Id, StringComparison.Ordinal))
+            {
+                return workspaceSeat;
+            }
+        }
+        else if (!string.IsNullOrWhiteSpace(trimmedRole))
+        {
+            var roleSeat = groupSeats.FirstOrDefault(s =>
+                !string.Equals(s.Id, callerSeatId, StringComparison.Ordinal)
+                && !runningSeatIds.Contains(s.Id)
+                && (MatchesSeatIdentity(s.FormationMemberId, trimmedRole)
+                    || string.Equals(s.Title, trimmedRole, StringComparison.OrdinalIgnoreCase)));
+            if (roleSeat is not null)
+            {
+                return roleSeat;
+            }
+        }
+
+        // 2. Match against Formation / group subagent cards (materializing a seat if needed)
+        var snapshot = await ReadSeatSubagentsAsync(callerSeatId, cancellationToken).ConfigureAwait(false);
+        WorkbenchSeatSubagentCardDto? matchedCard = null;
+        if (!string.IsNullOrWhiteSpace(trimmedRequested))
+        {
+            matchedCard = snapshot.Cards.FirstOrDefault(c =>
+                string.Equals(c.Id, trimmedRequested, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(c.SeatId, trimmedRequested, StringComparison.Ordinal)
+                || string.Equals(c.Id, "formation:" + trimmedRequested, StringComparison.OrdinalIgnoreCase)
+                || MatchesSeatIdentity(c.Id, trimmedRequested));
+        }
+        else if (!string.IsNullOrWhiteSpace(trimmedRole))
+        {
+            matchedCard = snapshot.Cards.FirstOrDefault(c =>
+                !string.Equals(c.SeatId, callerSeatId, StringComparison.Ordinal)
+                && !string.Equals(c.State, "running", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(c.Role, trimmedRole, StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (matchedCard is not null)
+        {
+            var resolvedSeatId = matchedCard.SeatId;
+            if (string.IsNullOrWhiteSpace(resolvedSeatId))
+            {
+                await EnsureSubagentSeatSessionAsync(callerSeatId, matchedCard.Id, cancellationToken).ConfigureAwait(false);
+                var after = await ReadSeatSubagentsAsync(callerSeatId, cancellationToken).ConfigureAwait(false);
+                resolvedSeatId = after.Cards.FirstOrDefault(c =>
+                    string.Equals(c.Id, matchedCard.Id, StringComparison.Ordinal))?.SeatId;
+            }
+
+            if (!string.IsNullOrWhiteSpace(resolvedSeatId))
+            {
+                var materialized = _store.FindSeat(resolvedSeatId);
+                if (materialized is not null)
+                {
+                    return materialized;
+                }
+            }
+        }
+
+        // 3. Spawn an isolated worker seat in the caller's workspace & group
+        var effectiveDir = !string.IsNullOrWhiteSpace(callerSeat.WorkingDirectory) && Directory.Exists(callerSeat.WorkingDirectory)
+            ? callerSeat.WorkingDirectory
+            : workspace.RootPath;
+        var memberLabel = !string.IsNullOrWhiteSpace(trimmedRequested)
+            ? trimmedRequested
+            : (!string.IsNullOrWhiteSpace(trimmedRole) ? trimmedRole : "worker-" + Guid.NewGuid().ToString("N")[..6]);
+        var workerTitle = !string.IsNullOrWhiteSpace(trimmedRole)
+            ? $"{RoleDisplayName(trimmedRole)} ({memberLabel})"
+            : $"子智能体 ({memberLabel})";
+
+        var backendId = WorkbenchWorkspaceStore.MapWireToBackend(callerSeat.Provider, callerSeat.InstanceId);
+        var (wireProvider, wireInstanceId) = WorkbenchWorkspaceStore.MapBackendToWire(backendId);
+        var (profId, _) = ResolveModelSelection(callerSeat.Model, null);
+        var permission = WorkbenchWorkspaceStore.MapWireToPermission(callerSeat.PermissionMode);
+        var createdSession = _agentWorkbench.CreateSession(
+            effectiveDir,
+            workerTitle,
+            backendId,
+            profId ?? string.Empty,
+            permission);
+
+        var now = DateTimeOffset.UtcNow;
+        var targetGroupId = group?.Id ?? callerSeat.GroupId;
+        var workerSeat = new WorkbenchSeatSessionDto(
+            createdSession.SessionId,
+            targetGroupId,
+            workspace.Id,
+            wireProvider,
+            wireInstanceId,
+            createdSession.SessionId,
+            workerTitle,
+            callerSeat.Model,
+            callerSeat.Thinking,
+            "workbench",
+            memberLabel,
+            WorkbenchWorkspaceStore.MapPermissionToWire(permission),
+            false,
+            null,
+            effectiveDir,
+            false,
+            false,
+            0,
+            now,
+            now);
+
+        lock (_seatGate)
+        {
+            var events = new List<WorkbenchEventEnvelopeDto>();
+            var saved = AppendSeatLocked(workerSeat, events);
+            PublishEvents(events);
+            return saved;
+        }
     }
 
     private (int ActiveFormations, int AttentionCount, int RunningSubagents) ComputeFormationActivityCountsLocked()

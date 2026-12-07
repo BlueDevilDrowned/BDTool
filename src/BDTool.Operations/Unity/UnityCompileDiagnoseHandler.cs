@@ -128,17 +128,24 @@ public sealed class UnityCompileDiagnoseHandler : IOperationHandler
             return;
         }
 
+        var isDegradedState = string.Equals(status.State, "degraded", StringComparison.OrdinalIgnoreCase);
+
         var consoleStatus = await EditorConsoleStatusProbe.TryReadConsoleStatusAsync(
             editor,
             diagnoseReq.ProjectPath,
             cancellationToken).ConfigureAwait(false);
         if (consoleStatus is null)
         {
+            if (isDegradedState)
+            {
+                diagnoseReq.LiveCompilationFailed = true;
+            }
+
             return;
         }
 
         diagnoseReq.LiveCompilationFailed = consoleStatus.CompilationFailed
-            ?? (consoleStatus.Errors > 0 ? true : null);
+            ?? (consoleStatus.Errors > 0 || isDegradedState ? true : null);
         if (diagnoseReq.LiveCompilationFailed == true || consoleStatus.Errors > 0)
         {
             var consoleLogs = await EditorConsoleStatusProbe.TryReadConsoleErrorsAsync(

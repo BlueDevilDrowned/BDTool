@@ -617,8 +617,15 @@ public static class FormationWorkspaceScopeGuard
         try
         {
             var normalizedScope = PathPolicy.NormalizeRelativePath(scope);
-            return string.Equals(path, normalizedScope, PathPolicy.PathComparison)
-                || path.StartsWith(normalizedScope + "/", PathPolicy.PathComparison);
+            if (string.Equals(path, normalizedScope, PathPolicy.PathComparison)
+                || path.StartsWith(normalizedScope + "/", PathPolicy.PathComparison))
+            {
+                return true;
+            }
+
+            return normalizedScope.Length > 0
+                && path.EndsWith(".meta", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(path, normalizedScope + ".meta", PathPolicy.PathComparison);
         }
         catch (PathPolicyException)
         {

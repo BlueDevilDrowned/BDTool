@@ -7,7 +7,9 @@ using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using BDTool.Contracts;
+using BDTool.Contracts.Errors;
 using BDTool.Contracts.Jobs;
+using BDTool.Contracts.Operations;
 using BDTool.Core.IO;
 using BDTool.Core.Projects;
 
@@ -150,6 +152,11 @@ public sealed class FileJobStore : IJobStore
                     continue;
                 }
 
+                if (!query.IncludeNoise && IsNoiseRecord(record))
+                {
+                    continue;
+                }
+
                 items.Add(record);
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException)
@@ -213,6 +220,33 @@ public sealed class FileJobStore : IJobStore
         {
             throw new InvalidOperationException("Job 文件不能是符号链接或联接点。");
         }
+    }
+
+    private static readonly HashSet<string> s_preExecutionErrorCodes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ErrorCodes.InvalidArgument,
+        ErrorCodes.PreconditionFailed,
+        "LEASE_REQUIRED",
+        "PERMISSION_DENIED",
+        ErrorCodes.CapabilityUnsupported,
+        ErrorCodes.NotFound
+    };
+
+    private static bool IsNoiseRecord(JobRecord record)
+    {
+        var isTerminal = record.Status is not (OperationStatus.Queued or OperationStatus.Running);
+        if (!isTerminal)
+        {
+            return false;
+        }
+
+        if (!JobRecordingRules.IsJobBearingOperationId(record.OperationId))
+        {
+            return true;
+        }
+
+        return !string.IsNullOrWhiteSpace(record.ErrorCode)
+            && s_preExecutionErrorCodes.Contains(record.ErrorCode.Trim());
     }
 
     private static JsonSerializerOptions CreateJsonOptions()

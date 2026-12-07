@@ -713,6 +713,20 @@ internal static class FormationStateMachine
         formation.BlockedReason = reason;
     }
 
+    public static void PauseFormation(FormationData formation)
+    {
+        EnsureFormationStatus(formation, FormationStatuses.InProgress, "只有 InProgress Formation 可以暂停。");
+        formation.Status = FormationStatuses.Paused;
+        formation.BlockedReason = "PAUSED_BY_USER";
+    }
+
+    public static void ResumeFormation(FormationData formation)
+    {
+        EnsureFormationStatus(formation, FormationStatuses.Paused, "只有 Paused Formation 可以恢复。");
+        formation.Status = FormationStatuses.InProgress;
+        formation.BlockedReason = string.Empty;
+    }
+
     public static void Archive(FormationData formation)
     {
         if (formation.Status is not FormationStatuses.Completed

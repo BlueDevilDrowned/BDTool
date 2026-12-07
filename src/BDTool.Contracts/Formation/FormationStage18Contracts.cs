@@ -30,6 +30,8 @@ namespace BDTool.Contracts.Formation
     {
         public string? FormationId { get; set; }
         public int ActiveFormationCount { get; set; }
+        public int CompletedCount { get; set; }
+        public int PausedCount { get; set; }
         public List<FormationData> Formations { get; set; } = new List<FormationData>();
         public List<WorkspaceLeaseEntry> ActiveLeases { get; set; } = new List<WorkspaceLeaseEntry>();
         public List<FormationCollaborationEvent> CollaborationTrace { get; set; } = new List<FormationCollaborationEvent>();
@@ -92,6 +94,19 @@ namespace BDTool.Contracts.Formation
         public List<string> ArtifactPaths { get; set; } = new List<string>();
         public bool UnityZeroErrorsVerified { get; set; }
         public List<string> UnverifiedItems { get; set; } = new List<string>();
+        public string Message { get; set; } = string.Empty;
+    }
+
+    public sealed class FormationPauseResumeData
+    {
+        public string Action { get; set; } = string.Empty;
+        public string FormationId { get; set; } = string.Empty;
+        public string PreviousStatus { get; set; } = string.Empty;
+        public string Status { get; set; } = string.Empty;
+        public string Reason { get; set; } = string.Empty;
+        public bool DryRun { get; set; }
+        public bool Executed { get; set; }
+        public bool Replayed { get; set; }
         public string Message { get; set; } = string.Empty;
     }
 }

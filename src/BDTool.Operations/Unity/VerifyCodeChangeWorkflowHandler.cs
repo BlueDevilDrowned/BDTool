@@ -11,6 +11,7 @@ using BDTool.Contracts.Jobs;
 using BDTool.Contracts.Operations;
 using BDTool.Contracts.Projects;
 using BDTool.Contracts.Unity;
+using BDTool.Core.Unity;
 using BDTool.Operations.Handlers;
 using BDTool.Operations.Input;
 using BDTool.Operations.Projects;
@@ -23,7 +24,8 @@ namespace BDTool.Operations.Unity;
 /// </summary>
 public sealed class VerifyCodeChangeWorkflowHandler(
     IJobStore? jobStore = null,
-    IUnityOfflineCompileDiagnosticService? diagnosticService = null) : IOperationHandler
+    IUnityOfflineCompileDiagnosticService? diagnosticService = null,
+    UnityPerformanceAnalysisService? performanceService = null) : IOperationHandler
 {
     public const string StableOperationId = "workflow.verify-code-change";
     private static readonly string[] s_allowed =
@@ -38,12 +40,17 @@ public sealed class VerifyCodeChangeWorkflowHandler(
         "testFilter",
         "testFilterType",
         "includeExplicit",
-        "timeoutSeconds"
+        "timeoutSeconds",
+        "parsePerformance",
+        "resultsXmlPath",
+        "baselinePath",
+        "regressionThresholdPercent"
     ];
 
     private static readonly JsonSerializerOptions s_jsonOptions = new(JsonSerializerDefaults.Web);
     private readonly IJobStore? _jobStore = jobStore;
     private readonly IUnityOfflineCompileDiagnosticService? _diagnosticService = diagnosticService;
+    private readonly UnityPerformanceAnalysisService _performanceService = performanceService ?? new UnityPerformanceAnalysisService();
 
     public string OperationId => StableOperationId;
 
@@ -66,6 +73,10 @@ public sealed class VerifyCodeChangeWorkflowHandler(
         string testFilterType;
         bool includeExplicit;
         int timeoutSeconds;
+        bool parsePerformance;
+        string? resultsXmlPath;
+        string? baselinePath;
+        double regressionThresholdPercent;
 
         try
         {
@@ -95,6 +106,18 @@ public sealed class VerifyCodeChangeWorkflowHandler(
             if (timeoutSeconds is < 5 or > 600)
             {
                 throw new OperationInputException("timeoutSeconds 必须在 5 到 600 之间。");
+            }
+
+            parsePerformance = OperationInputParser.GetBoolean(root, "parsePerformance", false);
+            resultsXmlPath = OperationInputParser.GetNullableString(root, "resultsXmlPath")?.Trim();
+            baselinePath = OperationInputParser.GetNullableString(root, "baselinePath")?.Trim();
+            regressionThresholdPercent = 10.0;
+            if (root.TryGetProperty("regressionThresholdPercent", out var regEl) && regEl.ValueKind != JsonValueKind.Null)
+            {
+                if (regEl.ValueKind != JsonValueKind.Number || !regEl.TryGetDouble(out regressionThresholdPercent) || regressionThresholdPercent < 0)
+                {
+                    throw new OperationInputException("regressionThresholdPercent 必须是非负数值。");
+                }
             }
         }
         catch (OperationInputException ex)
@@ -296,10 +319,87 @@ public sealed class VerifyCodeChangeWorkflowHandler(
                 Status = "completed",
                 Detail = $"Unity 测试通过（{data.TestPassedCount}/{data.TestTotalCount}）。"
             });
+
+            if (data.TestsPassed == true
+                && (parsePerformance || !string.IsNullOrWhiteSpace(resultsXmlPath) || !string.IsNullOrWhiteSpace(baselinePath)))
+            {
+                var perfRes = await _performanceService.ParsePerformanceTestsAsync(
+                    request.ProjectPath,
+                    resultsXmlPath,
+                    baselinePath,
+                    regressionThresholdPercent,
+                    cancellationToken).ConfigureAwait(false);
+                warnings.AddRange(perfRes.Warnings);
+                if (perfRes.Status != OperationStatus.Completed || perfRes.Data is null)
+                {
+                    data.FailedStage = "tests-parse-performance";
+                    var perfErrMsg = perfRes.Errors.Count > 0
+                        ? perfRes.Errors[0].Message
+                        : "解析性能测试基线失败。";
+                    data.Steps.Add(new WorkflowVerifyStepData
+                    {
+                        Step = "tests-parse-performance",
+                        Status = "failed",
+                        Detail = perfErrMsg
+                    });
+                    data.Summary = $"编译与测试通过，但性能基准解析失败：{perfErrMsg}";
+                    var perfErrorResult = new OperationResult<WorkflowVerifyCodeChangeData>
+                    {
+                        Status = perfRes.Status == OperationStatus.Cancelled ? OperationStatus.Cancelled : OperationStatus.Failed,
+                        Data = data,
+                        Warnings = warnings,
+                        Artifacts = artifacts
+                    };
+                    perfErrorResult.Errors.AddRange(perfRes.Errors.Count > 0
+                        ? perfRes.Errors
+                        : new[]
+                        {
+                            new KernelError
+                            {
+                                Code = ErrorCodes.ExecutionFailed,
+                                Stage = "tests-parse-performance",
+                                Message = data.Summary,
+                                Retryable = false
+                            }
+                        });
+                    return perfErrorResult;
+                }
+
+                data.PerformanceResult = perfRes.Data;
+                var perfFailed = perfRes.Data.HasRegression || !perfRes.Data.ThresholdPassed;
+                data.Steps.Add(new WorkflowVerifyStepData
+                {
+                    Step = "tests-parse-performance",
+                    Status = perfFailed ? "failed" : "completed",
+                    Detail = perfRes.Data.Message
+                });
+                if (perfFailed)
+                {
+                    data.FailedStage = "tests-parse-performance";
+                    data.Summary = $"编译与测试通过，但性能基准校验未通过：{perfRes.Data.Message}";
+                    var perfGateFail = new OperationResult<WorkflowVerifyCodeChangeData>
+                    {
+                        Status = OperationStatus.Failed,
+                        Data = data,
+                        Warnings = warnings,
+                        Artifacts = artifacts
+                    };
+                    perfGateFail.Errors.Add(new KernelError
+                    {
+                        Code = ErrorCodes.ExecutionFailed,
+                        Stage = "tests-parse-performance",
+                        Message = data.Summary,
+                        Retryable = false
+                    });
+                    return perfGateFail;
+                }
+            }
         }
 
         data.Summary = runTests
-            ? $"代码变更验证通过：编译零报错，Unity {testMode} 测试 {data.TestPassedCount}/{data.TestTotalCount} 通过。"
+            ? (data.PerformanceResult is not null
+                ? $"代码变更验证通过：编译零报错，Unity {testMode} 测试 {data.TestPassedCount}/{data.TestTotalCount} 通过，性能基准解析通过（样本组={data.PerformanceResult.SampleGroupCount}）。"
+                : $"代码变更验证通过：编译零报错，Unity {testMode} 测试 {data.TestPassedCount}/{data.TestTotalCount} 通过。")
             : "代码变更验证通过：Unity 脚本编译零报错。";
 
         var proof = new ProofData { Algorithm = "sha256" };

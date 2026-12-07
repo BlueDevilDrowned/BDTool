@@ -1,3 +1,4 @@
+using System;
 using BDTool.UnityCore;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -53,6 +54,7 @@ namespace BDTool.UnityAdapter.Akio
                 return Ok(new AddressablesManageService().Execute(req));
             }
             catch (UnityCoreException ex) { return CoreErrorMapper.ToEnvelope(ex); }
+            catch (Exception ex) { return CoreErrorMapper.ToUnexpectedEnvelope(ex); }
         }
 
         [UnityCliTool(
@@ -68,6 +70,7 @@ namespace BDTool.UnityAdapter.Akio
                 return Ok(new InputActionsManageService().Execute(req));
             }
             catch (UnityCoreException ex) { return CoreErrorMapper.ToEnvelope(ex); }
+            catch (Exception ex) { return CoreErrorMapper.ToUnexpectedEnvelope(ex); }
         }
 
         [UnityCliTool(
@@ -83,6 +86,7 @@ namespace BDTool.UnityAdapter.Akio
                 return Ok(new TimelineManageService().Execute(req));
             }
             catch (UnityCoreException ex) { return CoreErrorMapper.ToEnvelope(ex); }
+            catch (Exception ex) { return CoreErrorMapper.ToUnexpectedEnvelope(ex); }
         }
 
         [UnityCliTool(
@@ -98,6 +102,7 @@ namespace BDTool.UnityAdapter.Akio
                 return Ok(new VfxManageService().Execute(req));
             }
             catch (UnityCoreException ex) { return CoreErrorMapper.ToEnvelope(ex); }
+            catch (Exception ex) { return CoreErrorMapper.ToUnexpectedEnvelope(ex); }
         }
 
         [UnityCliTool(
@@ -113,6 +118,7 @@ namespace BDTool.UnityAdapter.Akio
                 return Ok(new SceneModifyService().Execute(req));
             }
             catch (UnityCoreException ex) { return CoreErrorMapper.ToEnvelope(ex); }
+            catch (Exception ex) { return CoreErrorMapper.ToUnexpectedEnvelope(ex); }
         }
     }
 }

@@ -354,6 +354,30 @@ public sealed class FileFormationService : IFormationService
                 request.ReactivateTimedOut),
             cancellationToken);
 
+    public Task<OperationResult<FormationCommandData>> PauseFormationAsync(
+        TaskCommandRequest request,
+        CancellationToken cancellationToken) =>
+        MutateAsync(
+            request.FormationId,
+            request.RequestId,
+            FormationRequestCommands.PauseFormation,
+            request.FormationId,
+            request,
+            FormationStateMachine.PauseFormation,
+            cancellationToken);
+
+    public Task<OperationResult<FormationCommandData>> ResumeFormationAsync(
+        TaskCommandRequest request,
+        CancellationToken cancellationToken) =>
+        MutateAsync(
+            request.FormationId,
+            request.RequestId,
+            FormationRequestCommands.ResumeFormation,
+            request.FormationId,
+            request,
+            FormationStateMachine.ResumeFormation,
+            cancellationToken);
+
     private async Task<OperationResult<FormationTimeoutConvergenceData>> ConvergeTimedOutFormationsCoreAsync(
         string? formationId,
         CancellationToken cancellationToken)

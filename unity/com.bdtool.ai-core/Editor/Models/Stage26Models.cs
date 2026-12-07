@@ -300,6 +300,10 @@ namespace BDTool.UnityCore
         public double P99FrameMs;
         public double AverageFps;
         public double TotalGcAllocKb;
+        public bool? IsPlaying;
+        public bool? LiveSamplingValid;
+        public double? HeapMonoUsedKb;
+        public double? TotalAllocatedMemoryKb;
         public bool ThresholdPassed = true;
         public List<string> ThresholdViolations = new List<string>();
         public List<ProfilerMarkerSummaryModel> TopMarkers = new List<ProfilerMarkerSummaryModel>();

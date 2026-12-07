@@ -22,6 +22,7 @@ namespace BDTool.Contracts.Projects
         public ProjectActivityLimits ActivityLimits { get; set; } = new ProjectActivityLimits();
         public ProjectWorkflowGuidance? WorkflowGuidance { get; set; }
         public ProjectCollaborationContext? Collaboration { get; set; }
+        public List<string> AuthorizedExternalRoots { get; set; } = new List<string>();
     }
 
     /// <summary>Stage 25 宿主多智能体派发能力与项目实时协作/并发锁态势。</summary>

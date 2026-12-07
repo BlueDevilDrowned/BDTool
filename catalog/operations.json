@@ -3517,6 +3517,12 @@
           "glob": {
             "type": "string"
           },
+          "relativePath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "maxResults": {
             "type": "integer"
           },
@@ -3638,7 +3644,7 @@
       "implemented": true,
       "milestone": "M1",
       "availability": "available",
-      "notes": "空或全空白 query 返回 INVALID_ARGUMENT；排除 .git/.bdtool/bin/obj/Library/Temp/Logs/UserSettings/node_modules/.vs；maxResults 先收敛到 Provider 上限，匹配最多收集有效 maxResults+1 条并继续统计 skipped，超过上限时 truncated=true；打开候选前整链复检 reparse（计入 skippedSymlink）；排序先按路径序再按 Ordinal 兜底。输入不含 projectPath，项目边界由 --project/绑定根决定。"
+      "notes": "空或全空白 query 返回 INVALID_ARGUMENT；支持可选 relativePath 限定搜索起始子目录（不存在返回 NOT_FOUND）；排除 .git/.bdtool/bin/obj/Library/Temp/Logs/UserSettings/node_modules/.vs；maxResults 先收敛到 Provider 上限，匹配最多收集有效 maxResults+1 条并继续统计 skipped，超过上限时 truncated=true；打开候选前整链复检 reparse（计入 skippedSymlink）；排序先按路径序再按 Ordinal 兜底。输入不含 projectPath，项目边界由 --project/绑定根决定。"
     },
     {
       "id": "workspace.fingerprint",
@@ -5215,6 +5221,10 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 500
+          },
+          "includeNoise": {
+            "type": "boolean",
+            "default": false
           }
         }
       },
@@ -9923,6 +9933,10 @@
           "continueOnError": {
             "type": "boolean",
             "default": true
+          },
+          "compact": {
+            "type": "boolean",
+            "default": false
           }
         }
       },
@@ -10060,7 +10074,7 @@
       "implemented": true,
       "milestone": "S12",
       "availability": "available",
-      "notes": "批量查询优先走单次 Editor IPC（Akio bdtool_core_component_inspect_batch / Official 单次 script eval），旧版编辑器插件会自动降级回退。跨不同对象查询不同组件时，建议使用 targets[] 精确一对一配对，避免 paths[] × componentTypes[] 笛卡尔积产生无效组合。"
+      "notes": "批量查询优先走单次 Editor IPC（Akio bdtool_core_component_inspect_batch / Official 单次 script eval），旧版编辑器插件会自动降级回退。跨不同对象查询不同组件时，建议使用 targets[] 精确一对一配对，避免 paths[] × componentTypes[] 笛卡尔积产生无效组合。支持 compact=true 精简批量输出字段并默认限制单组件 50 条属性。"
     },
     {
       "id": "unity.component.add-generic",
@@ -12918,7 +12932,8 @@
       "artifacts": [],
       "implemented": true,
       "milestone": "S16",
-      "availability": "available"
+      "availability": "available",
+      "notes": "当 recursive=true 且 glob 不含路径分隔符 '/'（例如 '*.cs'）时同时按文件名匹配子目录条目；含 '/' 的 glob（如 'Scripts/**/*.cs'）按相对路径全段匹配。"
     },
     {
       "id": "workspace.move",
@@ -14398,6 +14413,13 @@
           "autoConvergeTimeouts": {
             "type": "boolean",
             "default": true
+          },
+          "compact": {
+            "type": "boolean",
+            "default": false
+          },
+          "includeCompleted": {
+            "type": "boolean"
           }
         }
       },
@@ -14433,6 +14455,14 @@
                 ]
               },
               "activeFormationCount": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "completedCount": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "pausedCount": {
                 "type": "integer",
                 "minimum": 0
               },
@@ -17542,6 +17572,27 @@
               "string",
               "null"
             ]
+          },
+          "parsePerformance": {
+            "type": "boolean",
+            "default": false
+          },
+          "resultsXmlPath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "baselinePath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "regressionThresholdPercent": {
+            "type": "number",
+            "minimum": 0,
+            "default": 10.0
           }
         }
       },
@@ -17617,6 +17668,12 @@
                 "type": "array"
               },
               "compileDiagnose": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "performanceResult": {
                 "type": [
                   "object",
                   "null"
@@ -18477,6 +18534,585 @@
       "artifacts": [],
       "implemented": true,
       "milestone": "S27",
+      "availability": "available"
+    },
+    {
+      "id": "workspace.exec",
+      "description": "在项目边界内受控执行命令行工具或工程脚本（直接参数传递避免 shell 注入，支持 dryRun 预览、超时限制与超长输出自动落盘 .bdtool/state/tool-outputs/）。",
+      "effect": "workspace-write",
+      "environment": [
+        "workspace"
+      ],
+      "requiredCapabilities": [
+        "workspace.write"
+      ],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "command"
+        ],
+        "properties": {
+          "command": {
+            "type": "string",
+            "minLength": 1
+          },
+          "args": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "workingDirectory": {
+            "type": "string",
+            "default": ""
+          },
+          "timeoutSeconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 120,
+            "default": 30
+          },
+          "dryRun": {
+            "type": "boolean",
+            "default": true
+          }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": [
+          "status",
+          "data",
+          "changedAssets",
+          "warnings",
+          "errors",
+          "artifacts",
+          "proof",
+          "next"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "data": {
+            "type": "object",
+            "required": [
+              "command",
+              "args",
+              "workingDirectory",
+              "timeoutSeconds",
+              "dryRun",
+              "executed",
+              "timedOut",
+              "durationMs",
+              "stdout",
+              "stderr",
+              "outputTruncated",
+              "message"
+            ],
+            "properties": {
+              "command": {
+                "type": "string"
+              },
+              "args": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "workingDirectory": {
+                "type": "string"
+              },
+              "timeoutSeconds": {
+                "type": "integer"
+              },
+              "dryRun": {
+                "type": "boolean"
+              },
+              "executed": {
+                "type": "boolean"
+              },
+              "exitCode": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "timedOut": {
+                "type": "boolean"
+              },
+              "durationMs": {
+                "type": "integer"
+              },
+              "stdout": {
+                "type": "string"
+              },
+              "stderr": {
+                "type": "string"
+              },
+              "outputTruncated": {
+                "type": "boolean"
+              },
+              "fullOutputPath": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "message": {
+                "type": "string"
+              }
+            }
+          },
+          "changedAssets": {
+            "type": "array"
+          },
+          "warnings": {
+            "type": "array"
+          },
+          "errors": {
+            "type": "array"
+          },
+          "artifacts": {
+            "type": "array"
+          },
+          "proof": {
+            "type": "object"
+          },
+          "next": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        }
+      },
+      "timeoutSeconds": 120,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S28",
+      "availability": "available"
+    },
+    {
+      "id": "unity.asset.import-external",
+      "description": "从用户已授权的外部只读目录（external-read-roots.json）安全预览并拷贝资产与伴随 .meta 至项目 Assets/ 目录，默认仅补缺不覆盖（overwrite=false）并检查 GUID 冲突。",
+      "effect": "workspace-write",
+      "environment": [
+        "workspace"
+      ],
+      "requiredCapabilities": [
+        "workspace.write"
+      ],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "targetFolder"
+        ],
+        "properties": {
+          "sourceRoot": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sourcePath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "relativePaths": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "glob": {
+            "type": "string",
+            "default": "**/*"
+          },
+          "targetFolder": {
+            "type": "string",
+            "pattern": "^Assets(?:/.*)?$"
+          },
+          "overwrite": {
+            "type": "boolean",
+            "default": false
+          },
+          "includeMeta": {
+            "type": "boolean",
+            "default": true
+          },
+          "dryRun": {
+            "type": "boolean",
+            "default": true
+          },
+          "holderId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": [
+          "status",
+          "data",
+          "changedAssets",
+          "warnings",
+          "errors",
+          "artifacts",
+          "proof",
+          "next"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "data": {
+            "type": "object",
+            "required": [
+              "sourceRoot",
+              "targetFolder",
+              "overwrite",
+              "includeMeta",
+              "dryRun",
+              "executed",
+              "plannedCopyCount",
+              "copiedCount",
+              "skippedCount",
+              "totalBytes",
+              "plannedFiles",
+              "copiedFiles",
+              "skippedFiles",
+              "guidConflicts",
+              "message"
+            ],
+            "properties": {
+              "sourceRoot": {
+                "type": "string"
+              },
+              "targetFolder": {
+                "type": "string"
+              },
+              "overwrite": {
+                "type": "boolean"
+              },
+              "includeMeta": {
+                "type": "boolean"
+              },
+              "dryRun": {
+                "type": "boolean"
+              },
+              "executed": {
+                "type": "boolean"
+              },
+              "plannedCopyCount": {
+                "type": "integer"
+              },
+              "copiedCount": {
+                "type": "integer"
+              },
+              "skippedCount": {
+                "type": "integer"
+              },
+              "totalBytes": {
+                "type": "integer"
+              },
+              "plannedFiles": {
+                "type": "array"
+              },
+              "copiedFiles": {
+                "type": "array"
+              },
+              "skippedFiles": {
+                "type": "array"
+              },
+              "guidConflicts": {
+                "type": "array"
+              },
+              "message": {
+                "type": "string"
+              }
+            }
+          },
+          "changedAssets": {
+            "type": "array"
+          },
+          "warnings": {
+            "type": "array"
+          },
+          "errors": {
+            "type": "array"
+          },
+          "artifacts": {
+            "type": "array"
+          },
+          "proof": {
+            "type": "object"
+          },
+          "next": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        }
+      },
+      "timeoutSeconds": 60,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S28",
+      "availability": "available"
+    },
+    {
+      "id": "formation.pause",
+      "description": "临时暂停处于 InProgress 的编队（Paused），暂缓工作区写范围拦截以便紧急修环境或修材质后恢复。",
+      "effect": "workspace-write",
+      "environment": [
+        "workspace"
+      ],
+      "requiredCapabilities": [
+        "workspace.write"
+      ],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "formationId"
+        ],
+        "properties": {
+          "formationId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reason": {
+            "type": "string"
+          },
+          "actorId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "dryRun": {
+            "type": "boolean",
+            "default": false
+          }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": [
+          "status",
+          "data",
+          "changedAssets",
+          "warnings",
+          "errors",
+          "artifacts",
+          "proof",
+          "next"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "data": {
+            "type": "object",
+            "required": [
+              "action",
+              "formationId",
+              "previousStatus",
+              "status",
+              "dryRun",
+              "executed",
+              "replayed",
+              "message"
+            ],
+            "properties": {
+              "action": {
+                "type": "string"
+              },
+              "formationId": {
+                "type": "string"
+              },
+              "previousStatus": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "dryRun": {
+                "type": "boolean"
+              },
+              "executed": {
+                "type": "boolean"
+              },
+              "replayed": {
+                "type": "boolean"
+              },
+              "message": {
+                "type": "string"
+              }
+            }
+          },
+          "changedAssets": {
+            "type": "array"
+          },
+          "warnings": {
+            "type": "array"
+          },
+          "errors": {
+            "type": "array"
+          },
+          "artifacts": {
+            "type": "array"
+          },
+          "proof": {
+            "type": "object"
+          },
+          "next": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S28",
+      "availability": "available"
+    },
+    {
+      "id": "formation.resume",
+      "description": "将处于 Paused 的编队恢复为 InProgress，重新启用编队任务推进与写范围守卫。",
+      "effect": "workspace-write",
+      "environment": [
+        "workspace"
+      ],
+      "requiredCapabilities": [
+        "workspace.write"
+      ],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "formationId"
+        ],
+        "properties": {
+          "formationId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "actorId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "dryRun": {
+            "type": "boolean",
+            "default": false
+          }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": [
+          "status",
+          "data",
+          "changedAssets",
+          "warnings",
+          "errors",
+          "artifacts",
+          "proof",
+          "next"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "data": {
+            "type": "object",
+            "required": [
+              "action",
+              "formationId",
+              "previousStatus",
+              "status",
+              "dryRun",
+              "executed",
+              "replayed",
+              "message"
+            ],
+            "properties": {
+              "action": {
+                "type": "string"
+              },
+              "formationId": {
+                "type": "string"
+              },
+              "previousStatus": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "dryRun": {
+                "type": "boolean"
+              },
+              "executed": {
+                "type": "boolean"
+              },
+              "replayed": {
+                "type": "boolean"
+              },
+              "message": {
+                "type": "string"
+              }
+            }
+          },
+          "changedAssets": {
+            "type": "array"
+          },
+          "warnings": {
+            "type": "array"
+          },
+          "errors": {
+            "type": "array"
+          },
+          "artifacts": {
+            "type": "array"
+          },
+          "proof": {
+            "type": "object"
+          },
+          "next": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S28",
       "availability": "available"
     }
   ]

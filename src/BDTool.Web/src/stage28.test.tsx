@@ -6,6 +6,7 @@ import { useStore } from 'zustand'
 import { Chat } from './components/Chat'
 import { ContextMenuProvider } from './components/ContextMenu'
 import { HomeComposer } from './components/HomeComposer'
+import { EditWorkspace } from './components/WorkspaceDialogs'
 import { createApi } from './lib/api'
 import { createWorkbench } from './store/workbenchStore'
 import { emptyTranscript } from './store/transcript'
@@ -644,6 +645,62 @@ describe('Stage 28 Flexible Workspace, Drag-Drop Contexts & Multimodal Attachmen
     expect(container.querySelector('.chat-drop-overlay')).toBeTruthy()
     fireEvent(document, new Event('dragleave', { bubbles: false }))
     expect(container.querySelector('.chat-drop-overlay')).toBeNull()
+
+    workbench.stop()
+  })
+
+  it('displays external read-only access hint in EditWorkspace and submits secondary rootPaths', async () => {
+    vi.stubGlobal('WebSocket', TestSocket)
+    stubAggregatedModelsFetch()
+
+    const secondaryDir = 'D:\\ExternalAssets'
+    const addedDir = 'D:\\ReferenceArt'
+    const project: WorkbenchWorkspace = {
+      ...workspace,
+      rootPaths: [workspace.rootPath, secondaryDir],
+    }
+    const updateWorkspace = vi.fn(async (_id: string, patch: { name?: string; rootPaths?: string[] }) => ({
+      ...project,
+      name: patch.name ?? project.name,
+      rootPath: patch.rootPaths?.[0] ?? project.rootPath,
+      rootPaths: patch.rootPaths ?? project.rootPaths,
+    }))
+    const api = {
+      ...createApi('test-tok'),
+      bootstrap: vi.fn(async () => ({ ...bootstrap, workspaces: [project], groups: [group], seats: [seat] })),
+      updateWorkspace,
+    }
+    const workbench = createWorkbench(api, () => 'ws://127.0.0.1/ws/v1?token=test')
+    const close = vi.fn()
+    const remove = vi.fn()
+
+    render(
+      <EditWorkspace
+        workbench={workbench}
+        project={project}
+        close={close}
+        remove={remove}
+      />,
+    )
+
+    const foldersGroup = screen.getByRole('group', { name: '源文件夹' })
+    const hint = foldersGroup.querySelector('.workspace-folders-hint')
+    expect(hint).toBeTruthy()
+    expect(hint!.textContent).toContain('只读外部访问权限')
+    expect(hint!.textContent).toContain('unity.asset.import-external')
+
+    fireEvent.click(within(foldersGroup).getByRole('button', { name: '手动添加路径' }))
+    fireEvent.change(within(foldersGroup).getByRole('textbox', { name: '目录路径' }), {
+      target: { value: addedDir },
+    })
+    fireEvent.click(within(foldersGroup).getByRole('button', { name: '添加路径' }))
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+
+    await waitFor(() => expect(updateWorkspace).toHaveBeenCalledWith(project.id, {
+      name: project.name,
+      rootPaths: [workspace.rootPath, secondaryDir, addedDir],
+    }))
+    expect(close).toHaveBeenCalledTimes(1)
 
     workbench.stop()
   })

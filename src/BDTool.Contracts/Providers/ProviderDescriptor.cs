@@ -138,6 +138,10 @@ namespace BDTool.Contracts.Providers
         public const string UnityEcsInspect = "unity.ecs.inspect";
         public const string UnityProfilerAnalyze = "unity.profiler.analyze";
         public const string UnityTestsParsePerformance = "unity.tests.parse-performance";
+        public const string FormationPause = "formation.pause";
+        public const string FormationResume = "formation.resume";
+        public const string WorkspaceExec = "workspace.exec";
+        public const string UnityAssetImportExternal = "unity.asset.import-external";
         public const string EditorJob = "editor.job";
         public const string EditorCancel = "editor.cancel";
     }

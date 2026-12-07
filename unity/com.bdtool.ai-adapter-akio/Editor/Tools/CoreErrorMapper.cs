@@ -1,3 +1,5 @@
+using System;
+using System.Reflection;
 using BDTool.UnityCore;
 
 namespace BDTool.UnityAdapter.Akio
@@ -11,6 +13,22 @@ namespace BDTool.UnityAdapter.Akio
                 ok = false,
                 errorCode = MapCode(exception.Code),
                 errorMessage = exception.Message
+            };
+        }
+
+        public static object ToUnexpectedEnvelope(Exception ex)
+        {
+            Exception effective = ex ?? new Exception("Unknown error");
+            while (effective is TargetInvocationException tie && tie.InnerException != null)
+            {
+                effective = tie.InnerException;
+            }
+
+            return new
+            {
+                ok = false,
+                errorCode = "EXECUTION_FAILED",
+                errorMessage = effective.GetType().Name + ": " + effective.Message
             };
         }
 

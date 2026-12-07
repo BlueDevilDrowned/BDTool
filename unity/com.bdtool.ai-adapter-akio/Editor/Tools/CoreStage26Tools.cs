@@ -1,3 +1,4 @@
+using System;
 using BDTool.UnityCore;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -48,6 +49,7 @@ namespace BDTool.UnityAdapter.Akio
         {
             try { return Ok(new EditorControlService().Execute(DeserializePayload<EditorControlRequest>(payloadJson))); }
             catch (UnityCoreException ex) { return CoreErrorMapper.ToEnvelope(ex); }
+            catch (Exception ex) { return CoreErrorMapper.ToUnexpectedEnvelope(ex); }
         }
 
         [UnityCliTool(
@@ -58,6 +60,7 @@ namespace BDTool.UnityAdapter.Akio
         {
             try { return Ok(new ShaderManageService().Execute(DeserializePayload<ShaderManageRequest>(payloadJson))); }
             catch (UnityCoreException ex) { return CoreErrorMapper.ToEnvelope(ex); }
+            catch (Exception ex) { return CoreErrorMapper.ToUnexpectedEnvelope(ex); }
         }
 
         [UnityCliTool(
@@ -68,6 +71,7 @@ namespace BDTool.UnityAdapter.Akio
         {
             try { return Ok(new RenderSettingsService().Execute(DeserializePayload<RenderSettingsRequest>(payloadJson))); }
             catch (UnityCoreException ex) { return CoreErrorMapper.ToEnvelope(ex); }
+            catch (Exception ex) { return CoreErrorMapper.ToUnexpectedEnvelope(ex); }
         }
 
         [UnityCliTool(
@@ -78,6 +82,7 @@ namespace BDTool.UnityAdapter.Akio
         {
             try { return Ok(new AssetCreateService().Execute(DeserializePayload<AssetCreateRequest>(payloadJson))); }
             catch (UnityCoreException ex) { return CoreErrorMapper.ToEnvelope(ex); }
+            catch (Exception ex) { return CoreErrorMapper.ToUnexpectedEnvelope(ex); }
         }
 
         [UnityCliTool(
@@ -88,6 +93,7 @@ namespace BDTool.UnityAdapter.Akio
         {
             try { return Ok(new PrefabVariantService().Execute(DeserializePayload<PrefabVariantRequest>(payloadJson))); }
             catch (UnityCoreException ex) { return CoreErrorMapper.ToEnvelope(ex); }
+            catch (Exception ex) { return CoreErrorMapper.ToUnexpectedEnvelope(ex); }
         }
 
         [UnityCliTool(
@@ -98,6 +104,7 @@ namespace BDTool.UnityAdapter.Akio
         {
             try { return Ok(new BurstInspectService().Execute(DeserializePayload<BurstInspectRequest>(payloadJson))); }
             catch (UnityCoreException ex) { return CoreErrorMapper.ToEnvelope(ex); }
+            catch (Exception ex) { return CoreErrorMapper.ToUnexpectedEnvelope(ex); }
         }
 
         [UnityCliTool(
@@ -108,6 +115,7 @@ namespace BDTool.UnityAdapter.Akio
         {
             try { return Ok(new EcsInspectService().Execute(DeserializePayload<EcsInspectRequest>(payloadJson))); }
             catch (UnityCoreException ex) { return CoreErrorMapper.ToEnvelope(ex); }
+            catch (Exception ex) { return CoreErrorMapper.ToUnexpectedEnvelope(ex); }
         }
 
         [UnityCliTool(
@@ -118,6 +126,7 @@ namespace BDTool.UnityAdapter.Akio
         {
             try { return Ok(new ProfilerAnalyzeService().ExecuteLive(DeserializePayload<ProfilerAnalyzeRequest>(payloadJson))); }
             catch (UnityCoreException ex) { return CoreErrorMapper.ToEnvelope(ex); }
+            catch (Exception ex) { return CoreErrorMapper.ToUnexpectedEnvelope(ex); }
         }
     }
 }

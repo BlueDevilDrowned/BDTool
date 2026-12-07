@@ -206,16 +206,16 @@ public sealed class Stage28AuditFixesPartATests : IDisposable
         Assert.False(defaultData.CompileSelfCheckExecuted);
         Assert.Equal("not-run", defaultData.CompileSelfCheckStatus);
 
-        // Verify unity package manifests were bumped to 0.3.1
+        // Verify unity package manifests were bumped to 0.3.2
         using (var corePkgDoc = JsonDocument.Parse(File.ReadAllText(Path.Combine(RepoPaths.Root, "unity", "com.bdtool.ai-core", "package.json"))))
         {
-            Assert.Equal("0.3.1", corePkgDoc.RootElement.GetProperty("version").GetString());
+            Assert.Equal("0.3.2", corePkgDoc.RootElement.GetProperty("version").GetString());
         }
 
         using (var adapterPkgDoc = JsonDocument.Parse(File.ReadAllText(Path.Combine(RepoPaths.Root, "unity", "com.bdtool.ai-adapter-akio", "package.json"))))
         {
-            Assert.Equal("0.3.1", adapterPkgDoc.RootElement.GetProperty("version").GetString());
-            Assert.Equal("0.3.1", adapterPkgDoc.RootElement.GetProperty("dependencies").GetProperty("com.bdtool.ai-core").GetString());
+            Assert.Equal("0.3.2", adapterPkgDoc.RootElement.GetProperty("version").GetString());
+            Assert.Equal("0.3.2", adapterPkgDoc.RootElement.GetProperty("dependencies").GetProperty("com.bdtool.ai-core").GetString());
         }
 
         // 1. Seed stale 0.3.0 com.bdtool.ai-core on disk with the SAME manifest reference ("file:./com.bdtool.ai-core")

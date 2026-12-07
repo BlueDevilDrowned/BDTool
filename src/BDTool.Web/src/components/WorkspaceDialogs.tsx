@@ -110,6 +110,9 @@ export function EditWorkspace({ workbench, project, close, remove }: {
         <label>项目名称<input value={name} required onChange={(event) => setName(event.target.value)} /></label>
         <div className="workspace-folders" role="group" aria-label="源文件夹">
           <strong>源文件夹</strong>
+          <p className="muted workspace-folders-hint">
+            添加到此处的辅助文件夹（非主要目录）将自动授予<strong>只读外部访问权限</strong>，供 AI 进行上下文检索及通过 <code>unity.asset.import-external</code> 补齐外部资产。
+          </p>
           <ul>
             {paths.map((path, index) => <li key={path}>
               <Folder size={17} />

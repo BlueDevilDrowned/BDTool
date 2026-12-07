@@ -41,6 +41,7 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
         "includeArrayElements",
         "maxArrayElements",
         "maxProperties",
+        "compact",
         "targets",
         "paths",
         "continueOnError"
@@ -91,6 +92,7 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
     internal sealed record ParsedInspectRequest(
         bool IsBatch,
         bool NonDefaultOnly,
+        bool Compact,
         IReadOnlyList<string> PropertyFilters,
         int RequestedMaxProperties,
         bool ContinueOnError,
@@ -125,6 +127,7 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
             var singleResult = await ExecuteSingleQueryAsync(
                 parsed.Queries[0],
                 parsed.NonDefaultOnly,
+                parsed.Compact,
                 parsed.PropertyFilters,
                 parsed.RequestedMaxProperties,
                 request,
@@ -156,6 +159,7 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
             var itemResult = await ExecuteSingleQueryAsync(
                 query,
                 parsed.NonDefaultOnly,
+                parsed.Compact,
                 parsed.PropertyFilters,
                 parsed.RequestedMaxProperties,
                 request,
@@ -226,7 +230,8 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
             failed,
             totalProps,
             firstSuccessAssetPath,
-            firstError);
+            firstError,
+            parsed.Compact);
     }
 
     private static async Task<OperationResult<UnityComponentInspectData>?> TryExecuteBatchSingleIpcAsync(
@@ -339,7 +344,8 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
             failed,
             totalProps,
             firstSuccessAssetPath ?? data.AssetOrScenePath,
-            firstError);
+            firstError,
+            parsed.Compact);
     }
 
     private static OperationResult<UnityComponentInspectData> BuildBatchOperationResult(
@@ -348,7 +354,8 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
         int failed,
         int totalProps,
         string? firstSuccessAssetPath,
-        KernelError? firstError)
+        KernelError? firstError,
+        bool compact)
     {
         var warnings = new List<KernelWarning>();
         if (failed > 0 && succeeded > 0)
@@ -360,20 +367,27 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
             });
         }
 
+        var topAssetPath = firstSuccessAssetPath ?? string.Empty;
         var batchData = new UnityComponentInspectData
         {
             TargetKind = "batch",
-            AssetOrScenePath = firstSuccessAssetPath ?? string.Empty,
+            AssetOrScenePath = topAssetPath,
             ObjectPath = "batch",
             ObjectName = "batch",
             ComponentType = "batch",
             ComponentShortName = "batch",
             PropertyCount = totalProps,
+            Compact = compact ? true : null,
             BatchCount = batchItems.Count,
             SucceededCount = succeeded,
             FailedCount = failed,
             BatchItems = batchItems
         };
+
+        if (compact)
+        {
+            ApplyCompactBatchProjection(batchData);
+        }
 
         if (succeeded == 0)
         {
@@ -401,6 +415,7 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
     private static async Task<OperationResult<UnityComponentInspectData>> ExecuteSingleQueryAsync(
         UnityComponentInspectQuery query,
         bool nonDefaultOnly,
+        bool compact,
         IReadOnlyList<string> propertyFilters,
         int requestedMaxProperties,
         OperationRequest request,
@@ -438,6 +453,10 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
             }
 
             ApplyPropertyFilters(data, propertyFilters, nonDefaultOnly, requestedMaxProperties);
+            if (compact)
+            {
+                ApplyCompactSingleProjection(data);
+            }
 
             return new OperationResult<UnityComponentInspectData>
             {
@@ -556,6 +575,7 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
             : null;
         var propertyFilters = ReadPropertyFilters(root);
         var nonDefaultOnly = OperationInputParser.GetBoolean(root, "nonDefaultOnly", false);
+        var compact = OperationInputParser.GetBoolean(root, "compact", false);
         var continueOnError = OperationInputParser.GetBoolean(root, "continueOnError", true);
 
         if (componentType is not null && componentTypes is not null)
@@ -581,7 +601,9 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
             throw new OperationInputException($"字段 maxArrayElements 必须在 0 到 {UnityComponentInspectQuery.MaximumMaxArrayElements} 之间。");
         }
 
-        var maxProperties = OperationInputParser.GetInt32(root, "maxProperties", UnityComponentInspectQuery.DefaultMaxProperties);
+        var hasMaxProperties = root.TryGetProperty("maxProperties", out var mpEl) && mpEl.ValueKind != JsonValueKind.Null;
+        var defaultMaxProperties = compact ? 50 : UnityComponentInspectQuery.DefaultMaxProperties;
+        var maxProperties = OperationInputParser.GetInt32(root, "maxProperties", defaultMaxProperties);
         if (maxProperties is < 1 or > UnityComponentInspectQuery.MaximumMaxProperties)
         {
             throw new OperationInputException($"字段 maxProperties 必须在 1 到 {UnityComponentInspectQuery.MaximumMaxProperties} 之间。");
@@ -746,7 +768,7 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
             throw new OperationInputException($"批量检查单次最多支持 {MaxBatchItems} 个目标/组件组合（当前 {queries.Count}）。");
         }
 
-        return new ParsedInspectRequest(isBatch, nonDefaultOnly, propertyFilters, maxProperties, continueOnError, queries);
+        return new ParsedInspectRequest(isBatch, nonDefaultOnly, compact, propertyFilters, maxProperties, continueOnError, queries);
     }
 
     private static void ExpandComponentQueries(
@@ -981,6 +1003,43 @@ public sealed class UnityComponentInspectHandler : IOperationHandler
             list.Add(item.GetString()!.Trim());
         }
         return list;
+    }
+
+    private static void ApplyCompactSingleProjection(UnityComponentInspectData data)
+    {
+        data.Compact = true;
+        foreach (var entry in data.Properties)
+        {
+            entry.DisplayName = null;
+        }
+    }
+
+    private static void ApplyCompactBatchProjection(UnityComponentInspectData batchData)
+    {
+        batchData.Compact = true;
+        if (batchData.BatchItems is null)
+        {
+            return;
+        }
+
+        foreach (var item in batchData.BatchItems)
+        {
+            if (string.Equals(item.AssetOrScenePath, batchData.AssetOrScenePath, StringComparison.OrdinalIgnoreCase))
+            {
+                item.AssetOrScenePath = string.Empty;
+                item.TargetKind = string.Empty;
+            }
+
+            if (!string.IsNullOrWhiteSpace(item.ObjectPath))
+            {
+                item.GlobalObjectId = null;
+            }
+
+            foreach (var entry in item.Properties)
+            {
+                entry.DisplayName = null;
+            }
+        }
     }
 
     private static void ApplyPropertyFilters(

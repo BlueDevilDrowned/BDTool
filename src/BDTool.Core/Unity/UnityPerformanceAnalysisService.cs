@@ -696,14 +696,30 @@ public sealed class UnityPerformanceAnalysisService
     {
         var data = new UnityTestsParsePerformanceData { ResultsPath = relPath };
         var lines = rawText.Split(['\r', '\n'], StringSplitOptions.None);
-        int nameIdx = 0, valIdx = 1, p95Idx = 2, maxIdx = 3, unitIdx = -1;
+        int nameIdx = 0, valIdx = 1, minIdx = -1, p50Idx = -1, p95Idx = 2, p99Idx = -1, maxIdx = 3, stdDevIdx = -1, sampleCountIdx = -1, unitIdx = -1;
         var skipCurrentTable = false;
+
+        void ResetTableState()
+        {
+            skipCurrentTable = false;
+            nameIdx = 0;
+            valIdx = 1;
+            minIdx = -1;
+            p50Idx = -1;
+            p95Idx = 2;
+            p99Idx = -1;
+            maxIdx = 3;
+            stdDevIdx = -1;
+            sampleCountIdx = -1;
+            unitIdx = -1;
+        }
+
         foreach (var rawLine in lines)
         {
             var line = rawLine.Trim();
             if (line.Length == 0)
             {
-                skipCurrentTable = false;
+                ResetTableState();
                 continue;
             }
 
@@ -716,7 +732,7 @@ public sealed class UnityPerformanceAnalysisService
                 }
 
                 var lower = cells.Select(c => c.Trim('*', '`', ' ').ToLowerInvariant()).ToArray();
-                var hasMetricValueHeader = lower.Any(h => h is "mean" or "avg" or "average" or "frametimems" or "fps" or "p95" or "p95ms" or "min" or "max" or "unit");
+                var hasMetricValueHeader = lower.Any(h => h is "mean" or "avg" or "average" or "frametimems" or "fps" or "p50" or "median" or "medianp50" or "p50ms" or "p95" or "p95ms" or "p99" or "p99ms" or "min" or "minms" or "max" or "maxms" or "stddev" or "std" or "sd" or "unit");
                 var hasMetadataHeaderKey = lower.Any(h => h is "key" or "property" or "field" or "item" or "setting" or "environment" or "param" or "parameter" or "info");
                 if (hasMetadataHeaderKey && !hasMetricValueHeader)
                 {
@@ -724,14 +740,33 @@ public sealed class UnityPerformanceAnalysisService
                     continue;
                 }
 
-                if (lower.Any(h => h is "metric" or "samplegroup" or "group" or "name" or "test" or "benchmark")
-                    && lower.Any(h => h is "value" or "mean" or "avg" or "average" or "frametimems" or "fps"))
+                var hdrNameIdx = Array.FindIndex(lower, h => h is "metric" or "samplegroup" or "group" or "name" or "test" or "benchmark");
+                var hdrValIdx = Array.FindIndex(lower, h => h is "value" or "mean" or "avg" or "average" or "frametimems" or "fps");
+                var hdrMinIdx = Array.FindIndex(lower, h => h is "min" or "minms");
+                var hdrP50Idx = Array.FindIndex(lower, h => h is "p50" or "median" or "medianp50" or "p50ms");
+                var hdrP95Idx = Array.FindIndex(lower, h => h is "p95" or "p95ms");
+                var hdrP99Idx = Array.FindIndex(lower, h => h is "p99" or "p99ms");
+                var hdrMaxIdx = Array.FindIndex(lower, h => h is "max" or "maxms");
+                if (hdrNameIdx >= 0 && (hdrValIdx >= 0 || hdrP50Idx >= 0 || hdrP95Idx >= 0 || hdrMinIdx >= 0 || hdrMaxIdx >= 0))
                 {
                     skipCurrentTable = false;
-                    nameIdx = Array.FindIndex(lower, h => h is "metric" or "samplegroup" or "group" or "name" or "test" or "benchmark");
-                    valIdx = Array.FindIndex(lower, h => h is "value" or "mean" or "avg" or "average" or "frametimems" or "fps");
-                    p95Idx = Array.FindIndex(lower, h => h is "p95" or "p95ms");
-                    maxIdx = Array.FindIndex(lower, h => h is "max" or "maxms");
+                    nameIdx = hdrNameIdx;
+                    valIdx = hdrValIdx >= 0
+                        ? hdrValIdx
+                        : hdrP50Idx >= 0
+                            ? hdrP50Idx
+                            : hdrP95Idx >= 0
+                                ? hdrP95Idx
+                                : hdrMinIdx >= 0
+                                    ? hdrMinIdx
+                                    : hdrMaxIdx;
+                    minIdx = hdrMinIdx;
+                    p50Idx = hdrP50Idx;
+                    p95Idx = hdrP95Idx;
+                    p99Idx = hdrP99Idx;
+                    maxIdx = hdrMaxIdx;
+                    stdDevIdx = Array.FindIndex(lower, h => h is "stddev" or "std" or "sd");
+                    sampleCountIdx = Array.FindIndex(lower, h => h is "samples" or "samplecount" or "count" or "n");
                     unitIdx = Array.FindIndex(lower, h => h is "unit");
                     continue;
                 }
@@ -741,7 +776,7 @@ public sealed class UnityPerformanceAnalysisService
                     continue;
                 }
 
-                if (cells.Length > Math.Max(nameIdx, valIdx))
+                if (nameIdx >= 0 && valIdx >= 0 && cells.Length > Math.Max(nameIdx, valIdx))
                 {
                     var metricName = cells[nameIdx].Trim('*', '`', ' ');
                     var rawValCell = cells[valIdx];
@@ -754,20 +789,52 @@ public sealed class UnityPerformanceAnalysisService
                         {
                             unit = cells[unitIdx].Trim();
                         }
-                        var p95 = p95Idx >= 0 && p95Idx < cells.Length && TryParseStrictMetricValue(cells[p95Idx], out var c3, out _) ? c3 : val;
-                        var max = maxIdx >= 0 && maxIdx < cells.Length && TryParseStrictMetricValue(cells[maxIdx], out var c4, out _) ? c4 : Math.Max(val, p95);
-                        data.Metrics.Add(CreateSingleMetric("MarkdownBenchmark", metricName, unit ?? InferUnitFromName(metricName), val, val, max, p95));
+
+                        var min = minIdx >= 0 && minIdx < cells.Length && TryParseStrictMetricValue(cells[minIdx], out var parsedMin, out _)
+                            ? parsedMin
+                            : val;
+                        var p50 = p50Idx >= 0 && p50Idx < cells.Length && TryParseStrictMetricValue(cells[p50Idx], out var parsedP50, out _)
+                            ? parsedP50
+                            : val;
+                        var p95 = p95Idx >= 0 && p95Idx < cells.Length && TryParseStrictMetricValue(cells[p95Idx], out var parsedP95, out _)
+                            ? parsedP95
+                            : val;
+                        var max = maxIdx >= 0 && maxIdx < cells.Length && TryParseStrictMetricValue(cells[maxIdx], out var parsedMax, out _)
+                            ? parsedMax
+                            : Math.Max(val, p95);
+                        var p99 = p99Idx >= 0 && p99Idx < cells.Length && TryParseStrictMetricValue(cells[p99Idx], out var parsedP99, out _)
+                            ? parsedP99
+                            : Math.Max(p95, max);
+                        var stdDev = stdDevIdx >= 0 && stdDevIdx < cells.Length && TryParseStrictMetricValue(cells[stdDevIdx], out var parsedStdDev, out _)
+                            ? parsedStdDev
+                            : 0.0;
+                        var sampleCount = sampleCountIdx >= 0
+                            && sampleCountIdx < cells.Length
+                            && int.TryParse(cells[sampleCountIdx].Trim('*', '`', ' '), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedSamples)
+                            && parsedSamples > 0
+                            ? parsedSamples
+                            : 1;
+
+                        data.Metrics.Add(new UnityPerformanceSampleGroupMetric
+                        {
+                            TestName = "MarkdownBenchmark",
+                            SampleGroup = metricName,
+                            Unit = unit ?? InferUnitFromName(metricName),
+                            SampleCount = sampleCount,
+                            Min = Math.Round(min, 4),
+                            Max = Math.Round(max, 4),
+                            Mean = Math.Round(val, 4),
+                            MedianP50 = Math.Round(p50, 4),
+                            P95 = Math.Round(p95, 4),
+                            P99 = Math.Round(p99, 4),
+                            StdDev = Math.Round(stdDev, 4)
+                        });
                     }
                 }
                 continue;
             }
 
-            skipCurrentTable = false;
-            nameIdx = 0;
-            valIdx = 1;
-            p95Idx = 2;
-            maxIdx = 3;
-            unitIdx = -1;
+            ResetTableState();
 
             if (line.StartsWith('#') || line.StartsWith('>') || line.StartsWith('`'))
             {

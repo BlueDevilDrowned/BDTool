@@ -189,6 +189,22 @@ namespace BDTool.Contracts.Unity
         public double P99FrameMs { get; set; }
         public double AverageFps { get; set; }
         public double TotalGcAllocKb { get; set; }
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
+        public bool? IsPlaying { get; set; }
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
+        public bool? LiveSamplingValid { get; set; }
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
+        public double? HeapMonoUsedKb { get; set; }
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
+        public double? TotalAllocatedMemoryKb { get; set; }
         public bool ThresholdPassed { get; set; } = true;
         public List<string> ThresholdViolations { get; set; } = new List<string>();
         public List<UnityProfilerMarkerSummary> TopMarkers { get; set; } = new List<UnityProfilerMarkerSummary>();

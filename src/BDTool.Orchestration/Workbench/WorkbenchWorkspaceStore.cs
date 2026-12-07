@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using BDTool.Contracts.Workbench;
 using BDTool.Core;
+using BDTool.Core.Workspace;
 
 namespace BDTool.Orchestration.Workbench;
 
@@ -38,6 +39,7 @@ public sealed class WorkbenchWorkspaceStore
     private readonly string _contextsDir;
     private readonly string _generalWorkspaceDir;
     private readonly Dictionary<string, WorkbenchWorkspaceDto> _workspaces = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, List<string>> _workspaceRootPaths = new(StringComparer.Ordinal);
     private readonly Dictionary<string, WorkbenchThreadGroupDto> _groups = new(StringComparer.Ordinal);
     private readonly Dictionary<string, WorkbenchSeatSessionDto> _seats = new(StringComparer.Ordinal);
     private readonly Dictionary<string, SeatTranscriptState> _transcripts = new(StringComparer.Ordinal);
@@ -248,6 +250,19 @@ public sealed class WorkbenchWorkspaceStore
         lock (_gate) return _workspaces.GetValueOrDefault(id);
     }
 
+    public IReadOnlyList<string> GetWorkspaceRootPaths(string workspaceId)
+    {
+        lock (_gate)
+        {
+            if (_workspaceRootPaths.TryGetValue(workspaceId, out var paths) && paths.Count > 0)
+            {
+                return paths.ToList();
+            }
+
+            return _workspaces.TryGetValue(workspaceId, out var ws) ? [ws.RootPath] : [];
+        }
+    }
+
     public WorkbenchWorkspaceDto? FindWorkspaceByPath(string rootPath)
     {
         var normalized = NormalizePath(rootPath);
@@ -262,9 +277,11 @@ public sealed class WorkbenchWorkspaceStore
         string? name,
         bool isGitRepository,
         string? defaultBranch,
-        bool pinned = false)
+        bool pinned = false,
+        IReadOnlyList<string>? rootPaths = null)
     {
-        var normalized = NormalizePath(rootPath);
+        var normalizedPaths = NormalizeRootPathList(rootPath, rootPaths);
+        var normalized = normalizedPaths[0];
         var displayName = string.IsNullOrWhiteSpace(name)
             ? (Path.GetFileName(normalized) is { Length: > 0 } leaf ? leaf : normalized)
             : name.Trim();
@@ -283,7 +300,12 @@ public sealed class WorkbenchWorkspaceStore
                     UpdatedAt = now
                 };
                 _workspaces[updated.Id] = updated;
+                if (rootPaths is { Count: > 0 } || !_workspaceRootPaths.ContainsKey(updated.Id))
+                {
+                    _workspaceRootPaths[updated.Id] = normalizedPaths;
+                }
                 SaveTopologyLocked();
+                SyncWorkspaceExternalReadRootsLocked(updated.Id, skipIfEmptyAndMissing: true);
                 return updated;
             }
 
@@ -297,12 +319,18 @@ public sealed class WorkbenchWorkspaceStore
                 now,
                 now);
             _workspaces[created.Id] = created;
+            _workspaceRootPaths[created.Id] = normalizedPaths;
             SaveTopologyLocked();
+            SyncWorkspaceExternalReadRootsLocked(created.Id, skipIfEmptyAndMissing: true);
             return created;
         }
     }
 
-    public WorkbenchWorkspaceDto UpdateWorkspace(string workspaceId, string? name, bool? pinned)
+    public WorkbenchWorkspaceDto UpdateWorkspace(
+        string workspaceId,
+        string? name,
+        bool? pinned,
+        IReadOnlyList<string>? rootPaths = null)
     {
         lock (_gate)
         {
@@ -311,14 +339,27 @@ public sealed class WorkbenchWorkspaceStore
                 throw new KeyNotFoundException("工作区不存在");
             }
 
+            var hasRootPaths = rootPaths is { Count: > 0 };
+            var normalizedPaths = hasRootPaths
+                ? NormalizeRootPathList(rootPaths![0], rootPaths)
+                : null;
             var updated = current with
             {
                 Name = string.IsNullOrWhiteSpace(name) ? current.Name : name.Trim(),
                 Pinned = pinned ?? current.Pinned,
+                RootPath = normalizedPaths is { Count: > 0 } ? normalizedPaths[0] : current.RootPath,
                 UpdatedAt = DateTimeOffset.UtcNow
             };
             _workspaces[workspaceId] = updated;
+            if (normalizedPaths is { Count: > 0 })
+            {
+                _workspaceRootPaths[workspaceId] = normalizedPaths;
+            }
             SaveTopologyLocked();
+            if (hasRootPaths)
+            {
+                SyncWorkspaceExternalReadRootsLocked(workspaceId, skipIfEmptyAndMissing: false);
+            }
             return updated;
         }
     }
@@ -332,6 +373,7 @@ public sealed class WorkbenchWorkspaceStore
                 throw new KeyNotFoundException("工作区不存在");
             }
 
+            _workspaceRootPaths.Remove(workspaceId);
             var groupIds = _groups.Values.Where(g => g.WorkspaceId == workspaceId).Select(g => g.Id).ToList();
             foreach (var groupId in groupIds)
             {
@@ -983,6 +1025,7 @@ public sealed class WorkbenchWorkspaceStore
             var updated = seat with { LinkedContexts = current, UpdatedAt = DateTimeOffset.UtcNow };
             _seats[seatId] = updated;
             SaveTopologyLocked();
+            SyncWorkspaceExternalReadRootsLocked(updated.WorkspaceId, skipIfEmptyAndMissing: true);
             return updated;
         }
     }
@@ -1000,7 +1043,16 @@ public sealed class WorkbenchWorkspaceStore
             var updated = seat with { LinkedContexts = current.Count > 0 ? current : null, UpdatedAt = DateTimeOffset.UtcNow };
             _seats[seatId] = updated;
             SaveTopologyLocked();
+            SyncWorkspaceExternalReadRootsLocked(updated.WorkspaceId, skipIfEmptyAndMissing: true);
             return updated;
+        }
+    }
+
+    public void SyncWorkspaceExternalReadRoots(string workspaceId, IEnumerable<string>? extraPaths = null)
+    {
+        lock (_gate)
+        {
+            SyncWorkspaceExternalReadRootsLocked(workspaceId, extraPaths, skipIfEmptyAndMissing: true);
         }
     }
 
@@ -1139,6 +1191,16 @@ public sealed class WorkbenchWorkspaceStore
             }
 
             foreach (var ws in doc.Workspaces ?? []) _workspaces[ws.Id] = ws;
+            if (doc.WorkspaceRootPaths is not null)
+            {
+                foreach (var kv in doc.WorkspaceRootPaths)
+                {
+                    if (_workspaces.TryGetValue(kv.Key, out var ws) && kv.Value is { Count: > 0 })
+                    {
+                        _workspaceRootPaths[kv.Key] = NormalizeRootPathList(ws.RootPath, kv.Value);
+                    }
+                }
+            }
             foreach (var grp in doc.Groups ?? []) _groups[grp.Id] = grp;
             foreach (var seat in doc.Seats ?? [])
             {
@@ -1167,6 +1229,7 @@ public sealed class WorkbenchWorkspaceStore
         var snapshot = new TopologySnapshot
         {
             Workspaces = _workspaces.Values.ToList(),
+            WorkspaceRootPaths = _workspaceRootPaths.ToDictionary(kv => kv.Key, kv => kv.Value.ToList(), StringComparer.Ordinal),
             Groups = _groups.Values.ToList(),
             Seats = _seats.Values.ToList(),
             Preferences = _preferences
@@ -1251,6 +1314,148 @@ public sealed class WorkbenchWorkspaceStore
         return true;
     }
 
+    private void SyncWorkspaceExternalReadRootsLocked(
+        string workspaceId,
+        IEnumerable<string>? extraPaths = null,
+        bool skipIfEmptyAndMissing = true)
+    {
+        if (!_workspaces.TryGetValue(workspaceId, out var workspace))
+        {
+            return;
+        }
+
+        var primaryRoot = workspace.RootPath;
+        if (string.IsNullOrWhiteSpace(primaryRoot) || !Directory.Exists(primaryRoot))
+        {
+            return;
+        }
+
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var externalDirs = new HashSet<string>(comparer);
+
+        if (_workspaceRootPaths.TryGetValue(workspaceId, out var rootPaths) && rootPaths.Count > 1)
+        {
+            foreach (var secondary in rootPaths.Skip(1))
+            {
+                AddExternalDirectoryIfValid(secondary, primaryRoot, externalDirs);
+            }
+        }
+
+        foreach (var seat in _seats.Values)
+        {
+            if (!string.Equals(seat.WorkspaceId, workspaceId, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            foreach (var ctx in seat.LinkedContexts ?? [])
+            {
+                if (!string.IsNullOrWhiteSpace(ctx.Path))
+                {
+                    AddExternalDirectoryIfValid(ctx.Path, primaryRoot, externalDirs);
+                }
+            }
+        }
+
+        if (extraPaths is not null)
+        {
+            foreach (var extra in extraPaths)
+            {
+                if (!string.IsNullOrWhiteSpace(extra))
+                {
+                    AddExternalDirectoryIfValid(extra, primaryRoot, externalDirs);
+                }
+            }
+        }
+
+        if (externalDirs.Count == 0 && skipIfEmptyAndMissing)
+        {
+            var stateFile = Path.Combine(primaryRoot, ".bdtool", "state", "external-read-roots.json");
+            if (!File.Exists(stateFile))
+            {
+                return;
+            }
+        }
+
+        try
+        {
+            ExternalReadRootsStore.SetAuthorizedRoots(primaryRoot, externalDirs);
+        }
+        catch
+        {
+            // 外部只读目录授权同步失败不应阻断工作区保存或上下文关联。
+        }
+    }
+
+    private static void AddExternalDirectoryIfValid(string candidate, string primaryRoot, HashSet<string> externalDirs)
+    {
+        if (string.IsNullOrWhiteSpace(candidate))
+        {
+            return;
+        }
+
+        try
+        {
+            var normalized = NormalizePath(candidate);
+            if (!Directory.Exists(normalized) || IsSameOrSubPath(normalized, primaryRoot))
+            {
+                return;
+            }
+
+            externalDirs.Add(normalized);
+        }
+        catch
+        {
+        }
+    }
+
+    private static List<string> NormalizeRootPathList(string fallbackPrimary, IReadOnlyList<string>? rootPaths)
+    {
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var result = new List<string>();
+        var seen = new HashSet<string>(comparer);
+
+        if (rootPaths is { Count: > 0 })
+        {
+            foreach (var raw in rootPaths)
+            {
+                if (string.IsNullOrWhiteSpace(raw))
+                {
+                    continue;
+                }
+
+                var normalized = NormalizePath(raw.Trim());
+                if (seen.Add(normalized))
+                {
+                    result.Add(normalized);
+                }
+            }
+        }
+
+        if (result.Count == 0 && !string.IsNullOrWhiteSpace(fallbackPrimary))
+        {
+            result.Add(NormalizePath(fallbackPrimary.Trim()));
+        }
+
+        return result;
+    }
+
+    private static bool IsSameOrSubPath(string candidatePath, string rootPath)
+    {
+        var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var normalizedCandidate = NormalizePath(candidatePath);
+        var normalizedRoot = NormalizePath(rootPath);
+        if (string.Equals(normalizedCandidate, normalizedRoot, cmp))
+        {
+            return true;
+        }
+
+        var prefix = normalizedRoot.EndsWith(Path.DirectorySeparatorChar)
+            ? normalizedRoot
+            : normalizedRoot + Path.DirectorySeparatorChar;
+        return normalizedCandidate.StartsWith(prefix, cmp);
+    }
+
     private static string NormalizePath(string path) =>
         Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
 
@@ -1272,6 +1477,7 @@ public sealed class WorkbenchWorkspaceStore
     private sealed class TopologySnapshot
     {
         public List<WorkbenchWorkspaceDto>? Workspaces { get; set; }
+        public Dictionary<string, List<string>>? WorkspaceRootPaths { get; set; }
         public List<WorkbenchThreadGroupDto>? Groups { get; set; }
         public List<WorkbenchSeatSessionDto>? Seats { get; set; }
         public WorkbenchPreferencesDto? Preferences { get; set; }
