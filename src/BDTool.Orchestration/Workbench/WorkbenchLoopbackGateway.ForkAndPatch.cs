@@ -97,7 +97,8 @@ public sealed partial class WorkbenchLoopbackGateway
                 forkedItems.Count,
                 now,
                 now,
-                sourceSeat.LinkedContexts is { Count: > 0 } lc ? [.. lc] : null);
+                sourceSeat.LinkedContexts is { Count: > 0 } lc ? [.. lc] : null,
+                sourceSeat.RolePresetId);
 
             _store.SaveGroup(group);
             _store.SaveSeat(seat);
@@ -359,6 +360,22 @@ public sealed partial class WorkbenchLoopbackGateway
     {
         foreach (var item in items.Reverse())
         {
+            if (!string.IsNullOrWhiteSpace(item.Text))
+            {
+                var match = System.Text.RegularExpressions.Regex.Match(
+                    item.Text,
+                    @"\[checkpoint:\s*([0-9a-fA-F]{7,64}|[^\]\s]+)\]",
+                    System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+                if (match.Success)
+                {
+                    var textSha = match.Groups[1].Value.Trim();
+                    if (!string.IsNullOrWhiteSpace(textSha))
+                    {
+                        return textSha;
+                    }
+                }
+            }
+
             var outputText = item.Tool?.OutputText;
             if (string.IsNullOrWhiteSpace(outputText)) continue;
             var jsonStart = outputText.IndexOf('{');

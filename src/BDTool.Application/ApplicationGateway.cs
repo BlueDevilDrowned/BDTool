@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -45,6 +46,8 @@ public sealed class ApplicationGateway : IApplicationGateway
 
     /// <summary>Artifact 落盘后大小或哈希与摘要不一致时的稳定告警码。</summary>
     public const string ActivityArtifactVerifyFailed = "ACTIVITY_ARTIFACT_VERIFY_FAILED";
+
+    private static readonly Lazy<string?> s_currentProcessStartTimeUtc = new(ResolveCurrentProcessStartTimeUtc);
 
     private readonly IOperationCatalog _catalog;
     private readonly IOperationHandlerRegistry _handlers;
@@ -695,8 +698,19 @@ public sealed class ApplicationGateway : IApplicationGateway
             var record = existing ?? new JobRecord
             {
                 JobId = jobId,
-                CreatedAtUtc = activity.StartedAt
+                CreatedAtUtc = activity.StartedAt,
+                HostProcessId = Environment.ProcessId,
+                HostProcessStartTimeUtc = s_currentProcessStartTimeUtc.Value
             };
+            if (record.HostProcessId is null)
+            {
+                record.HostProcessId = Environment.ProcessId;
+                record.HostProcessStartTimeUtc ??= s_currentProcessStartTimeUtc.Value;
+            }
+            else if (record.HostProcessId == Environment.ProcessId && string.IsNullOrWhiteSpace(record.HostProcessStartTimeUtc))
+            {
+                record.HostProcessStartTimeUtc = s_currentProcessStartTimeUtc.Value;
+            }
             record.OperationId = activity.OperationId;
             record.ProviderId = providerId ?? string.Empty;
             record.ProjectPath = _projectPath;
@@ -740,6 +754,19 @@ public sealed class ApplicationGateway : IApplicationGateway
         }
 
         return "job-" + activity.ActivityId;
+    }
+
+    private static string? ResolveCurrentProcessStartTimeUtc()
+    {
+        try
+        {
+            using var current = System.Diagnostics.Process.GetCurrentProcess();
+            return current.StartTime.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static string BuildJobSummary(string operationId, OperationResult result)

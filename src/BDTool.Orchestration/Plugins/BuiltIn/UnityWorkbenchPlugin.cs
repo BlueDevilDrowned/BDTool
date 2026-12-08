@@ -8,6 +8,7 @@ using BDTool.Contracts.Operations;
 using BDTool.Contracts.Plugins;
 using BDTool.Contracts.Projects;
 using BDTool.Contracts.Unity;
+using BDTool.Core.Unity;
 using BDTool.Orchestration.Workbench;
 
 namespace BDTool.Orchestration.Plugins.BuiltIn;
@@ -141,16 +142,28 @@ public sealed class UnityWorkbenchPlugin : IWorkbenchPlugin
         }
     }
 
-    public Task<PluginHealthStatus> CheckHealthAsync(IPluginHostContext host, string? workspaceId, CancellationToken cancellationToken)
+    public async Task<PluginHealthStatus> CheckHealthAsync(IPluginHostContext host, string? workspaceId, CancellationToken cancellationToken)
     {
         var services = host.ResolveWorkspaceServices(workspaceId);
         var hasUnityProject = Directory.Exists(Path.Combine(services.ProjectPath, "ProjectSettings"));
-        return Task.FromResult(new PluginHealthStatus
+        var blockingDialogs = await DetectWorkspaceBlockingDialogsAsync(services, cancellationToken).ConfigureAwait(false);
+        if (blockingDialogs.Count > 0)
+        {
+            var first = blockingDialogs[0];
+            return new PluginHealthStatus
+            {
+                Healthy = false,
+                Message = $"检测到 Unity 阻塞弹窗/无响应（PID={first.ProcessId}, {first.Kind}）：{first.Hint}",
+                CheckedAtUtc = DateTimeOffset.UtcNow
+            };
+        }
+
+        return new PluginHealthStatus
         {
             Healthy = true,
             Message = hasUnityProject ? $"已关联 Unity 工程 ({services.ActiveProviderId})" : "当前目录未检测到 ProjectSettings（按需可用）",
             CheckedAtUtc = DateTimeOffset.UtcNow
-        });
+        };
     }
 
     private static async Task<object> ReadUnityStatusAsync(IPluginHostContext host, string? workspaceId, CancellationToken cancellationToken)
@@ -160,6 +173,10 @@ public sealed class UnityWorkbenchPlugin : IWorkbenchPlugin
         var discover = services.UnityEnvironment is not null
             ? (await services.UnityEnvironment.DiscoverAsync(services.ProjectPath, includeHubProjects: true, cancellationToken).ConfigureAwait(false)).Data
             : new UnityEditorDiscoverData { CurrentProjectPath = services.ProjectPath };
+        var blockingDialogs = DetectWorkspaceBlockingDialogs(services.ProjectPath, discover);
+        var blockingDialogWarnings = blockingDialogs
+            .Select(d => $"[PID={d.ProcessId}] {d.Kind}: {d.Hint}")
+            .ToList();
         var packages = services.UnityPackages is not null && Directory.Exists(Path.Combine(services.ProjectPath, "Packages"))
             ? (await services.UnityPackages.ListAsync(services.ProjectPath, cancellationToken).ConfigureAwait(false)).Data
             : new UnityPackageListData { ProjectPath = services.ProjectPath };
@@ -187,8 +204,86 @@ public sealed class UnityWorkbenchPlugin : IWorkbenchPlugin
             packages,
             projectSettings = settings,
             codexStatus = codex.Data,
-            consoleStatus
+            consoleStatus,
+            blockingDialogs,
+            blockingDialogWarnings
         };
+    }
+
+    private static async Task<IReadOnlyList<BlockingEditorDialogInfo>> DetectWorkspaceBlockingDialogsAsync(
+        WorkbenchWorkspaceServices services,
+        CancellationToken cancellationToken)
+    {
+        if (services.UnityEnvironment is null || string.IsNullOrWhiteSpace(services.ProjectPath))
+        {
+            return Array.Empty<BlockingEditorDialogInfo>();
+        }
+
+        try
+        {
+            var discoverRes = await services.UnityEnvironment
+                .DiscoverAsync(services.ProjectPath, includeHubProjects: false, cancellationToken)
+                .ConfigureAwait(false);
+            return DetectWorkspaceBlockingDialogs(services.ProjectPath, discoverRes.Data);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return Array.Empty<BlockingEditorDialogInfo>();
+        }
+    }
+
+    private static IReadOnlyList<BlockingEditorDialogInfo> DetectWorkspaceBlockingDialogs(
+        string? projectPath,
+        UnityEditorDiscoverData? discover)
+    {
+        if (string.IsNullOrWhiteSpace(projectPath) || discover?.RunningEditors is not { Count: > 0 })
+        {
+            return Array.Empty<BlockingEditorDialogInfo>();
+        }
+
+        string normalizedProject;
+        try
+        {
+            normalizedProject = Path.TrimEndingDirectorySeparator(Path.GetFullPath(projectPath));
+        }
+        catch
+        {
+            return Array.Empty<BlockingEditorDialogInfo>();
+        }
+
+        var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var results = new List<BlockingEditorDialogInfo>();
+        foreach (var editor in discover.RunningEditors)
+        {
+            if (editor.ProcessId <= 0 || string.IsNullOrWhiteSpace(editor.ProjectPath))
+            {
+                continue;
+            }
+
+            try
+            {
+                var editorProject = Path.TrimEndingDirectorySeparator(Path.GetFullPath(editor.ProjectPath));
+                if (!string.Equals(editorProject, normalizedProject, cmp))
+                {
+                    continue;
+                }
+
+                var detected = UnityEnvironmentService.DetectBlockingEditorDialogs(editor.ProcessId);
+                if (detected.Count > 0)
+                {
+                    results.AddRange(detected);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        return results;
     }
 
     private static async Task<ProjectConsoleStatusData?> TryReadConsoleStatusAsync(

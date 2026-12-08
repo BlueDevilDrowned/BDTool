@@ -63,6 +63,14 @@ namespace BDTool.Contracts.Workbench
         public string PreviewText { get; set; } = string.Empty;
     }
 
+    /// <summary>单轮对话的上下文占用分类明细项。</summary>
+    public sealed class AgentContextUsageDetail
+    {
+        public string Group { get; set; } = string.Empty;
+        public string Name { get; set; } = string.Empty;
+        public int Tokens { get; set; }
+    }
+
     /// <summary>单轮对话的上下文与 Token 用量统计。</summary>
     public sealed class AgentContextUsage
     {
@@ -73,6 +81,7 @@ namespace BDTool.Contracts.Workbench
         public double? UsedPercentage { get; set; }
         public string Provider { get; set; } = string.Empty;
         public string ModelId { get; set; } = string.Empty;
+        public List<AgentContextUsageDetail> Details { get; set; } = new List<AgentContextUsageDetail>();
     }
 
     /// <summary>对话线程内的单条消息。</summary>
@@ -160,6 +169,7 @@ namespace BDTool.Contracts.Workbench
         public bool EnableSkillTool { get; set; } = true;
         public int MaxParallelReadTools { get; set; } = 4;
         public bool EnableExternalMcpTools { get; set; } = false;
+        public string RolePresetId { get; set; } = string.Empty;
         public List<ToolPermissionRule> PermissionRules { get; set; } = new List<ToolPermissionRule>();
     }
 

@@ -65,6 +65,8 @@ export interface WorkbenchState extends Omit<WorkbenchBootstrapResponse, 'protoc
   backgroundAttentionSeats: Record<string, number>
   recentCompletedSeats: Record<string, number>
   inboxBySeat: Record<string, WorkbenchSessionInboxItem[]>
+  patchRevision: number
+  gitRevision: number
 }
 
 export interface DraftImage {
@@ -89,6 +91,7 @@ export interface ComposerDraft {
   model?: string
   thinking?: string
   permissionMode?: WorkbenchPermissionMode
+  rolePresetId?: string | null
   request?: WorkbenchSendMessageRequest
   busy?: boolean
   error?: string
@@ -155,6 +158,7 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
     workspaces: [], groups: [], seats: [], targets: [], workspaceId: '', seatId: '', transcripts: {}, drafts: {}, outgoing: {}, legacyPermissions: {},
     connection: 'offline', bootstrapReady: false, bootstrapError: '', notice: '', archivingGroupIds: [], preferences: defaultPreferences,
     notifications: [], toasts: [], unreadCompletedSeats: {}, backgroundAttentionSeats: {}, recentCompletedSeats: {}, inboxBySeat: {},
+    patchRevision: 0, gitRevision: 0,
   }))
   const terminalChannels = new Map<string, { onMessage: (message: TerminalMessage) => void; onAttach: () => void }>()
   const gapTimers = new Map<string, ReturnType<typeof setTimeout>>()
@@ -470,6 +474,8 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
           inboxBySeat: { ...current.inboxBySeat, [event.seatId]: payload.items! },
         }))
       }
+    } else if (event.eventType === 'patch.updated') {
+      store.setState((current) => ({ patchRevision: current.patchRevision + 1 }))
     }
   }
 
@@ -495,6 +501,8 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
         notifications: current.notifications.map((item) =>
           item.seatId === notice.seatId && item.kind === 'attention' ? { ...item, read: true } : item),
       }))
+    } else if (notice.eventType === 'patch.updated') {
+      store.setState((current) => ({ patchRevision: current.patchRevision + 1 }))
     }
   }
 
@@ -846,6 +854,7 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
         case 'seat.notice': receiveSeatNotice(message); break
         case 'targets.updated': store.setState({ targets: message.targets }); break
         case 'plugins.updated': window.dispatchEvent(new CustomEvent('bdtool:plugins-updated', { detail: message.payload })); break
+        case 'patch.updated': store.setState((current) => ({ patchRevision: current.patchRevision + 1 })); break
         case 'terminal.output':
         case 'terminal.exit': terminalChannels.get(message.terminalId)?.onMessage(message); break
         case 'error': reportError(message.message); break
@@ -1001,6 +1010,9 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
       })
       if (result?.seat) {
         patchTopology({ seats: upsert(store.getState().seats, result.seat) })
+      }
+      if (result?.gitRestored) {
+        store.setState((state) => ({ gitRevision: state.gitRevision + 1 }))
       }
       if (typeof api.history === 'function' && store.getState().connection === 'online') {
         void api.history(seatId)

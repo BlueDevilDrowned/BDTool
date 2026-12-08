@@ -28,7 +28,16 @@ public sealed class DoctorEnvironmentSnapshot
     public bool ActivityRootWritable { get; set; }
     public string ActivityRootDetail { get; set; } = string.Empty;
     public DoctorIntegrationDriftSnapshot? IntegrationDrift { get; set; }
+    public List<DoctorBlockingDialogSnapshot> BlockingDialogs { get; set; } = new List<DoctorBlockingDialogSnapshot>();
 }
+
+/// <summary>Stage 31 Unity Editor 阻塞弹窗/无响应窗口只读探测快照。</summary>
+public sealed record DoctorBlockingDialogSnapshot(
+    int ProcessId,
+    string WindowTitle,
+    string Kind,
+    bool IsResponding,
+    string Hint);
 
 /// <summary>Stage 17 项目接入漂移探测快照（.mcp.json / .codex / .agents/skills / .codex/agents）。</summary>
 public sealed class DoctorIntegrationDriftSnapshot

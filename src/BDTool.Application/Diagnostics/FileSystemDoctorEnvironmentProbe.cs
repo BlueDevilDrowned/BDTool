@@ -111,6 +111,55 @@ public sealed class FileSystemDoctorEnvironmentProbe : IDoctorEnvironmentProbe
             };
         }
 
+        if (Directory.Exists(Path.Combine(projectRoot, "Assets"))
+            && Directory.Exists(Path.Combine(projectRoot, "ProjectSettings")))
+        {
+            try
+            {
+                var normalizedProject = Path.TrimEndingDirectorySeparator(Path.GetFullPath(projectRoot));
+                var discoverResult = await new UnityEnvironmentService()
+                    .DiscoverAsync(normalizedProject, includeHubProjects: false, cancellationToken)
+                    .ConfigureAwait(false);
+                var runningEditors = discoverResult.Data?.RunningEditors;
+                if (runningEditors is not null)
+                {
+                    var seenPids = new System.Collections.Generic.HashSet<int>();
+                    foreach (var running in runningEditors)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (string.IsNullOrWhiteSpace(running.ProjectPath) || !seenPids.Add(running.ProcessId))
+                        {
+                            continue;
+                        }
+
+                        var runningProject = Path.TrimEndingDirectorySeparator(Path.GetFullPath(running.ProjectPath));
+                        if (!string.Equals(runningProject, normalizedProject, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        foreach (var dialog in UnityEnvironmentService.DetectBlockingEditorDialogs(running.ProcessId))
+                        {
+                            snapshot.BlockingDialogs.Add(new DoctorBlockingDialogSnapshot(
+                                dialog.ProcessId,
+                                dialog.WindowTitle,
+                                dialog.Kind,
+                                dialog.IsResponding,
+                                dialog.Hint));
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                // 只读弹窗探测异常不阻断 doctor 主流程。
+            }
+        }
+
         return snapshot;
     }
 

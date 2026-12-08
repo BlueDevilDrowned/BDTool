@@ -123,7 +123,8 @@ public sealed record WorkbenchSeatSessionDto(
     long LastSeq,
     DateTimeOffset CreatedAt,
     DateTimeOffset UpdatedAt,
-    List<WorkbenchContextAttachmentDto>? LinkedContexts = null);
+    List<WorkbenchContextAttachmentDto>? LinkedContexts = null,
+    string? RolePresetId = null);
 
 public sealed record WorkbenchProviderCapabilitiesDto(
     string StreamMode,
@@ -271,12 +272,24 @@ public sealed record WorkbenchPlanStepDto(string Id, string Text, string Status)
 
 public sealed record WorkbenchPlanDto(string TurnId, List<WorkbenchPlanStepDto> Steps);
 
+public sealed record WorkbenchContextUsageDetailDto(
+    string Group,
+    string Name,
+    long Tokens);
+
 public sealed record WorkbenchContextUsageDto(
     long TotalTokens,
     long InputTokens,
     long OutputTokens,
     long? ContextWindow = null,
-    double? UsedPercentage = null);
+    double? UsedPercentage = null,
+    long? UsedTokens = null,
+    long? WindowTokens = null,
+    List<WorkbenchContextUsageDetailDto>? Details = null)
+{
+    public long? UsedTokens { get; init; } = UsedTokens ?? TotalTokens;
+    public long? WindowTokens { get; init; } = WindowTokens ?? ContextWindow;
+}
 
 public sealed record WorkbenchEventEnvelopeDto(
     string Version,

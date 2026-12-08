@@ -260,9 +260,11 @@ public sealed partial class DirectLlmAgentRunner
         var tools = _toolBridge.BuildOpenAiChatTools(CreateToolBridgeContext(request));
         AppendContextToolsForOpenAiChat(tools, session, request);
         AppendSkillToolsForOpenAiChat(tools, request);
+        AppendStagePatchToolForOpenAiChat(tools, request);
         AppendSubagentToolsForOpenAiChat(tools);
         AppendExternalMcpToolsForOpenAiChat(tools, mcpTools);
         var messages = BuildOpenAiMessages(session, request, systemPrompt);
+        var systemPromptTokens = EstimateTokenCount(systemPrompt);
 
         for (var round = 0; round <= _maxToolRounds; round++)
         {
@@ -280,14 +282,22 @@ public sealed partial class DirectLlmAgentRunner
             {
                 ["model"] = modelId,
                 ["messages"] = messages.DeepClone(),
-                ["stream"] = true
+                ["stream"] = true,
+                ["stream_options"] = new JsonObject
+                {
+                    ["include_usage"] = true
+                }
             };
+            var toolsSchemaTokens = 0;
             if (allowTools && tools.Count > 0)
             {
-                payload["tools"] = tools.DeepClone();
+                var toolsClone = tools.DeepClone();
+                toolsSchemaTokens = EstimateTokenCount(toolsClone.ToJsonString());
+                payload["tools"] = toolsClone;
             }
 
             var roundText = new StringBuilder();
+            var roundReasoning = new StringBuilder();
             var pendingCalls = new SortedDictionary<int, PendingToolCall>();
             var sawDone = false;
             string? finishReason = null;
@@ -362,6 +372,7 @@ public sealed partial class DirectLlmAgentRunner
                     if (TryGetString(delta, "reasoning_content", out var reasoningDelta)
                         || TryGetString(delta, "reasoning", out reasoningDelta))
                     {
+                        roundReasoning.Append(reasoningDelta);
                         assistantMessage.ReasoningContent += reasoningDelta;
                         EmitDelta(onEvent, session.SessionId, turnId, AgentStreamEventKind.ReasoningDelta, reasoningDelta);
                     }
@@ -408,7 +419,14 @@ public sealed partial class DirectLlmAgentRunner
                 },
                 cancellationToken).ConfigureAwait(false);
 
-            RecordAndEmitContextUsage(session, profile, modelId, turnId, assistantMessage, onEvent, roundInputTokens, roundOutputTokens, roundTotalTokens);
+            var estimatedMessagesTokens = EstimateMessagesTokens(messages, skipSystemRole: true);
+            var estimatedOutputTokens = EstimateTokenCount(roundText.ToString())
+                + EstimateTokenCount(roundReasoning.ToString())
+                + EstimatePendingToolCallsTokens(pendingCalls.Values);
+            RecordAndEmitContextUsage(
+                session, profile, modelId, turnId, assistantMessage, onEvent,
+                roundInputTokens, roundOutputTokens, roundTotalTokens,
+                systemPromptTokens, toolsSchemaTokens, estimatedMessagesTokens, estimatedOutputTokens);
 
             if (!allowTools || pendingCalls.Count == 0)
             {
@@ -503,9 +521,11 @@ public sealed partial class DirectLlmAgentRunner
         var tools = _toolBridge.BuildOpenAiResponsesTools(CreateToolBridgeContext(request));
         AppendContextToolsForOpenAiResponses(tools, session, request);
         AppendSkillToolsForOpenAiResponses(tools, request);
+        AppendStagePatchToolForOpenAiResponses(tools, request);
         AppendSubagentToolsForOpenAiResponses(tools);
         AppendExternalMcpToolsForOpenAiResponses(tools, mcpTools);
         var inputItems = BuildOpenAiResponsesInput(session, request);
+        var systemPromptTokens = EstimateTokenCount(systemPrompt);
 
         for (var round = 0; round <= _maxToolRounds; round++)
         {
@@ -526,14 +546,18 @@ public sealed partial class DirectLlmAgentRunner
                 ["input"] = inputItems.DeepClone(),
                 ["stream"] = true
             };
+            var toolsSchemaTokens = 0;
             if (allowTools && tools.Count > 0)
             {
-                payload["tools"] = tools.DeepClone();
+                var toolsClone = tools.DeepClone();
+                toolsSchemaTokens = EstimateTokenCount(toolsClone.ToJsonString());
+                payload["tools"] = toolsClone;
             }
 
             var pendingByKey = new Dictionary<string, PendingToolCall>(StringComparer.Ordinal);
             var orderedPending = new List<PendingToolCall>();
             var roundText = new StringBuilder();
+            var roundReasoning = new StringBuilder();
             var sawCompleted = false;
             string? stopReason = null;
             var roundInputTokens = 0;
@@ -583,6 +607,7 @@ public sealed partial class DirectLlmAgentRunner
                         case "response.reasoning.delta":
                             if (TryGetString(root, "delta", out var reasoningDelta))
                             {
+                                roundReasoning.Append(reasoningDelta);
                                 assistantMessage.ReasoningContent += reasoningDelta;
                                 EmitDelta(onEvent, session.SessionId, turnId, AgentStreamEventKind.ReasoningDelta, reasoningDelta);
                             }
@@ -768,7 +793,14 @@ public sealed partial class DirectLlmAgentRunner
                 },
                 cancellationToken).ConfigureAwait(false);
 
-            RecordAndEmitContextUsage(session, profile, modelId, turnId, assistantMessage, onEvent, roundInputTokens, roundOutputTokens, roundTotalTokens);
+            var estimatedMessagesTokens = EstimateMessagesTokens(inputItems, skipSystemRole: false);
+            var estimatedOutputTokens = EstimateTokenCount(roundText.ToString())
+                + EstimateTokenCount(roundReasoning.ToString())
+                + EstimatePendingToolCallsTokens(orderedPending);
+            RecordAndEmitContextUsage(
+                session, profile, modelId, turnId, assistantMessage, onEvent,
+                roundInputTokens, roundOutputTokens, roundTotalTokens,
+                systemPromptTokens, toolsSchemaTokens, estimatedMessagesTokens, estimatedOutputTokens);
 
             if (!allowTools || orderedPending.Count == 0)
             {
@@ -839,9 +871,11 @@ public sealed partial class DirectLlmAgentRunner
         var tools = _toolBridge.BuildAnthropicTools(CreateToolBridgeContext(request));
         AppendContextToolsForAnthropic(tools, session, request);
         AppendSkillToolsForAnthropic(tools, request);
+        AppendStagePatchToolForAnthropic(tools, request);
         AppendSubagentToolsForAnthropic(tools);
         AppendExternalMcpToolsForAnthropic(tools, mcpTools);
         var messages = BuildAnthropicMessages(session, request);
+        var systemPromptTokens = EstimateTokenCount(systemPrompt);
 
         for (var round = 0; round <= _maxToolRounds; round++)
         {
@@ -863,12 +897,16 @@ public sealed partial class DirectLlmAgentRunner
                 ["messages"] = messages.DeepClone(),
                 ["stream"] = true
             };
+            var toolsSchemaTokens = 0;
             if (allowTools && tools.Count > 0)
             {
-                payload["tools"] = tools.DeepClone();
+                var toolsClone = tools.DeepClone();
+                toolsSchemaTokens = EstimateTokenCount(toolsClone.ToJsonString());
+                payload["tools"] = toolsClone;
             }
 
             var roundText = new StringBuilder();
+            var roundReasoning = new StringBuilder();
             var pendingCalls = new SortedDictionary<int, PendingToolCall>();
             var sawMessageStop = false;
             string? stopReason = null;
@@ -968,6 +1006,7 @@ public sealed partial class DirectLlmAgentRunner
                                 case "thinking_delta":
                                     if (TryGetString(delta, "thinking", out var thinking))
                                     {
+                                        roundReasoning.Append(thinking);
                                         assistantMessage.ReasoningContent += thinking;
                                         EmitDelta(onEvent, session.SessionId, turnId, AgentStreamEventKind.ReasoningDelta, thinking);
                                     }
@@ -1028,7 +1067,14 @@ public sealed partial class DirectLlmAgentRunner
                 },
                 cancellationToken).ConfigureAwait(false);
 
-            RecordAndEmitContextUsage(session, profile, modelId, turnId, assistantMessage, onEvent, roundInputTokens, roundOutputTokens, roundInputTokens + roundOutputTokens);
+            var estimatedMessagesTokens = EstimateMessagesTokens(messages, skipSystemRole: false);
+            var estimatedOutputTokens = EstimateTokenCount(roundText.ToString())
+                + EstimateTokenCount(roundReasoning.ToString())
+                + EstimatePendingToolCallsTokens(pendingCalls.Values);
+            RecordAndEmitContextUsage(
+                session, profile, modelId, turnId, assistantMessage, onEvent,
+                roundInputTokens, roundOutputTokens, roundInputTokens + roundOutputTokens,
+                systemPromptTokens, toolsSchemaTokens, estimatedMessagesTokens, estimatedOutputTokens);
 
             if (!allowTools || pendingCalls.Count == 0)
             {
@@ -1123,9 +1169,11 @@ public sealed partial class DirectLlmAgentRunner
         var declarations = _toolBridge.BuildGeminiFunctionDeclarations(CreateToolBridgeContext(request));
         AppendContextToolsForGemini(declarations, session, request);
         AppendSkillToolsForGemini(declarations, request);
+        AppendStagePatchToolForGemini(declarations, request);
         AppendSubagentToolsForGemini(declarations);
         AppendExternalMcpToolsForGemini(declarations, mcpTools);
         var contents = BuildGeminiContents(session, request);
+        var systemPromptTokens = EstimateTokenCount(systemPrompt);
 
         for (var round = 0; round <= _maxToolRounds; round++)
         {
@@ -1154,13 +1202,16 @@ public sealed partial class DirectLlmAgentRunner
                 ["contents"] = contents.DeepClone()
             };
 
+            var toolsSchemaTokens = 0;
             if (allowTools && declarations.Count > 0)
             {
+                var declarationsClone = declarations.DeepClone();
+                toolsSchemaTokens = EstimateTokenCount(declarationsClone.ToJsonString());
                 payload["tools"] = new JsonArray
                 {
                     new JsonObject
                     {
-                        ["functionDeclarations"] = declarations.DeepClone()
+                        ["functionDeclarations"] = declarationsClone
                     }
                 };
             }
@@ -1168,6 +1219,7 @@ public sealed partial class DirectLlmAgentRunner
             var modelTurnParts = new JsonArray();
             var functionCalls = new List<(string CallId, string Name, string ArgsJson)>();
             var roundText = new StringBuilder();
+            var roundReasoning = new StringBuilder();
             var sawDone = false;
             string? finishReason = null;
             var roundInputTokens = 0;
@@ -1257,6 +1309,7 @@ public sealed partial class DirectLlmAgentRunner
                         {
                             if (isThought)
                             {
+                                roundReasoning.Append(text);
                                 assistantMessage.ReasoningContent += text;
                                 EmitDelta(onEvent, session.SessionId, turnId, AgentStreamEventKind.ReasoningDelta, text);
                             }
@@ -1287,7 +1340,14 @@ public sealed partial class DirectLlmAgentRunner
                 },
                 cancellationToken).ConfigureAwait(false);
 
-            RecordAndEmitContextUsage(session, profile, modelId, turnId, assistantMessage, onEvent, roundInputTokens, roundOutputTokens, roundTotalTokens);
+            var estimatedMessagesTokens = EstimateMessagesTokens(contents, skipSystemRole: false);
+            var estimatedOutputTokens = EstimateTokenCount(roundText.ToString())
+                + EstimateTokenCount(roundReasoning.ToString())
+                + EstimateGeminiToolCallsTokens(functionCalls);
+            RecordAndEmitContextUsage(
+                session, profile, modelId, turnId, assistantMessage, onEvent,
+                roundInputTokens, roundOutputTokens, roundTotalTokens,
+                systemPromptTokens, toolsSchemaTokens, estimatedMessagesTokens, estimatedOutputTokens);
 
             if (!allowTools || functionCalls.Count == 0)
             {
@@ -1382,6 +1442,13 @@ public sealed partial class DirectLlmAgentRunner
             ToolCall = startedRecord
         });
 
+        if (isMutating
+            && permissionMode != AgentPermissionMode.ReadOnly
+            && s_ambientBeforeMutatingTool.Value is { } beforeMutatingAsync)
+        {
+            await beforeMutatingAsync(startedRecord, cancellationToken).ConfigureAwait(false);
+        }
+
         var result = await ExecuteToolCoreAsync(
             session, request, traceId, agentId, projectPath, permissionMode,
             toolName, argumentsJson, callId, mcpBridge, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
@@ -1473,6 +1540,12 @@ public sealed partial class DirectLlmAgentRunner
                 request, toolName, argumentsJson, callId, rulesSnapshot, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
         }
 
+        if (IsStagePatchTool(toolName))
+        {
+            return await ExecuteStagePatchToolAsync(
+                request, argumentsJson, callId, rulesSnapshot, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
+        }
+
         if (IsSubagentTool(toolName))
         {
             return await ExecuteSubagentToolAsync(toolName, argumentsJson, callId, cancellationToken).ConfigureAwait(false);
@@ -1522,7 +1595,7 @@ public sealed partial class DirectLlmAgentRunner
     {
         if (string.IsNullOrWhiteSpace(modelId))
         {
-            return null;
+            return 128_000;
         }
 
         var normalized = modelId.Trim();
@@ -1537,9 +1610,7 @@ public sealed partial class DirectLlmAgentRunner
             return 200_000;
         }
 
-        if (normalized.StartsWith("gemini-2", StringComparison.OrdinalIgnoreCase)
-            || normalized.StartsWith("gemini-3", StringComparison.OrdinalIgnoreCase)
-            || normalized.StartsWith("gemini-1.5", StringComparison.OrdinalIgnoreCase))
+        if (normalized.StartsWith("gemini", StringComparison.OrdinalIgnoreCase))
         {
             return 1_000_000;
         }
@@ -1551,14 +1622,17 @@ public sealed partial class DirectLlmAgentRunner
             return 200_000;
         }
 
-        if (normalized.StartsWith("gpt-4o", StringComparison.OrdinalIgnoreCase)
-            || normalized.StartsWith("gpt-4.1", StringComparison.OrdinalIgnoreCase)
-            || normalized.StartsWith("deepseek", StringComparison.OrdinalIgnoreCase))
+        if (normalized.StartsWith("gpt-4", StringComparison.OrdinalIgnoreCase)
+            || normalized.StartsWith("deepseek", StringComparison.OrdinalIgnoreCase)
+            || normalized.StartsWith("qwen", StringComparison.OrdinalIgnoreCase)
+            || normalized.StartsWith("glm", StringComparison.OrdinalIgnoreCase)
+            || normalized.StartsWith("kimi", StringComparison.OrdinalIgnoreCase)
+            || normalized.StartsWith("minimax", StringComparison.OrdinalIgnoreCase))
         {
             return 128_000;
         }
 
-        return null;
+        return 128_000;
     }
 
     private static void RecordAndEmitContextUsage(
@@ -1570,29 +1644,22 @@ public sealed partial class DirectLlmAgentRunner
         Action<AgentStreamEvent> onEvent,
         int inputTokens,
         int outputTokens,
-        int totalTokens)
+        int totalTokens,
+        int systemPromptTokens = 0,
+        int toolsSchemaTokens = 0,
+        int estimatedMessagesTokens = 0,
+        int estimatedOutputTokens = 0)
     {
-        var usedTokens = totalTokens > 0 ? totalTokens : inputTokens + outputTokens;
-        if (usedTokens <= 0 && inputTokens <= 0 && outputTokens <= 0)
-        {
-            return;
-        }
-
-        var windowTokens = InferContextWindowTokens(modelId);
-        double? usedPct = windowTokens is > 0
-            ? Math.Round(usedTokens * 100.0 / windowTokens.Value, 2)
-            : null;
-
-        var usage = new AgentContextUsage
-        {
-            UsedTokens = usedTokens,
-            InputTokens = inputTokens,
-            OutputTokens = outputTokens,
-            WindowTokens = windowTokens,
-            UsedPercentage = usedPct,
-            Provider = profile.ProviderKind.ToString(),
-            ModelId = modelId
-        };
+        var usage = BuildAgentContextUsage(
+            profile.ProviderKind.ToString(),
+            modelId,
+            inputTokens,
+            outputTokens,
+            totalTokens,
+            systemPromptTokens,
+            toolsSchemaTokens,
+            estimatedMessagesTokens,
+            estimatedOutputTokens);
 
         assistantMessage.Usage = usage;
         onEvent(new AgentStreamEvent
@@ -1830,6 +1897,13 @@ public sealed partial class DirectLlmAgentRunner
         {
             sb.AppendLine();
             sb.AppendLine(profile.SystemPrompt.Trim());
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.RolePresetId)
+            && RolePresetCatalog.FindById(request.RolePresetId) is { } rolePreset)
+        {
+            sb.AppendLine();
+            sb.AppendLine(rolePreset.SystemPromptAppendix);
         }
 
         if (request.ReferencedAssets.Count > 0)

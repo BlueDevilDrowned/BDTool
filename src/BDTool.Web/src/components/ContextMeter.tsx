@@ -34,7 +34,8 @@ export function ContextMeter({ workbench, seat, active }: { workbench: Workbench
   const [report, setReport] = useState<{ usage?: WorkbenchContextUsage | null; error?: string }>()
   const [compacting, setCompacting] = useState(false)
   const [compactFeedback, setCompactFeedback] = useState<{ text: string; isError?: boolean }>()
-  const query = active && open && !!seat?.externalSessionId && !seat.running && (seat.provider === 'claude' || seat.provider === 'dsh')
+  const query = active && open && !seat?.running && !!seat?.id &&
+    ((seat.provider === 'claude' && !!seat.externalSessionId) || seat.provider === 'dsh')
   useEffect(() => {
     setCompactFeedback(undefined)
     setCompacting(false)
@@ -58,6 +59,11 @@ export function ContextMeter({ workbench, seat, active }: { workbench: Workbench
         ? `已压缩 ${result.compactedCount} 条消息${result.summary ? ` · ${result.summary}` : ''}`
         : (result.summary || '上下文已精简')
       setCompactFeedback({ text: detail })
+      if (query && id) {
+        void workbench.api.contextUsage(id).then(value => {
+          setReport(value)
+        }, () => {})
+      }
     } catch (error) {
       setCompactFeedback({ text: errorText(error), isError: true })
     } finally {
@@ -65,12 +71,15 @@ export function ContextMeter({ workbench, seat, active }: { workbench: Workbench
     }
   }
   const sample = query ? report?.usage : undefined
-  const used = sample?.usedTokens ?? latest?.usedTokens
-  const capacity = sample?.windowTokens ?? latest?.windowTokens
-  const percent = sample?.usedPercentage ?? latest?.usedPercentage
+  const used = sample?.usedTokens ?? sample?.totalTokens ?? latest?.usedTokens ?? latest?.totalTokens
+  const capacity = sample?.windowTokens ?? sample?.contextWindow ?? latest?.windowTokens ?? latest?.contextWindow
+  const percent = sample?.usedPercentage ?? latest?.usedPercentage ??
+    (used != null && capacity != null && capacity > 0 ? (used * 100) / capacity : undefined)
   const groups = new Map<string, Row[]>()
-  const nativeGroups = new Set(sample?.details?.map(row => row.group))
-  const details = [...sample?.details ?? [], ...latest?.details?.filter(row => !nativeGroups.has(row.group)) ?? []]
+  const sampleDetails = sample?.details ?? []
+  const latestDetails = latest?.details ?? []
+  const nativeGroups = new Set(sampleDetails.map(row => row.group))
+  const details = [...sampleDetails, ...latestDetails.filter(row => !nativeGroups.has(row.group))]
   for (const row of details) {
     const rows = groups.get(row.group)
     if (rows) rows.push(row)
@@ -101,7 +110,7 @@ export function ContextMeter({ workbench, seat, active }: { workbench: Workbench
       {query && !report && <small>正在读取明细…</small>}
       {query && report?.error && <small role="status">{report.error}</small>}
       {groups.size === 0 && (!query || report && !report.error) && <small>当前会话暂无分类数据</small>}
-      {used != null && !!workbench.api.compactSeat && !!seat?.id && !seat.running && (
+      {!!workbench.api.compactSeat && !!seat?.id && !seat.running && (
         <div className="context-actions">
           <button type="button" className="context-compact-button" disabled={compacting} onClick={() => void compactContext()}>
             {compacting ? '正在压缩…' : '压缩上下文'}

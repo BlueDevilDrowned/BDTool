@@ -199,7 +199,7 @@ describe('Stage 30 OpenCode-inspired Workbench Features', () => {
     // Confirm revert
     fireEvent.click(screen.getAllByRole('button', { name: '回退到此轮前' })[1])
     fireEvent.click(screen.getByRole('button', { name: '确认回退' }))
-    await waitFor(() => expect(revertSeat).toHaveBeenCalledExactlyOnceWith(seat.id, { turnId: 'turn-2' }))
+    await waitFor(() => expect(revertSeat).toHaveBeenCalledExactlyOnceWith(seat.id, { turnId: 'turn-2', restoreGitCheckpoint: true }))
     expect(workbench.store.getState().transcripts[seat.id].items.map((entry) => entry.turnId)).toEqual(['turn-1', 'turn-1'])
   })
 

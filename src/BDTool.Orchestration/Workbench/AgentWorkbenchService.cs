@@ -23,6 +23,8 @@ public sealed class AgentWorkbenchService : IAgentWorkbenchService
     private readonly ClaudeStreamJsonAdapter _claudeAdapter;
     private readonly GenericAcpAdapter _acpAdapter;
 
+    internal DirectLlmAgentRunner DirectRunner => _directLlmRunner;
+
     public AgentWorkbenchService(
         IModelProfileStore modelProfileStore,
         IOperationCatalog operationCatalog,

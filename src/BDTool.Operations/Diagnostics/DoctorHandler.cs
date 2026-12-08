@@ -155,6 +155,17 @@ public sealed class DoctorHandler : IOperationHandler
             };
         }
 
+        if (result.Next is null && snapshot.BlockingDialogs.Count > 0)
+        {
+            var first = snapshot.BlockingDialogs[0];
+            var title = string.IsNullOrWhiteSpace(first.WindowTitle) ? "<untitled>" : first.WindowTitle;
+            result.Next = new NextAction
+            {
+                Command = "unity.editor.discover",
+                Description = $"检测到 Unity Editor (PID {first.ProcessId}) 存在阻塞弹窗或无响应状态（{first.Kind}：{title}）：{first.Hint}"
+            };
+        }
+
         var failed = report.Checks.FindAll(check => check.Status == DoctorCheckStatuses.Fail);
         if (failed.Count == 0)
         {
@@ -393,6 +404,25 @@ public sealed class DoctorHandler : IOperationHandler
                 "接入配置与资产漂移",
                 DoctorCheckStatuses.Warn,
                 string.Join("；", snapshot.IntegrationDrift.DriftItems) + " 建议调用 project.bootstrap（dryRun=false）一键同步。"));
+        }
+
+        if (snapshot.BlockingDialogs.Count > 0)
+        {
+            var dialogDetails = new List<string>(snapshot.BlockingDialogs.Count);
+            foreach (var dialog in snapshot.BlockingDialogs)
+            {
+                var title = string.IsNullOrWhiteSpace(dialog.WindowTitle) ? "<untitled>" : dialog.WindowTitle;
+                var hint = string.IsNullOrWhiteSpace(dialog.Hint)
+                    ? "请人工检查 Unity Editor 弹窗或无响应状态。"
+                    : dialog.Hint;
+                dialogDetails.Add($"[PID {dialog.ProcessId}] {dialog.Kind}（{title}）：{hint}");
+            }
+
+            report.Checks.Add(Check(
+                "unity.dialogs",
+                "Unity 阻塞弹窗探测",
+                DoctorCheckStatuses.Warn,
+                string.Join("；", dialogDetails)));
         }
 
         if (report.Checks.Exists(check => check.Status == DoctorCheckStatuses.Fail))

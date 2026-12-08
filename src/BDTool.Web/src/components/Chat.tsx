@@ -1,11 +1,11 @@
 import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useStore } from 'zustand'
 import { ArrowDown, ArrowUp, Brain, Check, ChevronDown, CircleAlert, CircleCheck, ClipboardPaste, Copy, Eraser, FilePlus2, FolderPlus, GitFork, Inbox, KeyRound, LoaderCircle, Monitor, Paperclip, Pencil, Quote, RotateCcw, Sparkles, Square, TerminalSquare, Undo2, Wrench, X } from 'lucide-react'
-import type { WorkbenchAgentTarget, WorkbenchApprovalDecision, WorkbenchCommandReceipt, WorkbenchPermissionMode, WorkbenchSeatSession, WorkbenchSendMessageRequest, WorkbenchSessionInboxItem, WorkbenchTranscriptItem } from '../types/workbench'
+import type { WorkbenchAgentTarget, WorkbenchApprovalDecision, WorkbenchCommandReceipt, WorkbenchPermissionMode, WorkbenchRolePreset, WorkbenchSeatSession, WorkbenchSendMessageRequest, WorkbenchSessionInboxItem, WorkbenchTranscriptItem } from '../types/workbench'
 import type { ComposerDraft, Workbench } from '../store/workbenchStore'
 import { formationMemberForSeat } from '../store/workbenchStore'
 import type { Transcript } from '../store/transcript'
-import { ApiError, errorText } from '../lib/api'
+import { ApiError, DEFAULT_ROLE_PRESETS, errorText } from '../lib/api'
 import { bdtoolApi, extractImageArtifactsFromToolOutput, formatModelSelectionLabel } from '../lib/bdtoolApi'
 import type { BdtoolAggregatedModelGroup } from '../lib/bdtoolApi'
 import { allowedThinking, baseModelSelection, defaultThinkingForModel } from '../lib/modelThinking'
@@ -162,14 +162,15 @@ function UserMessage({ item, workbench, actions, resend }: {
   </article>
 }
 
-export const TranscriptRow = memo(function TranscriptRow({ item, workbench, target, speaker, online = false, typewriter, reveal, copyReply, onRegenerate, onFork, onRevert, userActions, resend }: {
+export const TranscriptRow = memo(function TranscriptRow({ item, workbench, target, speaker, online = false, typewriter, reveal, copyReply, onRegenerate, onFork, onRevert, defaultRestoreGitCheckpoint = false, userActions, resend }: {
   item: WorkbenchTranscriptItem; workbench?: Workbench; target?: WorkbenchAgentTarget; speaker?: string; online?: boolean; typewriter?: boolean; reveal?: boolean;
-  copyReply?: boolean; onRegenerate?: () => void; onFork?: () => Promise<void> | void; onRevert?: () => Promise<void> | void; userActions?: boolean; resend?: (text: string) => boolean
+  copyReply?: boolean; onRegenerate?: () => void; onFork?: () => Promise<void> | void; onRevert?: (restoreGitCheckpoint: boolean) => Promise<void> | void; defaultRestoreGitCheckpoint?: boolean; userActions?: boolean; resend?: (text: string) => boolean
 }) {
   const { openContextMenu } = useContextMenu()
   const outputContext = useContext(ChatOutputContext)
   const [forking, setForking] = useState(false)
   const [confirmRevert, setConfirmRevert] = useState(false)
+  const [restoreGitCheckpoint, setRestoreGitCheckpoint] = useState(defaultRestoreGitCheckpoint)
   const [reverting, setReverting] = useState(false)
   const [actionError, setActionError] = useState('')
   const status = itemLabels[item.status]
@@ -192,7 +193,7 @@ export const TranscriptRow = memo(function TranscriptRow({ item, workbench, targ
     setReverting(true)
     setActionError('')
     try {
-      await onRevert()
+      await onRevert(restoreGitCheckpoint)
       setConfirmRevert(false)
     } catch (failure) {
       setActionError(errorText(failure))
@@ -230,13 +231,22 @@ export const TranscriptRow = memo(function TranscriptRow({ item, workbench, targ
               </IconButton>
             )}
             {onRevert && !confirmRevert && (
-              <IconButton label="回退到此轮前" title="回退到此轮前" disabled={reverting} onClick={() => { setActionError(''); setConfirmRevert(true) }}>
+              <IconButton label="回退到此轮前" title="回退到此轮前" disabled={reverting} onClick={() => { setActionError(''); setRestoreGitCheckpoint(defaultRestoreGitCheckpoint); setConfirmRevert(true) }}>
                 <Undo2 size={14} />
               </IconButton>
             )}
             {onRevert && confirmRevert && (
               <span className="turn-revert-confirm" role="group" aria-label="确认回退到此轮前">
                 <span>确认回退到此轮前？</span>
+                <label className="turn-revert-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={restoreGitCheckpoint}
+                    disabled={reverting}
+                    onChange={(event) => setRestoreGitCheckpoint(event.currentTarget.checked)}
+                  />
+                  同时恢复该轮前文件检查点
+                </label>
                 <button type="button" className="secondary-button" disabled={reverting} onClick={() => setConfirmRevert(false)}>取消</button>
                 <button type="button" className="primary-button" disabled={reverting} onClick={() => void handleRevert()}>
                   {reverting ? '正在回退…' : '确认回退'}
@@ -466,7 +476,7 @@ function ProcessSteps({ entries, collapse, active, startedAt, workbench, target,
 }
 
 type TurnProps = { entries: TimelineEntry[]; seatId: string; workbench: Workbench; target?: WorkbenchAgentTarget; online: boolean
-  collapse: boolean; typewriter: boolean; active: boolean; revealThrough: number; historical: boolean; editableItemId?: string; detachProcess?: boolean; onRegenerate?: (prompt: string) => void; onFork?: (turnId: string) => Promise<void> | void; onRevert?: (turnId: string) => Promise<void> | void }
+  collapse: boolean; typewriter: boolean; active: boolean; revealThrough: number; historical: boolean; editableItemId?: string; detachProcess?: boolean; defaultRestoreGitCheckpoint?: boolean; onRegenerate?: (prompt: string) => void; onFork?: (turnId: string) => Promise<void> | void; onRevert?: (turnId: string, restoreGitCheckpoint: boolean) => Promise<void> | void }
 
 function turnProcess(entries: TimelineEntry[]) {
   const answer = finalResponse(entries)
@@ -475,7 +485,7 @@ function turnProcess(entries: TimelineEntry[]) {
   return { answer, process }
 }
 
-const TimelineTurn = memo(function TimelineTurn({ entries, seatId, workbench, target, online, collapse, typewriter, active, revealThrough, historical, editableItemId, detachProcess, onRegenerate, onFork, onRevert }: TurnProps) {
+const TimelineTurn = memo(function TimelineTurn({ entries, seatId, workbench, target, online, collapse, typewriter, active, revealThrough, historical, editableItemId, detachProcess, defaultRestoreGitCheckpoint = false, onRegenerate, onFork, onRevert }: TurnProps) {
   const outputContext = useContext(ChatOutputContext)
   const { answer, process } = turnProcess(entries)
   const processEntries = new Set(process)
@@ -513,7 +523,8 @@ const TimelineTurn = memo(function TimelineTurn({ entries, seatId, workbench, ta
             copyReply={isFinalAnswer}
             onRegenerate={regenerate}
             onFork={onFork && isFinalAnswer && item.turnId ? () => onFork(item.turnId) : undefined}
-            onRevert={onRevert && isFinalAnswer && item.turnId ? () => onRevert(item.turnId) : undefined}
+            onRevert={onRevert && isFinalAnswer && item.turnId ? (restoreGitCheckpoint) => onRevert(item.turnId, restoreGitCheckpoint) : undefined}
+            defaultRestoreGitCheckpoint={defaultRestoreGitCheckpoint}
             userActions resend={item.itemId === editableItemId ? (text) => workbench.outgoing.resendStoppedMessage(seatId, item.itemId, text) : undefined} />}
           {receipts.map((receipt) => <Receipt key={`${receipt.seatId}:${receipt.clientRequestId}`}
             receipt={receipt} routeSeatId={seatId} workbench={workbench} online={online} />)}
@@ -535,7 +546,7 @@ const TimelineTurn = memo(function TimelineTurn({ entries, seatId, workbench, ta
 }, (left, right) =>
   left.workbench === right.workbench && left.seatId === right.seatId && left.target === right.target && left.online === right.online &&
   left.collapse === right.collapse && left.typewriter === right.typewriter && left.active === right.active && left.historical === right.historical &&
-  left.editableItemId === right.editableItemId && left.detachProcess === right.detachProcess && left.onRegenerate === right.onRegenerate &&
+  left.editableItemId === right.editableItemId && left.detachProcess === right.detachProcess && left.defaultRestoreGitCheckpoint === right.defaultRestoreGitCheckpoint && left.onRegenerate === right.onRegenerate &&
   left.onFork === right.onFork && left.onRevert === right.onRevert &&
   left.entries.length === right.entries.length && left.entries.every(({ item, receipts }, index) => {
     const next = right.entries[index]
@@ -611,12 +622,17 @@ export const Chat = memo(function Chat({ workbench, seat, title, target, transcr
       workbench.saveSession(created.group, created.seat, true, created.workspace)
     }
   }, [workbench, seat.id, seat.workspaceId, seat.title, seat.provider, seat.instanceId, seat.model, seat.thinking, seat.archived, online])
-  const handleRevert = useCallback(async (turnId: string) => {
+  const isGitRepository = useStore(workbench.store, (state) => {
+    const ws = state.workspaces.find((w) => w.id === seat.workspaceId)
+      ?? state.workspaces.find((w) => w.id === state.workspaceId)
+    return ws?.isGitRepository === true
+  })
+  const handleRevert = useCallback(async (turnId: string, restoreGitCheckpoint: boolean) => {
     if (seat.running || observedRunning || !!activeTurn || !online) return
     if (typeof workbench.revertSeat === 'function') {
-      await workbench.revertSeat(seat.id, { turnId })
+      await workbench.revertSeat(seat.id, { turnId, restoreGitCheckpoint })
     } else if (typeof workbench.api?.revertSeat === 'function') {
-      await workbench.api.revertSeat(seat.id, { turnId })
+      await workbench.api.revertSeat(seat.id, { turnId, restoreGitCheckpoint })
     }
   }, [workbench, seat.id, seat.running, observedRunning, activeTurn, online])
   const handleRegenerate = useCallback((promptText: string) => {
@@ -760,6 +776,7 @@ export const Chat = memo(function Chat({ workbench, seat, title, target, transcr
           active={!!activeTurn && entries[0].item.turnId === activeTurn} revealThrough={revealThrough}
           editableItemId={entries.some(({ item }) => item.itemId === editableItemId) ? editableItemId : undefined}
           historical={index < turns.length - 1 && !entries.some(({ item }) => inProgress(item))} detachProcess={detachProcess && index === turns.length - 1}
+          defaultRestoreGitCheckpoint={isGitRepository}
           onRegenerate={canRegenerate ? handleRegenerate : undefined}
           onFork={canFork ? handleFork : undefined}
           onRevert={canRevert ? handleRevert : undefined} />)}
@@ -806,10 +823,21 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
   const [dirInputValue, setDirInputValue] = useState('')
   const [dirBusy, setDirBusy] = useState(false)
   const [aggregatedGroups, setAggregatedGroups] = useState<BdtoolAggregatedModelGroup[]>([])
+  const [rolePresets, setRolePresets] = useState<WorkbenchRolePreset[]>(DEFAULT_ROLE_PRESETS)
   const seatWorkspace = useStore(workbench.store, (state) => state.workspaces.find((w) => w.id === seat.workspaceId))
+  const isDsh = seat.provider === 'dsh' || target?.provider === 'dsh'
   const { openContextMenu } = useContextMenu()
   const { isEnabled, externalQuickPrompts } = usePluginHost()
   const modelHubEnabled = isEnabled(PLUGIN_IDS.modelHub)
+
+  useEffect(() => {
+    if (!online || !isDsh || typeof workbench.api?.rolePresets !== 'function') return
+    let active = true
+    void workbench.api.rolePresets().then((res) => {
+      if (active && Array.isArray(res?.presets) && res.presets.length > 0) setRolePresets(res.presets)
+    }, () => {})
+    return () => { active = false }
+  }, [online, isDsh, workbench.api])
 
   useEffect(() => {
     if (!online || target?.instanceId !== 'direct-model' || !modelHubEnabled) {
@@ -840,6 +868,7 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
     return () => window.removeEventListener('bdtool:quote-to-composer', onQuote)
   }, [workbench, seat.id, readOnly])
   const permissionMode = draft.permissionMode ?? seat.permissionMode ?? legacyPermission ?? defaultPermissionMode
+  const rolePresetId = draft.rolePresetId !== undefined ? (draft.rolePresetId ?? '') : (seat.rolePresetId ?? '')
   const savedModel = baseModelSelection(target, seat.model || '')
   const model = draft.model ?? savedModel.model
   const thinkingList = allowedThinking(target, model)
@@ -884,6 +913,16 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
     edit({ model: next, thinking: allowedThinking(target, next).includes(thinking) ? thinking : '' })
   }
 
+  function changeRolePreset(next: string) {
+    const nextValue = next || null
+    edit({ rolePresetId: nextValue })
+    if (online && !readOnly && typeof workbench.updateSeat === 'function') {
+      void workbench.updateSeat(seat.id, { rolePresetId: nextValue }).catch((failure) => {
+        edit({ error: errorText(failure) })
+      })
+    }
+  }
+
   useLayoutEffect(() => {
     const field = input.current
     if (field) {
@@ -896,13 +935,16 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
     if (!canSend) return
     const attachmentIds = images.flatMap((image) => image.attachment ? [image.attachment.attachmentId] : [])
     const contextIds = contexts.flatMap((ctx) => ctx.context ? [ctx.context.contextId] : [])
+    const rolePresetToSend = isDsh && rolePresetId ? rolePresetId : undefined
     const data = { prompt: draft.prompt.trim() || undefined, model: target?.capabilities.supportsModelSelection ? model : undefined,
       thinking: target && (target.capabilities.supportsThinking || seat.thinking) ? thinking : undefined,
+      ...(rolePresetToSend ? { rolePresetId: rolePresetToSend } : {}),
       ...(target?.capabilities.supportsPermissionMode ? { permissionMode } : {}),
       attachmentIds: attachmentIds.length ? attachmentIds : undefined,
       contextIds: contextIds.length ? contextIds : undefined }
     const previous = draft.request
     const request: WorkbenchSendMessageRequest = previous && previous.prompt === data.prompt && previous.model === data.model && previous.thinking === data.thinking &&
+      previous.rolePresetId === data.rolePresetId &&
       previous.permissionMode === data.permissionMode &&
       JSON.stringify(previous.attachmentIds ?? []) === JSON.stringify(attachmentIds) &&
       JSON.stringify(previous.contextIds ?? []) === JSON.stringify(contextIds)
@@ -1227,6 +1269,14 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
             <span className="composer-meta-pill" title="思考档位由原生端控制">{managedThinking}</span>}
           {target && <PermissionPicker value={permissionMode} change={(permissionMode) => edit({ permissionMode })}
             supported={target.capabilities.supportsPermissionMode} disabled={readOnly} descriptions={target.capabilities.permissionModeDescriptions} />}
+          {isDsh && (
+            <StyledSelect variant="chip" aria-label="角色预设" value={rolePresetId} disabled={readOnly} onChange={changeRolePreset}>
+              <option value="">默认角色</option>
+              {rolePresets.map((preset) => (
+                <option key={preset.id} value={preset.id}>{preset.label}</option>
+              ))}
+            </StyledSelect>
+          )}
         </div>
         <div className="composer-buttons">
           {seat.running && !readOnly && typeof workbench.api?.enqueueInbox === 'function' && (

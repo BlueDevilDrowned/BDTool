@@ -308,6 +308,7 @@ function ShadowPatchesPanel({ workbench, workspaceId, active, revision }: {
   const [busyId, setBusyId] = useState('')
   const [error, setError] = useState('')
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({})
+  const patchRevision = useStore(workbench.store, (state) => state.patchRevision ?? 0)
   const supported = typeof workbench.api?.listShadowPatches === 'function'
 
   const load = useCallback(async (surfaceError = false) => {
@@ -330,7 +331,7 @@ function ShadowPatchesPanel({ workbench, workspaceId, active, revision }: {
   useEffect(() => {
     if (!supported || !workspaceId || !active) return
     void load(false)
-  }, [load, revision, supported, workspaceId, active])
+  }, [load, revision, patchRevision, supported, workspaceId, active])
 
   if (!supported || !workspaceId) return null
 
@@ -456,6 +457,7 @@ export default function Inspector({ workbench, workspace, seat, target, visible,
   const unityEnabled = isEnabled(PLUGIN_IDS.unity)
   const formationEnabled = isEnabled(PLUGIN_IDS.formation)
   const attentionTotal = useStore(workbench.store, (state) => totalBadgeCounts(state).attentionTotal)
+  const gitRevision = useStore(workbench.store, (state) => state.gitRevision ?? 0)
   const showSubagentsTab = formationEnabled || attentionTotal > 0
 
   const visibleTabs: Array<{ id: InspectorTab; label: string }> = [
@@ -497,7 +499,7 @@ export default function Inspector({ workbench, workspace, seat, target, visible,
     </header>
     <ContextMeter key={JSON.stringify([seat?.id, seat?.externalSessionId])} workbench={workbench} seat={seat} active={active} />
     {gitEnabled && <div className="inspector-scroll" role="tabpanel" id={`${id}-changes`} aria-labelledby={`${id}-changes-tab`} hidden={currentTab !== 'changes'}>
-      <GitPanel workbench={workbench} workspaceId={workspace?.id ?? ''} active={active} revision={revision} />
+      <GitPanel workbench={workbench} workspaceId={workspace?.id ?? ''} active={active} revision={revision + gitRevision} />
       <ShadowPatchesPanel workbench={workbench} workspaceId={workspace?.id ?? ''} active={active && currentTab === 'changes'} revision={revision} />
     </div>}
     <div className="inspector-scroll" role="tabpanel" id={`${id}-preview`} aria-labelledby={`${id}-preview-tab`} hidden={currentTab !== 'preview'}>

@@ -162,6 +162,12 @@ export interface WorkbenchThreadGroup {
   updatedAt: string;
 }
 
+export interface WorkbenchRolePreset {
+  id: string;
+  label: string;
+  description: string;
+}
+
 export interface WorkbenchSeatSession {
   id: string;
   groupId: string;
@@ -172,6 +178,7 @@ export interface WorkbenchSeatSession {
   title: string;
   model: string;
   thinking: string;
+  rolePresetId?: string | null;
   owner: WorkbenchSeatOwner;
   formationMemberId?: string | null;
   permissionMode?: WorkbenchPermissionMode;
@@ -734,6 +741,7 @@ export interface WorkbenchSeatUpdateRequest {
   archived?: boolean;
   model?: string;
   thinking?: string;
+  rolePresetId?: string | null;
   permissionMode?: WorkbenchPermissionMode;
   provider?: WorkbenchProviderKind;
   instanceId?: string;
@@ -786,6 +794,7 @@ export interface WorkbenchCreateGroupRequest {
   externalSessionId?: string | null;
   model?: string;
   thinking?: string;
+  rolePresetId?: string | null;
   /** Creates the Workbench seat immediately and opens the native session on its first send. Applies to new sessions. */
   deferNativeSession?: boolean;
 }
@@ -811,6 +820,8 @@ export interface WorkbenchContextUsage {
   usedTokens?: number | null;
   windowTokens?: number | null;
   usedPercentage?: number | null;
+  totalTokens?: number | null;
+  contextWindow?: number | null;
 }
 
 export interface WorkbenchSearchMessageHit {
@@ -854,6 +865,7 @@ export interface WorkbenchSendMessageRequest {
   prompt?: string;
   model?: string;
   thinking?: string;
+  rolePresetId?: string | null;
   attachmentIds?: string[];
   contextIds?: string[];
   permissionMode?: WorkbenchPermissionMode;
@@ -923,5 +935,6 @@ export type WorkbenchServerWsMessage =
   | { type: "terminal.exit"; terminalId: string; exitCode: number }
   | { type: "targets.updated"; targets: WorkbenchAgentTarget[] }
   | { type: "plugins.updated"; payload: unknown }
+  | { type: "patch.updated"; workspaceId?: string; seatId?: string; patch?: WorkbenchShadowPatch }
   | { type: "pong"; ts: number }
   | { type: "error"; code: string; message: string };

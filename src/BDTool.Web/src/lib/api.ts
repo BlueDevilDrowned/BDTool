@@ -20,7 +20,14 @@ import type {
   WorkbenchOutputReference, WorkbenchOutputPreview,
   WorkbenchSearchMessagesResponse, WorkbenchCompactSeatResponse,
   WorkbenchToolPermissionRule, WorkbenchSessionInboxItem, WorkbenchShadowPatch,
+  WorkbenchRolePreset,
 } from '../types/workbench'
+
+export const DEFAULT_ROLE_PRESETS: WorkbenchRolePreset[] = [
+  { id: 'general-assistant', label: '通用助手', description: '均衡处理日常开发、分析与问答' },
+  { id: 'code-reviewer', label: '代码审查', description: '聚焦缺陷、边界条件、性能与可维护性审查' },
+  { id: 'unity-architect', label: 'Unity 架构师', description: '专精 Unity 生命周期、架构设计与性能剖析' },
+]
 
 declare global {
   interface Window {
@@ -219,7 +226,8 @@ export function createApi(token: string | (() => string)) {
     forkSeat: (seatId: string, body?: { upToTurnId?: string; title?: string }) =>
       request<WorkbenchCreateGroupResponse>(`${seat(seatId)}/fork`, 'POST', body ?? {}),
     revertSeat: (seatId: string, body: { turnId: string; restoreGitCheckpoint?: boolean }) =>
-      request<{ seat: WorkbenchSeatSession; revertedCount: number }>(`${seat(seatId)}/revert`, 'POST', body),
+      request<{ seat: WorkbenchSeatSession; revertedCount: number; gitRestored?: boolean; checkpointRef?: string | null }>(`${seat(seatId)}/revert`, 'POST', body),
+    rolePresets: () => request<{ presets: WorkbenchRolePreset[] }>('/workbench/role-presets'),
     listShadowPatches: (workspaceId: string) =>
       request<{ patches: WorkbenchShadowPatch[] }>(`${workspace(workspaceId)}/patches`),
     createShadowPatch: (workspaceId: string, body: { seatId?: string; title: string; unifiedDiff: string; targetFiles?: string[] }) =>
