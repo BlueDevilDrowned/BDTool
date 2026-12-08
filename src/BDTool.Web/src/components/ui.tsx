@@ -8,7 +8,7 @@ export function IconButton({ label, className = '', children, ...props }: Compon
   return <button type="button" title={label} aria-label={label} className={`icon-button ${className}`} {...props}>{children}</button>
 }
 
-const avatars: Record<WorkbenchProviderKind, string> = {
+const avatars: Partial<Record<WorkbenchProviderKind, string>> = {
   codex: 'codex', claude: 'claude', dsh: 'deepseek', antigravity: 'gemini', cursor: 'grok',
 }
 
@@ -23,12 +23,21 @@ export function BrandMark() {
 }
 
 export function AgentMark({ target, provider, name: fallbackName, avatarUrl }: { target?: WorkbenchAgentTarget; provider?: WorkbenchProviderKind | null; name?: string; avatarUrl?: string }) {
-  const name = target?.displayName || fallbackName || provider || 'Agent'
   const kind = target?.provider ?? provider
-  const url = avatarUrl || target?.avatarUrl || (kind ? `/avatars/${avatars[kind]}.png` : undefined)
-  return <span className="agent-mark" title={name} aria-hidden="true">
-    <Avatar url={url} fallback={target?.badge || name.slice(0, 2).toUpperCase()} />
+  const name = target?.displayName || fallbackName || (kind === 'opencode' ? 'OpenCode' : provider) || 'Agent'
+  const avatarSlug = kind ? avatars[kind] : undefined
+  const url = avatarUrl || target?.avatarUrl || (avatarSlug ? `/avatars/${avatarSlug}.png` : undefined)
+  const badge = target?.badge || (kind === 'opencode' ? 'OC' : name.slice(0, 2).toUpperCase())
+  return <span className={`agent-mark ${kind ? `agent-mark-${kind}` : ''}`} data-provider={kind ?? undefined} title={name} aria-hidden="true">
+    <Avatar url={url} fallback={badge} />
   </span>
+}
+
+export function pickDefaultTarget(targets: WorkbenchAgentTarget[]): WorkbenchAgentTarget | undefined {
+  return targets.find((entry) => entry.provider === 'opencode' && entry.availability === 'ready')
+    ?? targets.find((entry) => entry.instanceId === 'direct-model' && entry.availability === 'ready')
+    ?? targets.find((entry) => entry.availability === 'ready')
+    ?? targets[0]
 }
 
 export function seatTarget(seat: WorkbenchSeatSession, targets: WorkbenchAgentTarget[]) {

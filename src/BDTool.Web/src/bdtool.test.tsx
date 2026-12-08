@@ -412,13 +412,16 @@ describe('BDTool Studio Web Fusion', () => {
 
     fireEvent.click(screen.getByText('Unity 6000.6.0f1'))
     await waitFor(() => expect(screen.getByRole('tab', { name: 'Unity' }).getAttribute('aria-selected')).toBe('true'))
+    await screen.findByText('双轨就绪')
+    fireEvent.click(screen.getByText('工程设置与包管理'))
     await waitFor(() => expect(screen.getByText('com.bdtool.ai-core')).toBeTruthy())
-    expect(screen.getByText('编译正常')).toBeTruthy()
+    await waitFor(() => expect(screen.getByText(/\[CS0103\] Assets\/Scripts\/Test\.cs:12:5/)).toBeTruthy())
     fireEvent.click(screen.getByRole('button', { name: '刷新 Console' }))
     await waitFor(() => expect(screen.getByText(/\[CS0103\] Assets\/Scripts\/Test\.cs:12:5/)).toBeTruthy())
 
-    fireEvent.click(screen.getByRole('tab', { name: '操作' }))
-    await waitFor(() => expect(screen.getAllByText('unity.scene.inspect').length).toBeGreaterThanOrEqual(2))
+    expect(screen.queryByRole('tab', { name: '操作' })).toBeNull()
+    fireEvent.click(screen.getByRole('tab', { name: '工作视察' }))
+    expect(screen.getByRole('region', { name: '工作活动记录' })).toBeTruthy()
 
     fireEvent.click(screen.getByText('OpenAI Main (gpt-5.2)'))
     await waitFor(() => expect(screen.getByText(/多 Key 模型配置（嵌合模式）/)).toBeTruthy())
@@ -529,15 +532,9 @@ describe('BDTool Studio Web Fusion', () => {
     await waitFor(() => expect(screen.getByText('Unity 6000.6.0f1')).toBeTruthy())
     fireEvent.contextMenu(screen.getByText('Unity 6000.6.0f1'))
     const headerMenu = await screen.findByRole('menu')
-    expect(headerMenu.textContent).toContain('打开操作目录')
-    fireEvent.click(screen.getByRole('menuitem', { name: '打开操作目录' }))
-
-    // Context menu on Operations item
-    const opItems = await screen.findAllByText('unity.scene.inspect')
-    fireEvent.contextMenu(opItems[0]!)
-    const opMenu = await screen.findByRole('menu')
-    expect(opMenu.textContent).toContain('Dry Run 预演此操作')
-    expect(opMenu.textContent).toContain('复制操作 ID')
+    expect(headerMenu.textContent).toContain('打开工作视察与活动')
+    fireEvent.click(screen.getByRole('menuitem', { name: '打开工作视察与活动' }))
+    await waitFor(() => expect(screen.getByRole('tab', { name: '工作视察' }).getAttribute('aria-selected')).toBe('true'))
 
     // Context menu on Sidebar workspace heading
     const projectHeading = document.querySelector('.project-heading')!
@@ -879,7 +876,7 @@ describe('BDTool Studio Web Fusion', () => {
 
     render(<App workbench={workbench} />)
     fireEvent.click(screen.getByRole('button', { name: 'Git Diff' }))
-    fireEvent.click(await screen.findByRole('tab', { name: '子智能体' }))
+    fireEvent.click(await screen.findByRole('tab', { name: '工作视察' }))
 
     await waitFor(() => expect(screen.getByText('已完成二段跳重力与地面检测修复')).toBeTruthy())
     expect(screen.getByText('Console 零报错')).toBeTruthy()

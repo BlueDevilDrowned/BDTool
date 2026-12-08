@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Code2, Copy, Eye, FileCode2, FolderOpen, Maximize2 } from 'lucide-react'
+import { Code2, Copy, Eye, FileCode2, FolderOpen, Maximize2, X } from 'lucide-react'
 import type { WorkbenchOutputPreview, WorkbenchOutputReference } from '../types/workbench'
 import { errorText } from '../lib/api'
 import type { WorkbenchApi } from '../lib/api'
 import { copyText } from '../lib/clipboard'
-import { Dialog } from './ui'
+import { Dialog, IconButton } from './ui'
 import { Markdown } from './Markdown'
 
 export type PreviewTarget = {
@@ -45,10 +45,12 @@ export function PreviewPanel({
   seatId,
   target,
   api,
+  onClose,
 }: {
   seatId?: string
   target?: PreviewTarget
   api: WorkbenchApi
+  onClose?: () => void
 }) {
   const [preview, setPreview] = useState<WorkbenchOutputPreview>()
   const [loading, setLoading] = useState(false)
@@ -171,6 +173,11 @@ export function PreviewPanel({
               <span className="preview-badge preview-badge-accent mono">
                 L{highlightStart}{highlightEnd && highlightEnd !== highlightStart ? `-L${highlightEnd}` : ''}
               </span>
+            )}
+            {onClose && (
+              <IconButton label="关闭预览" onClick={onClose}>
+                <X size={14} />
+              </IconButton>
             )}
           </div>
         </div>

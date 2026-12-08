@@ -173,6 +173,11 @@ public sealed class FileModelProfileStore : IModelProfileStore
                 entry.DiscoveredModels = NormalizeModelList(request.DiscoveredModels);
             }
 
+            if (request.ModelContextLimits is not null)
+            {
+                entry.ModelContextLimits = NormalizeModelContextLimits(request.ModelContextLimits);
+            }
+
             entry.UpdatedAtUtc = now;
 
             if (request.ApiKey is not null)
@@ -343,12 +348,12 @@ public sealed class FileModelProfileStore : IModelProfileStore
 
         var result = profile.ProviderKind switch
         {
-            ModelProviderKind.CodexCli or ModelProviderKind.ClaudeCli or ModelProviderKind.AcpCli
+            ModelProviderKind.CodexCli or ModelProviderKind.ClaudeCli or ModelProviderKind.AcpCli or ModelProviderKind.OpenCodeCli
                 => await ProbeCliProfileAsync(profile, cancellationToken).ConfigureAwait(false),
             _ => await ProbeHttpProfileAsync(profile, apiKey, cancellationToken).ConfigureAwait(false)
         };
 
-        if (result.Reachable && result.DiscoveredModels.Count > 0)
+        if (result.Reachable && (result.DiscoveredModels.Count > 0 || result.DiscoveredModelContextLimits.Count > 0))
         {
             lock (_syncRoot)
             {
@@ -357,7 +362,23 @@ public sealed class FileModelProfileStore : IModelProfileStore
                     p => string.Equals(p.Id, profile.Id, StringComparison.Ordinal));
                 if (entry is not null)
                 {
-                    entry.DiscoveredModels = NormalizeModelList(result.DiscoveredModels);
+                    if (result.DiscoveredModels.Count > 0)
+                    {
+                        entry.DiscoveredModels = NormalizeModelList(result.DiscoveredModels);
+                    }
+
+                    if (result.DiscoveredModelContextLimits.Count > 0)
+                    {
+                        entry.ModelContextLimits ??= new Dictionary<string, int>(StringComparer.Ordinal);
+                        foreach (var kv in result.DiscoveredModelContextLimits)
+                        {
+                            if (!entry.ModelContextLimits.ContainsKey(kv.Key) && kv.Value >= 1024)
+                            {
+                                entry.ModelContextLimits[kv.Key] = kv.Value;
+                            }
+                        }
+                    }
+
                     if (!entry.EnabledModelsConfigured && entry.EnabledModels.Count == 0 && !string.IsNullOrWhiteSpace(entry.ModelId))
                     {
                         entry.EnabledModels = new List<string> { entry.ModelId };
@@ -483,7 +504,7 @@ public sealed class FileModelProfileStore : IModelProfileStore
                 };
             }
 
-            var models = ExtractDiscoveredModels(profile.ProviderKind, body);
+            var (models, modelLimits) = ExtractDiscoveredModelsAndLimits(profile.ProviderKind, body);
             return new ModelProfileProbeResult
             {
                 ProfileId = profile.Id,
@@ -491,6 +512,7 @@ public sealed class FileModelProfileStore : IModelProfileStore
                 LatencyMs = stopwatch.ElapsedMilliseconds,
                 StatusCode = statusCode,
                 DiscoveredModels = models,
+                DiscoveredModelContextLimits = modelLimits,
                 Message = models.Count > 0
                     ? $"连接成功，发现 {models.Count} 个可用模型。"
                     : "连接成功。"
@@ -535,6 +557,7 @@ public sealed class FileModelProfileStore : IModelProfileStore
             {
                 ModelProviderKind.CodexCli => "codex",
                 ModelProviderKind.ClaudeCli => "claude",
+                ModelProviderKind.OpenCodeCli => "opencode",
                 _ => string.Empty
             };
 
@@ -796,12 +819,15 @@ public sealed class FileModelProfileStore : IModelProfileStore
         }
     }
 
-    private static List<string> ExtractDiscoveredModels(ModelProviderKind providerKind, string responseBody)
+    private static (List<string> Models, Dictionary<string, int> ContextLimits) ExtractDiscoveredModelsAndLimits(
+        ModelProviderKind providerKind,
+        string responseBody)
     {
         var models = new List<string>();
+        var limits = new Dictionary<string, int>(StringComparer.Ordinal);
         if (string.IsNullOrWhiteSpace(responseBody))
         {
-            return models;
+            return (models, limits);
         }
 
         try
@@ -809,7 +835,7 @@ public sealed class FileModelProfileStore : IModelProfileStore
             using var doc = JsonDocument.Parse(responseBody);
             if (doc.RootElement.ValueKind != JsonValueKind.Object)
             {
-                return models;
+                return (models, limits);
             }
 
             if (providerKind == ModelProviderKind.Gemini
@@ -833,6 +859,10 @@ public sealed class FileModelProfileStore : IModelProfileStore
                                 ? rawName[prefix.Length..]
                                 : rawName;
                             models.Add(normalized);
+                            if (TryExtractModelContextLimit(item, out var limit))
+                            {
+                                limits[normalized] = limit;
+                            }
                         }
                     }
                 }
@@ -855,6 +885,10 @@ public sealed class FileModelProfileStore : IModelProfileStore
                         if (!string.IsNullOrWhiteSpace(id))
                         {
                             models.Add(id);
+                            if (TryExtractModelContextLimit(item, out var limit))
+                            {
+                                limits[id] = limit;
+                            }
                         }
                     }
                 }
@@ -865,7 +899,44 @@ public sealed class FileModelProfileStore : IModelProfileStore
             // 非标准 JSON 响应仍保留可达状态，仅返回空模型列表。
         }
 
-        return models;
+        return (models, limits);
+    }
+
+    private static bool TryExtractModelContextLimit(JsonElement item, out int limit)
+    {
+        limit = 0;
+        foreach (var field in new[]
+        {
+            "context_length",
+            "max_context_length",
+            "context_window",
+            "input_token_limit",
+            "inputTokenLimit",
+            "max_input_tokens"
+        })
+        {
+            if (item.TryGetProperty(field, out var prop)
+                && prop.ValueKind == JsonValueKind.Number
+                && prop.TryGetInt32(out var parsed)
+                && parsed >= 1024)
+            {
+                limit = parsed;
+                return true;
+            }
+        }
+
+        if (item.TryGetProperty("top_provider", out var topProvider)
+            && topProvider.ValueKind == JsonValueKind.Object
+            && topProvider.TryGetProperty("context_length", out var tpCtx)
+            && tpCtx.ValueKind == JsonValueKind.Number
+            && tpCtx.TryGetInt32(out var tpParsed)
+            && tpParsed >= 1024)
+        {
+            limit = tpParsed;
+            return true;
+        }
+
+        return false;
     }
 
     private static string SanitizeExceptionMessage(string message, string? apiKey)
@@ -1572,10 +1643,31 @@ public sealed class FileModelProfileStore : IModelProfileStore
                 : (!string.IsNullOrWhiteSpace(entry.ModelId) ? new List<string> { entry.ModelId } : new List<string>()),
             EnabledModelsConfigured = entry.EnabledModelsConfigured,
             DiscoveredModels = NormalizeModelList(entry.DiscoveredModels),
+            ModelContextLimits = NormalizeModelContextLimits(entry.ModelContextLimits),
             IsActive = string.Equals(entry.Id, activeProfileId, StringComparison.Ordinal),
             CreatedAtUtc = entry.CreatedAtUtc,
             UpdatedAtUtc = entry.UpdatedAtUtc
         };
+    }
+
+    private static Dictionary<string, int> NormalizeModelContextLimits(IReadOnlyDictionary<string, int>? limits)
+    {
+        var result = new Dictionary<string, int>(StringComparer.Ordinal);
+        if (limits is null)
+        {
+            return result;
+        }
+
+        foreach (var kv in limits)
+        {
+            var key = kv.Key?.Trim();
+            if (!string.IsNullOrWhiteSpace(key) && kv.Value >= 1024)
+            {
+                result[key] = kv.Value;
+            }
+        }
+
+        return result;
     }
 
     private static List<string> NormalizeModelList(IEnumerable<string>? models)
@@ -1698,6 +1790,7 @@ public sealed class FileModelProfileStore : IModelProfileStore
         public List<string> EnabledModels { get; set; } = new();
         public bool EnabledModelsConfigured { get; set; }
         public List<string> DiscoveredModels { get; set; } = new();
+        public Dictionary<string, int> ModelContextLimits { get; set; } = new(StringComparer.Ordinal);
         public DateTimeOffset CreatedAtUtc { get; set; }
         public DateTimeOffset UpdatedAtUtc { get; set; }
     }

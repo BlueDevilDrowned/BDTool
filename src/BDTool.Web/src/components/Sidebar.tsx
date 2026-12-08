@@ -29,7 +29,7 @@ import { WorkspaceActions } from './WorkspaceActions'
 import { EditWorkspace, ImportWorkspaces } from './WorkspaceDialogs'
 import { FormationDialog } from './FormationDialog'
 import { formationRoles } from './FormationSeats'
-import { AgentMark, BrandMark, Dialog, ErrorLine, IconButton, seatTarget } from './ui'
+import { AgentMark, BrandMark, Dialog, ErrorLine, IconButton, pickDefaultTarget, seatTarget } from './ui'
 import { RedDotBadge } from './NotificationCenter'
 import { paneStyle } from './PaneResize'
 import type { SettingsPage } from './SettingsView'
@@ -506,7 +506,7 @@ function NewSession({ workbench, workspace, targets, close }: {
 }) {
   const paths = workspace ? (workspace.rootPaths ?? [workspace.rootPath]) : []
   const [rootPath, setRootPath] = useState(workspace?.rootPath ?? '')
-  const [targetKey, setTargetKey] = useState(targets.find((entry) => entry.availability === 'ready')?.key ?? targets[0]?.key ?? '')
+  const [targetKey, setTargetKey] = useState(() => pickDefaultTarget(targets)?.key ?? '')
   const [attach, setAttach] = useState(false)
   const [externalId, setExternalId] = useState('')
   const [sessions, setSessions] = useState<WorkbenchExternalSession[]>([])

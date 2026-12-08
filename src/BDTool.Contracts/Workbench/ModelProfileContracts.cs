@@ -14,7 +14,8 @@ namespace BDTool.Contracts.Workbench
         Gemini = 3,
         CodexCli = 4,
         ClaudeCli = 5,
-        AcpCli = 6
+        AcpCli = 6,
+        OpenCodeCli = 7
     }
 
     /// <summary>对外暴露的脱敏模型配置档；不包含明文 API Key。</summary>
@@ -35,6 +36,7 @@ namespace BDTool.Contracts.Workbench
         public List<string> EnabledModels { get; set; } = new List<string>();
         public bool EnabledModelsConfigured { get; set; }
         public List<string> DiscoveredModels { get; set; } = new List<string>();
+        public Dictionary<string, int> ModelContextLimits { get; set; } = new Dictionary<string, int>();
         public bool IsActive { get; set; }
         public DateTimeOffset CreatedAtUtc { get; set; }
         public DateTimeOffset UpdatedAtUtc { get; set; }
@@ -56,6 +58,7 @@ namespace BDTool.Contracts.Workbench
         public string? ApiKey { get; set; }
         public List<string>? EnabledModels { get; set; }
         public List<string>? DiscoveredModels { get; set; }
+        public Dictionary<string, int>? ModelContextLimits { get; set; }
         public bool SetActive { get; set; }
     }
 
@@ -67,6 +70,7 @@ namespace BDTool.Contracts.Workbench
         public long LatencyMs { get; set; }
         public int StatusCode { get; set; }
         public List<string> DiscoveredModels { get; set; } = new List<string>();
+        public Dictionary<string, int> DiscoveredModelContextLimits { get; set; } = new Dictionary<string, int>();
         public string Message { get; set; } = string.Empty;
     }
 

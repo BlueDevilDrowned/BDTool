@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { useStore } from 'zustand'
 import { useShallow } from 'zustand/react/shallow'
 import { Archive, Blocks, Bot, Cable, Download, FileText, FolderOpen, KeyRound, Keyboard, Network, RefreshCw, RotateCcw, Search, Settings2, Sparkles, Trash2, Volume2 } from 'lucide-react'
-import type { WorkbenchPreferences, WorkbenchEcosystemSection, WorkbenchEcosystemResponse as EcosystemResponse, WorkbenchPermissionDecision, WorkbenchSkillSyncRequest as SkillSyncRequest, WorkbenchSkillSyncResult as SkillSyncResult, WorkbenchStorageStatus, WorkbenchToolPermissionRule } from '../types/workbench'
+import type { WorkbenchPreferences, WorkbenchEcosystemSection, WorkbenchEcosystemResponse as EcosystemResponse, WorkbenchSkillSyncRequest as SkillSyncRequest, WorkbenchSkillSyncResult as SkillSyncResult, WorkbenchStorageStatus } from '../types/workbench'
 import { errorText } from '../lib/api'
 import { recommendedMonoFonts, recommendedSansFonts } from '../lib/font'
 import { playNotificationSound } from '../lib/notifications'
@@ -142,6 +142,13 @@ function General({ workbench, theme }: { workbench: Workbench; theme: WorkbenchP
       <label className="settings-row"><span><strong>默认访问权限</strong><small>新会话继承此设置</small></span>
         <StyledSelect aria-label="默认访问权限" value={preferences.defaultPermissionMode} onChange={(next) => workbench.setPreferences({ defaultPermissionMode: next as WorkbenchPreferences['defaultPermissionMode'] })}>
           {Object.entries(permissionLabels).map(([mode, label]) => <option key={mode} value={mode}>{label}</option>)}
+        </StyledSelect>
+      </label>
+      <label className="settings-row"><span><strong>编队自主决策</strong><small>AI 评估任务复杂度后如何触发多 Agent 协作编队</small></span>
+        <StyledSelect aria-label="编队自主决策" value={preferences.formationPolicy ?? 'ask'} onChange={(next) => workbench.setPreferences({ formationPolicy: next as WorkbenchPreferences['formationPolicy'] })}>
+          <option value="ask">询问确认</option>
+          <option value="auto">AI 直接决策</option>
+          <option value="off">单兵模式</option>
         </StyledSelect>
       </label>
       <label className="settings-row"><span><strong>默认折叠过程步骤</strong><small>回答结束时收起思考与工具调用</small></span>
@@ -306,175 +313,7 @@ function General({ workbench, theme }: { workbench: Workbench; theme: WorkbenchP
         </div>
       </div>
     </fieldset>
-    <ToolPermissionRulesSection workbench={workbench} />
   </>
-}
-
-function ToolPermissionRulesSection({ workbench }: { workbench: Workbench }) {
-  const [rules, setRules] = useState<WorkbenchToolPermissionRule[]>([])
-  const [dirty, setDirty] = useState(false)
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
-  const [feedback, setFeedback] = useState('')
-  const [newOp, setNewOp] = useState('')
-  const [newRes, setNewRes] = useState('')
-  const [newDecision, setNewDecision] = useState<WorkbenchPermissionDecision>('ask')
-  const supported = typeof workbench.api?.listPermissionRules === 'function'
-
-  useEffect(() => {
-    if (!supported) return
-    let active = true
-    const loader = typeof workbench.listPermissionRules === 'function'
-      ? workbench.listPermissionRules()
-      : workbench.api.listPermissionRules().then((res) => res?.rules ?? [])
-    void loader.then((loaded) => {
-      if (active && Array.isArray(loaded)) {
-        setRules(loaded)
-        setDirty(false)
-      }
-    }, () => {})
-    return () => { active = false }
-  }, [workbench, supported])
-
-  if (!supported) return null
-
-  function addRule() {
-    const operationPattern = newOp.trim() || '*'
-    const resourcePattern = newRes.trim() || '*'
-    setRules((current) => [
-      ...current,
-      {
-        ruleId: crypto.randomUUID(),
-        operationPattern,
-        resourcePattern,
-        decision: newDecision,
-        scope: 'global',
-        createdAtUtc: new Date().toISOString(),
-      },
-    ])
-    setNewOp('')
-    setNewRes('')
-    setDirty(true)
-    setFeedback('')
-    setError('')
-  }
-
-  function updateRule(ruleId: string, patch: Partial<WorkbenchToolPermissionRule>) {
-    setRules((current) => current.map((rule) => rule.ruleId === ruleId ? { ...rule, ...patch } : rule))
-    setDirty(true)
-    setFeedback('')
-  }
-
-  function removeRule(ruleId: string) {
-    setRules((current) => current.filter((rule) => rule.ruleId !== ruleId))
-    setDirty(true)
-    setFeedback('')
-  }
-
-  async function saveRules() {
-    if (busy) return
-    setBusy(true)
-    setError('')
-    setFeedback('')
-    try {
-      const saved = typeof workbench.savePermissionRules === 'function'
-        ? await workbench.savePermissionRules(rules)
-        : (await workbench.api.savePermissionRules(rules))?.rules ?? rules
-      setRules(saved)
-      setDirty(false)
-      setFeedback('已保存工具权限规则')
-    } catch (failure) {
-      setError(errorText(failure))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  return (
-    <fieldset className="settings-card settings-permission-rules" aria-label="工具权限规则">
-      <h3>工具权限规则</h3>
-      <small>按操作模式与资源模式控制工具执行策略（allow 自动放行 / ask 每次询问 / deny 拒绝）。</small>
-      <ErrorLine>{error}</ErrorLine>
-      {rules.length > 0 ? (
-        <ul className="permission-rules-list">
-          {rules.map((rule, index) => (
-            <li key={rule.ruleId} className="permission-rule-row">
-              <input
-                type="text"
-                aria-label={`规则操作模式 ${index + 1}`}
-                value={rule.operationPattern}
-                disabled={busy}
-                onChange={(event) => updateRule(rule.ruleId, { operationPattern: event.target.value })}
-              />
-              <input
-                type="text"
-                aria-label={`规则资源模式 ${index + 1}`}
-                value={rule.resourcePattern}
-                disabled={busy}
-                onChange={(event) => updateRule(rule.ruleId, { resourcePattern: event.target.value })}
-              />
-              <select
-                aria-label={`规则决策 ${index + 1}`}
-                value={rule.decision}
-                disabled={busy}
-                onChange={(event) => updateRule(rule.ruleId, { decision: event.target.value as WorkbenchPermissionDecision })}
-              >
-                <option value="allow">allow</option>
-                <option value="ask">ask</option>
-                <option value="deny">deny</option>
-              </select>
-              <button
-                type="button"
-                className="text-button settings-remove"
-                disabled={busy}
-                aria-label={`删除规则 ${rule.operationPattern}`}
-                onClick={() => removeRule(rule.ruleId)}
-              >
-                <Trash2 size={13} />删除
-              </button>
-            </li>
-          ))}
-        </ul>
-      ) : (
-        <p className="muted">尚未配置自定义权限规则</p>
-      )}
-      <div className="permission-rule-add">
-        <input
-          type="text"
-          aria-label="操作模式"
-          placeholder="操作模式 (如 bash / file.write / *)"
-          value={newOp}
-          disabled={busy}
-          onChange={(event) => setNewOp(event.target.value)}
-        />
-        <input
-          type="text"
-          aria-label="资源模式"
-          placeholder="资源模式 (如 src/** / *)"
-          value={newRes}
-          disabled={busy}
-          onChange={(event) => setNewRes(event.target.value)}
-        />
-        <select
-          aria-label="权限决策"
-          value={newDecision}
-          disabled={busy}
-          onChange={(event) => setNewDecision(event.target.value as WorkbenchPermissionDecision)}
-        >
-          <option value="allow">allow</option>
-          <option value="ask">ask</option>
-          <option value="deny">deny</option>
-        </select>
-        <button type="button" className="secondary-button" disabled={busy} onClick={addRule}>添加规则</button>
-      </div>
-      <div className="settings-actions">
-        <button type="button" className="primary-button" disabled={busy || !dirty} onClick={() => void saveRules()}>
-          {busy ? '正在保存…' : '保存权限规则'}
-        </button>
-        {feedback && <small role="status">{feedback}</small>}
-      </div>
-    </fieldset>
-  )
 }
 
 function Filter({ label, query, change }: { label: string; query: string; change: (value: string) => void }) {

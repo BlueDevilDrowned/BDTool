@@ -1,5 +1,5 @@
 import type {
-  WorkbenchApprovalDetail, WorkbenchCommandReceipt, WorkbenchEventEnvelope, WorkbenchHistoryResponse,
+  WorkbenchApprovalDetail, WorkbenchCommandReceipt, WorkbenchEventEnvelope, WorkbenchFormationProposal, WorkbenchHistoryResponse,
   WorkbenchItemKind, WorkbenchItemStatus, WorkbenchPlan, WorkbenchSeatSession, WorkbenchToolDetail, WorkbenchTranscriptItem,
 } from '../types/workbench'
 
@@ -153,6 +153,7 @@ function applyEvent(transcript: Transcript, event: WorkbenchEventEnvelope): Tran
       next.turnEndedSeq = event.seq
       const status = eventType === 'turn.failed' ? 'failed' : eventType === 'turn.cancelled' ? 'cancelled' : 'completed'
       next.items = next.items.map((item) => item.turnId === event.turnId && !item.userInput?.followUp &&
+        item.kind !== 'formationProposal' && !item.formationProposal &&
         (item.status === 'streaming' || item.status === 'running' || item.status === 'pending')
         ? { ...item, status: item.kind === 'userInput' && status === 'completed' ? 'cancelled' : status } : item)
       const receipt = (payload.receipt ?? payload) as Partial<WorkbenchCommandReceipt>
@@ -160,6 +161,17 @@ function applyEvent(transcript: Transcript, event: WorkbenchEventEnvelope): Tran
         clientRequestId: receipt.clientRequestId, seatId: event.seatId, turnId: receipt.turnId ?? event.turnId,
         state: receipt.state ?? status, errorMessage: receipt.errorMessage ?? '', seq: event.seq, updatedAt: event.timestamp,
       })
+      break
+    }
+    case 'formation.proposed': {
+      const proposal = (payload.proposal ?? payload.formationProposal ?? itemPayload?.formationProposal ?? payload) as WorkbenchFormationProposal
+      if (proposal?.proposalId) {
+        replaceItem('formationProposal', proposal.resolved ? 'completed' : 'pending', {
+          itemId: itemId || `formation-proposal:${proposal.proposalId}`,
+          text: proposal.objective || 'AI 建议组建协作编队',
+          formationProposal: proposal,
+        })
+      }
       break
     }
     case 'error':

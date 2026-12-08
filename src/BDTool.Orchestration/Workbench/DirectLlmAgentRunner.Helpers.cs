@@ -490,7 +490,8 @@ public sealed partial class DirectLlmAgentRunner
         if (IsScopedContextTool(toolName)
             || IsScopedSkillTool(toolName)
             || IsSubagentTool(toolName)
-            || IsStagePatchTool(toolName))
+            || IsStagePatchTool(toolName)
+            || IsFormationProposeTool(toolName))
         {
             return false;
         }
@@ -963,6 +964,71 @@ public sealed partial class DirectLlmAgentRunner
         return total;
     }
 
+    private static (int WindowTokens, string ContextLimitSource) ResolveContextWindowTokens(
+        ModelProfile? profile,
+        string? modelId)
+    {
+        if (profile?.ModelContextLimits is { Count: > 0 } limits && !string.IsNullOrWhiteSpace(modelId))
+        {
+            var trimmed = modelId.Trim();
+            if (TryFindConfiguredContextLimit(limits, trimmed, out var exactLimit))
+            {
+                return (exactLimit, "provider");
+            }
+
+            var slashIdx = trimmed.LastIndexOf('/');
+            if (slashIdx >= 0 && slashIdx < trimmed.Length - 1)
+            {
+                var afterSlash = trimmed[(slashIdx + 1)..].Trim();
+                if (TryFindConfiguredContextLimit(limits, afterSlash, out var shortLimit))
+                {
+                    return (shortLimit, "provider");
+                }
+            }
+        }
+
+        var estimated = InferContextWindowTokens(modelId) ?? 128_000;
+        return (estimated, "estimated");
+    }
+
+    private static bool TryFindConfiguredContextLimit(
+        IReadOnlyDictionary<string, int> limits,
+        string candidateModelId,
+        out int windowTokens)
+    {
+        if (limits.TryGetValue(candidateModelId, out var direct) && direct > 0)
+        {
+            windowTokens = direct;
+            return true;
+        }
+
+        foreach (var kvp in limits)
+        {
+            if (kvp.Value <= 0 || string.IsNullOrWhiteSpace(kvp.Key))
+            {
+                continue;
+            }
+
+            var keyTrimmed = kvp.Key.Trim();
+            if (string.Equals(keyTrimmed, candidateModelId, StringComparison.OrdinalIgnoreCase))
+            {
+                windowTokens = kvp.Value;
+                return true;
+            }
+
+            var keySlash = keyTrimmed.LastIndexOf('/');
+            if (keySlash >= 0 && keySlash < keyTrimmed.Length - 1
+                && string.Equals(keyTrimmed[(keySlash + 1)..].Trim(), candidateModelId, StringComparison.OrdinalIgnoreCase))
+            {
+                windowTokens = kvp.Value;
+                return true;
+            }
+        }
+
+        windowTokens = 0;
+        return false;
+    }
+
     private static AgentContextUsage BuildAgentContextUsage(
         string provider,
         string modelId,
@@ -972,7 +1038,8 @@ public sealed partial class DirectLlmAgentRunner
         int systemPromptTokens,
         int toolsSchemaTokens,
         int estimatedMessagesTokens,
-        int estimatedOutputTokens)
+        int estimatedOutputTokens,
+        ModelProfile? profile = null)
     {
         var effectiveOutputTokens = outputTokens > 0 ? outputTokens : estimatedOutputTokens;
         int effectiveInputTokens;
@@ -1018,7 +1085,7 @@ public sealed partial class DirectLlmAgentRunner
             effectiveMessagesTokens = Math.Max(0, estimatedMessagesTokens);
         }
 
-        var windowTokens = InferContextWindowTokens(modelId) ?? 128_000;
+        var (windowTokens, contextLimitSource) = ResolveContextWindowTokens(profile, modelId);
         var usedPct = Math.Round(usedTokens * 100.0 / windowTokens, 2);
         var autocompactBufferTokens = (int)(windowTokens * 0.15);
         var freeSpaceTokens = Math.Max(0, windowTokens - usedTokens);
@@ -1041,6 +1108,7 @@ public sealed partial class DirectLlmAgentRunner
             OutputTokens = effectiveOutputTokens,
             WindowTokens = windowTokens,
             UsedPercentage = usedPct,
+            ContextLimitSource = contextLimitSource,
             Provider = provider,
             ModelId = modelId,
             Details = details
@@ -1131,7 +1199,8 @@ public sealed partial class DirectLlmAgentRunner
             systemPromptTokens,
             toolsSchemaTokens,
             estimatedMessagesTokens,
-            estimatedOutputTokens);
+            estimatedOutputTokens,
+            effectiveProfile);
     }
 
     internal static string BuildCompactionSummary(IEnumerable<(string Role, string Content)> entries)
@@ -1551,5 +1620,710 @@ public sealed partial class DirectLlmAgentRunner
         var mediaType = response.Content.Headers.ContentType?.MediaType;
         return string.IsNullOrWhiteSpace(mediaType)
             || string.Equals(mediaType, "text/event-stream", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private const string FormationProposeToolName = "formation__propose";
+    private static readonly AsyncLocal<Func<AgentSessionRecord, string, JsonElement, CancellationToken, Task<string>>?> s_ambientFormationProposalHandler = new();
+
+    public Func<AgentSessionRecord, string, JsonElement, CancellationToken, Task<string>>? OnFormationProposedAsync { get; set; }
+
+    internal static IDisposable BeginFormationProposalScope(
+        Func<AgentSessionRecord, string, JsonElement, CancellationToken, Task<string>> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        var previous = s_ambientFormationProposalHandler.Value;
+        s_ambientFormationProposalHandler.Value = handler;
+        return new CallbackScope(() => s_ambientFormationProposalHandler.Value = previous);
+    }
+
+    private static bool IsFormationProposeTool(string toolName) =>
+        string.Equals(toolName, FormationProposeToolName, StringComparison.Ordinal);
+
+    private static (string Name, string Description, JsonObject Schema) GetFormationProposeToolSchema(
+        bool includeAdditionalProperties = true)
+    {
+        var seatProps = new JsonObject
+        {
+            ["role"] = new JsonObject { ["type"] = "string", ["description"] = "Seat role identifier (e.g. 'executor', 'reviewer', 'architect')." },
+            ["roleConstraint"] = new JsonObject { ["type"] = "string", ["description"] = "Role constraint or RolePresetCatalog ID applied to this seat." },
+            ["model"] = new JsonObject { ["type"] = "string", ["description"] = "Optional preferred model identifier for this seat." },
+            ["writePaths"] = new JsonObject
+            {
+                ["type"] = "array",
+                ["items"] = new JsonObject { ["type"] = "string" },
+                ["description"] = "Optional workspace-relative paths this seat is permitted to write."
+            }
+        };
+        var seatItemSchema = new JsonObject
+        {
+            ["type"] = "object",
+            ["properties"] = seatProps,
+            ["required"] = new JsonArray { "role" }
+        };
+        if (includeAdditionalProperties)
+        {
+            seatItemSchema["additionalProperties"] = false;
+        }
+
+        var taskProps = new JsonObject
+        {
+            ["title"] = new JsonObject { ["type"] = "string", ["description"] = "Short task title." },
+            ["seatRole"] = new JsonObject { ["type"] = "string", ["description"] = "Role of the seat assigned to this task." },
+            ["description"] = new JsonObject { ["type"] = "string", ["description"] = "Detailed task description and acceptance criteria." },
+            ["writePaths"] = new JsonObject
+            {
+                ["type"] = "array",
+                ["items"] = new JsonObject { ["type"] = "string" },
+                ["description"] = "Optional workspace-relative paths this task may modify."
+            }
+        };
+        var taskItemSchema = new JsonObject
+        {
+            ["type"] = "object",
+            ["properties"] = taskProps,
+            ["required"] = new JsonArray { "title", "seatRole", "description" }
+        };
+        if (includeAdditionalProperties)
+        {
+            taskItemSchema["additionalProperties"] = false;
+        }
+
+        var schema = new JsonObject
+        {
+            ["type"] = "object",
+            ["properties"] = new JsonObject
+            {
+                ["objective"] = new JsonObject { ["type"] = "string", ["description"] = "Overall goal of the proposed multi-agent formation." },
+                ["summary"] = new JsonObject { ["type"] = "string", ["description"] = "Concise execution strategy summary." },
+                ["seats"] = new JsonObject
+                {
+                    ["type"] = "array",
+                    ["items"] = seatItemSchema,
+                    ["description"] = "Subagent seats to provision for the formation."
+                },
+                ["tasks"] = new JsonObject
+                {
+                    ["type"] = "array",
+                    ["items"] = taskItemSchema,
+                    ["description"] = "Tasks assigned across the formation seats."
+                }
+            },
+            ["required"] = new JsonArray { "objective", "summary", "seats", "tasks" }
+        };
+        if (includeAdditionalProperties)
+        {
+            schema["additionalProperties"] = false;
+        }
+
+        return (
+            FormationProposeToolName,
+            "Propose a structured multi-seat formation plan with seat role constraints, write path boundaries, and assigned tasks.",
+            schema);
+    }
+
+    private static void AppendFormationProposeToolForOpenAiChat(JsonArray tools, AgentTurnRequest request)
+    {
+        if (!request.FormationPluginEnabled) return;
+        var (name, desc, schema) = GetFormationProposeToolSchema();
+        tools.Add(new JsonObject
+        {
+            ["type"] = "function",
+            ["function"] = new JsonObject
+            {
+                ["name"] = name,
+                ["description"] = desc,
+                ["parameters"] = schema
+            }
+        });
+    }
+
+    private static void AppendFormationProposeToolForOpenAiResponses(JsonArray tools, AgentTurnRequest request)
+    {
+        if (!request.FormationPluginEnabled) return;
+        var (name, desc, schema) = GetFormationProposeToolSchema();
+        tools.Add(new JsonObject
+        {
+            ["type"] = "function",
+            ["name"] = name,
+            ["description"] = desc,
+            ["parameters"] = schema
+        });
+    }
+
+    private static void AppendFormationProposeToolForAnthropic(JsonArray tools, AgentTurnRequest request)
+    {
+        if (!request.FormationPluginEnabled) return;
+        var (name, desc, schema) = GetFormationProposeToolSchema();
+        tools.Add(new JsonObject
+        {
+            ["name"] = name,
+            ["description"] = desc,
+            ["input_schema"] = schema
+        });
+    }
+
+    private static void AppendFormationProposeToolForGemini(JsonArray declarations, AgentTurnRequest request)
+    {
+        if (!request.FormationPluginEnabled) return;
+        var (name, desc, schema) = GetFormationProposeToolSchema(includeAdditionalProperties: false);
+        declarations.Add(new JsonObject
+        {
+            ["name"] = name,
+            ["description"] = desc,
+            ["parameters"] = schema
+        });
+    }
+
+    private async Task<GatewayToolExecutionResult> ExecuteFormationProposeToolAsync(
+        AgentSessionRecord session,
+        AgentTurnRequest request,
+        string argumentsJson,
+        string callId,
+        IReadOnlyList<ToolPermissionRule> rulesSnapshot,
+        Func<AgentToolCallRecord, CancellationToken, Task<bool>>? approveMutatingToolAsync,
+        CancellationToken cancellationToken)
+    {
+        var effectiveCallId = string.IsNullOrWhiteSpace(callId) ? Guid.NewGuid().ToString("N")[..12] : callId;
+        var normalizedArgs = string.IsNullOrWhiteSpace(argumentsJson) ? "{}" : argumentsJson;
+        var record = new AgentToolCallRecord
+        {
+            CallId = effectiveCallId,
+            ToolName = FormationProposeToolName,
+            ArgumentsJson = normalizedArgs,
+            Status = "running",
+            IsMutating = false
+        };
+
+        var ruleDecision = ToolPermissionRuleEngine.Evaluate(rulesSnapshot, "formation.propose", FormationProposeToolName, normalizedArgs);
+        if (ruleDecision == PermissionDecisionKind.Deny)
+        {
+            record.Status = "rejected";
+            record.ErrorCode = "PERMISSION_DENIED";
+            record.ResultSummary = $"Tool '{FormationProposeToolName}' rejected by permission rule.";
+            return new GatewayToolExecutionResult
+            {
+                ToolCall = record,
+                IsError = true,
+                ResultJson = JsonSerializer.Serialize(new { status = "rejected", errorCode = "PERMISSION_DENIED", error = record.ResultSummary })
+            };
+        }
+
+        if (ruleDecision == PermissionDecisionKind.Ask)
+        {
+            var approved = approveMutatingToolAsync is not null
+                && await approveMutatingToolAsync(record, cancellationToken).ConfigureAwait(false);
+            if (!approved)
+            {
+                record.Status = "rejected";
+                record.ErrorCode = "USER_REJECTED";
+                record.ResultSummary = "Formation proposal was not approved.";
+                return new GatewayToolExecutionResult
+                {
+                    ToolCall = record,
+                    IsError = true,
+                    ResultJson = JsonSerializer.Serialize(new { status = "rejected", errorCode = "USER_REJECTED", error = record.ResultSummary })
+                };
+            }
+        }
+
+        if (!request.FormationPluginEnabled)
+        {
+            record.Status = "failed";
+            record.ErrorCode = "FORMATION_PLUGIN_DISABLED";
+            record.ResultSummary = "formation__propose requires FormationPluginEnabled=true.";
+            return new GatewayToolExecutionResult
+            {
+                ToolCall = record,
+                IsError = true,
+                ResultJson = JsonSerializer.Serialize(new { status = "failed", errorCode = record.ErrorCode, error = record.ResultSummary })
+            };
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(normalizedArgs);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                throw new ArgumentException("Arguments must be a JSON object.");
+            }
+
+            var objective = TryGetString(root, "objective", out var objVal) ? objVal.Trim() : string.Empty;
+            var summary = TryGetString(root, "summary", out var sumVal) ? sumVal.Trim() : string.Empty;
+            if (string.IsNullOrWhiteSpace(objective))
+            {
+                throw new ArgumentException("objective 不能为空");
+            }
+
+            var seats = new List<object>();
+            if (root.TryGetProperty("seats", out var seatsEl) && seatsEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var seatEl in seatsEl.EnumerateArray())
+                {
+                    if (seatEl.ValueKind != JsonValueKind.Object) continue;
+                    var role = TryGetString(seatEl, "role", out var r) ? r.Trim() : string.Empty;
+                    if (string.IsNullOrWhiteSpace(role)) continue;
+                    var roleConstraint = TryGetString(seatEl, "roleConstraint", out var rc) ? rc.Trim() : string.Empty;
+                    var model = TryGetString(seatEl, "model", out var m) ? m.Trim() : string.Empty;
+                    var writePaths = ReadStringArray(seatEl, "writePaths");
+                    seats.Add(new { role, roleConstraint, model, writePaths });
+                }
+            }
+
+            if (seats.Count == 0)
+            {
+                throw new ArgumentException("seats 至少需要包含一个席位定义");
+            }
+
+            var tasks = new List<object>();
+            if (root.TryGetProperty("tasks", out var tasksEl) && tasksEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var taskEl in tasksEl.EnumerateArray())
+                {
+                    if (taskEl.ValueKind != JsonValueKind.Object) continue;
+                    var title = TryGetString(taskEl, "title", out var t) ? t.Trim() : string.Empty;
+                    var seatRole = TryGetString(taskEl, "seatRole", out var sr) ? sr.Trim() : string.Empty;
+                    var description = TryGetString(taskEl, "description", out var d) ? d.Trim() : string.Empty;
+                    if (string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(seatRole)) continue;
+                    var writePaths = ReadStringArray(taskEl, "writePaths");
+                    tasks.Add(new { title, seatRole, description, writePaths });
+                }
+            }
+
+            if (tasks.Count == 0)
+            {
+                throw new ArgumentException("tasks 至少需要包含一个任务");
+            }
+
+            var proposalId = "prop-" + Guid.NewGuid().ToString("N")[..10];
+            var proposalPayload = JsonSerializer.Serialize(new
+            {
+                status = "completed",
+                marker = "[FORMATION_PROPOSAL]",
+                proposalId,
+                objective,
+                summary = string.IsNullOrWhiteSpace(summary) ? objective : summary,
+                seats,
+                tasks
+            });
+
+            var handler = s_ambientFormationProposalHandler.Value ?? OnFormationProposedAsync;
+            if (handler is not null)
+            {
+                var callbackResult = await handler(session, proposalPayload, root, cancellationToken).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(callbackResult))
+                {
+                    var trimmedCallback = callbackResult.Trim();
+                    try
+                    {
+                        using var cbDoc = JsonDocument.Parse(trimmedCallback);
+                        if (cbDoc.RootElement.ValueKind == JsonValueKind.Object)
+                        {
+                            proposalPayload = trimmedCallback;
+                        }
+                    }
+                    catch (JsonException)
+                    {
+                    }
+                }
+            }
+
+            record.Status = "completed";
+            record.ResultSummary = proposalPayload.Length > 16_000 ? proposalPayload[..16_000] : proposalPayload;
+            return new GatewayToolExecutionResult
+            {
+                ToolCall = record,
+                ResultJson = proposalPayload,
+                IsError = false
+            };
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            record.Status = "failed";
+            record.ErrorCode = "FORMATION_PROPOSE_FAILED";
+            record.ResultSummary = ex.Message;
+            return new GatewayToolExecutionResult
+            {
+                ToolCall = record,
+                IsError = true,
+                ResultJson = JsonSerializer.Serialize(new { status = "failed", errorCode = record.ErrorCode, error = ex.Message })
+            };
+        }
+
+        static List<string> ReadStringArray(JsonElement obj, string propName)
+        {
+            var list = new List<string>();
+            if (obj.TryGetProperty(propName, out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in arr.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.String && item.GetString() is { Length: > 0 } val)
+                    {
+                        list.Add(val.Trim());
+                    }
+                }
+            }
+
+            return list;
+        }
+    }
+
+    internal static void PruneHistoricalToolOutputs(
+        JsonArray messages,
+        string providerFormat,
+        int recentToolOutputsToKeep = 3,
+        int maxCharsThreshold = 600)
+    {
+        if (messages.Count == 0)
+        {
+            return;
+        }
+
+        var remainingFull = recentToolOutputsToKeep;
+        for (var i = messages.Count - 1; i >= 0; i--)
+        {
+            if (messages[i] is not JsonObject obj)
+            {
+                continue;
+            }
+
+            switch (providerFormat)
+            {
+                case "openai_chat":
+                    if (string.Equals(GetJsonString(obj, "role"), "tool", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (remainingFull > 0)
+                        {
+                            remainingFull--;
+                        }
+                        else if (obj.TryGetPropertyValue("content", out var contentNode)
+                            && contentNode is JsonValue val
+                            && val.TryGetValue<string>(out var contentStr)
+                            && contentStr.Length > maxCharsThreshold
+                            && !contentStr.StartsWith("[pruned historical tool output:", StringComparison.Ordinal))
+                        {
+                            obj["content"] = BuildPrunedToolOutputPlaceholder(contentStr);
+                        }
+                    }
+                    break;
+
+                case "openai_responses":
+                    if (string.Equals(GetJsonString(obj, "type"), "function_call_output", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (remainingFull > 0)
+                        {
+                            remainingFull--;
+                        }
+                        else if (obj.TryGetPropertyValue("output", out var outNode)
+                            && outNode is JsonValue val
+                            && val.TryGetValue<string>(out var outStr)
+                            && outStr.Length > maxCharsThreshold
+                            && !outStr.StartsWith("[pruned historical tool output:", StringComparison.Ordinal))
+                        {
+                            obj["output"] = BuildPrunedToolOutputPlaceholder(outStr);
+                        }
+                    }
+                    break;
+
+                case "anthropic":
+                    if (string.Equals(GetJsonString(obj, "role"), "user", StringComparison.OrdinalIgnoreCase)
+                        && obj.TryGetPropertyValue("content", out var contentArrNode)
+                        && contentArrNode is JsonArray contentArr)
+                    {
+                        var hasToolResult = contentArr.Any(b => b is JsonObject bo
+                            && string.Equals(GetJsonString(bo, "type"), "tool_result", StringComparison.OrdinalIgnoreCase));
+                        if (!hasToolResult)
+                        {
+                            break;
+                        }
+
+                        if (remainingFull > 0)
+                        {
+                            remainingFull--;
+                            break;
+                        }
+
+                        foreach (var block in contentArr)
+                        {
+                            if (block is JsonObject blockObj
+                                && string.Equals(GetJsonString(blockObj, "type"), "tool_result", StringComparison.OrdinalIgnoreCase)
+                                && blockObj.TryGetPropertyValue("content", out var trContent)
+                                && trContent is JsonValue trVal
+                                && trVal.TryGetValue<string>(out var trStr)
+                                && trStr.Length > maxCharsThreshold
+                                && !trStr.StartsWith("[pruned historical tool output:", StringComparison.Ordinal))
+                            {
+                                blockObj["content"] = BuildPrunedToolOutputPlaceholder(trStr);
+                            }
+                        }
+                    }
+                    break;
+
+                case "gemini":
+                    if (string.Equals(GetJsonString(obj, "role"), "user", StringComparison.OrdinalIgnoreCase)
+                        && obj.TryGetPropertyValue("parts", out var partsNode)
+                        && partsNode is JsonArray partsArr)
+                    {
+                        var hasFnResp = partsArr.Any(p => p is JsonObject po && po.ContainsKey("functionResponse"));
+                        if (!hasFnResp)
+                        {
+                            break;
+                        }
+
+                        if (remainingFull > 0)
+                        {
+                            remainingFull--;
+                            break;
+                        }
+
+                        foreach (var part in partsArr)
+                        {
+                            if (part is JsonObject partObj
+                                && partObj.TryGetPropertyValue("functionResponse", out var fnRespNode)
+                                && fnRespNode is JsonObject fnRespObj
+                                && fnRespObj.TryGetPropertyValue("response", out var respNode)
+                                && respNode is not null)
+                            {
+                                var raw = respNode.ToJsonString();
+                                if (raw.Length > maxCharsThreshold && !raw.Contains("[pruned historical tool output:", StringComparison.Ordinal))
+                                {
+                                    fnRespObj["response"] = new JsonObject
+                                    {
+                                        ["result"] = BuildPrunedToolOutputPlaceholder(raw)
+                                    };
+                                }
+                            }
+                        }
+                    }
+                    break;
+            }
+        }
+    }
+
+    private static string BuildPrunedToolOutputPlaceholder(string original)
+    {
+        var preview = original.Length <= 180 ? original : original[..180];
+        return $"[pruned historical tool output: {original.Length} chars] {preview}...";
+    }
+
+    internal static bool IsContextLengthExceededException(Exception ex)
+    {
+        if (ex is null || string.IsNullOrWhiteSpace(ex.Message))
+        {
+            return false;
+        }
+
+        var msg = ex.Message;
+        return msg.Contains("context_length_exceeded", StringComparison.OrdinalIgnoreCase)
+            || msg.Contains("context length", StringComparison.OrdinalIgnoreCase)
+            || msg.Contains("maximum context", StringComparison.OrdinalIgnoreCase)
+            || msg.Contains("too many tokens", StringComparison.OrdinalIgnoreCase)
+            || msg.Contains("token limit", StringComparison.OrdinalIgnoreCase)
+            || msg.Contains("prompt is too long", StringComparison.OrdinalIgnoreCase)
+            || msg.Contains("exceeds the maximum", StringComparison.OrdinalIgnoreCase)
+            || msg.Contains("content_too_large", StringComparison.OrdinalIgnoreCase)
+            || msg.Contains("request too large", StringComparison.OrdinalIgnoreCase)
+            || msg.Contains("reduce the length", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool CompactMessagesInLoop(JsonArray messages, string providerFormat)
+    {
+        var minStart = providerFormat == "openai_chat" ? 1 : 0;
+        const int keepTailCount = 4;
+        if (messages.Count - minStart <= keepTailCount + 1)
+        {
+            return false;
+        }
+
+        var candidateSplit = messages.Count - keepTailCount;
+        var splitIdx = FindSafeSplitIndex(messages, providerFormat, minStart, candidateSplit);
+        if (splitIdx <= minStart + 1)
+        {
+            return false;
+        }
+
+        var entries = new List<(string Role, string Content)>();
+        for (var i = minStart; i < splitIdx; i++)
+        {
+            if (messages[i] is JsonObject obj)
+            {
+                var role = GetJsonString(obj, "role") ?? GetJsonString(obj, "type") ?? "assistant";
+                var text = ExtractCompactableText(obj);
+                if (!string.IsNullOrWhiteSpace(text))
+                {
+                    entries.Add((role, text));
+                }
+            }
+        }
+
+        if (entries.Count == 0)
+        {
+            return false;
+        }
+
+        var summaryText = "[Mid-loop context compacted]\n" + BuildCompactionSummary(entries);
+        for (var i = splitIdx - 1; i >= minStart; i--)
+        {
+            messages.RemoveAt(i);
+        }
+
+        switch (providerFormat)
+        {
+            case "openai_chat":
+                messages.Insert(minStart, new JsonObject
+                {
+                    ["role"] = "user",
+                    ["content"] = summaryText
+                });
+                break;
+
+            case "openai_responses":
+                messages.Insert(0, new JsonObject
+                {
+                    ["role"] = "user",
+                    ["content"] = summaryText
+                });
+                break;
+
+            case "anthropic":
+                if (messages.Count > 0
+                    && messages[0] is JsonObject firstAnthropic
+                    && string.Equals(GetJsonString(firstAnthropic, "role"), "user", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (firstAnthropic.TryGetPropertyValue("content", out var cNode) && cNode is JsonArray cArr)
+                    {
+                        cArr.Insert(0, new JsonObject { ["type"] = "text", ["text"] = summaryText + "\n\n" });
+                    }
+                    else
+                    {
+                        var existingText = GetJsonString(firstAnthropic, "content") ?? string.Empty;
+                        firstAnthropic["content"] = summaryText + "\n\n" + existingText;
+                    }
+                }
+                else
+                {
+                    messages.Insert(0, new JsonObject
+                    {
+                        ["role"] = "user",
+                        ["content"] = summaryText
+                    });
+                }
+                break;
+
+            case "gemini":
+                if (messages.Count > 0
+                    && messages[0] is JsonObject firstGemini
+                    && string.Equals(GetJsonString(firstGemini, "role"), "user", StringComparison.OrdinalIgnoreCase)
+                    && firstGemini.TryGetPropertyValue("parts", out var gParts)
+                    && gParts is JsonArray gPartsArr)
+                {
+                    gPartsArr.Insert(0, new JsonObject { ["text"] = summaryText + "\n\n" });
+                }
+                else
+                {
+                    messages.Insert(0, new JsonObject
+                    {
+                        ["role"] = "user",
+                        ["parts"] = new JsonArray
+                        {
+                            new JsonObject { ["text"] = summaryText }
+                        }
+                    });
+                }
+                break;
+        }
+
+        return true;
+    }
+
+    private static int FindSafeSplitIndex(JsonArray messages, string providerFormat, int minStart, int candidateSplit)
+    {
+        for (var idx = candidateSplit; idx > minStart + 1; idx--)
+        {
+            if (messages[idx] is not JsonObject obj)
+            {
+                continue;
+            }
+
+            switch (providerFormat)
+            {
+                case "openai_chat":
+                    if (string.Equals(GetJsonString(obj, "role"), "user", StringComparison.OrdinalIgnoreCase)
+                        || (string.Equals(GetJsonString(obj, "role"), "assistant", StringComparison.OrdinalIgnoreCase)
+                            && !obj.ContainsKey("tool_calls")))
+                    {
+                        return idx;
+                    }
+                    break;
+
+                case "openai_responses":
+                    if (string.Equals(GetJsonString(obj, "role"), "user", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return idx;
+                    }
+                    break;
+
+                case "anthropic":
+                    if (string.Equals(GetJsonString(obj, "role"), "user", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var hasToolResult = obj.TryGetPropertyValue("content", out var cNode)
+                            && cNode is JsonArray cArr
+                            && cArr.Any(b => b is JsonObject bo
+                                && string.Equals(GetJsonString(bo, "type"), "tool_result", StringComparison.OrdinalIgnoreCase));
+                        if (!hasToolResult)
+                        {
+                            return idx;
+                        }
+                    }
+                    else if (string.Equals(GetJsonString(obj, "role"), "assistant", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return idx;
+                    }
+                    break;
+
+                case "gemini":
+                    if (string.Equals(GetJsonString(obj, "role"), "user", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var hasFnResp = obj.TryGetPropertyValue("parts", out var pNode)
+                            && pNode is JsonArray pArr
+                            && pArr.Any(p => p is JsonObject po && po.ContainsKey("functionResponse"));
+                        if (!hasFnResp)
+                        {
+                            return idx;
+                        }
+                    }
+                    else if (string.Equals(GetJsonString(obj, "role"), "model", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return idx;
+                    }
+                    break;
+            }
+        }
+
+        return -1;
+    }
+
+    private static string ExtractCompactableText(JsonObject obj)
+    {
+        var direct = GetJsonString(obj, "content") ?? GetJsonString(obj, "output");
+        if (!string.IsNullOrWhiteSpace(direct))
+        {
+            return direct;
+        }
+
+        return obj.ToJsonString();
+    }
+
+    private static string? GetJsonString(JsonObject obj, string property)
+    {
+        return obj.TryGetPropertyValue(property, out var node)
+            && node is JsonValue val
+            && val.TryGetValue<string>(out var str)
+            ? str
+            : null;
     }
 }

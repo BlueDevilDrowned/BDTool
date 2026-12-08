@@ -9,6 +9,7 @@ export type ModelProviderKind =
   | 'codexCli'
   | 'claudeCli'
   | 'acpCli'
+  | 'openCodeCli'
 
 export interface BdtoolModelProfile {
   id: string
@@ -26,6 +27,7 @@ export interface BdtoolModelProfile {
   enabledModels: string[]
   enabledModelsConfigured?: boolean
   discoveredModels: string[]
+  modelContextLimits?: Record<string, number>
   isActive: boolean
   createdAtUtc: string
   updatedAtUtc: string
@@ -120,6 +122,9 @@ export interface BdtoolUnityStatus {
       status?: string
       unityVersion?: string
       processId?: number
+      isPlaying?: boolean
+      isPaused?: boolean
+      blockingDialog?: string | null
     } | null
   }
   discover?: {
@@ -172,6 +177,7 @@ export interface BdtoolActivitySummary {
   finishedAt?: string
   source: string
   operationId: string
+  humanSummary?: string
   providerId: string
   status: string | number
   durationMilliseconds?: number
@@ -362,8 +368,19 @@ export const bdtoolApi = {
     discoveredModels?: string[]
     setActive?: boolean
   }) => bdRequest<{ profile: BdtoolModelProfile } & BdtoolModelProfilesResponse>('/profiles', 'POST', payload),
-  updateProfileModels: (id: string, enabledModels: string[], discoveredModels?: string[]) =>
-    bdRequest<{ profile: BdtoolModelProfile } & BdtoolModelProfilesResponse>(`/profiles/${encodeURIComponent(id)}/models`, 'PUT', { enabledModels, discoveredModels }),
+  updateProfileModels: (
+    id: string,
+    enabledModels: string[],
+    discoveredModels?: string[],
+    modelContextLimits?: Record<string, number>,
+  ) =>
+    bdRequest<{ profile: BdtoolModelProfile } & BdtoolModelProfilesResponse>(
+      `/profiles/${encodeURIComponent(id)}/models`,
+      'PUT',
+      modelContextLimits !== undefined
+        ? { enabledModels, discoveredModels, modelContextLimits }
+        : { enabledModels, discoveredModels },
+    ),
   aggregatedModels: () => bdRequest<BdtoolAggregatedModelsResponse>('/models/aggregated'),
   activateProfile: (id: string) => bdRequest<BdtoolModelProfilesResponse>(`/profiles/${encodeURIComponent(id)}/activate`, 'POST', {}),
   probeProfile: (id: string) => bdRequest<BdtoolModelProbeResult>(`/profiles/${encodeURIComponent(id)}/probe`, 'POST', {}),

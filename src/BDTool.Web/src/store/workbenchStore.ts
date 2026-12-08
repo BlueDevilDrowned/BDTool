@@ -6,7 +6,7 @@ import type {
   WorkbenchSeatSession, WorkbenchSendMessageRequest, WorkbenchServerWsMessage,
   WorkbenchSeatNoticeMessage, WorkbenchSeatUpdateRequest,
   WorkbenchPermissionMode, WorkbenchPreferences, WorkbenchContextAttachment,
-  WorkbenchSessionInboxItem, WorkbenchToolPermissionRule,
+  WorkbenchSessionInboxItem, WorkbenchToolPermissionRule, WorkbenchFormationProposal, WorkbenchResolveFormationProposalRequest,
 } from '../types/workbench'
 import { ApiError, createApi, createAuthenticationBootstrap, errorText, readToken, webSocketUrl } from '../lib/api'
 import type { WorkbenchApi } from '../lib/api'
@@ -67,6 +67,7 @@ export interface WorkbenchState extends Omit<WorkbenchBootstrapResponse, 'protoc
   inboxBySeat: Record<string, WorkbenchSessionInboxItem[]>
   patchRevision: number
   gitRevision: number
+  unityRevision: number
 }
 
 export interface DraftImage {
@@ -107,7 +108,7 @@ type Topology = Pick<WorkbenchState, 'workspaces' | 'groups' | 'seats'>
 
 export function formationMemberForSeat(state: Pick<WorkbenchState, 'groups' | 'formations'>, seat: WorkbenchSeatSession) {
   const runId = state.groups.find((group) => group.id === seat.groupId)?.formationRunId
-  return state.formations?.runs.find((run) => run.runId === runId)?.members.find((member) => member.id === seat.formationMemberId)
+  return state.formations?.runs?.find((run) => run.runId === runId)?.members?.find((member) => member.id === seat.formationMemberId)
 }
 
 export function seatAttentionCount(
@@ -117,7 +118,7 @@ export function seatAttentionCount(
   const transcript = state.transcripts[seatId]
   if (transcript?.ready) {
     const pendingItems = transcript.items.filter((item) =>
-      item.status === 'pending' && (item.kind === 'userInput' || (item.kind === 'approval' && !item.approval?.resolved)),
+      item.status === 'pending' && (item.kind === 'userInput' || item.kind === 'formationProposal' || (item.kind === 'approval' && !item.approval?.resolved)),
     ).length
     const unknownReceipts = transcript.receipts.filter((receipt) => receipt.state === 'deliveryUnknown').length
     return pendingItems + unknownReceipts
@@ -158,7 +159,7 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
     workspaces: [], groups: [], seats: [], targets: [], workspaceId: '', seatId: '', transcripts: {}, drafts: {}, outgoing: {}, legacyPermissions: {},
     connection: 'offline', bootstrapReady: false, bootstrapError: '', notice: '', archivingGroupIds: [], preferences: defaultPreferences,
     notifications: [], toasts: [], unreadCompletedSeats: {}, backgroundAttentionSeats: {}, recentCompletedSeats: {}, inboxBySeat: {},
-    patchRevision: 0, gitRevision: 0,
+    patchRevision: 0, gitRevision: 0, unityRevision: 0,
   }))
   const terminalChannels = new Map<string, { onMessage: (message: TerminalMessage) => void; onAttach: () => void }>()
   const gapTimers = new Map<string, ReturnType<typeof setTimeout>>()
@@ -463,10 +464,13 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
       const title = String(event.payload.description ?? event.payload.title ?? '请求执行确认')
       recordSignal('attention', event.seatId, event.itemId || String(event.seq), title, event.timestamp)
     } else if (event.eventType === 'item.upsert') {
-      const item = (event.payload.item ?? event.payload) as { kind?: string; status?: string; text?: string }
-      if (item.kind === 'userInput' && item.status === 'pending') {
-        recordSignal('attention', event.seatId, event.itemId || String(event.seq), item.text || '等待你的回答', event.timestamp)
+      const item = (event.payload.item ?? event.payload) as { kind?: string; status?: string; text?: string; formationProposal?: WorkbenchFormationProposal }
+      if ((item.kind === 'userInput' || item.kind === 'formationProposal') && item.status === 'pending') {
+        recordSignal('attention', event.seatId, event.itemId || String(event.seq), item.formationProposal?.objective || item.text || '等待你的回答', event.timestamp)
       }
+    } else if (event.eventType === 'formation.proposed') {
+      const proposal = (event.payload.proposal ?? event.payload.formationProposal ?? event.payload) as WorkbenchFormationProposal | undefined
+      recordSignal('attention', event.seatId, event.itemId || proposal?.proposalId || String(event.seq), proposal?.objective || 'AI 建议组建协作编队', event.timestamp)
     } else if (event.eventType === 'inbox.updated') {
       const payload = event.payload as { items?: WorkbenchSessionInboxItem[] }
       if (Array.isArray(payload.items)) {
@@ -476,6 +480,8 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
       }
     } else if (event.eventType === 'patch.updated') {
       store.setState((current) => ({ patchRevision: current.patchRevision + 1 }))
+    } else if (event.eventType === 'unity.status.updated' || event.eventType === 'unity.console.updated') {
+      store.setState((current) => ({ unityRevision: current.unityRevision + 1 }))
     }
   }
 
@@ -503,6 +509,8 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
       }))
     } else if (notice.eventType === 'patch.updated') {
       store.setState((current) => ({ patchRevision: current.patchRevision + 1 }))
+    } else if (notice.eventType === 'unity.status.updated' || notice.eventType === 'unity.console.updated') {
+      store.setState((current) => ({ unityRevision: current.unityRevision + 1 }))
     }
   }
 
@@ -855,6 +863,40 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
         case 'targets.updated': store.setState({ targets: message.targets }); break
         case 'plugins.updated': window.dispatchEvent(new CustomEvent('bdtool:plugins-updated', { detail: message.payload })); break
         case 'patch.updated': store.setState((current) => ({ patchRevision: current.patchRevision + 1 })); break
+        case 'unity.status.updated':
+        case 'unity.console.updated':
+          store.setState((current) => ({ unityRevision: current.unityRevision + 1 })); break
+        case 'formation.proposed': {
+          if (message.seatId && message.proposal) {
+            const targetSeatId = message.seatId
+            const proposal = message.proposal
+            const timestamp = new Date().toISOString()
+            const itemId = `formation-proposal:${proposal.proposalId}`
+            updateTranscript(targetSeatId, (transcript) => {
+              const existingIdx = transcript.items.findIndex((entry) =>
+                entry.itemId === itemId || entry.formationProposal?.proposalId === proposal.proposalId)
+              const nextItem = {
+                itemId,
+                seatId: targetSeatId,
+                turnId: transcript.items.at(-1)?.turnId || '',
+                kind: 'formationProposal' as const,
+                status: proposal.resolved ? ('completed' as const) : ('pending' as const),
+                text: proposal.objective || 'AI 建议组建协作编队',
+                seq: transcript.lastSeq,
+                updatedAt: timestamp,
+                formationProposal: proposal,
+              }
+              const items = existingIdx >= 0
+                ? transcript.items.map((entry, idx) => idx === existingIdx ? nextItem : entry)
+                : [...transcript.items, nextItem]
+              return { ...transcript, ready: true, items }
+            })
+            if (!proposal.resolved) {
+              recordSignal('attention', targetSeatId, proposal.proposalId, proposal.objective || 'AI 建议组建协作编队', timestamp)
+            }
+          }
+          break
+        }
         case 'terminal.output':
         case 'terminal.exit': terminalChannels.get(message.terminalId)?.onMessage(message); break
         case 'error': reportError(message.message); break
@@ -1076,6 +1118,53 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
     async deleteShadowPatch(workspaceId: string, patchId: string) {
       if (typeof api.deleteShadowPatch !== 'function') return
       await api.deleteShadowPatch(workspaceId, patchId)
+    },
+    async resolveFormationProposal(seatId: string, proposalId: string, body: WorkbenchResolveFormationProposalRequest) {
+      if (typeof api.resolveFormationProposal !== 'function') return undefined
+      const res = await api.resolveFormationProposal(seatId, proposalId, body)
+      updateTranscript(seatId, (transcript) => {
+        const items = transcript.items.map((entry) => {
+          const matched = entry.formationProposal?.proposalId === proposalId
+            || entry.userInput?.formationProposal?.proposalId === proposalId
+            || entry.itemId === proposalId
+            || entry.itemId === `formation-proposal:${proposalId}`
+          if (!matched) return entry
+          return {
+            ...entry,
+            status: 'completed' as const,
+            formationProposal: entry.formationProposal
+              ? { ...entry.formationProposal, resolved: true, decision: body.decision }
+              : entry.formationProposal,
+            userInput: entry.userInput?.formationProposal
+              ? {
+                  ...entry.userInput,
+                  formationProposal: { ...entry.userInput.formationProposal, resolved: true, decision: body.decision },
+                }
+              : entry.userInput,
+          }
+        })
+        return { ...transcript, items }
+      })
+      const nextTranscript = store.getState().transcripts[seatId]
+      if (nextTranscript) {
+        const syncAttention = seatAttentionCount({ transcripts: { [seatId]: nextTranscript }, backgroundAttentionSeats: {} }, seatId)
+        store.setState((current) => {
+          const nextBg = { ...current.backgroundAttentionSeats }
+          if (syncAttention > 0) nextBg[seatId] = syncAttention
+          else delete nextBg[seatId]
+          return { backgroundAttentionSeats: nextBg }
+        })
+      }
+      if (res?.group && res?.seats?.length) {
+        const current = store.getState()
+        const groups = upsert(current.groups, res.group)
+        const seats = res.seats.reduce(upsert, current.seats)
+        patchTopology({ groups, seats }, res.group.workspaceId, res.seat?.id ?? res.seats[0]?.id)
+      }
+      if (body.decision === 'approve' && typeof api.formations === 'function') {
+        void refreshFormations().catch(() => {})
+      }
+      return res
     },
   }
 }

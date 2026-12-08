@@ -11,6 +11,7 @@ public sealed class WorkbenchBackendOptions
 {
     public string? CodexExecutablePath { get; set; }
     public string? ClaudeExecutablePath { get; set; }
+    public string? OpenCodeExecutablePath { get; set; }
     public string? McpAssemblyPath { get; set; }
     public string? CustomCliCommandOverride { get; set; }
     public string? CustomCliArgsOverride { get; set; }
@@ -686,8 +687,15 @@ public sealed class CodexAppServerAdapter
 
                             break;
 
+                        case "thread/tokenUsage/updated":
+                            {
+                                TryEmitCodexTokenUsage(session.SessionId, turnId, @params, assistantMessage, onEvent);
+                                break;
+                            }
+
                         case "turn/completed":
                             {
+                                TryEmitCodexTokenUsage(session.SessionId, turnId, @params, assistantMessage, onEvent);
                                 if (@params.ValueKind == JsonValueKind.Object
                                     && @params.TryGetProperty("turn", out var turnObj))
                                 {
@@ -937,6 +945,119 @@ public sealed class CodexAppServerAdapter
         AgentPermissionMode.AutoApprove => "never",
         _ => "on-request"
     };
+
+    private static void TryEmitCodexTokenUsage(
+        string sessionId,
+        string turnId,
+        JsonElement @params,
+        AgentMessageRecord assistantMessage,
+        Action<AgentStreamEvent> onEvent)
+    {
+        if (@params.ValueKind != JsonValueKind.Object)
+        {
+            return;
+        }
+
+        JsonElement usageContainer = default;
+        if (@params.TryGetProperty("tokenUsage", out var tokenUsageEl) && tokenUsageEl.ValueKind == JsonValueKind.Object)
+        {
+            usageContainer = tokenUsageEl;
+        }
+        else if (@params.TryGetProperty("usage", out var directUsageEl) && directUsageEl.ValueKind == JsonValueKind.Object)
+        {
+            usageContainer = directUsageEl;
+        }
+        else if (@params.TryGetProperty("turn", out var turnEl)
+            && turnEl.ValueKind == JsonValueKind.Object
+            && turnEl.TryGetProperty("usage", out var turnUsageEl)
+            && turnUsageEl.ValueKind == JsonValueKind.Object)
+        {
+            usageContainer = turnUsageEl;
+        }
+        else if (@params.TryGetProperty("info", out var infoEl) && infoEl.ValueKind == JsonValueKind.Object)
+        {
+            usageContainer = infoEl;
+        }
+        else
+        {
+            usageContainer = @params;
+        }
+
+        var contextWindow = ReadFirstInt32(usageContainer, "model_context_window", "modelContextWindow")
+            ?? ReadFirstInt32(@params, "model_context_window", "modelContextWindow");
+
+        var metricsEl = usageContainer;
+        if (usageContainer.TryGetProperty("total", out var totalEl) && totalEl.ValueKind == JsonValueKind.Object)
+        {
+            metricsEl = totalEl;
+        }
+        else if (usageContainer.TryGetProperty("total_token_usage", out var totalSnakeEl) && totalSnakeEl.ValueKind == JsonValueKind.Object)
+        {
+            metricsEl = totalSnakeEl;
+        }
+        else if (usageContainer.TryGetProperty("last", out var lastEl) && lastEl.ValueKind == JsonValueKind.Object)
+        {
+            metricsEl = lastEl;
+        }
+
+        var inputTokens = ReadFirstInt32(metricsEl, "input_tokens", "inputTokens") ?? 0;
+        var outputTokens = ReadFirstInt32(metricsEl, "output_tokens", "outputTokens") ?? 0;
+        var totalTokens = ReadFirstInt32(metricsEl, "total_tokens", "totalTokens") ?? (inputTokens + outputTokens);
+        contextWindow ??= ReadFirstInt32(metricsEl, "model_context_window", "modelContextWindow");
+
+        if (inputTokens <= 0 && outputTokens <= 0 && totalTokens <= 0 && contextWindow is null or <= 0)
+        {
+            return;
+        }
+
+        var usedTokens = totalTokens > 0 ? totalTokens : inputTokens + outputTokens;
+        var windowTokens = contextWindow is > 0 ? contextWindow : assistantMessage.Usage?.WindowTokens;
+        var usedPct = windowTokens is > 0
+            ? Math.Round(usedTokens * 100.0 / windowTokens.Value, 2)
+            : assistantMessage.Usage?.UsedPercentage;
+
+        var usage = new AgentContextUsage
+        {
+            UsedTokens = usedTokens,
+            InputTokens = inputTokens,
+            OutputTokens = outputTokens,
+            WindowTokens = windowTokens,
+            UsedPercentage = usedPct,
+            ContextLimitSource = windowTokens is > 0 ? "codex" : (assistantMessage.Usage?.ContextLimitSource ?? string.Empty),
+            SupportsNativeCompaction = false,
+            Provider = "codex",
+            ModelId = assistantMessage.ModelId
+        };
+
+        assistantMessage.Usage = usage;
+        onEvent(new AgentStreamEvent
+        {
+            SessionId = sessionId,
+            TurnId = turnId,
+            Kind = AgentStreamEventKind.ContextUsageUpdated,
+            Usage = usage
+        });
+    }
+
+    private static int? ReadFirstInt32(JsonElement element, string name1, string name2)
+    {
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        if (element.TryGetProperty(name1, out var p1) && p1.ValueKind == JsonValueKind.Number && p1.TryGetInt32(out var v1))
+        {
+            return v1;
+        }
+
+        if (element.TryGetProperty(name2, out var p2) && p2.ValueKind == JsonValueKind.Number && p2.TryGetInt32(out var v2))
+        {
+            return v2;
+        }
+
+        return null;
+    }
 
     private static string? GetString(JsonElement element, string property)
     {
@@ -1274,6 +1395,8 @@ public sealed class ClaudeStreamJsonAdapter
                             session.ExternalThreadId = sid;
                         }
 
+                        TryEmitClaudeResultUsage(session.SessionId, turnId, root, assistantMessage, onEvent);
+
                         var isError = root.TryGetProperty("is_error", out var errProp)
                             && errProp.ValueKind == JsonValueKind.True;
                         var resultText = GetString(root, "result") ?? string.Empty;
@@ -1393,6 +1516,112 @@ public sealed class ClaudeStreamJsonAdapter
             ? contentProp.GetString() ?? string.Empty
             : contentProp.GetRawText();
         return raw.Length <= 500 ? raw : raw[..500];
+    }
+
+    private static void TryEmitClaudeResultUsage(
+        string sessionId,
+        string turnId,
+        JsonElement root,
+        AgentMessageRecord assistantMessage,
+        Action<AgentStreamEvent> onEvent)
+    {
+        var hasUsage = root.TryGetProperty("usage", out var usageEl) && usageEl.ValueKind == JsonValueKind.Object;
+        var hasModelUsage = root.TryGetProperty("modelUsage", out var modelUsageEl) && modelUsageEl.ValueKind == JsonValueKind.Object;
+        var hasCost = root.TryGetProperty("total_cost_usd", out var costEl) && costEl.ValueKind == JsonValueKind.Number;
+
+        if (!hasUsage && !hasModelUsage && !hasCost)
+        {
+            return;
+        }
+
+        var inputTokens = 0;
+        var outputTokens = 0;
+        if (hasUsage)
+        {
+            var baseIn = TryReadInt32(usageEl, "input_tokens", out var bi) ? bi : 0;
+            var cacheRead = TryReadInt32(usageEl, "cache_read_input_tokens", out var cr) ? cr : 0;
+            var cacheCreate = TryReadInt32(usageEl, "cache_creation_input_tokens", out var cc) ? cc : 0;
+            inputTokens = baseIn + cacheRead + cacheCreate;
+            outputTokens = TryReadInt32(usageEl, "output_tokens", out var ot) ? ot : 0;
+        }
+
+        double? costUsd = hasCost && costEl.TryGetDouble(out var parsedCost) ? parsedCost : null;
+        int? contextWindow = null;
+        string? detectedModel = null;
+
+        if (hasModelUsage)
+        {
+            foreach (var entry in modelUsageEl.EnumerateObject())
+            {
+                if (entry.Value.ValueKind != JsonValueKind.Object)
+                {
+                    continue;
+                }
+
+                detectedModel ??= entry.Name;
+                if (!string.IsNullOrWhiteSpace(assistantMessage.ModelId)
+                    && string.Equals(entry.Name, assistantMessage.ModelId, StringComparison.OrdinalIgnoreCase))
+                {
+                    detectedModel = entry.Name;
+                    if (TryReadInt32(entry.Value, "contextWindow", out var matchedWindow) && matchedWindow > 0)
+                    {
+                        contextWindow = matchedWindow;
+                    }
+
+                    break;
+                }
+
+                if (contextWindow is null && TryReadInt32(entry.Value, "contextWindow", out var cw) && cw > 0)
+                {
+                    contextWindow = cw;
+                }
+            }
+        }
+
+        var usedTokens = inputTokens + outputTokens;
+        if (usedTokens <= 0 && contextWindow is null && costUsd is null)
+        {
+            return;
+        }
+
+        var modelId = !string.IsNullOrWhiteSpace(assistantMessage.ModelId)
+            ? assistantMessage.ModelId
+            : (detectedModel ?? string.Empty);
+        var usedPct = contextWindow is > 0
+            ? Math.Round(usedTokens * 100.0 / contextWindow.Value, 2)
+            : (double?)null;
+
+        var usage = new AgentContextUsage
+        {
+            UsedTokens = usedTokens,
+            InputTokens = inputTokens,
+            OutputTokens = outputTokens,
+            WindowTokens = contextWindow,
+            UsedPercentage = usedPct,
+            CostUsd = costUsd,
+            ContextLimitSource = contextWindow is > 0 ? "claude" : string.Empty,
+            SupportsNativeCompaction = false,
+            Provider = "claude",
+            ModelId = modelId
+        };
+
+        assistantMessage.Usage = usage;
+        onEvent(new AgentStreamEvent
+        {
+            SessionId = sessionId,
+            TurnId = turnId,
+            Kind = AgentStreamEventKind.ContextUsageUpdated,
+            Usage = usage
+        });
+    }
+
+    private static bool TryReadInt32(JsonElement element, string propertyName, out int value)
+    {
+        value = 0;
+        return element.ValueKind == JsonValueKind.Object
+            && element.TryGetProperty(propertyName, out var prop)
+            && prop.ValueKind == JsonValueKind.Number
+            && prop.TryGetInt32(out value);
     }
 
     private static string? GetString(JsonElement element, string property)

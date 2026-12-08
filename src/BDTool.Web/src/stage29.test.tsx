@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { Chat } from './components/Chat'
 import { ContextMenuProvider } from './components/ContextMenu'
 import { ContextMeter } from './components/ContextMeter'
+import { SessionInfo } from './components/SessionInfo'
 import { HomeComposer } from './components/HomeComposer'
 import Inspector from './components/Inspector'
 import { Sidebar } from './components/Sidebar'
@@ -285,24 +286,13 @@ describe('Stage 29 Workbench Enhancements', () => {
     render(
       <ContextMenuProvider>
         <PluginHostProvider online workspaceId={workspace.id}>
-          <Inspector
-            workbench={workbench}
-            workspace={workspace}
-            seat={seat}
-            target={target}
-            visible
-            online
-            revision={0}
-            width={340}
-            close={() => {}}
-          />
+          <SessionInfo workbench={workbench} seat={seat} target={target} workspace={workspace} />
           <ContextMeter workbench={workbench} seat={seat} active />
         </PluginHostProvider>
       </ContextMenuProvider>,
     )
 
-    // Switch to 会话 tab & export Markdown
-    fireEvent.click(screen.getByRole('tab', { name: '会话' }))
+    // Export Markdown from SessionInfo
     fireEvent.click(screen.getByRole('button', { name: '导出 Markdown' }))
 
     expect(createObjectURL).toHaveBeenCalledTimes(1)
@@ -365,13 +355,13 @@ describe('Stage 29 Workbench Enhancements', () => {
     )
 
     await waitFor(() => expect(screen.queryByRole('button', { name: '拉编队' })).toBeNull())
-    expect(screen.queryByRole('tab', { name: '子智能体' })).toBeNull()
+    expect(screen.queryByRole('tab', { name: '工作视察' })).toBeNull()
 
-    // When attentionTotal > 0, 子智能体 tab stays visible even if formation is disabled
+    // When attentionTotal > 0, 工作视察 tab stays visible even if formation is disabled
     act(() => {
       workbench.store.setState({ backgroundAttentionSeats: { [otherSeat.id]: 1 } })
     })
-    expect(screen.getByRole('tab', { name: /子智能体/ })).toBeTruthy()
+    expect(screen.getByRole('tab', { name: /工作视察/ })).toBeTruthy()
   })
 
   it('renders 重新生成 on completed assistantMessage when idle & online and resends preceding userMessage', async () => {

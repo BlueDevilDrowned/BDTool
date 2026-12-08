@@ -186,42 +186,18 @@ describe('Stage 31 E2E Closure & Context Details', () => {
     workbench.stop()
   })
 
-  it('allows selecting Direct Model role preset in HomeComposer and Chat', async () => {
+  it('omits removed 角色预设 selector in both HomeComposer and Chat', async () => {
     stubPluginsFetch()
     const createdSeat = {
       ...seat,
       id: 'seat-dsh-1',
       provider: 'dsh' as const,
       instanceId: 'direct-model',
-      rolePresetId: 'unity-architect',
     }
     const createdGroup = { ...group, id: 'group-dsh-1', kind: 'single' as const, title: '架构咨询' }
-    const createGroup = vi.fn<WorkbenchApi['createGroup']>(async () => ({ group: createdGroup, seat: createdSeat }))
-    const send = vi.fn<WorkbenchApi['send']>(async (_seatId, req) => ({
-      receipt: {
-        clientRequestId: req.clientRequestId,
-        seatId: createdSeat.id,
-        turnId: 'turn-1',
-        state: 'accepted',
-        errorMessage: '',
-        seq: 1,
-        updatedAt: timestamp,
-      },
-      seat: createdSeat,
-    }))
-    const updateSeat = vi.fn<WorkbenchApi['updateSeat']>(async (_seatId, patch) => ({
-      ...createdSeat,
-      rolePresetId: patch.rolePresetId ?? null,
-    }))
-    const rolePresets = vi.fn<WorkbenchApi['rolePresets']>(async () => ({
-      presets: [
-        { id: 'general-assistant', label: '通用助手', description: '日常研发' },
-        { id: 'code-reviewer', label: '代码审查', description: '缺陷排查' },
-        { id: 'unity-architect', label: 'Unity 架构师', description: 'Unity 架构' },
-      ],
-    }))
+    const rolePresets = vi.fn<WorkbenchApi['rolePresets']>(async () => ({ presets: [] }))
 
-    const workbench = makeWorkbench({ createGroup, send, updateSeat, rolePresets })
+    const workbench = makeWorkbench({ rolePresets })
     workbench.store.setState({ targets: [directTarget], seats: [], groups: [], seatId: '' })
 
     const { unmount } = render(
@@ -240,25 +216,12 @@ describe('Stage 31 E2E Closure & Context Details', () => {
       </ContextMenuProvider>,
     )
 
-    await waitFor(() => expect(rolePresets).toHaveBeenCalledTimes(1))
-    const homePresetSelect = screen.getByLabelText('角色预设') as HTMLSelectElement
-    fireEvent.change(homePresetSelect, { target: { value: 'unity-architect' } })
-    fireEvent.change(screen.getByLabelText('新会话首条消息'), { target: { value: '检查战斗系统模块划分' } })
-    fireEvent.click(screen.getByRole('button', { name: '开始会话' }))
-
-    await waitFor(() => expect(createGroup).toHaveBeenCalledWith(expect.objectContaining({
-      provider: 'dsh',
-      instanceId: 'direct-model',
-      rolePresetId: 'unity-architect',
-    })))
-    await waitFor(() => expect(send).toHaveBeenCalledWith(createdSeat.id, expect.objectContaining({
-      rolePresetId: 'unity-architect',
-    })))
+    expect(screen.queryByLabelText('角色预设')).toBeNull()
+    expect(rolePresets).not.toHaveBeenCalled()
 
     unmount()
 
-    // Now test Chat composer switching role preset to code-reviewer on an idle seat
-    const chatWorkbench = makeWorkbench({ send, updateSeat, rolePresets })
+    const chatWorkbench = makeWorkbench({ rolePresets })
     chatWorkbench.store.setState({ targets: [directTarget], seats: [createdSeat], groups: [createdGroup], seatId: createdSeat.id })
     render(
       <ContextMenuProvider>
@@ -278,17 +241,8 @@ describe('Stage 31 E2E Closure & Context Details', () => {
       </ContextMenuProvider>,
     )
 
-    const chatPresetSelect = screen.getByLabelText('角色预设') as HTMLSelectElement
-    expect(chatPresetSelect.value).toBe('unity-architect')
-    fireEvent.change(chatPresetSelect, { target: { value: 'code-reviewer' } })
-    await waitFor(() => expect(updateSeat).toHaveBeenCalledWith(createdSeat.id, { rolePresetId: 'code-reviewer' }))
-
-    fireEvent.change(screen.getByRole('textbox', { name: '消息内容' }), { target: { value: '审查这段代码' } })
-    fireEvent.click(screen.getByRole('button', { name: '发送' }))
-    await waitFor(() => expect(send).toHaveBeenLastCalledWith(createdSeat.id, expect.objectContaining({
-      prompt: '审查这段代码',
-      rolePresetId: 'code-reviewer',
-    })))
+    expect(screen.queryByLabelText('角色预设')).toBeNull()
+    expect(rolePresets).not.toHaveBeenCalled()
   })
 
   it('defaults restoreGitCheckpoint to true on Git workspaces when reverting a turn and increments gitRevision', async () => {

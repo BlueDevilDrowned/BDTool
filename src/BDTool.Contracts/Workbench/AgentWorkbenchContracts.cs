@@ -11,7 +11,8 @@ namespace BDTool.Contracts.Workbench
         DirectModelProfile = 0,
         CodexAppServer = 1,
         ClaudeStreamJson = 2,
-        AcpStdio = 3
+        AcpStdio = 3,
+        OpenCodeAcp = 4
     }
 
     /// <summary>AI 调用 BDTool 工具时的写操作权限门禁。</summary>
@@ -79,6 +80,9 @@ namespace BDTool.Contracts.Workbench
         public int OutputTokens { get; set; }
         public int? WindowTokens { get; set; }
         public double? UsedPercentage { get; set; }
+        public double? CostUsd { get; set; }
+        public string ContextLimitSource { get; set; } = string.Empty;
+        public bool SupportsNativeCompaction { get; set; }
         public string Provider { get; set; } = string.Empty;
         public string ModelId { get; set; } = string.Empty;
         public List<AgentContextUsageDetail> Details { get; set; } = new List<AgentContextUsageDetail>();

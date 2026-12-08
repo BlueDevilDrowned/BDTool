@@ -56,7 +56,7 @@ function sidebar() {
   return within(screen.getByRole('complementary', { name: '工作区与会话' }))
 }
 
-it('shows context in the default inspector tab and follows the selected seat and latest reported window', async () => {
+it('shows context in the top-right floating popover and follows the selected seat and latest reported window', async () => {
   vi.stubGlobal('WebSocket', TestSocket)
   const workbench = createWorkbench({ ...createApi('test'), bootstrap: async () => bootstrap,
     gitStatus: async () => ({ workspaceId: workspace.id, rootPath: workspace.rootPath, isGitRepository: false,
@@ -64,7 +64,7 @@ it('shows context in the default inspector tab and follows the selected seat and
   render(<App workbench={workbench} />)
   const socket = TestSocket.connections[0]
   await act(async () => socket.open())
-  fireEvent.click(screen.getByRole('button', { name: 'Git Diff' }))
+  fireEvent.click(screen.getByRole('button', { name: '会话与上下文' }))
   const meter = within(await screen.findByRole('region', { name: '上下文' }))
   expect(meter.getByText('暂无数据')).toBeTruthy()
   act(() => socket.receive({ type: 'seat.event', event: event(1, 'context.updated',
@@ -74,7 +74,6 @@ it('shows context in the default inspector tab and follows the selected seat and
   fireEvent.click(meter.getByRole('button', { name: '上下文明细' }))
   expect(meter.getByText('剩余空间')).toBeTruthy()
   expect(meter.getByTitle('574,000 tokens')).toBeTruthy()
-  fireEvent.click(screen.getByRole('tab', { name: '会话' }))
   act(() => socket.receive({ type: 'seat.snapshot', seat, items: [], receipts: [], watermarkSeq: 2,
     deliveryUnknownPending: false, contextUsage: { usedPercentage: 7 } }))
   expect(meter.getByRole('progressbar')).toHaveProperty('value', 7)
@@ -91,7 +90,7 @@ it('loads native categories only when expanded and discards them on a seat switc
       { group: 'MCP 工具', name: '示例工具', tokens: 35 }] } }))
   const workbench = openWorkbench({ ...bootstrap, seats: [claude, otherSeat] }, { contextUsage })
   render(<App workbench={workbench} />)
-  fireEvent.click(screen.getByRole('button', { name: 'Git Diff' }))
+  fireEvent.click(screen.getByRole('button', { name: '会话与上下文' }))
   const meter = within(await screen.findByRole('region', { name: '上下文' }))
   expect(contextUsage).not.toHaveBeenCalled()
   fireEvent.click(meter.getByRole('button', { name: '上下文明细' }))
@@ -405,7 +404,7 @@ it('scopes the inspector to the current seat, opens a linked child across projec
   fireEvent.click(screen.getByRole('button', { name: 'Git Diff' }))
   const inspector = within(screen.getByRole('complementary', { name: '会话检视' }))
   expect(await inspector.findByText('当前目录未初始化 Git')).toBeTruthy()
-  fireEvent.click(inspector.getByRole('tab', { name: '子智能体' }))
+  fireEvent.click(inspector.getByRole('tab', { name: '工作视察' }))
   const child = await inspector.findByRole('button', { name: 'Child on first seat' })
   expect(child.querySelector('img')?.getAttribute('src')).toBe('/avatars/claude.png')
   expect(within(child).getByText('检查回报解析')).toBeTruthy()
@@ -450,7 +449,7 @@ it('shows an idle formation member without counting it as running or completed',
   })
   render(<App workbench={openWorkbench(bootstrap, { subagents, gitStatus, subagentContext })} />)
   fireEvent.click(screen.getByRole('button', { name: 'Git Diff' }))
-  fireEvent.click(await screen.findByRole('tab', { name: '子智能体' }))
+  fireEvent.click(await screen.findByRole('tab', { name: '工作视察' }))
   const subagentPanel = within(await screen.findByRole('region', { name: '子智能体' }))
   expect(await subagentPanel.findByText('已开启 · 1')).toBeTruthy()
   expect(subagentPanel.getByText('编队成员 · 1')).toBeTruthy()

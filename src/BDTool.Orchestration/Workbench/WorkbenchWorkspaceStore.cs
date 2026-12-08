@@ -160,6 +160,12 @@ public sealed class WorkbenchWorkspaceStore
                 next = next with { DesktopNotifications = dn.GetBoolean() };
             }
 
+            if (patch.TryGetProperty("formationPolicy", out var fp) && fp.ValueKind == JsonValueKind.String)
+            {
+                var policy = fp.GetString()?.Trim().ToLowerInvariant();
+                if (policy is "ask" or "auto" or "off") next = next with { FormationPolicy = policy };
+            }
+
             if (patch.TryGetProperty("shortcuts", out var sc) && sc.ValueKind == JsonValueKind.Object)
             {
                 var merged = new Dictionary<string, string>(next.Shortcuts, StringComparer.Ordinal);
@@ -1090,6 +1096,7 @@ public sealed class WorkbenchWorkspaceStore
 
     public static (string Provider, string InstanceId) MapBackendToWire(string backendId) => backendId switch
     {
+        "opencode" => ("opencode", "opencode"),
         AgentWorkbenchService.CodexBackendId => ("codex", AgentWorkbenchService.CodexBackendId),
         AgentWorkbenchService.ClaudeBackendId => ("claude", AgentWorkbenchService.ClaudeBackendId),
         AgentWorkbenchService.AcpCustomBackendId => ("cursor", AgentWorkbenchService.AcpCustomBackendId),
@@ -1098,7 +1105,8 @@ public sealed class WorkbenchWorkspaceStore
 
     public static string MapWireToBackend(string provider, string instanceId)
     {
-        if (instanceId is AgentWorkbenchService.DirectModelBackendId
+        if (instanceId is "opencode"
+            or AgentWorkbenchService.DirectModelBackendId
             or AgentWorkbenchService.CodexBackendId
             or AgentWorkbenchService.ClaudeBackendId
             or AgentWorkbenchService.AcpCustomBackendId)
@@ -1108,6 +1116,7 @@ public sealed class WorkbenchWorkspaceStore
 
         return provider switch
         {
+            "opencode" => "opencode",
             "codex" => AgentWorkbenchService.CodexBackendId,
             "claude" => AgentWorkbenchService.ClaudeBackendId,
             "cursor" => AgentWorkbenchService.AcpCustomBackendId,
@@ -1217,6 +1226,7 @@ public sealed class WorkbenchWorkspaceStore
                 _preferences = doc.Preferences with
                 {
                     WindowResolution = NormalizeWindowResolution(doc.Preferences.WindowResolution),
+                    FormationPolicy = NormalizeFormationPolicy(doc.Preferences.FormationPolicy),
                     Shortcuts = doc.Preferences.Shortcuts is { Count: > 0 }
                         ? new Dictionary<string, string>(doc.Preferences.Shortcuts, StringComparer.Ordinal)
                         : new Dictionary<string, string>(DefaultShortcuts, StringComparer.Ordinal)
@@ -1260,7 +1270,14 @@ public sealed class WorkbenchWorkspaceStore
         true,
         true,
         70,
-        true);
+        true,
+        "ask");
+
+    private static string NormalizeFormationPolicy(string? value)
+    {
+        var normalized = value?.Trim().ToLowerInvariant();
+        return normalized is "ask" or "auto" or "off" ? normalized : "ask";
+    }
 
     public static string NormalizeWindowResolution(string? value)
     {

@@ -20,7 +20,7 @@ import type {
   WorkbenchOutputReference, WorkbenchOutputPreview,
   WorkbenchSearchMessagesResponse, WorkbenchCompactSeatResponse,
   WorkbenchToolPermissionRule, WorkbenchSessionInboxItem, WorkbenchShadowPatch,
-  WorkbenchRolePreset,
+  WorkbenchRolePreset, WorkbenchFormationProposal, WorkbenchResolveFormationProposalRequest,
 } from '../types/workbench'
 
 export const DEFAULT_ROLE_PRESETS: WorkbenchRolePreset[] = [
@@ -205,6 +205,19 @@ export function createApi(token: string | (() => string)) {
       request<void>(`${seat(value)}/approvals/${id(approvalId)}`, 'POST', { decision }),
     answerUserInput: (value: string, itemId: string, body: WorkbenchAnswerUserInputRequest) =>
       request<void>(`${seat(value)}/user-inputs/${id(itemId)}`, 'POST', body),
+    resolveFormationProposal: (
+      value: string,
+      proposalId: string,
+      body: WorkbenchResolveFormationProposalRequest,
+    ) => request<{
+      accepted?: boolean
+      status?: string
+      formation?: WorkbenchFormationSummary
+      group?: WorkbenchThreadGroup
+      seats?: WorkbenchSeatSession[]
+      seat?: WorkbenchSeatSession
+      proposal?: WorkbenchFormationProposal
+    }>(`${seat(value)}/formation-proposals/${id(proposalId)}`, 'POST', body),
     launch: (target: WorkbenchAgentTarget) => request<void>('/targets/launch', 'POST', { provider: target.provider, instanceId: target.instanceId }),
     externalSessions: (target: WorkbenchAgentTarget, cwd: string) =>
       request<WorkbenchExternalSession[]>(`/external-sessions?${query({ provider: target.provider, instanceId: target.instanceId, cwd })}`),

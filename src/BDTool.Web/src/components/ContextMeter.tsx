@@ -11,6 +11,30 @@ const labels: Record<string, string> = {
   'Skills': '技能', 'Memory files': '记忆文件', 'Autocompact buffer': '自动压缩预留', 'Free space': '剩余空间',
 }
 
+const contextSourceLabels: Record<string, string> = {
+  opencode: 'OpenCode',
+  provider: '厂商提供',
+  vendor: '厂商提供',
+  configured: '手动配置',
+  manual: '手动配置',
+  estimated: '估算',
+  estimate: '估算',
+}
+
+export function formatContextLimitSource(source?: string | null): string {
+  if (!source) return ''
+  const trimmed = source.trim()
+  if (!trimmed) return ''
+  return contextSourceLabels[trimmed.toLowerCase()] ?? trimmed
+}
+
+export function formatUsdCost(costUsd?: number | null): string {
+  if (costUsd == null || !Number.isFinite(costUsd)) return ''
+  if (costUsd === 0) return '$0.00'
+  if (costUsd < 0.01) return `$${costUsd.toFixed(4)}`
+  return `$${costUsd.toFixed(2)}`
+}
+
 type Row = NonNullable<WorkbenchContextUsage['details']>[number]
 
 /** 占用分类的色块序号 与堆叠条一一对应 剩余空间不着色 */
@@ -35,7 +59,7 @@ export function ContextMeter({ workbench, seat, active }: { workbench: Workbench
   const [compacting, setCompacting] = useState(false)
   const [compactFeedback, setCompactFeedback] = useState<{ text: string; isError?: boolean }>()
   const query = active && open && !seat?.running && !!seat?.id &&
-    ((seat.provider === 'claude' && !!seat.externalSessionId) || seat.provider === 'dsh')
+    ((seat.provider === 'claude' && !!seat.externalSessionId) || seat.provider === 'dsh' || seat.provider === 'opencode')
   useEffect(() => {
     setCompactFeedback(undefined)
     setCompacting(false)
@@ -75,6 +99,10 @@ export function ContextMeter({ workbench, seat, active }: { workbench: Workbench
   const capacity = sample?.windowTokens ?? sample?.contextWindow ?? latest?.windowTokens ?? latest?.contextWindow
   const percent = sample?.usedPercentage ?? latest?.usedPercentage ??
     (used != null && capacity != null && capacity > 0 ? (used * 100) / capacity : undefined)
+  const costUsd = sample?.costUsd ?? latest?.costUsd
+  const costLabel = formatUsdCost(costUsd)
+  const limitSourceLabel = formatContextLimitSource(sample?.contextLimitSource ?? latest?.contextLimitSource)
+  const supportsNativeCompaction = sample?.supportsNativeCompaction ?? latest?.supportsNativeCompaction
   const groups = new Map<string, Row[]>()
   const sampleDetails = sample?.details ?? []
   const latestDetails = latest?.details ?? []
@@ -95,9 +123,15 @@ export function ContextMeter({ workbench, seat, active }: { workbench: Workbench
       <strong>上下文</strong><span>{percent != null ? `${Math.round(percent)}%` : used != null ? '已用' : '暂无数据'}</span><ChevronDown size={13} />
     </button>
     {percent != null && <progress aria-label="上下文占用" value={Math.min(percent, 100)} max={100} />}
-    {used != null && <small title={`${used.toLocaleString()} ${capacity != null ? `/ ${capacity.toLocaleString()} ` : ''}tokens`}>
-      {tokens.format(used)}{capacity != null && ` / ${tokens.format(capacity)}`} tokens
-    </small>}
+    {(used != null || costLabel || limitSourceLabel) && (
+      <div className="context-summary-meta">
+        {used != null && <small title={`${used.toLocaleString()} ${capacity != null ? `/ ${capacity.toLocaleString()} ` : ''}tokens`}>
+          {tokens.format(used)}{capacity != null && ` / ${tokens.format(capacity)}`} tokens
+        </small>}
+        {costLabel && <span className="context-meta-badge context-cost-badge" title="累计费用">{costLabel}</span>}
+        {limitSourceLabel && <span className="context-meta-badge context-source-badge" title="上下文上限来源">{limitSourceLabel}</span>}
+      </div>
+    )}
     {open && <div className="context-details">
       {!!stacked?.length && !!capacity && <div className="context-stack" aria-hidden="true">
         {stacked.map((row, index) => <i key={index} data-tone={index % 6} style={{ width: `${Math.min(100, row.tokens * 100 / capacity)}%` }} />)}
@@ -112,7 +146,13 @@ export function ContextMeter({ workbench, seat, active }: { workbench: Workbench
       {groups.size === 0 && (!query || report && !report.error) && <small>当前会话暂无分类数据</small>}
       {!!workbench.api.compactSeat && !!seat?.id && !seat.running && (
         <div className="context-actions">
-          <button type="button" className="context-compact-button" disabled={compacting} onClick={() => void compactContext()}>
+          <button
+            type="button"
+            className="context-compact-button"
+            disabled={compacting}
+            title={supportsNativeCompaction ? '调用 Agent 原生压缩上下文' : undefined}
+            onClick={() => void compactContext()}
+          >
             {compacting ? '正在压缩…' : '压缩上下文'}
           </button>
           {compactFeedback && (

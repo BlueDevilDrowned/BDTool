@@ -20,6 +20,10 @@ import { transitionTheme, useWorkbenchTheme } from './lib/theme'
 import { shortcutActions, shortcutFromEvent, shortcutTitle } from './lib/shortcuts'
 import { isFileDrag } from './lib/useGlobalDragReset'
 import { SeatActions } from './components/SeatActions'
+import { ContextMeter, formatUsdCost } from './components/ContextMeter'
+import { SessionInfo } from './components/SessionInfo'
+import { PreviewPanel } from './components/PreviewPanel'
+import type { PreviewTarget } from './components/PreviewPanel'
 import { desktopWidth, PaneResize, paneStyle, paneWidths, threePaneWidth } from './components/PaneResize'
 import { PreferencesCheck } from './components/PreferencesCheck'
 import { HomeComposer } from './components/HomeComposer'
@@ -27,9 +31,8 @@ import { startWindowDrag, TitleBar } from './components/TitleBar'
 import { useHostMaximized, usesCustomTitleBar, useHostWindowResize } from './lib/hostWindow'
 import type { SettingsPage } from './components/SettingsView'
 import type { InspectorTab } from './components/Inspector'
-import type { PreviewTarget } from './components/PreviewPanel'
 import type { OpenOutputTarget } from './components/ChatOutput'
-import { bdtoolApi } from './lib/bdtoolApi'
+import { bdtoolApi, formatModelSelectionLabel } from './lib/bdtoolApi'
 import type { BdtoolUnityStatus } from './lib/bdtoolApi'
 
 const Inspector = lazy(() => import('./components/Inspector'))
@@ -80,6 +83,8 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
   const [settingsPage, setSettingsPage] = useState<SettingsPage>('general')
   const [inspectorTabRequest, setInspectorTabRequest] = useState<{ tab: InspectorTab; activityId?: string; nonce: number }>()
   const [previewRequest, setPreviewRequest] = useState<PreviewTarget>()
+  const [contextPopoverOpen, setContextPopoverOpen] = useState(false)
+  const contextPopoverRef = useRef<HTMLDivElement>(null)
   const [unityStatus, setUnityStatus] = useState<BdtoolUnityStatus | null>(null)
   const [activeModelLabel, setActiveModelLabel] = useState('')
   const [customChrome] = useState(usesCustomTitleBar)
@@ -93,6 +98,7 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
   const terminalEnabled = isEnabled(PLUGIN_IDS.terminal)
   const folderLock = useRef(false)
   const preferenceChecking = useStore(workbench.store, (state) => !!state.preferencesCheck)
+  const unityRevision = useStore(workbench.store, (state) => state.unityRevision ?? 0)
   const { workspaces, groups, seats, targets, workspaceId, seatId, bootstrapReady, bootstrapError, notice, connection, transcript, themePreference, preferences,
     backgroundAttentionSeats, unreadCompletedSeats, transcripts } = useStore(workbench.store,
     useShallow(({ workspaces, groups, seats, targets, workspaceId, seatId, bootstrapReady, bootstrapError, notice, connection, transcripts, theme, preferences,
@@ -109,6 +115,14 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
   const group = seat && groups.find((entry) => entry.id === seat.groupId)
   const target = seat ? seatTarget(seat, targets) : undefined
   const seatTitle = seat?.title
+  const usage = transcript.contextUsage
+  const usedTokens = usage?.usedTokens ?? usage?.totalTokens
+  const windowTokens = usage?.windowTokens ?? usage?.contextWindow
+  const contextPercent = usage?.usedPercentage ??
+    (usedTokens != null && windowTokens != null && windowTokens > 0 ? (usedTokens * 100) / windowTokens : undefined)
+  const contextCostLabel = formatUsdCost(usage?.costUsd)
+  const contextModelLabel = seat ? formatModelSelectionLabel(seat.model || target?.defaultModel || '') : ''
+  const hasPreview = !!(previewRequest && (previewRequest.path || previewRequest.itemId))
   const { sidebar: sidebarOpen, inspector: gitOpen } = panes
   const { shortcuts } = preferences
   const desktop = viewport >= desktopWidth
@@ -156,6 +170,31 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
   }, [overlayInspector, closeInspector])
 
   useEffect(() => {
+    if (!seat) setContextPopoverOpen(false)
+  }, [seat])
+
+  useEffect(() => {
+    if (!contextPopoverOpen) return
+    function onPointerDown(event: MouseEvent) {
+      if (contextPopoverRef.current && event.target instanceof Node && !contextPopoverRef.current.contains(event.target)) {
+        setContextPopoverOpen(false)
+      }
+    }
+    function onEscape(event: KeyboardEvent) {
+      if (event.key === 'Escape' && !event.defaultPrevented) {
+        event.preventDefault()
+        setContextPopoverOpen(false)
+      }
+    }
+    window.addEventListener('mousedown', onPointerDown)
+    window.addEventListener('keydown', onEscape)
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown)
+      window.removeEventListener('keydown', onEscape)
+    }
+  }, [contextPopoverOpen])
+
+  useEffect(() => {
     if (!online || !workspaceId) return
     let active = true
     if (unityEnabled) {
@@ -175,7 +214,7 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
       setActiveModelLabel('')
     }
     return () => { active = false }
-  }, [online, workspaceId, settingsOpen, unityEnabled, modelHubEnabled])
+  }, [online, workspaceId, settingsOpen, unityEnabled, modelHubEnabled, unityRevision])
 
   const openInspectorTab = useCallback((tab: InspectorTab, activityId?: string) => {
     showPane('inspector', true)
@@ -184,13 +223,12 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
 
   const openOutputPreview = useCallback((target: OpenOutputTarget) => {
     setPreviewRequest((prev) => ({ ...target, nonce: (prev?.nonce ?? 0) + 1 }))
-    openInspectorTab('preview')
-  }, [openInspectorTab])
+  }, [])
 
   useEffect(() => {
     function onInspectActivity(event: Event) {
       const activityId = (event as CustomEvent<string>).detail
-      if (activityId) openInspectorTab('activity', activityId)
+      if (activityId) openInspectorTab('subagents', activityId)
     }
     function onPreviewOutput(event: Event) {
       const detail = (event as CustomEvent<OpenOutputTarget>).detail
@@ -352,12 +390,34 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
           </div>
         </div>
         <div className="workspace-tools">
+          {seat && (
+            <div className="context-popover-anchor" ref={contextPopoverRef}>
+              <button
+                type="button"
+                className={`bdtool-header-pill context-status-pill ${contextPercent != null && contextPercent >= 90 ? 'is-danger' : contextPercent != null && contextPercent >= 70 ? 'is-warn' : ''}`}
+                title="查看会话信息与上下文用量明细"
+                aria-label="会话与上下文"
+                aria-expanded={contextPopoverOpen}
+                aria-haspopup="true"
+                onClick={() => setContextPopoverOpen((open) => !open)}
+              >
+                <span className="context-pill-pct">{contextPercent != null ? `${Math.round(contextPercent)}%` : '上下文'}</span>
+                {contextCostLabel && <em className="bdtool-pill-sub">{contextCostLabel}</em>}
+                {contextModelLabel && <span className="context-pill-model truncate">{contextModelLabel}</span>}
+              </button>
+              {contextPopoverOpen && (
+                <section className="context-popover" role="region" aria-label="会话上下文浮层">
+                  <ContextMeter key={JSON.stringify([seat.id, seat.externalSessionId])} workbench={workbench} seat={seat} active={online && contextPopoverOpen} />
+                  <SessionInfo workbench={workbench} seat={seat} target={target} workspace={workspace} />
+                </section>
+              )}
+            </div>
+          )}
           {unityEnabled && <button type="button" className="bdtool-header-pill" title="查看与配置 Unity 编辑器/插件/工程设置"
             onClick={() => openInspectorTab('unity')}
             onContextMenu={(event) => openContextMenu(event, [
               { id: 'open-unity', label: '打开 Unity 状态面板', icon: <Cpu size={13} />, onSelect: () => openInspectorTab('unity') },
-              { id: 'open-ops', label: '打开操作目录', icon: <TerminalSquare size={13} />, onSelect: () => openInspectorTab('operations') },
-              { id: 'open-act', label: '查看活动与产物审计', onSelect: () => openInspectorTab('activity') },
+              { id: 'open-work', label: '打开工作视察与活动', onSelect: () => openInspectorTab('subagents') },
               { id: 'sep-u', separator: true },
               { id: 'refresh-u', label: '刷新 Unity 状态', icon: <RefreshCw size={13} />, onSelect: () => { void bdtoolApi.unityStatus(workspace?.id).then(setUnityStatus, () => {}) } },
             ])}>
@@ -422,11 +482,21 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
             </Suspense>
           })}
         </div>
+        {hasPreview && (
+          <aside className="preview-drawer" aria-label="文件预览抽屉">
+            <PreviewPanel
+              seatId={seat?.id}
+              target={previewRequest}
+              api={workbench.api}
+              onClose={() => setPreviewRequest(undefined)}
+            />
+          </aside>
+        )}
         {overlayInspector && <button className="inspector-scrim" type="button" aria-label="收起检视浮层" onClick={closeInspector} />}
         {gitOpen && desktop && <PaneResize pane="inspectorWidth" width={widths.inspector} maxWidth={widths.inspectorMax} disabled={preferenceChecking} save={(inspectorWidth) => workbench.setPreferences({ inspectorWidth })} />}
         <Suspense fallback={gitOpen && <aside id="workbench-inspector" className="git-panel panel-empty" style={paneStyle('inspectorWidth', widths.inspector)}>正在加载检视面板…</aside>}>
           <Inspector workbench={workbench} workspace={workspace} seat={seat} target={target} visible={gitOpen} online={online} width={widths.inspector} close={closeInspector}
-            tabRequest={inspectorTabRequest} previewRequest={previewRequest} onUnityStatus={setUnityStatus}
+            tabRequest={inspectorTabRequest} onUnityStatus={setUnityStatus}
             revision={Math.max(0, ...transcript.receipts.filter((receipt) => receipt.state === 'completed').map((receipt) => receipt.seq))} />
         </Suspense>
       </div>

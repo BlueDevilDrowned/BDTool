@@ -11,6 +11,7 @@ namespace BDTool.Orchestration.Workbench;
 public sealed class AgentWorkbenchService : IAgentWorkbenchService
 {
     public const string DirectModelBackendId = "direct-model";
+    public const string OpenCodeBackendId = "opencode";
     public const string CodexBackendId = "codex";
     public const string ClaudeBackendId = "claude";
     public const string AcpCustomBackendId = "acp-custom";
@@ -19,6 +20,7 @@ public sealed class AgentWorkbenchService : IAgentWorkbenchService
     private readonly AgentSessionStore _sessionStore;
     private readonly GatewayToolBridge _toolBridge;
     private readonly DirectLlmAgentRunner _directLlmRunner;
+    private readonly OpenCodeAcpAdapter _openCodeAdapter;
     private readonly CodexAppServerAdapter _codexAdapter;
     private readonly ClaudeStreamJsonAdapter _claudeAdapter;
     private readonly GenericAcpAdapter _acpAdapter;
@@ -46,6 +48,7 @@ public sealed class AgentWorkbenchService : IAgentWorkbenchService
             httpMessageHandler);
 
         var options = backendOptions ?? new WorkbenchBackendOptions();
+        _openCodeAdapter = new OpenCodeAcpAdapter(options.OpenCodeExecutablePath, options.McpAssemblyPath);
         _codexAdapter = new CodexAppServerAdapter(options.CodexExecutablePath, options.McpAssemblyPath);
         _claudeAdapter = new ClaudeStreamJsonAdapter(options.ClaudeExecutablePath, options.McpAssemblyPath);
         _acpAdapter = new GenericAcpAdapter(
@@ -63,6 +66,7 @@ public sealed class AgentWorkbenchService : IAgentWorkbenchService
             .Where(p => IsDirectProviderKind(p.ProviderKind))
             .ToList();
 
+        var openCodeExe = _openCodeAdapter.ResolveExecutablePath() ?? string.Empty;
         var codexExe = _codexAdapter.ResolveExecutablePath() ?? string.Empty;
         var claudeExe = _claudeAdapter.ResolveExecutablePath() ?? string.Empty;
 
@@ -74,6 +78,17 @@ public sealed class AgentWorkbenchService : IAgentWorkbenchService
 
         return new[]
         {
+            new AgentBackendDescriptor
+            {
+                Id = OpenCodeBackendId,
+                DisplayName = "OpenCode CLI",
+                Kind = AgentBackendKind.OpenCodeAcp,
+                Available = !string.IsNullOrEmpty(openCodeExe),
+                ExecutablePath = openCodeExe,
+                StatusNote = !string.IsNullOrEmpty(openCodeExe)
+                    ? "OpenCode CLI detected."
+                    : "OpenCode CLI ('opencode') not found on PATH."
+            },
             new AgentBackendDescriptor
             {
                 Id = DirectModelBackendId,
@@ -319,6 +334,19 @@ public sealed class AgentWorkbenchService : IAgentWorkbenchService
                         cancellationToken).ConfigureAwait(false);
                     break;
 
+                case AgentBackendKind.OpenCodeAcp:
+                    await _openCodeAdapter.RunTurnAsync(
+                        session,
+                        request,
+                        profile,
+                        profile?.ProviderKind == ModelProviderKind.OpenCodeCli ? apiKeyForRedaction : null,
+                        assistantMessage,
+                        turnId,
+                        onEvent,
+                        approveMutatingToolAsync,
+                        cancellationToken).ConfigureAwait(false);
+                    break;
+
                 case AgentBackendKind.CodexAppServer:
                     await _codexAdapter.RunTurnAsync(
                         session,
@@ -454,6 +482,17 @@ public sealed class AgentWorkbenchService : IAgentWorkbenchService
         return activeProfile;
     }
 
+    public Task<string?> CompactExternalSessionAsync(AgentSessionRecord session, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        if (string.Equals(session.BackendId, OpenCodeBackendId, StringComparison.OrdinalIgnoreCase))
+        {
+            return _openCodeAdapter.CompactSessionAsync(session, session.ProjectPath, ct);
+        }
+
+        return Task.FromResult<string?>(null);
+    }
+
     private static string InferBackendIdFromProfile(ModelProfile? profile)
     {
         if (profile is null)
@@ -463,6 +502,7 @@ public sealed class AgentWorkbenchService : IAgentWorkbenchService
 
         return profile.ProviderKind switch
         {
+            ModelProviderKind.OpenCodeCli => OpenCodeBackendId,
             ModelProviderKind.CodexCli => CodexBackendId,
             ModelProviderKind.ClaudeCli => ClaudeBackendId,
             ModelProviderKind.AcpCli => AcpCustomBackendId,
@@ -472,6 +512,11 @@ public sealed class AgentWorkbenchService : IAgentWorkbenchService
 
     private static AgentBackendKind ResolveBackendKind(string backendId)
     {
+        if (string.Equals(backendId, OpenCodeBackendId, StringComparison.OrdinalIgnoreCase))
+        {
+            return AgentBackendKind.OpenCodeAcp;
+        }
+
         if (string.Equals(backendId, CodexBackendId, StringComparison.OrdinalIgnoreCase))
         {
             return AgentBackendKind.CodexAppServer;

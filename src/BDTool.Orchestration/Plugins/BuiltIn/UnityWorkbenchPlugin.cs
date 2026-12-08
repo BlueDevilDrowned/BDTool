@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using BDTool.Contracts;
 using BDTool.Contracts.Activity;
@@ -17,9 +18,26 @@ namespace BDTool.Orchestration.Plugins.BuiltIn;
 /// Unity 工程与操作插件（bdtool.unity）：
 /// 封装 Unity Editor 发现/启动、Akio/Official Provider 切换、UPM 包管理、71 项 Catalog 操作与 Activity/Artifacts 审计。
 /// </summary>
-public sealed class UnityWorkbenchPlugin : IWorkbenchPlugin
+public sealed class UnityWorkbenchPlugin : IWorkbenchPlugin, IDisposable
 {
     public const string PluginId = "bdtool.unity";
+    private static readonly TimeSpan MonitorInterval = TimeSpan.FromSeconds(4);
+
+    private readonly object _monitorGate = new();
+    private readonly ConcurrentDictionary<string, byte> _watchedWorkspaces = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, LiveUnitySnapshot> _lastLiveSnapshots = new(StringComparer.Ordinal);
+    private CancellationTokenSource? _monitorCts;
+    private Task? _monitorTask;
+    private bool _disposed;
+
+    private sealed record LiveUnitySnapshot(
+        string EditorState,
+        int Errors,
+        int Warnings,
+        int Logs,
+        bool? Compiling,
+        bool? CompilationFailed,
+        string DialogKey);
 
     public PluginManifest Manifest { get; } = new()
     {
@@ -58,9 +76,11 @@ public sealed class UnityWorkbenchPlugin : IWorkbenchPlugin
         switch (ctx.SubParts)
         {
             case ["unity", "status"] when method == "GET":
+                EnsureLiveMonitor(host, query["workspaceId"]);
                 return new PluginRouteResult(200, await ReadUnityStatusAsync(host, query["workspaceId"], cancellationToken).ConfigureAwait(false));
 
             case ["unity", "console"] when method == "GET":
+                EnsureLiveMonitor(host, query["workspaceId"]);
                 return new PluginRouteResult(200, await ReadUnityConsoleAsync(
                     host,
                     query["workspaceId"],
@@ -166,7 +186,7 @@ public sealed class UnityWorkbenchPlugin : IWorkbenchPlugin
         };
     }
 
-    private static async Task<object> ReadUnityStatusAsync(IPluginHostContext host, string? workspaceId, CancellationToken cancellationToken)
+    private async Task<object> ReadUnityStatusAsync(IPluginHostContext host, string? workspaceId, CancellationToken cancellationToken)
     {
         var services = host.ResolveWorkspaceServices(workspaceId);
         var snapshot = await services.Gateway.GetSnapshotAsync(cancellationToken).ConfigureAwait(false);
@@ -195,6 +215,11 @@ public sealed class UnityWorkbenchPlugin : IWorkbenchPlugin
             consoleStatus = await TryReadConsoleStatusAsync(services, cancellationToken).ConfigureAwait(false);
         }
 
+        if (!string.IsNullOrWhiteSpace(workspaceId))
+        {
+            _lastLiveSnapshots[workspaceId] = BuildLiveSnapshot(snapshot.Editor?.State, consoleStatus, blockingDialogs);
+        }
+
         return new
         {
             projectPath = services.ProjectPath,
@@ -208,6 +233,255 @@ public sealed class UnityWorkbenchPlugin : IWorkbenchPlugin
             blockingDialogs,
             blockingDialogWarnings
         };
+    }
+
+    private void EnsureLiveMonitor(IPluginHostContext host, string? workspaceId)
+    {
+        if (_disposed || host is not WorkbenchLoopbackGateway gateway)
+        {
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(workspaceId))
+        {
+            _watchedWorkspaces[workspaceId.Trim()] = 1;
+        }
+        else
+        {
+            foreach (var ws in host.WorkspaceStore.ListWorkspaces())
+            {
+                if (!ws.IsGeneral)
+                {
+                    _watchedWorkspaces[ws.Id] = 1;
+                }
+            }
+        }
+
+        if (gateway.LifetimeToken.IsCancellationRequested || !gateway.HasConnectedPeers)
+        {
+            return;
+        }
+
+        lock (_monitorGate)
+        {
+            if (_disposed || (_monitorTask is not null && !_monitorTask.IsCompleted))
+            {
+                return;
+            }
+
+            _monitorCts?.Dispose();
+            _monitorCts = CancellationTokenSource.CreateLinkedTokenSource(gateway.LifetimeToken);
+            var ct = _monitorCts.Token;
+            _monitorTask = Task.Run(() => RunLiveMonitorLoopAsync(host, gateway, ct), CancellationToken.None);
+        }
+    }
+
+    private async Task RunLiveMonitorLoopAsync(
+        IPluginHostContext host,
+        WorkbenchLoopbackGateway gateway,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var timer = new PeriodicTimer(MonitorInterval);
+            while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
+            {
+                if (!gateway.HasConnectedPeers)
+                {
+                    continue;
+                }
+
+                var workspaceIds = _watchedWorkspaces.Keys.ToList();
+                if (workspaceIds.Count == 0)
+                {
+                    foreach (var ws in host.WorkspaceStore.ListWorkspaces())
+                    {
+                        if (!ws.IsGeneral)
+                        {
+                            workspaceIds.Add(ws.Id);
+                        }
+                    }
+                }
+
+                foreach (var wsId in workspaceIds)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        break;
+                    }
+
+                    try
+                    {
+                        if (!host.PluginStore.IsPluginEnabled(PluginId, wsId))
+                        {
+                            continue;
+                        }
+
+                        var ws = host.WorkspaceStore.FindWorkspace(wsId);
+                        if (ws is null || ws.IsGeneral || !Directory.Exists(Path.Combine(ws.RootPath, "ProjectSettings")))
+                        {
+                            continue;
+                        }
+
+                        var services = host.ResolveWorkspaceServices(wsId);
+                        var snapshot = await services.Gateway.GetSnapshotAsync(cancellationToken).ConfigureAwait(false);
+                        var editorState = snapshot.Editor?.State ?? "disconnected";
+                        if (!string.Equals(editorState, "ready", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (_lastLiveSnapshots.TryGetValue(wsId, out var prevOffline)
+                                && !string.Equals(prevOffline.EditorState, editorState, StringComparison.OrdinalIgnoreCase))
+                            {
+                                var nextOffline = prevOffline with { EditorState = editorState };
+                                _lastLiveSnapshots[wsId] = nextOffline;
+                                host.BroadcastEvent("unity.status.updated", new
+                                {
+                                    workspaceId = wsId,
+                                    projectPath = services.ProjectPath,
+                                    editor = snapshot.Editor,
+                                    consoleStatus = (ProjectConsoleStatusData?)null,
+                                    blockingDialogs = Array.Empty<BlockingEditorDialogInfo>(),
+                                    blockingDialogWarnings = Array.Empty<string>()
+                                });
+                            }
+
+                            continue;
+                        }
+
+                        var consoleStatus = await TryReadConsoleStatusAsync(services, cancellationToken).ConfigureAwait(false);
+                        var blockingDialogs = await DetectWorkspaceBlockingDialogsAsync(services, cancellationToken).ConfigureAwait(false);
+                        var nextSnap = BuildLiveSnapshot(editorState, consoleStatus, blockingDialogs);
+
+                        if (_lastLiveSnapshots.TryGetValue(wsId, out var previous) && previous == nextSnap)
+                        {
+                            continue;
+                        }
+
+                        var consoleChanged = previous is null
+                            || previous.Errors != nextSnap.Errors
+                            || previous.Warnings != nextSnap.Warnings
+                            || previous.Compiling != nextSnap.Compiling
+                            || previous.CompilationFailed != nextSnap.CompilationFailed;
+                        var statusChanged = previous is null
+                            || !string.Equals(previous.EditorState, nextSnap.EditorState, StringComparison.OrdinalIgnoreCase)
+                            || !string.Equals(previous.DialogKey, nextSnap.DialogKey, StringComparison.Ordinal)
+                            || consoleChanged;
+
+                        _lastLiveSnapshots[wsId] = nextSnap;
+
+                        if (statusChanged)
+                        {
+                            var warnings = blockingDialogs
+                                .Select(d => $"[PID={d.ProcessId}] {d.Kind}: {d.Hint}")
+                                .ToList();
+                            host.BroadcastEvent("unity.status.updated", new
+                            {
+                                workspaceId = wsId,
+                                projectPath = services.ProjectPath,
+                                editor = snapshot.Editor,
+                                consoleStatus,
+                                blockingDialogs,
+                                blockingDialogWarnings = warnings
+                            });
+                        }
+
+                        if (consoleChanged)
+                        {
+                            var logs = await TryReadConsoleLogsAsync(services, "warn", 20, cancellationToken).ConfigureAwait(false);
+                            host.BroadcastEvent("unity.console.updated", new
+                            {
+                                workspaceId = wsId,
+                                projectPath = services.ProjectPath,
+                                consoleStatus = consoleStatus ?? logs?.Counts,
+                                entries = logs?.Entries ?? new List<ProjectConsoleLogEntry>(),
+                                compiling = consoleStatus?.Compiling,
+                                compilationFailed = consoleStatus?.CompilationFailed ?? logs?.CompilationFailed
+                            });
+                        }
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch
+                    {
+                        // 单工作区监控异常不应中断其余工作区轮询。
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+    }
+
+    private static LiveUnitySnapshot BuildLiveSnapshot(
+        string? editorState,
+        ProjectConsoleStatusData? consoleStatus,
+        IReadOnlyList<BlockingEditorDialogInfo> blockingDialogs)
+    {
+        var dialogKey = blockingDialogs.Count == 0
+            ? string.Empty
+            : string.Join("|", blockingDialogs.Select(d => $"{d.ProcessId}:{d.Kind}:{d.Hint}"));
+        return new LiveUnitySnapshot(
+            editorState ?? "disconnected",
+            consoleStatus?.Errors ?? 0,
+            consoleStatus?.Warnings ?? 0,
+            consoleStatus?.Logs ?? 0,
+            consoleStatus?.Compiling,
+            consoleStatus?.CompilationFailed,
+            dialogKey);
+    }
+
+    private static async Task<ProjectConsoleLogData?> TryReadConsoleLogsAsync(
+        WorkbenchWorkspaceServices services,
+        string level,
+        int tail,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var activity = new ActivityContext
+            {
+                ActivityId = Guid.NewGuid().ToString("N"),
+                TraceId = Guid.NewGuid().ToString("N"),
+                Source = ActivitySources.Desktop,
+                Actor = new ActivityActor { Type = ActorTypes.Human, SessionId = "workbench" }
+            };
+            var logResult = await services.Gateway.ExecuteAsync(new OperationRequest
+            {
+                OperationId = "project.console-get",
+                ProjectPath = services.ProjectPath,
+                InputJson = JsonSerializer.Serialize(new { tail = Math.Clamp(tail, 1, 100), level }),
+                TimeoutSeconds = 20
+            }, activity, cancellationToken).ConfigureAwait(false);
+
+            return logResult is OperationResult<ProjectConsoleLogData> typed && logResult.Status == OperationStatus.Completed
+                ? typed.Data
+                : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public void Dispose()
+    {
+        CancellationTokenSource? cts;
+        lock (_monitorGate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            cts = _monitorCts;
+            _monitorCts = null;
+        }
+
+        try { cts?.Cancel(); } catch { }
+        try { cts?.Dispose(); } catch { }
     }
 
     private static async Task<IReadOnlyList<BlockingEditorDialogInfo>> DetectWorkspaceBlockingDialogsAsync(
@@ -538,12 +812,157 @@ public sealed class UnityWorkbenchPlugin : IWorkbenchPlugin
             }
         }
 
-        var summaries = await services.ActivityQuery.QueryAsync(new ActivityQuery
+        var rawSummaries = await services.ActivityQuery.QueryAsync(new ActivityQuery
         {
             Limit = Math.Clamp(limit, 1, 200)
         }, cancellationToken).ConfigureAwait(false);
 
+        var summaries = new List<object>(rawSummaries.Count);
+        foreach (var summary in rawSummaries)
+        {
+            ActivityRecord? record = null;
+            if (detail is not null && string.Equals(detail.ActivityId, summary.ActivityId, StringComparison.Ordinal))
+            {
+                record = detail;
+            }
+            else if (rawSummaries.Count <= 40)
+            {
+                try
+                {
+                    record = await services.ActivityQuery.GetAsync(summary.ActivityId, cancellationToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                    record = null;
+                }
+            }
+
+            summaries.Add(new
+            {
+                activityId = summary.ActivityId,
+                startedAt = summary.StartedAt,
+                finishedAt = summary.FinishedAt,
+                source = summary.Source,
+                actorType = summary.ActorType,
+                agentId = summary.AgentId,
+                operationId = summary.OperationId,
+                providerId = summary.ProviderId,
+                status = summary.Status,
+                durationMilliseconds = summary.DurationMilliseconds,
+                jobId = summary.JobId,
+                errorCode = summary.ErrorCode,
+                hasArtifacts = summary.HasArtifacts,
+                humanSummary = BuildActivityHumanSummary(summary, record)
+            });
+        }
+
         return new { summaries, detail };
+    }
+
+    private static string BuildActivityHumanSummary(ActivitySummary summary, ActivityRecord? record)
+    {
+        var statusLabel = summary.Status switch
+        {
+            OperationStatus.Completed => "已完成",
+            OperationStatus.Running => "执行中",
+            OperationStatus.Queued => "排队中",
+            OperationStatus.Partial => "部分完成",
+            OperationStatus.Failed => "失败",
+            OperationStatus.Cancelled => "已取消",
+            OperationStatus.Unsupported => "不支持",
+            OperationStatus.Uncertain => "结果待确认",
+            _ => summary.Status.ToString()
+        };
+
+        var parts = new List<string>
+        {
+            string.IsNullOrWhiteSpace(summary.OperationId) ? "operation" : summary.OperationId,
+            statusLabel
+        };
+
+        var target = ExtractConciseTarget(record?.Input?.PreviewJson);
+        if (!string.IsNullOrWhiteSpace(target))
+        {
+            parts.Add(target);
+        }
+
+        var errorSummary = BuildConciseErrorSummary(summary.ErrorCode, record?.Error?.Message);
+        if (!string.IsNullOrWhiteSpace(errorSummary))
+        {
+            parts.Add(errorSummary);
+        }
+
+        if (summary.DurationMilliseconds is { } ms and >= 0)
+        {
+            parts.Add($"{ms}ms");
+        }
+
+        if (summary.HasArtifacts)
+        {
+            parts.Add("含产物");
+        }
+
+        return string.Join(" · ", parts);
+    }
+
+    private static string? ExtractConciseTarget(string? previewJson)
+    {
+        if (string.IsNullOrWhiteSpace(previewJson))
+        {
+            return null;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(previewJson);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            foreach (var key in new[]
+            {
+                "scenePath", "objectPath", "path", "relativePath", "scriptPath",
+                "assetPath", "packageName", "formationId", "taskId", "query", "methodName", "targetRef"
+            })
+            {
+                if (doc.RootElement.TryGetProperty(key, out var prop) && prop.ValueKind == JsonValueKind.String)
+                {
+                    var val = prop.GetString()?.Trim();
+                    if (!string.IsNullOrWhiteSpace(val))
+                    {
+                        var singleLine = val.ReplaceLineEndings(" ");
+                        return singleLine.Length > 64 ? singleLine[..61] + "..." : singleLine;
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return null;
+    }
+
+    private static string? BuildConciseErrorSummary(string? errorCode, string? errorMessage)
+    {
+        var code = string.IsNullOrWhiteSpace(errorCode) ? null : errorCode.Trim();
+        string? msg = null;
+        if (!string.IsNullOrWhiteSpace(errorMessage))
+        {
+            var trimmed = errorMessage.ReplaceLineEndings(" ").Trim();
+            if (!trimmed.StartsWith('{') && !trimmed.StartsWith('['))
+            {
+                msg = trimmed.Length > 72 ? trimmed[..69] + "..." : trimmed;
+            }
+        }
+
+        if (code is not null && msg is not null)
+        {
+            return $"{code}: {msg}";
+        }
+
+        return code ?? msg;
     }
 
     private static async Task<object> QueryArtifactsAsync(IPluginHostContext host, string? workspaceId, int limit, CancellationToken cancellationToken)

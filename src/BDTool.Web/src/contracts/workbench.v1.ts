@@ -24,7 +24,8 @@ export type WorkbenchProviderKind =
   | "antigravity"
   | "dsh"
   | "claude"
-  | "cursor";
+  | "cursor"
+  | "opencode";
 
 export type WorkbenchStreamMode = "delta" | "snapshot" | "final";
 
@@ -50,6 +51,7 @@ export type WorkbenchItemKind =
   | "toolCall"
   | "approval"
   | "userInput"
+  | "formationProposal"
   | "systemNotice";
 
 export type WorkbenchItemStatus =
@@ -122,6 +124,9 @@ export type WorkbenchEventType =
   | "receipt.updated"
   | "inbox.updated"
   | "patch.updated"
+  | "unity.status.updated"
+  | "unity.console.updated"
+  | "formation.proposed"
   | "error";
 
 export interface WorkbenchWorkspace {
@@ -212,6 +217,7 @@ export interface WorkbenchProviderCapabilities {
   supportsImages: boolean;
   supportsPermissionMode: boolean;
   supportsSteer: boolean;
+  supportsNativeCompaction?: boolean;
   permissionModeDescriptions?: Partial<Record<WorkbenchPermissionMode, string>>;
 }
 
@@ -332,6 +338,33 @@ export interface WorkbenchFilePickResult {
   paths: string[];
 }
 
+export interface WorkbenchFormationProposalMember {
+  role: WorkbenchFormationRole;
+  displayName?: string;
+  provider?: WorkbenchProviderKind;
+  instanceId?: string;
+  model?: string;
+  task?: string;
+}
+
+export interface WorkbenchFormationProposal {
+  proposalId: string;
+  objective: string;
+  rationale?: string;
+  preset?: string;
+  maxParallel?: number;
+  members?: WorkbenchFormationProposalMember[];
+  resolved?: boolean;
+  decision?: "approve" | "reject" | null;
+}
+
+export interface WorkbenchResolveFormationProposalRequest {
+  decision: "approve" | "reject";
+  objective?: string;
+  preset?: string;
+  members?: WorkbenchFormationMemberRequest[];
+}
+
 export interface WorkbenchTranscriptItem {
   itemId: string;
   seatId: string;
@@ -347,6 +380,7 @@ export interface WorkbenchTranscriptItem {
   contextAttachments?: WorkbenchContextAttachment[];
   phase?: "commentary" | "final";
   userInput?: WorkbenchUserInput;
+  formationProposal?: WorkbenchFormationProposal | null;
 }
 
 export type WorkbenchOutputReference = { path: string } | { itemId: string };
@@ -376,6 +410,7 @@ export interface WorkbenchUserInput {
   questions: WorkbenchUserInputQuestion[];
   /** A non-native question whose answer starts the next turn in this seat. */
   followUp: boolean;
+  formationProposal?: WorkbenchFormationProposal | null;
 }
 
 /** POST /api/v1/seats/{seatId}/user-inputs/{itemId} answers a pending card or dismisses a follow-up card. */
@@ -766,6 +801,7 @@ export interface WorkbenchPreferences {
   attentionSound?: boolean;
   soundVolume?: number;
   desktopNotifications?: boolean;
+  formationPolicy?: "ask" | "auto" | "off";
 }
 
 export type WorkbenchUpdatePreferencesRequest = Partial<WorkbenchPreferences>;
@@ -822,6 +858,9 @@ export interface WorkbenchContextUsage {
   usedPercentage?: number | null;
   totalTokens?: number | null;
   contextWindow?: number | null;
+  costUsd?: number | null;
+  contextLimitSource?: string | null;
+  supportsNativeCompaction?: boolean;
 }
 
 export interface WorkbenchSearchMessageHit {
@@ -936,5 +975,8 @@ export type WorkbenchServerWsMessage =
   | { type: "targets.updated"; targets: WorkbenchAgentTarget[] }
   | { type: "plugins.updated"; payload: unknown }
   | { type: "patch.updated"; workspaceId?: string; seatId?: string; patch?: WorkbenchShadowPatch }
+  | { type: "unity.status.updated"; workspaceId?: string; status?: unknown }
+  | { type: "unity.console.updated"; workspaceId?: string; console?: unknown }
+  | { type: "formation.proposed"; seatId?: string; proposal?: WorkbenchFormationProposal }
   | { type: "pong"; ts: number }
   | { type: "error"; code: string; message: string };

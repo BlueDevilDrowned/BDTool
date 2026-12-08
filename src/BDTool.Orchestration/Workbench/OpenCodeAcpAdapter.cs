@@ -1,0 +1,1401 @@
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using BDTool.Contracts.Workbench;
+
+namespace BDTool.Orchestration.Workbench;
+
+/// <summary>
+/// OpenCode ACP 适配器：启动 <c>opencode --print-logs acp --cwd &lt;projectPath&gt;</c>，
+/// 通过 JSON-RPC 2.0 stdio（ACP protocolVersion 1）完成 initialize、session/resume|new、
+/// session/prompt、权限交互、用量遥测与原生上下文压缩。
+/// </summary>
+public sealed class OpenCodeAcpAdapter
+{
+    private const int AcpProtocolVersion = 1;
+    private readonly string? _executablePathOverride;
+    private readonly string? _mcpAssemblyPathOverride;
+
+    public OpenCodeAcpAdapter(string? executablePathOverride = null, string? mcpAssemblyPathOverride = null)
+    {
+        _executablePathOverride = executablePathOverride;
+        _mcpAssemblyPathOverride = mcpAssemblyPathOverride;
+    }
+
+    public string? ResolveExecutablePath()
+    {
+        var candidates = new List<string>();
+        if (OperatingSystem.IsWindows())
+        {
+            var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            candidates.Add(Path.Combine(appData, "npm", "opencode.cmd"));
+            candidates.Add(Path.Combine(appData, "npm", "opencode.exe"));
+            candidates.Add(Path.Combine(userProfile, ".local", "bin", "opencode.exe"));
+            candidates.Add(Path.Combine(userProfile, ".opencode", "bin", "opencode.exe"));
+            candidates.Add(Path.Combine(localAppData, "Programs", "opencode", "opencode.exe"));
+        }
+        else
+        {
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            candidates.Add("/usr/local/bin/opencode");
+            candidates.Add(Path.Combine(home, ".local", "bin", "opencode"));
+            candidates.Add(Path.Combine(home, ".opencode", "bin", "opencode"));
+            candidates.Add(Path.Combine(home, ".npm-global", "bin", "opencode"));
+        }
+
+        return CliAgentLocator.ResolveExecutable(_executablePathOverride, "opencode", candidates);
+    }
+
+    public async Task RunTurnAsync(
+        AgentSessionRecord session,
+        AgentTurnRequest request,
+        ModelProfile? profile,
+        string? apiKey,
+        AgentMessageRecord assistantMessage,
+        string turnId,
+        Action<AgentStreamEvent> onEvent,
+        Func<AgentToolCallRecord, CancellationToken, Task<bool>>? approveMutatingToolAsync,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(assistantMessage);
+        ArgumentNullException.ThrowIfNull(onEvent);
+
+        var executable = ResolveExecutablePath()
+            ?? throw new FileNotFoundException("OpenCode CLI executable ('opencode') was not found on PATH.");
+        var mcpDll = CliAgentLocator.ResolveMcpAssemblyPath(_mcpAssemblyPathOverride);
+        var providerId = string.IsNullOrWhiteSpace(request.ActiveProviderId) ? "akio" : request.ActiveProviderId.Trim();
+        var effectiveProjectPath = string.IsNullOrWhiteSpace(request.ProjectPath)
+            ? Environment.CurrentDirectory
+            : request.ProjectPath;
+
+        if (profile?.ProviderKind == ModelProviderKind.OpenCodeCli && !string.IsNullOrWhiteSpace(profile.ModelId))
+        {
+            assistantMessage.ModelId = profile.ModelId.Trim();
+        }
+        else if (!string.IsNullOrWhiteSpace(request.ModelId))
+        {
+            assistantMessage.ModelId = request.ModelId.Trim();
+        }
+
+        var args = new List<string>
+        {
+            "--print-logs",
+            "acp",
+            "--cwd",
+            effectiveProjectPath
+        };
+
+        var startInfo = CliAgentLocator.CreateProcessStartInfo(executable, args, effectiveProjectPath);
+        if (profile?.ProviderKind == ModelProviderKind.OpenCodeCli && !string.IsNullOrWhiteSpace(apiKey))
+        {
+            startInfo.Environment["OPENCODE_API_KEY"] = apiKey;
+        }
+
+        using var process = Process.Start(startInfo)
+            ?? throw new InvalidOperationException("Failed to start opencode acp process.");
+
+        var stderrBuffer = new StringBuilder();
+        var stderrTask = DrainStderrAsync(process.StandardError, stderrBuffer);
+        var activeTools = new Dictionary<string, AgentToolCallRecord>(StringComparer.Ordinal);
+        var finishedToolIds = new HashSet<string>(StringComparer.Ordinal);
+        string? activeSessionId = null;
+
+        try
+        {
+            var nextId = 1;
+            var initId = nextId++;
+            await SendInitializeAsync(process.StandardInput, initId, cancellationToken).ConfigureAwait(false);
+            using (await WaitForResponseAsync(process.StandardOutput, initId, cancellationToken).ConfigureAwait(false))
+            {
+            }
+
+            var mcpServers = BuildMcpServersNode(mcpDll, effectiveProjectPath, providerId);
+
+            if (!string.IsNullOrWhiteSpace(session.ExternalThreadId))
+            {
+                var resumeId = nextId++;
+                await SendJsonRpcAsync(
+                    process.StandardInput,
+                    new JsonObject
+                    {
+                        ["jsonrpc"] = "2.0",
+                        ["id"] = resumeId,
+                        ["method"] = "session/resume",
+                        ["params"] = new JsonObject
+                        {
+                            ["sessionId"] = session.ExternalThreadId,
+                            ["cwd"] = effectiveProjectPath,
+                            ["mcpServers"] = mcpServers.DeepClone()
+                        }
+                    },
+                    cancellationToken).ConfigureAwait(false);
+
+                try
+                {
+                    using var resumeDoc = await WaitForResponseAsync(process.StandardOutput, resumeId, cancellationToken)
+                        .ConfigureAwait(false);
+                    if (resumeDoc.RootElement.TryGetProperty("result", out var resumeRes))
+                    {
+                        activeSessionId = GetString(resumeRes, "sessionId")
+                            ?? GetString(resumeRes, "session_id")
+                            ?? session.ExternalThreadId;
+                    }
+                    else
+                    {
+                        activeSessionId = session.ExternalThreadId;
+                    }
+                }
+                catch (InvalidOperationException)
+                {
+                    activeSessionId = null;
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(activeSessionId))
+            {
+                var newSessionId = nextId++;
+                await SendJsonRpcAsync(
+                    process.StandardInput,
+                    new JsonObject
+                    {
+                        ["jsonrpc"] = "2.0",
+                        ["id"] = newSessionId,
+                        ["method"] = "session/new",
+                        ["params"] = new JsonObject
+                        {
+                            ["cwd"] = effectiveProjectPath,
+                            ["mcpServers"] = mcpServers.DeepClone()
+                        }
+                    },
+                    cancellationToken).ConfigureAwait(false);
+
+                using var newDoc = await WaitForResponseAsync(process.StandardOutput, newSessionId, cancellationToken)
+                    .ConfigureAwait(false);
+                if (newDoc.RootElement.TryGetProperty("result", out var newRes))
+                {
+                    activeSessionId = GetString(newRes, "sessionId")
+                        ?? GetString(newRes, "session_id");
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(activeSessionId))
+            {
+                throw new InvalidOperationException("OpenCode ACP session initialization did not return a sessionId.");
+            }
+
+            session.ExternalThreadId = activeSessionId;
+
+            var promptText = CliAgentLocator.BuildPromptWithAssets(request);
+            var promptId = nextId++;
+            await SendJsonRpcAsync(
+                process.StandardInput,
+                new JsonObject
+                {
+                    ["jsonrpc"] = "2.0",
+                    ["id"] = promptId,
+                    ["method"] = "session/prompt",
+                    ["params"] = new JsonObject
+                    {
+                        ["sessionId"] = activeSessionId,
+                        ["prompt"] = new JsonArray
+                        {
+                            new JsonObject
+                            {
+                                ["type"] = "text",
+                                ["text"] = promptText
+                            }
+                        }
+                    }
+                },
+                cancellationToken).ConfigureAwait(false);
+
+            var promptCompleted = false;
+            while (!promptCompleted)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var line = await process.StandardOutput.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+                if (line is null)
+                {
+                    break;
+                }
+
+                if (string.IsNullOrWhiteSpace(line))
+                {
+                    continue;
+                }
+
+                JsonDocument doc;
+                try
+                {
+                    doc = JsonDocument.Parse(line);
+                }
+                catch (JsonException)
+                {
+                    continue;
+                }
+
+                using (doc)
+                {
+                    var root = doc.RootElement;
+                    var hasId = root.TryGetProperty("id", out var idProp)
+                        && idProp.ValueKind != JsonValueKind.Null
+                        && idProp.ValueKind != JsonValueKind.Undefined;
+                    var hasMethod = root.TryGetProperty("method", out var methodProp)
+                        && methodProp.ValueKind == JsonValueKind.String;
+
+                    if (hasId && !hasMethod)
+                    {
+                        if (idProp.ValueKind == JsonValueKind.Number
+                            && idProp.TryGetInt32(out var respId)
+                            && respId == promptId)
+                        {
+                            if (root.TryGetProperty("error", out var errProp) && errProp.ValueKind != JsonValueKind.Null)
+                            {
+                                throw new InvalidOperationException(ExtractJsonRpcError(errProp));
+                            }
+
+                            if (root.TryGetProperty("result", out var resultEl) && resultEl.ValueKind == JsonValueKind.Object)
+                            {
+                                ApplyPromptResultUsage(session, turnId, assistantMessage, resultEl, onEvent);
+                            }
+
+                            promptCompleted = true;
+                        }
+
+                        continue;
+                    }
+
+                    if (!hasMethod)
+                    {
+                        continue;
+                    }
+
+                    var method = methodProp.GetString() ?? string.Empty;
+                    root.TryGetProperty("params", out var @params);
+
+                    if (hasId)
+                    {
+                        if (string.Equals(method, "session/request_permission", StringComparison.Ordinal))
+                        {
+                            await HandlePermissionRequestAsync(
+                                process.StandardInput,
+                                idProp,
+                                @params,
+                                request.PermissionMode,
+                                approveMutatingToolAsync,
+                                cancellationToken).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            await SendMethodNotFoundAsync(process.StandardInput, idProp, method, cancellationToken)
+                                .ConfigureAwait(false);
+                        }
+
+                        continue;
+                    }
+
+                    if (string.Equals(method, "session/update", StringComparison.Ordinal))
+                    {
+                        HandleSessionUpdate(
+                            session.SessionId,
+                            turnId,
+                            @params,
+                            assistantMessage,
+                            activeTools,
+                            finishedToolIds,
+                            onEvent);
+                    }
+                }
+            }
+
+            if (!promptCompleted)
+            {
+                await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+                await stderrTask.ConfigureAwait(false);
+                if (process.ExitCode != 0 && string.IsNullOrEmpty(assistantMessage.Content))
+                {
+                    var err = stderrBuffer.ToString().Trim();
+                    throw new InvalidOperationException(
+                        string.IsNullOrEmpty(err)
+                            ? $"opencode acp exited with code {process.ExitCode}."
+                            : err);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            await TrySendCancelAsync(process, activeSessionId).ConfigureAwait(false);
+            CliAgentLocator.TryKillProcessTree(process);
+            throw;
+        }
+        finally
+        {
+            CliAgentLocator.TryKillProcessTree(process);
+        }
+    }
+
+    /// <summary>
+    /// 通过 ACP 恢复已有 OpenCode 会话并发送 <c>/compact</c>，触发 OpenCode 原生上下文压缩。
+    /// </summary>
+    public async Task<string?> CompactSessionAsync(
+        AgentSessionRecord session,
+        string projectPath,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+
+        if (string.IsNullOrWhiteSpace(session.ExternalThreadId))
+        {
+            return null;
+        }
+
+        var executable = ResolveExecutablePath()
+            ?? throw new FileNotFoundException("OpenCode CLI executable ('opencode') was not found on PATH.");
+        var effectiveProjectPath = string.IsNullOrWhiteSpace(projectPath)
+            ? (string.IsNullOrWhiteSpace(session.ProjectPath) ? Environment.CurrentDirectory : session.ProjectPath)
+            : projectPath;
+
+        var args = new List<string>
+        {
+            "--print-logs",
+            "acp",
+            "--cwd",
+            effectiveProjectPath
+        };
+
+        var startInfo = CliAgentLocator.CreateProcessStartInfo(executable, args, effectiveProjectPath);
+        using var process = Process.Start(startInfo)
+            ?? throw new InvalidOperationException("Failed to start opencode acp process.");
+
+        var stderrBuffer = new StringBuilder();
+        var stderrTask = DrainStderrAsync(process.StandardError, stderrBuffer);
+        string? activeSessionId = null;
+        var summaryBuffer = new StringBuilder();
+
+        try
+        {
+            var nextId = 1;
+            var initId = nextId++;
+            await SendInitializeAsync(process.StandardInput, initId, cancellationToken).ConfigureAwait(false);
+            using (await WaitForResponseAsync(process.StandardOutput, initId, cancellationToken).ConfigureAwait(false))
+            {
+            }
+
+            var resumeId = nextId++;
+            await SendJsonRpcAsync(
+                process.StandardInput,
+                new JsonObject
+                {
+                    ["jsonrpc"] = "2.0",
+                    ["id"] = resumeId,
+                    ["method"] = "session/resume",
+                    ["params"] = new JsonObject
+                    {
+                        ["sessionId"] = session.ExternalThreadId,
+                        ["cwd"] = effectiveProjectPath,
+                        ["mcpServers"] = new JsonArray()
+                    }
+                },
+                cancellationToken).ConfigureAwait(false);
+
+            using (var resumeDoc = await WaitForResponseAsync(process.StandardOutput, resumeId, cancellationToken)
+                .ConfigureAwait(false))
+            {
+                if (resumeDoc.RootElement.TryGetProperty("result", out var resumeRes))
+                {
+                    activeSessionId = GetString(resumeRes, "sessionId")
+                        ?? GetString(resumeRes, "session_id")
+                        ?? session.ExternalThreadId;
+                }
+                else
+                {
+                    activeSessionId = session.ExternalThreadId;
+                }
+            }
+
+            session.ExternalThreadId = activeSessionId;
+
+            var compactPromptId = nextId++;
+            await SendJsonRpcAsync(
+                process.StandardInput,
+                new JsonObject
+                {
+                    ["jsonrpc"] = "2.0",
+                    ["id"] = compactPromptId,
+                    ["method"] = "session/prompt",
+                    ["params"] = new JsonObject
+                    {
+                        ["sessionId"] = activeSessionId,
+                        ["prompt"] = new JsonArray
+                        {
+                            new JsonObject
+                            {
+                                ["type"] = "text",
+                                ["text"] = "/compact"
+                            }
+                        }
+                    }
+                },
+                cancellationToken).ConfigureAwait(false);
+
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var line = await process.StandardOutput.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+                if (line is null)
+                {
+                    break;
+                }
+
+                if (string.IsNullOrWhiteSpace(line))
+                {
+                    continue;
+                }
+
+                JsonDocument doc;
+                try
+                {
+                    doc = JsonDocument.Parse(line);
+                }
+                catch (JsonException)
+                {
+                    continue;
+                }
+
+                using (doc)
+                {
+                    var root = doc.RootElement;
+                    var hasId = root.TryGetProperty("id", out var idProp)
+                        && idProp.ValueKind != JsonValueKind.Null
+                        && idProp.ValueKind != JsonValueKind.Undefined;
+                    var hasMethod = root.TryGetProperty("method", out var methodProp)
+                        && methodProp.ValueKind == JsonValueKind.String;
+
+                    if (hasId && !hasMethod)
+                    {
+                        if (idProp.ValueKind == JsonValueKind.Number
+                            && idProp.TryGetInt32(out var respId)
+                            && respId == compactPromptId)
+                        {
+                            if (root.TryGetProperty("error", out var errProp) && errProp.ValueKind != JsonValueKind.Null)
+                            {
+                                throw new InvalidOperationException(ExtractJsonRpcError(errProp));
+                            }
+
+                            var resultText = summaryBuffer.ToString().Trim();
+                            return string.IsNullOrWhiteSpace(resultText)
+                                ? "已完成原生上下文压缩"
+                                : resultText;
+                        }
+
+                        continue;
+                    }
+
+                    if (!hasMethod)
+                    {
+                        continue;
+                    }
+
+                    var method = methodProp.GetString() ?? string.Empty;
+                    root.TryGetProperty("params", out var @params);
+
+                    if (hasId)
+                    {
+                        if (string.Equals(method, "session/request_permission", StringComparison.Ordinal))
+                        {
+                            await SendPermissionResponseAsync(process.StandardInput, idProp, approved: false, optionId: null, cancellationToken)
+                                .ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            await SendMethodNotFoundAsync(process.StandardInput, idProp, method, cancellationToken)
+                                .ConfigureAwait(false);
+                        }
+
+                        continue;
+                    }
+
+                    if (string.Equals(method, "session/update", StringComparison.Ordinal))
+                    {
+                        var updateEl = @params.ValueKind == JsonValueKind.Object
+                            && @params.TryGetProperty("update", out var nestedUpdate)
+                            && nestedUpdate.ValueKind == JsonValueKind.Object
+                            ? nestedUpdate
+                            : @params;
+
+                        var updateKind = GetString(updateEl, "sessionUpdate");
+                        if (string.Equals(updateKind, "agent_message_chunk", StringComparison.Ordinal))
+                        {
+                            var text = ExtractChunkText(updateEl);
+                            if (!string.IsNullOrEmpty(text))
+                            {
+                                summaryBuffer.Append(text);
+                            }
+                        }
+                    }
+                }
+            }
+
+            await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+            await stderrTask.ConfigureAwait(false);
+            var fallback = summaryBuffer.ToString().Trim();
+            if (!string.IsNullOrWhiteSpace(fallback))
+            {
+                return fallback;
+            }
+
+            if (process.ExitCode != 0)
+            {
+                var err = stderrBuffer.ToString().Trim();
+                throw new InvalidOperationException(
+                    string.IsNullOrEmpty(err)
+                        ? $"opencode acp compact exited with code {process.ExitCode}."
+                        : err);
+            }
+
+            return "已完成原生上下文压缩";
+        }
+        catch (OperationCanceledException)
+        {
+            await TrySendCancelAsync(process, activeSessionId).ConfigureAwait(false);
+            CliAgentLocator.TryKillProcessTree(process);
+            throw;
+        }
+        finally
+        {
+            CliAgentLocator.TryKillProcessTree(process);
+        }
+    }
+
+    private static async Task SendInitializeAsync(
+        StreamWriter stdin,
+        int requestId,
+        CancellationToken cancellationToken)
+    {
+        await SendJsonRpcAsync(
+            stdin,
+            new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = requestId,
+                ["method"] = "initialize",
+                ["params"] = new JsonObject
+                {
+                    ["protocolVersion"] = AcpProtocolVersion,
+                    ["clientInfo"] = new JsonObject
+                    {
+                        ["name"] = "bdtool-workbench",
+                        ["version"] = "1.5.0"
+                    },
+                    ["clientCapabilities"] = new JsonObject
+                    {
+                        ["session"] = new JsonObject
+                        {
+                            ["compaction"] = true
+                        },
+                        ["elicitation"] = new JsonObject
+                        {
+                            ["form"] = true
+                        }
+                    }
+                }
+            },
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private static JsonArray BuildMcpServersNode(string mcpDll, string projectPath, string providerId) =>
+    [
+        new JsonObject
+        {
+            ["name"] = "bdtool-mcp",
+            ["command"] = "dotnet",
+            ["args"] = new JsonArray
+            {
+                mcpDll,
+                "serve",
+                "--project",
+                projectPath,
+                "--editor-provider",
+                providerId
+            },
+            ["env"] = new JsonArray()
+        }
+    ];
+
+    private static void HandleSessionUpdate(
+        string sessionId,
+        string turnId,
+        JsonElement @params,
+        AgentMessageRecord assistantMessage,
+        Dictionary<string, AgentToolCallRecord> activeTools,
+        HashSet<string> finishedToolIds,
+        Action<AgentStreamEvent> onEvent)
+    {
+        if (@params.ValueKind != JsonValueKind.Object)
+        {
+            return;
+        }
+
+        var update = @params.TryGetProperty("update", out var nestedUpdate) && nestedUpdate.ValueKind == JsonValueKind.Object
+            ? nestedUpdate
+            : @params;
+
+        var sessionUpdate = GetString(update, "sessionUpdate") ?? string.Empty;
+        switch (sessionUpdate)
+        {
+            case "agent_message_chunk":
+                {
+                    var text = ExtractChunkText(update);
+                    if (!string.IsNullOrEmpty(text))
+                    {
+                        assistantMessage.Content += text;
+                        onEvent(new AgentStreamEvent
+                        {
+                            SessionId = sessionId,
+                            TurnId = turnId,
+                            Kind = AgentStreamEventKind.TextDelta,
+                            Text = text
+                        });
+                    }
+
+                    break;
+                }
+
+            case "agent_thought_chunk":
+                {
+                    var thinking = ExtractChunkText(update);
+                    if (!string.IsNullOrEmpty(thinking))
+                    {
+                        assistantMessage.ReasoningContent += thinking;
+                        onEvent(new AgentStreamEvent
+                        {
+                            SessionId = sessionId,
+                            TurnId = turnId,
+                            Kind = AgentStreamEventKind.ReasoningDelta,
+                            Text = thinking
+                        });
+                    }
+
+                    break;
+                }
+
+            case "tool_call":
+                {
+                    var callId = GetString(update, "toolCallId")
+                        ?? GetString(update, "id")
+                        ?? Guid.NewGuid().ToString("N")[..12];
+                    var baseToolName = GetString(update, "title")
+                        ?? GetString(update, "name")
+                        ?? GetString(update, "kind")
+                        ?? "tool";
+                    var childSession = ExtractChildSessionTag(update, @params);
+                    var toolName = string.IsNullOrWhiteSpace(childSession)
+                        ? baseToolName
+                        : $"[child:{childSession}] {baseToolName}";
+                    var argsJson = update.TryGetProperty("rawInput", out var rawIn)
+                        ? rawIn.GetRawText()
+                        : "{}";
+                    var kind = GetString(update, "kind");
+                    var isMutating = !IsReadOnlyAcpToolKind(kind);
+
+                    var record = new AgentToolCallRecord
+                    {
+                        CallId = callId,
+                        ToolName = toolName,
+                        ArgumentsJson = argsJson,
+                        Status = "running",
+                        IsMutating = isMutating
+                    };
+                    activeTools[callId] = record;
+
+                    onEvent(new AgentStreamEvent
+                    {
+                        SessionId = sessionId,
+                        TurnId = turnId,
+                        Kind = AgentStreamEventKind.ToolCallStarted,
+                        ToolCall = record
+                    });
+
+                    var initialStatus = GetString(update, "status");
+                    if (IsTerminalToolStatus(initialStatus) && finishedToolIds.Add(callId))
+                    {
+                        record.Status = NormalizeToolStatus(initialStatus);
+                        record.ResultSummary = ExtractToolOutputSummary(update);
+                        assistantMessage.ToolCalls.Add(record);
+                        onEvent(new AgentStreamEvent
+                        {
+                            SessionId = sessionId,
+                            TurnId = turnId,
+                            Kind = AgentStreamEventKind.ToolCallFinished,
+                            ToolCall = record
+                        });
+                    }
+
+                    break;
+                }
+
+            case "tool_call_update":
+                {
+                    var callId = GetString(update, "toolCallId")
+                        ?? GetString(update, "id")
+                        ?? string.Empty;
+                    if (string.IsNullOrWhiteSpace(callId))
+                    {
+                        break;
+                    }
+
+                    if (!activeTools.TryGetValue(callId, out var record))
+                    {
+                        var baseToolName = GetString(update, "title")
+                            ?? GetString(update, "name")
+                            ?? GetString(update, "kind")
+                            ?? "tool";
+                        var childSession = ExtractChildSessionTag(update, @params);
+                        var toolName = string.IsNullOrWhiteSpace(childSession)
+                            ? baseToolName
+                            : $"[child:{childSession}] {baseToolName}";
+                        record = new AgentToolCallRecord
+                        {
+                            CallId = callId,
+                            ToolName = toolName,
+                            ArgumentsJson = update.TryGetProperty("rawInput", out var rawIn) ? rawIn.GetRawText() : "{}",
+                            Status = "running",
+                            IsMutating = !IsReadOnlyAcpToolKind(GetString(update, "kind"))
+                        };
+                        activeTools[callId] = record;
+                        onEvent(new AgentStreamEvent
+                        {
+                            SessionId = sessionId,
+                            TurnId = turnId,
+                            Kind = AgentStreamEventKind.ToolCallStarted,
+                            ToolCall = record
+                        });
+                    }
+                    else
+                    {
+                        var updatedTitle = GetString(update, "title") ?? GetString(update, "name");
+                        if (!string.IsNullOrWhiteSpace(updatedTitle))
+                        {
+                            var childSession = ExtractChildSessionTag(update, @params);
+                            record.ToolName = string.IsNullOrWhiteSpace(childSession)
+                                ? updatedTitle
+                                : $"[child:{childSession}] {updatedTitle}";
+                        }
+
+                        if (update.TryGetProperty("rawInput", out var rawIn)
+                            && rawIn.ValueKind is not JsonValueKind.Null and not JsonValueKind.Undefined)
+                        {
+                            record.ArgumentsJson = rawIn.GetRawText();
+                        }
+                    }
+
+                    var status = GetString(update, "status");
+                    if (IsTerminalToolStatus(status))
+                    {
+                        record.Status = NormalizeToolStatus(status);
+                        var summary = ExtractToolOutputSummary(update);
+                        if (!string.IsNullOrEmpty(summary))
+                        {
+                            record.ResultSummary = summary;
+                        }
+
+                        if (finishedToolIds.Add(callId))
+                        {
+                            assistantMessage.ToolCalls.Add(record);
+                            onEvent(new AgentStreamEvent
+                            {
+                                SessionId = sessionId,
+                                TurnId = turnId,
+                                Kind = AgentStreamEventKind.ToolCallFinished,
+                                ToolCall = record
+                            });
+                        }
+                    }
+
+                    break;
+                }
+
+            case "usage_update":
+                {
+                    var used = TryReadInt32(update, "used", out var u) ? u : 0;
+                    var size = TryReadInt32(update, "size", out var s) ? s : 0;
+                    double? costUsd = null;
+                    if (update.TryGetProperty("cost", out var costEl)
+                        && costEl.ValueKind == JsonValueKind.Object
+                        && TryReadDouble(costEl, "amount", out var amount))
+                    {
+                        costUsd = amount;
+                    }
+
+                    var existing = assistantMessage.Usage;
+                    var usage = new AgentContextUsage
+                    {
+                        UsedTokens = used > 0 ? used : (existing?.UsedTokens ?? 0),
+                        InputTokens = existing?.InputTokens ?? 0,
+                        OutputTokens = existing?.OutputTokens ?? 0,
+                        WindowTokens = size > 0 ? size : existing?.WindowTokens,
+                        UsedPercentage = size > 0
+                            ? Math.Round((used > 0 ? used : (existing?.UsedTokens ?? 0)) * 100.0 / size, 2)
+                            : existing?.UsedPercentage,
+                        CostUsd = costUsd ?? existing?.CostUsd,
+                        ContextLimitSource = "opencode",
+                        SupportsNativeCompaction = true,
+                        Provider = "opencode",
+                        ModelId = assistantMessage.ModelId
+                    };
+
+                    assistantMessage.Usage = usage;
+                    onEvent(new AgentStreamEvent
+                    {
+                        SessionId = sessionId,
+                        TurnId = turnId,
+                        Kind = AgentStreamEventKind.ContextUsageUpdated,
+                        Usage = usage
+                    });
+
+                    break;
+                }
+
+            case "session_info_update":
+                {
+                    if (TryGetMetaProperty(update, @params, "opencode/compaction", out var compactionEl))
+                    {
+                        var statusText = IsCompactionCompleted(compactionEl)
+                            ? "已完成原生上下文压缩"
+                            : "自动/手动压缩进行中";
+                        onEvent(new AgentStreamEvent
+                        {
+                            SessionId = sessionId,
+                            TurnId = turnId,
+                            Kind = AgentStreamEventKind.Status,
+                            Text = statusText
+                        });
+                    }
+
+                    break;
+                }
+        }
+    }
+
+    private static void ApplyPromptResultUsage(
+        AgentSessionRecord session,
+        string turnId,
+        AgentMessageRecord assistantMessage,
+        JsonElement resultEl,
+        Action<AgentStreamEvent> onEvent)
+    {
+        if (!resultEl.TryGetProperty("usage", out var usageEl) || usageEl.ValueKind != JsonValueKind.Object)
+        {
+            return;
+        }
+
+        var inputTokens = TryReadInt32(usageEl, "inputTokens", out var it)
+            || TryReadInt32(usageEl, "input_tokens", out it)
+            ? it
+            : 0;
+        var outputTokens = TryReadInt32(usageEl, "outputTokens", out var ot)
+            || TryReadInt32(usageEl, "output_tokens", out ot)
+            ? ot
+            : 0;
+        var totalTokens = TryReadInt32(usageEl, "totalTokens", out var tt)
+            || TryReadInt32(usageEl, "total_tokens", out tt)
+            ? tt
+            : inputTokens + outputTokens;
+
+        if (inputTokens <= 0 && outputTokens <= 0 && totalTokens <= 0)
+        {
+            return;
+        }
+
+        var existing = assistantMessage.Usage;
+        var windowTokens = existing?.WindowTokens;
+        var usedTokens = existing is { UsedTokens: > 0 } ? existing.UsedTokens : totalTokens;
+        var usedPct = windowTokens is > 0
+            ? Math.Round(usedTokens * 100.0 / windowTokens.Value, 2)
+            : existing?.UsedPercentage;
+
+        var usage = new AgentContextUsage
+        {
+            UsedTokens = usedTokens,
+            InputTokens = inputTokens > 0 ? inputTokens : (existing?.InputTokens ?? 0),
+            OutputTokens = outputTokens > 0 ? outputTokens : (existing?.OutputTokens ?? 0),
+            WindowTokens = windowTokens,
+            UsedPercentage = usedPct,
+            CostUsd = existing?.CostUsd,
+            ContextLimitSource = !string.IsNullOrEmpty(existing?.ContextLimitSource)
+                ? existing.ContextLimitSource
+                : "opencode",
+            SupportsNativeCompaction = true,
+            Provider = "opencode",
+            ModelId = assistantMessage.ModelId
+        };
+
+        assistantMessage.Usage = usage;
+        onEvent(new AgentStreamEvent
+        {
+            SessionId = session.SessionId,
+            TurnId = turnId,
+            Kind = AgentStreamEventKind.ContextUsageUpdated,
+            Usage = usage
+        });
+    }
+
+    private static async Task HandlePermissionRequestAsync(
+        StreamWriter stdin,
+        JsonElement requestIdElement,
+        JsonElement @params,
+        AgentPermissionMode permissionMode,
+        Func<AgentToolCallRecord, CancellationToken, Task<bool>>? approveMutatingToolAsync,
+        CancellationToken cancellationToken)
+    {
+        bool approved;
+        if (permissionMode == AgentPermissionMode.ReadOnly)
+        {
+            approved = false;
+        }
+        else if (permissionMode == AgentPermissionMode.AutoApprove)
+        {
+            approved = true;
+        }
+        else if (approveMutatingToolAsync is null)
+        {
+            approved = false;
+        }
+        else
+        {
+            var toolCallEl = @params.ValueKind == JsonValueKind.Object
+                && @params.TryGetProperty("toolCall", out var tc)
+                && tc.ValueKind == JsonValueKind.Object
+                ? tc
+                : @params;
+
+            var callId = GetString(toolCallEl, "toolCallId")
+                ?? GetString(toolCallEl, "id")
+                ?? Guid.NewGuid().ToString("N")[..12];
+            var toolName = GetString(toolCallEl, "title")
+                ?? GetString(toolCallEl, "name")
+                ?? GetString(toolCallEl, "kind")
+                ?? "opencode.action";
+            var argsJson = toolCallEl.TryGetProperty("rawInput", out var rawIn)
+                ? rawIn.GetRawText()
+                : (@params.ValueKind == JsonValueKind.Object ? @params.GetRawText() : "{}");
+
+            var record = new AgentToolCallRecord
+            {
+                CallId = callId,
+                ToolName = toolName,
+                ArgumentsJson = argsJson,
+                Status = "running",
+                IsMutating = true
+            };
+            approved = await approveMutatingToolAsync(record, cancellationToken).ConfigureAwait(false);
+        }
+
+        var selectedOptionId = approved ? SelectAllowOptionId(@params) : null;
+        await SendPermissionResponseAsync(stdin, requestIdElement, approved, selectedOptionId, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private static async Task SendPermissionResponseAsync(
+        StreamWriter stdin,
+        JsonElement requestIdElement,
+        bool approved,
+        string? optionId,
+        CancellationToken cancellationToken)
+    {
+        JsonObject outcomeNode;
+        if (approved && !string.IsNullOrWhiteSpace(optionId))
+        {
+            outcomeNode = new JsonObject
+            {
+                ["outcome"] = "selected",
+                ["optionId"] = optionId
+            };
+        }
+        else
+        {
+            outcomeNode = new JsonObject
+            {
+                ["outcome"] = "cancelled"
+            };
+        }
+
+        var responseNode = new JsonObject
+        {
+            ["jsonrpc"] = "2.0",
+            ["id"] = JsonNode.Parse(requestIdElement.GetRawText()),
+            ["result"] = new JsonObject
+            {
+                ["outcome"] = outcomeNode
+            }
+        };
+        await SendJsonRpcAsync(stdin, responseNode, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static string? SelectAllowOptionId(JsonElement @params)
+    {
+        if (@params.ValueKind != JsonValueKind.Object
+            || !@params.TryGetProperty("options", out var optionsEl)
+            || optionsEl.ValueKind != JsonValueKind.Array)
+        {
+            return "allow_once";
+        }
+
+        string? fallbackAllow = null;
+        string? firstOption = null;
+        foreach (var opt in optionsEl.EnumerateArray())
+        {
+            if (opt.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            var optId = GetString(opt, "optionId") ?? GetString(opt, "id");
+            if (string.IsNullOrWhiteSpace(optId))
+            {
+                continue;
+            }
+
+            firstOption ??= optId;
+            var kind = GetString(opt, "kind") ?? string.Empty;
+            if (string.Equals(kind, "allow_once", StringComparison.OrdinalIgnoreCase))
+            {
+                return optId;
+            }
+
+            if (kind.StartsWith("allow", StringComparison.OrdinalIgnoreCase))
+            {
+                fallbackAllow ??= optId;
+            }
+        }
+
+        return fallbackAllow ?? firstOption ?? "allow_once";
+    }
+
+    private static async Task SendMethodNotFoundAsync(
+        StreamWriter stdin,
+        JsonElement requestIdElement,
+        string method,
+        CancellationToken cancellationToken)
+    {
+        var errNode = new JsonObject
+        {
+            ["jsonrpc"] = "2.0",
+            ["id"] = JsonNode.Parse(requestIdElement.GetRawText()),
+            ["error"] = new JsonObject
+            {
+                ["code"] = -32601,
+                ["message"] = $"Unsupported ACP client method '{method}'."
+            }
+        };
+        await SendJsonRpcAsync(stdin, errNode, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<JsonDocument> WaitForResponseAsync(
+        StreamReader stdout,
+        int expectedId,
+        CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var line = await stdout.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+            if (line is null)
+            {
+                throw new InvalidOperationException("opencode acp closed stdout unexpectedly.");
+            }
+
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                continue;
+            }
+
+            JsonDocument doc;
+            try
+            {
+                doc = JsonDocument.Parse(line);
+            }
+            catch (JsonException)
+            {
+                continue;
+            }
+
+            if (doc.RootElement.TryGetProperty("id", out var idProp)
+                && idProp.ValueKind == JsonValueKind.Number
+                && idProp.TryGetInt32(out var id)
+                && id == expectedId
+                && !doc.RootElement.TryGetProperty("method", out _))
+            {
+                if (doc.RootElement.TryGetProperty("error", out var errProp) && errProp.ValueKind != JsonValueKind.Null)
+                {
+                    var msg = ExtractJsonRpcError(errProp);
+                    doc.Dispose();
+                    throw new InvalidOperationException(msg);
+                }
+
+                return doc;
+            }
+
+            doc.Dispose();
+        }
+    }
+
+    private static async Task SendJsonRpcAsync(
+        StreamWriter stdin,
+        JsonObject message,
+        CancellationToken cancellationToken)
+    {
+        await stdin.WriteLineAsync(message.ToJsonString().AsMemory(), cancellationToken).ConfigureAwait(false);
+        await stdin.FlushAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task TrySendCancelAsync(Process process, string? activeSessionId)
+    {
+        try
+        {
+            if (!process.HasExited && !string.IsNullOrWhiteSpace(activeSessionId))
+            {
+                await SendJsonRpcAsync(
+                    process.StandardInput,
+                    new JsonObject
+                    {
+                        ["jsonrpc"] = "2.0",
+                        ["method"] = "session/cancel",
+                        ["params"] = new JsonObject
+                        {
+                            ["sessionId"] = activeSessionId
+                        }
+                    },
+                    CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+        catch (Exception)
+        {
+        }
+    }
+
+    private static string ExtractChunkText(JsonElement update)
+    {
+        if (update.TryGetProperty("content", out var contentProp))
+        {
+            if (contentProp.ValueKind == JsonValueKind.String)
+            {
+                return contentProp.GetString() ?? string.Empty;
+            }
+
+            if (contentProp.ValueKind == JsonValueKind.Object)
+            {
+                return GetString(contentProp, "text") ?? string.Empty;
+            }
+        }
+
+        return GetString(update, "text") ?? string.Empty;
+    }
+
+    private static string ExtractToolOutputSummary(JsonElement update)
+    {
+        if (update.TryGetProperty("rawOutput", out var rawOut)
+            && rawOut.ValueKind is not JsonValueKind.Null and not JsonValueKind.Undefined)
+        {
+            var raw = rawOut.ValueKind == JsonValueKind.String
+                ? rawOut.GetString() ?? string.Empty
+                : rawOut.GetRawText();
+            return raw.Length <= 500 ? raw : raw[..500];
+        }
+
+        if (update.TryGetProperty("content", out var contentProp) && contentProp.ValueKind == JsonValueKind.Array)
+        {
+            var sb = new StringBuilder();
+            foreach (var item in contentProp.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.Object)
+                {
+                    var text = GetString(item, "text");
+                    if (!string.IsNullOrEmpty(text))
+                    {
+                        if (sb.Length > 0) sb.AppendLine();
+                        sb.Append(text);
+                    }
+                    else if (item.TryGetProperty("content", out var inner) && inner.ValueKind == JsonValueKind.Object)
+                    {
+                        var innerText = GetString(inner, "text");
+                        if (!string.IsNullOrEmpty(innerText))
+                        {
+                            if (sb.Length > 0) sb.AppendLine();
+                            sb.Append(innerText);
+                        }
+                    }
+                }
+            }
+
+            var joined = sb.ToString();
+            return joined.Length <= 500 ? joined : joined[..500];
+        }
+
+        return GetString(update, "status") ?? string.Empty;
+    }
+
+    private static string? ExtractChildSessionTag(JsonElement update, JsonElement @params)
+    {
+        if (!TryGetMetaProperty(update, @params, "opencode/child-session", out var childEl))
+        {
+            return null;
+        }
+
+        return childEl.ValueKind switch
+        {
+            JsonValueKind.String => childEl.GetString(),
+            JsonValueKind.Object => GetString(childEl, "sessionId")
+                ?? GetString(childEl, "id")
+                ?? GetString(childEl, "title")
+                ?? childEl.GetRawText(),
+            JsonValueKind.True => "subagent",
+            _ => childEl.GetRawText()
+        };
+    }
+
+    private static bool TryGetMetaProperty(
+        JsonElement update,
+        JsonElement @params,
+        string key,
+        out JsonElement value)
+    {
+        if (update.ValueKind == JsonValueKind.Object
+            && update.TryGetProperty("_meta", out var updateMeta)
+            && updateMeta.ValueKind == JsonValueKind.Object
+            && updateMeta.TryGetProperty(key, out value))
+        {
+            return true;
+        }
+
+        if (@params.ValueKind == JsonValueKind.Object
+            && @params.TryGetProperty("_meta", out var paramsMeta)
+            && paramsMeta.ValueKind == JsonValueKind.Object
+            && paramsMeta.TryGetProperty(key, out value))
+        {
+            return true;
+        }
+
+        value = default;
+        return false;
+    }
+
+    private static bool IsCompactionCompleted(JsonElement compactionEl)
+    {
+        if (compactionEl.ValueKind == JsonValueKind.False)
+        {
+            return true;
+        }
+
+        if (compactionEl.ValueKind == JsonValueKind.String)
+        {
+            var val = compactionEl.GetString() ?? string.Empty;
+            return val.Contains("complete", StringComparison.OrdinalIgnoreCase)
+                || val.Contains("done", StringComparison.OrdinalIgnoreCase)
+                || val.Contains("finish", StringComparison.OrdinalIgnoreCase);
+        }
+
+        if (compactionEl.ValueKind == JsonValueKind.Object)
+        {
+            var status = GetString(compactionEl, "status")
+                ?? GetString(compactionEl, "phase")
+                ?? GetString(compactionEl, "state")
+                ?? string.Empty;
+            if (status.Contains("complete", StringComparison.OrdinalIgnoreCase)
+                || status.Contains("done", StringComparison.OrdinalIgnoreCase)
+                || status.Contains("finish", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (compactionEl.TryGetProperty("completed", out var compProp)
+                && compProp.ValueKind == JsonValueKind.True)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsReadOnlyAcpToolKind(string? kind) =>
+        string.Equals(kind, "read", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(kind, "search", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(kind, "fetch", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(kind, "think", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsTerminalToolStatus(string? status) =>
+        string.Equals(status, "completed", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(status, "failed", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(status, "error", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(status, "cancelled", StringComparison.OrdinalIgnoreCase);
+
+    private static string NormalizeToolStatus(string? status) =>
+        string.Equals(status, "failed", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(status, "error", StringComparison.OrdinalIgnoreCase)
+            ? "failed"
+            : "completed";
+
+    private static string? GetString(JsonElement element, string property)
+    {
+        if (element.ValueKind == JsonValueKind.Object
+            && element.TryGetProperty(property, out var prop)
+            && prop.ValueKind == JsonValueKind.String)
+        {
+            return prop.GetString();
+        }
+
+        return null;
+    }
+
+    private static bool TryReadInt32(JsonElement element, string propertyName, out int value)
+    {
+        value = 0;
+        return element.ValueKind == JsonValueKind.Object
+            && element.TryGetProperty(propertyName, out var prop)
+            && prop.ValueKind == JsonValueKind.Number
+            && prop.TryGetInt32(out value);
+    }
+
+    private static bool TryReadDouble(JsonElement element, string propertyName, out double value)
+    {
+        value = 0;
+        return element.ValueKind == JsonValueKind.Object
+            && element.TryGetProperty(propertyName, out var prop)
+            && prop.ValueKind == JsonValueKind.Number
+            && prop.TryGetDouble(out value);
+    }
+
+    private static string ExtractJsonRpcError(JsonElement errProp)
+    {
+        return GetString(errProp, "message") ?? errProp.GetRawText();
+    }
+
+    private static async Task DrainStderrAsync(StreamReader stderr, StringBuilder buffer)
+    {
+        try
+        {
+            while (true)
+            {
+                var line = await stderr.ReadLineAsync().ConfigureAwait(false);
+                if (line is null)
+                {
+                    break;
+                }
+
+                if (buffer.Length < 4096)
+                {
+                    buffer.AppendLine(line);
+                }
+            }
+        }
+        catch (Exception)
+        {
+        }
+    }
+}

@@ -1,8 +1,8 @@
 import { memo, useCallback, useEffect, useId, useState } from 'react'
 import { useStore } from 'zustand'
-import { Download, PanelRightClose, Pencil, RefreshCw } from 'lucide-react'
+import { PanelRightClose, Pencil, RefreshCw } from 'lucide-react'
 import type {
-  WorkbenchAgentTarget, WorkbenchSeatSession, WorkbenchSeatSubagentCard, WorkbenchSeatSubagentsResponse, WorkbenchShadowPatch, WorkbenchTranscriptItem, WorkbenchWorkspace,
+  WorkbenchAgentTarget, WorkbenchSeatSession, WorkbenchSeatSubagentCard, WorkbenchSeatSubagentsResponse, WorkbenchShadowPatch, WorkbenchWorkspace,
 } from '../types/workbench'
 import { formatModelSelectionLabel } from '../lib/bdtoolApi'
 import { totalBadgeCounts } from '../store/workbenchStore'
@@ -13,14 +13,9 @@ import { AgentMark, ErrorLine, IconButton } from './ui'
 import { RedDotBadge } from './NotificationCenter'
 import { paneStyle } from './PaneResize'
 import { SubagentContextDrawer } from './SubagentContextDrawer'
-import { permissionLabels } from './PermissionPicker'
 import GitPanel from './GitPanel'
-import { ContextMeter } from './ContextMeter'
 import { UnityPanel } from './UnityPanel'
-import { OperationsPanel } from './OperationsPanel'
 import { ActivityArtifactsPanel } from './ActivityArtifactsPanel'
-import { PreviewPanel } from './PreviewPanel'
-import type { PreviewTarget } from './PreviewPanel'
 import type { BdtoolUnityStatus } from '../lib/bdtoolApi'
 import { pluginApi } from '../lib/pluginApi'
 import { usePluginHost } from '../plugins/pluginRegistry'
@@ -228,77 +223,7 @@ function SeatSubagents({ workbench, seatId, active, revision, onJumpActivity }: 
   </div>
 }
 
-export type InspectorTab = 'changes' | 'preview' | 'unity' | 'operations' | 'activity' | 'subagents' | 'session' | `ext:${string}`
-
-function formatSessionMarkdown(seat: WorkbenchSeatSession, items: WorkbenchTranscriptItem[]) {
-  const lines: string[] = [
-    `# ${seat.title || '会话记录'}`,
-    '',
-    `- 会话 ID: \`${seat.id}\``,
-    `- 提供方: ${seat.provider}`,
-    `- 模型: ${seat.model || '默认'}`,
-    `- 更新时间: ${seat.updatedAt}`,
-    '',
-    '---',
-    '',
-  ]
-  for (const entry of items) {
-    if (entry.kind === 'userMessage') {
-      lines.push(`## 用户 (${entry.updatedAt})`, '', entry.text || '', '')
-    } else if (entry.kind === 'assistantMessage') {
-      lines.push(`## 助手 (${entry.updatedAt})`, '', entry.text || '', '')
-    } else if (entry.kind === 'toolCall') {
-      const name = entry.tool?.name || entry.text || '工具调用'
-      lines.push(`### 工具: ${name}`)
-      if (entry.tool?.inputJson) lines.push('', '```json', entry.tool.inputJson, '```')
-      if (entry.tool?.outputText) lines.push('', '```text', entry.tool.outputText, '```')
-      lines.push('')
-    } else if (entry.kind === 'reasoning' && entry.text) {
-      lines.push(`> 思考: ${entry.text.replace(/\n/g, '\n> ')}`, '')
-    } else if (entry.kind === 'systemNotice' && entry.text) {
-      lines.push(`> 系统提示: ${entry.text}`, '')
-    }
-  }
-  return lines.join('\n')
-}
-
-function SessionInfo({ workbench, seat, target }: { workbench: Workbench; seat: WorkbenchSeatSession; target?: WorkbenchAgentTarget }) {
-  const items = useStore(workbench.store, (state) => state.transcripts[seat.id]?.items)
-  const turns = new Set(items?.flatMap((item) => item.turnId ? [item.turnId] : [])).size
-
-  function exportMarkdown() {
-    const content = formatSessionMarkdown(seat, items ?? [])
-    const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' })
-    if (typeof URL.createObjectURL !== 'function') return
-    const url = URL.createObjectURL(blob)
-    const safeTitle = (seat.title || 'session').replace(/[\\/:*?"<>|]/g, '_').trim() || 'session'
-    const anchor = document.createElement('a')
-    anchor.href = url
-    anchor.download = `${safeTitle}.md`
-    document.body.appendChild(anchor)
-    anchor.click()
-    anchor.remove()
-    setTimeout(() => URL.revokeObjectURL?.(url), 1_000)
-  }
-
-  return <section className="inspector-card" aria-label="会话信息">
-    <header className="inspector-section-header"><h3>会话信息</h3>
-      <span className={`session-state ${seat.running ? 'running' : ''}`}>{seat.running ? '运行中' : '空闲'}</span></header>
-    <dl className="inspector-source">
-      <div><dt>模型</dt><dd className="mono">{seat.model || target?.defaultModel || '默认'}</dd></div>
-      {seat.thinking && <div><dt>思考</dt><dd className="mono">{seat.thinking}</dd></div>}
-      {seat.permissionMode && <div><dt>权限</dt><dd>{permissionLabels[seat.permissionMode]}</dd></div>}
-      <div><dt>轮次</dt><dd>{turns}</dd></div>
-      <div><dt>消息</dt><dd>{items?.length ?? 0}</dd></div>
-      <div><dt>更新</dt><dd><time dateTime={seat.updatedAt}>{relativeTime(seat.updatedAt)}</time></dd></div>
-    </dl>
-    <div className="session-info-actions">
-      <button type="button" className="secondary-button session-export-button" onClick={exportMarkdown}>
-        <Download size={13} />导出 Markdown
-      </button>
-    </div>
-  </section>
-}
+export type InspectorTab = 'changes' | 'unity' | 'subagents' | `ext:${string}`
 
 function ShadowPatchesPanel({ workbench, workspaceId, active, revision }: {
   workbench: Workbench; workspaceId: string; active: boolean; revision: number
@@ -441,11 +366,10 @@ function ShadowPatchesPanel({ workbench, workspaceId, active, revision }: {
   )
 }
 
-export default function Inspector({ workbench, workspace, seat, target, visible, online, revision, width, close, tabRequest, previewRequest, onUnityStatus }: {
+export default function Inspector({ workbench, workspace, seat, visible, online, revision, width, close, tabRequest, onUnityStatus }: {
   workbench: Workbench; workspace?: WorkbenchWorkspace; seat?: WorkbenchSeatSession; target?: WorkbenchAgentTarget;
   visible: boolean; online: boolean; revision: number; width: number; close: () => void
   tabRequest?: { tab: InspectorTab; activityId?: string; nonce: number }
-  previewRequest?: PreviewTarget
   onUnityStatus?: (status: BdtoolUnityStatus) => void
 }) {
   const [tab, setTab] = useState<InspectorTab>('changes')
@@ -458,21 +382,16 @@ export default function Inspector({ workbench, workspace, seat, target, visible,
   const formationEnabled = isEnabled(PLUGIN_IDS.formation)
   const attentionTotal = useStore(workbench.store, (state) => totalBadgeCounts(state).attentionTotal)
   const gitRevision = useStore(workbench.store, (state) => state.gitRevision ?? 0)
+  const unityRevision = useStore(workbench.store, (state) => state.unityRevision ?? 0)
   const showSubagentsTab = formationEnabled || attentionTotal > 0
 
   const visibleTabs: Array<{ id: InspectorTab; label: string }> = [
     ...(gitEnabled ? [{ id: 'changes' as const, label: '变更' }] : []),
-    { id: 'preview', label: '预览' },
-    ...(unityEnabled ? [
-      { id: 'unity' as const, label: 'Unity' },
-      { id: 'operations' as const, label: '操作' },
-      { id: 'activity' as const, label: '活动' },
-    ] : []),
+    ...(unityEnabled ? [{ id: 'unity' as const, label: 'Unity' }] : []),
+    ...(showSubagentsTab ? [{ id: 'subagents' as const, label: '工作视察' }] : []),
     ...externalInspectorTabs.map((ext) => ({ id: `ext:${ext.pluginId}:${ext.id}` as InspectorTab, label: ext.title })),
-    ...(showSubagentsTab ? [{ id: 'subagents' as const, label: '子智能体' }] : []),
-    { id: 'session', label: '会话' },
   ]
-  const currentTab: InspectorTab = visibleTabs.some((t) => t.id === tab) ? tab : (visibleTabs[0]?.id ?? 'session')
+  const currentTab: InspectorTab = visibleTabs.some((t) => t.id === tab) ? tab : (visibleTabs[0]?.id ?? 'changes')
 
   useEffect(() => {
     if (!tabRequest) return
@@ -485,6 +404,7 @@ export default function Inspector({ workbench, workspace, seat, target, visible,
         if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
         event.preventDefault()
         const keys = visibleTabs.map((t) => t.id)
+        if (!keys.length) return
         const next = keys[(keys.indexOf(currentTab) + keys.length + (event.key === 'ArrowRight' ? 1 : -1)) % keys.length]
         setTab(next)
         document.getElementById(`${id}-${next}-tab`)?.focus()
@@ -497,25 +417,12 @@ export default function Inspector({ workbench, workspace, seat, target, visible,
       </div>
       <IconButton label="关闭检视面板" onClick={close}><PanelRightClose size={16} /></IconButton>
     </header>
-    <ContextMeter key={JSON.stringify([seat?.id, seat?.externalSessionId])} workbench={workbench} seat={seat} active={active} />
     {gitEnabled && <div className="inspector-scroll" role="tabpanel" id={`${id}-changes`} aria-labelledby={`${id}-changes-tab`} hidden={currentTab !== 'changes'}>
       <GitPanel workbench={workbench} workspaceId={workspace?.id ?? ''} active={active} revision={revision + gitRevision} />
       <ShadowPatchesPanel workbench={workbench} workspaceId={workspace?.id ?? ''} active={active && currentTab === 'changes'} revision={revision} />
     </div>}
-    <div className="inspector-scroll" role="tabpanel" id={`${id}-preview`} aria-labelledby={`${id}-preview-tab`} hidden={currentTab !== 'preview'}>
-      <PreviewPanel seatId={seat?.id} target={previewRequest} api={workbench.api} />
-    </div>
     {unityEnabled && <div className="inspector-scroll" role="tabpanel" id={`${id}-unity`} aria-labelledby={`${id}-unity-tab`} hidden={currentTab !== 'unity'}>
-      <UnityPanel workspaceId={workspace?.id} active={active && currentTab === 'unity'} onStatusLoaded={onUnityStatus} />
-    </div>}
-    {unityEnabled && <div className="inspector-scroll" role="tabpanel" id={`${id}-operations`} aria-labelledby={`${id}-operations-tab`} hidden={currentTab !== 'operations'}>
-      <OperationsPanel workspaceId={workspace?.id} active={active && currentTab === 'operations'} onJumpActivity={(actId) => {
-        setFocusedActivityId(actId)
-        setTab('activity')
-      }} />
-    </div>}
-    {unityEnabled && <div className="inspector-scroll" role="tabpanel" id={`${id}-activity`} aria-labelledby={`${id}-activity-tab`} hidden={currentTab !== 'activity'}>
-      <ActivityArtifactsPanel workspaceId={workspace?.id} active={active && currentTab === 'activity'} focusedActivityId={focusedActivityId} />
+      <UnityPanel workbench={workbench} seatId={seat?.id} workspaceId={workspace?.id} active={active && currentTab === 'unity'} unityRevision={unityRevision} onStatusLoaded={onUnityStatus} />
     </div>}
     {externalInspectorTabs.map((ext) => {
       const extKey: InspectorTab = `ext:${ext.pluginId}:${ext.id}`
@@ -539,19 +446,13 @@ export default function Inspector({ workbench, workspace, seat, target, visible,
     {showSubagentsTab && <div className="inspector-scroll" role="tabpanel" id={`${id}-subagents`} aria-labelledby={`${id}-subagents-tab`} hidden={currentTab !== 'subagents'}>
       <SeatSubagents key={seat?.id} workbench={workbench} seatId={seat?.id ?? ''} active={active} revision={revision} onJumpActivity={(actId) => {
         setFocusedActivityId(actId)
-        setTab('activity')
+        setTab('subagents')
       }} />
+      {unityEnabled && (
+        <div className="bdtool-mt">
+          <ActivityArtifactsPanel workspaceId={workspace?.id} active={active && currentTab === 'subagents'} focusedActivityId={focusedActivityId} />
+        </div>
+      )}
     </div>}
-    <div className="inspector-scroll" role="tabpanel" id={`${id}-session`} aria-labelledby={`${id}-session-tab`} hidden={currentTab !== 'session'}>
-      {seat && <SessionInfo workbench={workbench} seat={seat} target={target} />}
-      <section className="inspector-card" aria-label="来源">
-        <header className="inspector-section-header"><h3>来源</h3></header>
-        {workspace ? <dl className="inspector-source">
-          <div><dt>工作区</dt><dd>{workspace.name}</dd></div>
-          <div><dt>目录</dt><dd className="mono" title={workspace.rootPath}>{workspace.rootPath}</dd></div>
-          {seat && <div><dt>Agent</dt><dd><AgentMark target={target} provider={seat.provider} />{target?.displayName ?? seat.provider}</dd></div>}
-        </dl> : <p className="panel-empty">选择工作区后查看来源</p>}
-      </section>
-    </div>
   </aside>
 }

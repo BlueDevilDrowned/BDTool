@@ -5,9 +5,12 @@ using System.Text.Json;
 using BDTool.Contracts;
 using BDTool.Contracts.Formation;
 using BDTool.Contracts.Operations;
+using BDTool.Contracts.Workbench;
 using BDTool.Contracts.Workspace;
 using BDTool.Core.Formation;
 using BDTool.Core.Workspace;
+using BDTool.Orchestration.Plugins;
+using BDTool.Orchestration.Plugins.BuiltIn;
 
 namespace BDTool.Orchestration.Workbench;
 
@@ -19,6 +22,7 @@ public sealed partial class WorkbenchLoopbackGateway
     private readonly FileWorkspaceLeaseService _leaseService = new();
     private readonly ConcurrentDictionary<string, SubagentDispatchRecord> _subagentDispatches = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Task> _pendingTurnStartBarriers = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, FormationProposalRecord> _pendingFormationProposals = new(StringComparer.Ordinal);
 
     private async Task<WorkbenchSeatSubagentsResponseDto> ReadSeatSubagentsAsync(
         string seatId,
@@ -2051,5 +2055,735 @@ public sealed partial class WorkbenchLoopbackGateway
                 return (_state, _output, _error, _model, _completedAtUtc);
             }
         }
+    }
+
+    internal sealed record FormationProposalMemberRecord(
+        string Role,
+        string? Provider,
+        string? InstanceId,
+        string Model,
+        string Effort,
+        string? DisplayName,
+        string? PermissionMode,
+        string? RolePresetId,
+        string? Task = null);
+
+    internal sealed class FormationProposalRecord
+    {
+        public required string ProposalId { get; init; }
+        public required string SeatId { get; init; }
+        public required string WorkspaceId { get; init; }
+        public required string TurnId { get; init; }
+        public required string ItemId { get; init; }
+        public required string Theme { get; init; }
+        public required string Requirement { get; init; }
+        public string Reason { get; init; } = string.Empty;
+        public List<FormationProposalMemberRecord> Members { get; init; } = [];
+        public bool Resolved { get; set; }
+        public string? Decision { get; set; }
+        public string? FormationRunId { get; set; }
+        public string? GroupId { get; set; }
+    }
+
+    private static bool IsFormationProposalToolCall(AgentToolCallRecord call) =>
+        string.Equals(call.ToolName, "formation__propose", StringComparison.OrdinalIgnoreCase)
+        || (!string.IsNullOrWhiteSpace(call.ResultSummary)
+            && call.ResultSummary.Contains("[FORMATION_PROPOSAL]", StringComparison.Ordinal));
+
+    private FormationProposalRecord? HandleFormationProposalToolCallLocked(
+        string seatId,
+        string turnId,
+        AgentToolCallRecord call,
+        List<WorkbenchEventEnvelopeDto> events)
+    {
+        var policy = (_store.ReadPreferences().FormationPolicy ?? "ask").Trim().ToLowerInvariant();
+        if (policy == "off")
+        {
+            return null;
+        }
+
+        var seat = _store.FindSeat(seatId);
+        if (seat is null)
+        {
+            return null;
+        }
+
+        var proposal = TryParseFormationProposal(call, seat, turnId);
+        if (proposal is null)
+        {
+            return null;
+        }
+
+        if (_pendingFormationProposals.ContainsKey(proposal.ProposalId))
+        {
+            return null;
+        }
+
+        if (policy == "auto")
+        {
+            proposal.Resolved = true;
+            proposal.Decision = "auto";
+            _pendingFormationProposals[proposal.ProposalId] = proposal;
+            return proposal;
+        }
+
+        _pendingFormationProposals[proposal.ProposalId] = proposal;
+        var payloadObj = BuildFormationProposalWirePayload(proposal);
+        var payloadJson = JsonSerializer.Serialize(payloadObj, WorkbenchJson.Options);
+        var item = new WorkbenchTranscriptItemDto(
+            proposal.ItemId,
+            seatId,
+            turnId,
+            "formationProposal",
+            "pending",
+            payloadJson,
+            null,
+            null,
+            0,
+            DateTimeOffset.UtcNow,
+            FormationProposal: payloadObj);
+        events.Add(_store.AppendEvent(seatId, turnId, proposal.ItemId, "formation.proposed", (seq, ts) =>
+        {
+            _store.UpsertItem(item with { Seq = seq, UpdatedAt = ts });
+            return WorkbenchJson.ToElement(payloadObj);
+        }));
+
+        return null;
+    }
+
+    private async Task AutoCreateFormationFromProposalAsync(
+        string seatId,
+        string turnId,
+        FormationProposalRecord proposal,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var memberSpecs = proposal.Members
+                .Select(m => new FormationPlugin.FormationMemberSpec(
+                    m.Role,
+                    m.Provider,
+                    m.InstanceId,
+                    m.Model,
+                    m.Effort,
+                    m.DisplayName,
+                    m.PermissionMode,
+                    m.RolePresetId))
+                .ToList();
+
+            var outcome = await FormationPlugin.CreateFormationCoreAsync(
+                this,
+                proposal.WorkspaceId,
+                proposal.Theme,
+                proposal.Requirement,
+                memberSpecs,
+                cancellationToken).ConfigureAwait(false);
+
+            proposal.FormationRunId = outcome.FormationId;
+            proposal.GroupId = outcome.Group.Id;
+
+            lock (_seatGate)
+            {
+                var events = new List<WorkbenchEventEnvelopeDto>();
+                var noticeId = $"{turnId}:proposal-auto:{proposal.ProposalId}";
+                AppendItemLocked(new WorkbenchTranscriptItemDto(
+                    noticeId,
+                    seatId,
+                    turnId,
+                    "systemNotice",
+                    "completed",
+                    $"已按编队策略（auto）自动创建编队「{proposal.Theme}」（{outcome.FormationId}）",
+                    null,
+                    null,
+                    0,
+                    DateTimeOffset.UtcNow), "item.upsert", events);
+
+                var resolvedPayload = BuildFormationProposalWirePayload(proposal);
+                events.Add(_store.AppendEvent(seatId, turnId, proposal.ItemId, "formation.resolved", (_, _) =>
+                    WorkbenchJson.ToElement(resolvedPayload)));
+                PublishEvents(events);
+            }
+        }
+        catch (Exception ex)
+        {
+            lock (_seatGate)
+            {
+                var events = new List<WorkbenchEventEnvelopeDto>();
+                AppendItemLocked(new WorkbenchTranscriptItemDto(
+                    $"{turnId}:proposal-auto-err:{proposal.ProposalId}",
+                    seatId,
+                    turnId,
+                    "systemNotice",
+                    "failed",
+                    $"自动创建编队失败：{ex.Message}",
+                    null,
+                    null,
+                    0,
+                    DateTimeOffset.UtcNow), "item.upsert", events);
+                PublishEvents(events);
+            }
+        }
+    }
+
+    private async Task<object> ResolveFormationProposalAsync(
+        string seatId,
+        string proposalId,
+        JsonElement body,
+        CancellationToken cancellationToken)
+    {
+        var decision = RequiredText(body, "decision").Trim().ToLowerInvariant();
+        if (decision is not ("approve" or "reject"))
+        {
+            throw BadRequest("decision 只能为 approve 或 reject");
+        }
+
+        WorkbenchSeatSessionDto seat;
+        FormationProposalRecord? proposal;
+        WorkbenchTranscriptItemDto? existingItem = null;
+
+        lock (_seatGate)
+        {
+            seat = RequireSeat(seatId);
+            if (_pendingFormationProposals.TryGetValue(proposalId, out var stored)
+                && string.Equals(stored.SeatId, seatId, StringComparison.Ordinal))
+            {
+                proposal = stored;
+            }
+            else
+            {
+                existingItem = _store.ListItems(seatId).FirstOrDefault(i =>
+                    string.Equals(i.Kind, "formationProposal", StringComparison.OrdinalIgnoreCase)
+                    && (string.Equals(i.ItemId, proposalId, StringComparison.Ordinal)
+                        || i.ItemId.EndsWith(":" + proposalId, StringComparison.Ordinal)
+                        || (!string.IsNullOrWhiteSpace(i.Text) && i.Text.Contains($"\"{proposalId}\"", StringComparison.Ordinal))));
+                proposal = existingItem is not null ? TryParseProposalFromTranscriptItem(existingItem, seat) : null;
+            }
+
+            if (proposal is null)
+            {
+                throw NotFound("编队提案不存在");
+            }
+
+            if (proposal.Resolved || (existingItem is not null && !string.Equals(existingItem.Status, "pending", StringComparison.OrdinalIgnoreCase)))
+            {
+                throw Conflict("该编队提案已处理");
+            }
+        }
+
+        if (decision == "approve")
+        {
+            var effectiveTheme = OptionalText(body, "theme")?.Trim();
+            if (string.IsNullOrWhiteSpace(effectiveTheme))
+            {
+                effectiveTheme = proposal.Theme;
+            }
+
+            var effectiveRequirement = OptionalText(body, "requirement")?.Trim();
+            if (string.IsNullOrWhiteSpace(effectiveRequirement))
+            {
+                effectiveRequirement = proposal.Requirement;
+            }
+
+            var memberSpecs = new List<FormationPlugin.FormationMemberSpec>();
+            if (body.ValueKind == JsonValueKind.Object
+                && body.TryGetProperty("members", out var membersProp)
+                && membersProp.ValueKind == JsonValueKind.Array
+                && membersProp.GetArrayLength() > 0)
+            {
+                foreach (var m in ReadProposalMembers(membersProp, seat))
+                {
+                    memberSpecs.Add(new FormationPlugin.FormationMemberSpec(
+                        m.Role,
+                        m.Provider,
+                        m.InstanceId,
+                        m.Model,
+                        m.Effort,
+                        m.DisplayName,
+                        m.PermissionMode,
+                        m.RolePresetId));
+                }
+            }
+            else
+            {
+                foreach (var m in proposal.Members)
+                {
+                    memberSpecs.Add(new FormationPlugin.FormationMemberSpec(
+                        m.Role,
+                        m.Provider,
+                        m.InstanceId,
+                        m.Model,
+                        m.Effort,
+                        m.DisplayName,
+                        m.PermissionMode,
+                        m.RolePresetId));
+                }
+            }
+
+            var outcome = await FormationPlugin.CreateFormationCoreAsync(
+                this,
+                seat.WorkspaceId,
+                effectiveTheme,
+                effectiveRequirement,
+                memberSpecs,
+                cancellationToken).ConfigureAwait(false);
+
+            proposal.Resolved = true;
+            proposal.Decision = "approve";
+            proposal.FormationRunId = outcome.FormationId;
+            proposal.GroupId = outcome.Group.Id;
+            _pendingFormationProposals[proposal.ProposalId] = proposal;
+
+            lock (_seatGate)
+            {
+                var events = new List<WorkbenchEventEnvelopeDto>();
+                var resolvedPayload = BuildFormationProposalWirePayload(proposal);
+                var existing = _store.FindItem(seatId, proposal.ItemId) ?? existingItem;
+                if (existing is not null)
+                {
+                    var updatedItem = existing with
+                    {
+                        Status = "completed",
+                        Text = JsonSerializer.Serialize(resolvedPayload, WorkbenchJson.Options),
+                        FormationProposal = resolvedPayload
+                    };
+                    events.Add(_store.AppendEvent(seatId, updatedItem.TurnId, updatedItem.ItemId, "formation.resolved", (seq, ts) =>
+                    {
+                        _store.UpsertItem(updatedItem with { Seq = seq, UpdatedAt = ts });
+                        return WorkbenchJson.ToElement(resolvedPayload);
+                    }));
+                }
+                else
+                {
+                    events.Add(_store.AppendEvent(seatId, proposal.TurnId, proposal.ItemId, "formation.resolved", (_, _) =>
+                        WorkbenchJson.ToElement(resolvedPayload)));
+                }
+
+                AppendItemLocked(new WorkbenchTranscriptItemDto(
+                    $"{proposal.TurnId}:proposal-approved:{proposal.ProposalId}",
+                    seatId,
+                    proposal.TurnId,
+                    "systemNotice",
+                    "completed",
+                    $"已批准编队提案并创建编队「{effectiveTheme}」（{outcome.FormationId}）",
+                    null,
+                    null,
+                    0,
+                    DateTimeOffset.UtcNow), "item.upsert", events);
+
+                PublishEvents(events);
+            }
+
+            return new
+            {
+                decision = "approve",
+                proposalId = proposal.ProposalId,
+                seatId,
+                formationRunId = outcome.FormationId,
+                groupId = outcome.Group.Id,
+                outcome.Payload
+            };
+        }
+
+        // decision == "reject": record notice and resume solo seat
+        proposal.Resolved = true;
+        proposal.Decision = "reject";
+        _pendingFormationProposals[proposal.ProposalId] = proposal;
+
+        var resumeRequested = OptionalBool(body, "resume") ?? true;
+        var resumePrompt = OptionalText(body, "prompt")?.Trim();
+        if (string.IsNullOrWhiteSpace(resumePrompt))
+        {
+            resumePrompt = "用户已拒绝组建多 Agent 编队提案，请直接在当前单席位独立继续完成任务。";
+        }
+
+        var resumed = false;
+        var queuedToInbox = false;
+        lock (_seatGate)
+        {
+            var events = new List<WorkbenchEventEnvelopeDto>();
+            var resolvedPayload = BuildFormationProposalWirePayload(proposal);
+            var existing = _store.FindItem(seatId, proposal.ItemId) ?? existingItem;
+            if (existing is not null)
+            {
+                var updatedItem = existing with
+                {
+                    Status = "failed",
+                    Text = JsonSerializer.Serialize(resolvedPayload, WorkbenchJson.Options),
+                    FormationProposal = resolvedPayload
+                };
+                events.Add(_store.AppendEvent(seatId, updatedItem.TurnId, updatedItem.ItemId, "formation.resolved", (seq, ts) =>
+                {
+                    _store.UpsertItem(updatedItem with { Seq = seq, UpdatedAt = ts });
+                    return WorkbenchJson.ToElement(resolvedPayload);
+                }));
+            }
+            else
+            {
+                events.Add(_store.AppendEvent(seatId, proposal.TurnId, proposal.ItemId, "formation.resolved", (_, _) =>
+                    WorkbenchJson.ToElement(resolvedPayload)));
+            }
+
+            AppendItemLocked(new WorkbenchTranscriptItemDto(
+                $"{proposal.TurnId}:proposal-rejected:{proposal.ProposalId}",
+                seatId,
+                proposal.TurnId,
+                "systemNotice",
+                "completed",
+                $"已拒绝编队提案「{proposal.Theme}」，已切回当前单席位继续执行。",
+                null,
+                null,
+                0,
+                DateTimeOffset.UtcNow), "item.upsert", events);
+
+            if (resumeRequested && _activeTurns.ContainsKey(seatId))
+            {
+                _store.EnqueueInbox(seatId, new WorkbenchSessionInboxItem
+                {
+                    SeatId = seatId,
+                    ClientRequestId = "proposal-reject-" + Guid.NewGuid().ToString("N")[..10],
+                    Prompt = resumePrompt,
+                    Mode = "queue",
+                    Status = "queued",
+                    CreatedAtUtc = DateTimeOffset.UtcNow
+                });
+                var inboxItems = _store.ListInbox(seatId);
+                AppendInboxUpdatedLocked(seatId, inboxItems, events);
+                queuedToInbox = true;
+            }
+
+            PublishEvents(events);
+        }
+
+        if (resumeRequested && !queuedToInbox)
+        {
+            var msgBody = JsonSerializer.SerializeToElement(new
+            {
+                clientRequestId = "proposal-reject-" + Guid.NewGuid().ToString("N")[..10],
+                prompt = resumePrompt
+            });
+            QueueMessage(seatId, msgBody);
+            resumed = true;
+        }
+
+        return new
+        {
+            decision = "reject",
+            proposalId = proposal.ProposalId,
+            seatId,
+            resumed,
+            queuedToInbox
+        };
+    }
+
+    private static object BuildFormationProposalWirePayload(FormationProposalRecord proposal) => new
+    {
+        proposalId = proposal.ProposalId,
+        seatId = proposal.SeatId,
+        workspaceId = proposal.WorkspaceId,
+        turnId = proposal.TurnId,
+        itemId = proposal.ItemId,
+        objective = proposal.Theme,
+        rationale = proposal.Reason,
+        theme = proposal.Theme,
+        requirement = proposal.Requirement,
+        reason = proposal.Reason,
+        members = proposal.Members.Select(m => new
+        {
+            role = m.Role,
+            displayName = m.DisplayName,
+            provider = m.Provider,
+            instanceId = m.InstanceId,
+            model = m.Model,
+            effort = m.Effort,
+            permissionMode = m.PermissionMode,
+            rolePresetId = m.RolePresetId,
+            roleConstraint = m.RolePresetId,
+            task = m.Task ?? m.RolePresetId
+        }).ToList(),
+        resolved = proposal.Resolved,
+        decision = proposal.Decision,
+        formationRunId = proposal.FormationRunId,
+        groupId = proposal.GroupId
+    };
+
+    private static FormationProposalRecord? TryParseFormationProposal(
+        AgentToolCallRecord call,
+        WorkbenchSeatSessionDto seat,
+        string turnId)
+    {
+        JsonDocument? resultDoc = TryExtractProposalJsonDocument(call.ResultSummary);
+        JsonDocument? argsDoc = TryParseJsonObject(call.ArgumentsJson);
+        using (resultDoc)
+        using (argsDoc)
+        {
+            var root = resultDoc?.RootElement ?? default;
+            var argsRoot = argsDoc?.RootElement ?? default;
+            if (root.ValueKind != JsonValueKind.Object && argsRoot.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            if (root.ValueKind == JsonValueKind.Object
+                && root.TryGetProperty("proposal", out var nestedProp)
+                && nestedProp.ValueKind == JsonValueKind.Object)
+            {
+                root = nestedProp;
+            }
+
+            var proposalId = ReadProposalText(root, argsRoot, "proposalId", "id")
+                ?? ("prop-" + (string.IsNullOrWhiteSpace(call.CallId) ? Guid.NewGuid().ToString("N")[..10] : call.CallId));
+            var theme = ReadProposalText(root, argsRoot, "theme", "title", "objective") ?? "协作编队";
+            var requirement = ReadProposalText(root, argsRoot, "requirement", "prompt", "goal", "objective") ?? theme;
+            var reason = ReadProposalText(root, argsRoot, "reason", "rationale", "summary") ?? string.Empty;
+
+            JsonElement membersEl = default;
+            foreach (var candidateRoot in new[] { root, argsRoot })
+            {
+                if (candidateRoot.ValueKind != JsonValueKind.Object) continue;
+                if ((candidateRoot.TryGetProperty("members", out var mProp) && mProp.ValueKind == JsonValueKind.Array)
+                    || (candidateRoot.TryGetProperty("seats", out mProp) && mProp.ValueKind == JsonValueKind.Array))
+                {
+                    membersEl = mProp;
+                    break;
+                }
+            }
+
+            JsonElement tasksEl = default;
+            foreach (var candidateRoot in new[] { root, argsRoot })
+            {
+                if (candidateRoot.ValueKind == JsonValueKind.Object
+                    && candidateRoot.TryGetProperty("tasks", out var tProp)
+                    && tProp.ValueKind == JsonValueKind.Array)
+                {
+                    tasksEl = tProp;
+                    break;
+                }
+            }
+
+            var members = ReadProposalMembers(membersEl, seat, tasksEl);
+            var itemId = $"{turnId}:proposal:{proposalId}";
+
+            return new FormationProposalRecord
+            {
+                ProposalId = proposalId,
+                SeatId = seat.Id,
+                WorkspaceId = seat.WorkspaceId,
+                TurnId = turnId,
+                ItemId = itemId,
+                Theme = theme,
+                Requirement = requirement,
+                Reason = reason,
+                Members = members
+            };
+        }
+    }
+
+    private static FormationProposalRecord? TryParseProposalFromTranscriptItem(
+        WorkbenchTranscriptItemDto item,
+        WorkbenchSeatSessionDto seat)
+    {
+        if (string.IsNullOrWhiteSpace(item.Text))
+        {
+            return null;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(item.Text);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            var proposalId = ReadProposalText(root, default, "proposalId", "id") ?? item.ItemId;
+            var theme = ReadProposalText(root, default, "theme", "title", "objective") ?? "协作编队";
+            var requirement = ReadProposalText(root, default, "requirement", "prompt", "goal", "objective") ?? theme;
+            var reason = ReadProposalText(root, default, "reason", "rationale", "summary") ?? string.Empty;
+            if (!root.TryGetProperty("members", out var membersEl) || membersEl.ValueKind != JsonValueKind.Array)
+            {
+                root.TryGetProperty("seats", out membersEl);
+            }
+            root.TryGetProperty("tasks", out var tasksEl);
+            var members = ReadProposalMembers(membersEl, seat, tasksEl);
+            var resolved = root.TryGetProperty("resolved", out var resEl) && resEl.ValueKind == JsonValueKind.True;
+            var decision = ReadProposalText(root, default, "decision");
+            var runId = ReadProposalText(root, default, "formationRunId");
+            var groupId = ReadProposalText(root, default, "groupId");
+
+            return new FormationProposalRecord
+            {
+                ProposalId = proposalId,
+                SeatId = seat.Id,
+                WorkspaceId = seat.WorkspaceId,
+                TurnId = item.TurnId,
+                ItemId = item.ItemId,
+                Theme = theme,
+                Requirement = requirement,
+                Reason = reason,
+                Members = members,
+                Resolved = resolved,
+                Decision = decision,
+                FormationRunId = runId,
+                GroupId = groupId
+            };
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static List<FormationProposalMemberRecord> ReadProposalMembers(
+        JsonElement membersEl,
+        WorkbenchSeatSessionDto fallbackSeat,
+        JsonElement tasksEl = default)
+    {
+        var taskByRole = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (tasksEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var taskItem in tasksEl.EnumerateArray())
+            {
+                if (taskItem.ValueKind != JsonValueKind.Object) continue;
+                var seatRole = ReadProposalText(taskItem, default, "seatRole", "role");
+                var title = ReadProposalText(taskItem, default, "title", "description");
+                if (!string.IsNullOrWhiteSpace(seatRole) && !string.IsNullOrWhiteSpace(title))
+                {
+                    taskByRole[seatRole] = taskByRole.TryGetValue(seatRole, out var prev)
+                        ? $"{prev}；{title}"
+                        : title;
+                }
+            }
+        }
+
+        var list = new List<FormationProposalMemberRecord>();
+        if (membersEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in membersEl.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object)
+                {
+                    continue;
+                }
+
+                var role = (ReadProposalText(item, default, "role") ?? "executor").ToLowerInvariant();
+                var provider = ReadProposalText(item, default, "provider") ?? fallbackSeat.Provider;
+                var instanceId = ReadProposalText(item, default, "instanceId") ?? fallbackSeat.InstanceId;
+                var model = ReadProposalText(item, default, "model")
+                    ?? (string.Equals(instanceId, fallbackSeat.InstanceId, StringComparison.Ordinal) ? fallbackSeat.Model : string.Empty);
+                var effort = ReadProposalText(item, default, "effort", "thinking") ?? string.Empty;
+                var displayName = ReadProposalText(item, default, "displayName", "title");
+                var permissionMode = ReadProposalText(item, default, "permissionMode");
+                var roleConstraint = ReadProposalText(item, default, "rolePresetId", "roleConstraint");
+                if (!string.IsNullOrWhiteSpace(roleConstraint))
+                {
+                    roleConstraint = RolePresetCatalog.FindById(roleConstraint)?.Id ?? roleConstraint;
+                }
+                var task = ReadProposalText(item, default, "task", "description")
+                    ?? (taskByRole.TryGetValue(role, out var mappedTask) ? mappedTask : null);
+
+                list.Add(new FormationProposalMemberRecord(
+                    role,
+                    provider,
+                    instanceId,
+                    model,
+                    effort,
+                    displayName,
+                    permissionMode,
+                    roleConstraint,
+                    task));
+            }
+        }
+
+        if (list.Count == 0)
+        {
+            list.Add(new FormationProposalMemberRecord("coordinator", fallbackSeat.Provider, fallbackSeat.InstanceId, fallbackSeat.Model, fallbackSeat.Thinking, null, null, null));
+            list.Add(new FormationProposalMemberRecord("executor", fallbackSeat.Provider, fallbackSeat.InstanceId, fallbackSeat.Model, fallbackSeat.Thinking, null, null, null));
+            list.Add(new FormationProposalMemberRecord("reviewer", fallbackSeat.Provider, fallbackSeat.InstanceId, fallbackSeat.Model, fallbackSeat.Thinking, null, null, RolePresetCatalog.CodeReviewerId));
+        }
+
+        return list;
+    }
+
+    private static JsonDocument? TryExtractProposalJsonDocument(string? resultSummary)
+    {
+        if (string.IsNullOrWhiteSpace(resultSummary))
+        {
+            return null;
+        }
+
+        var text = resultSummary;
+        var markerIndex = text.IndexOf("[FORMATION_PROPOSAL]", StringComparison.Ordinal);
+        if (markerIndex >= 0)
+        {
+            text = text[(markerIndex + "[FORMATION_PROPOSAL]".Length)..];
+        }
+
+        var jsonStart = text.IndexOf('{');
+        if (jsonStart < 0)
+        {
+            return null;
+        }
+
+        var slice = text[jsonStart..];
+        var jsonEnd = slice.LastIndexOf('}');
+        if (jsonEnd >= 0)
+        {
+            slice = slice[..(jsonEnd + 1)];
+        }
+
+        return TryParseJsonObject(slice);
+    }
+
+    private static JsonDocument? TryParseJsonObject(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        try
+        {
+            var doc = JsonDocument.Parse(raw);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                return doc;
+            }
+            doc.Dispose();
+        }
+        catch
+        {
+        }
+
+        return null;
+    }
+
+    private static string? ReadProposalText(JsonElement primary, JsonElement fallback, params string[] keys)
+    {
+        foreach (var key in keys)
+        {
+            if (primary.ValueKind == JsonValueKind.Object
+                && primary.TryGetProperty(key, out var p1)
+                && p1.ValueKind == JsonValueKind.String
+                && p1.GetString() is { } s1
+                && !string.IsNullOrWhiteSpace(s1))
+            {
+                return s1.Trim();
+            }
+        }
+
+        foreach (var key in keys)
+        {
+            if (fallback.ValueKind == JsonValueKind.Object
+                && fallback.TryGetProperty(key, out var p2)
+                && p2.ValueKind == JsonValueKind.String
+                && p2.GetString() is { } s2
+                && !string.IsNullOrWhiteSpace(s2))
+            {
+                return s2.Trim();
+            }
+        }
+
+        return null;
     }
 }

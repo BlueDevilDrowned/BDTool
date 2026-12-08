@@ -31,6 +31,7 @@ export const defaultPreferences: WorkbenchPreferences = {
   followUpMode: 'steer', fontFamily: '', monoFontFamily: '', fontSize: fontSizeLimits.initial, shortcuts: defaultShortcuts,
   windowResolution: defaultWindowResolution,
   soundEnabled: true, completionSound: true, attentionSound: true, soundVolume: 70, desktopNotifications: true,
+  formationPolicy: 'ask',
 }
 
 export function mergePreferencePatch(base: WorkbenchPreferences, patch?: Partial<WorkbenchPreferences>): WorkbenchPreferences

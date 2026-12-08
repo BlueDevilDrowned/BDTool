@@ -15,7 +15,6 @@ import type { WorkbenchApi } from './lib/api'
 import type {
   WorkbenchSessionInboxItem,
   WorkbenchShadowPatch,
-  WorkbenchToolPermissionRule,
 } from './types/workbench'
 
 const dialogPrototype = HTMLDialogElement.prototype
@@ -298,20 +297,14 @@ describe('Stage 30 OpenCode-inspired Workbench Features', () => {
     await waitFor(() => expect(within(region).queryByText('清理临时日志')).toBeNull())
   })
 
-  it('allows adding, removing, and saving tool permission rules in SettingsView', async () => {
+  it('removes ToolPermissionRulesSection and persists 编队自主决策 policy in SettingsView', async () => {
     stubPluginsFetch()
-    const initialRules: WorkbenchToolPermissionRule[] = [
-      {
-        ruleId: 'rule-1',
-        operationPattern: 'file.read',
-        resourcePattern: 'Assets/**',
-        decision: 'allow',
-        scope: 'global',
-      },
-    ]
-    const listPermissionRules = vi.fn<WorkbenchApi['listPermissionRules']>(async () => ({ rules: initialRules }))
-    const savePermissionRules = vi.fn<WorkbenchApi['savePermissionRules']>(async (rules) => ({ rules }))
-    const workbench = makeWorkbench({ listPermissionRules, savePermissionRules })
+    const savePreferences = vi.fn<WorkbenchApi['savePreferences']>(async (patch) => ({
+      ...bootstrap.preferences,
+      ...patch,
+    }))
+    const listPermissionRules = vi.fn<WorkbenchApi['listPermissionRules']>(async () => ({ rules: [] }))
+    const workbench = makeWorkbench({ listPermissionRules, savePreferences })
 
     render(
       <ContextMenuProvider>
@@ -321,33 +314,14 @@ describe('Stage 30 OpenCode-inspired Workbench Features', () => {
       </ContextMenuProvider>,
     )
 
-    const rulesGroup = await screen.findByRole('group', { name: '工具权限规则' })
-    await waitFor(() => expect(within(rulesGroup).getByDisplayValue('file.read')).toBeTruthy())
+    await screen.findByRole('dialog', { name: '设置' })
+    expect(screen.queryByRole('group', { name: '工具权限规则' })).toBeNull()
+    expect(listPermissionRules).not.toHaveBeenCalled()
 
-    // Add a new rule
-    fireEvent.change(within(rulesGroup).getByLabelText('操作模式'), { target: { value: 'bash' } })
-    fireEvent.change(within(rulesGroup).getByLabelText('资源模式'), { target: { value: 'rm *' } })
-    fireEvent.change(within(rulesGroup).getByLabelText('权限决策'), { target: { value: 'deny' } })
-    fireEvent.click(within(rulesGroup).getByRole('button', { name: '添加规则' }))
-
-    expect(within(rulesGroup).getByDisplayValue('bash')).toBeTruthy()
-
-    // Remove the initial rule
-    fireEvent.click(within(rulesGroup).getByRole('button', { name: '删除规则 file.read' }))
-    expect(within(rulesGroup).queryByDisplayValue('file.read')).toBeNull()
-
-    // Save rules
-    fireEvent.click(within(rulesGroup).getByRole('button', { name: '保存权限规则' }))
-    await waitFor(() => expect(savePermissionRules).toHaveBeenCalledTimes(1))
-    expect(savePermissionRules.mock.calls[0][0]).toEqual([
-      expect.objectContaining({
-        operationPattern: 'bash',
-        resourcePattern: 'rm *',
-        decision: 'deny',
-        scope: 'global',
-      }),
-    ])
-    expect(await within(rulesGroup).findByText('已保存工具权限规则')).toBeTruthy()
+    const policySelect = screen.getByRole('combobox', { name: '编队自主决策' }) as HTMLSelectElement
+    expect(policySelect.value).toBe('ask')
+    fireEvent.change(policySelect, { target: { value: 'auto' } })
+    await waitFor(() => expect(savePreferences).toHaveBeenCalledWith({ formationPolicy: 'auto' }))
   })
 
   it('renders queued Inbox items when seat is running and supports enqueue & cancel', async () => {

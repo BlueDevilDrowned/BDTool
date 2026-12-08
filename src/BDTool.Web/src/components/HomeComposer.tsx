@@ -2,9 +2,9 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import {
   ArrowUp, ClipboardPaste, Cpu, Eraser, FileCode2, FilePlus2, Folder, FolderPlus, KeyRound, LoaderCircle, Paperclip, SlidersHorizontal, Sparkles, X,
 } from 'lucide-react'
-import type { WorkbenchAgentTarget, WorkbenchContextAttachment, WorkbenchPermissionMode, WorkbenchRolePreset, WorkbenchWorkspace } from '../types/workbench'
+import type { WorkbenchAgentTarget, WorkbenchContextAttachment, WorkbenchPermissionMode, WorkbenchWorkspace } from '../types/workbench'
 import type { DraftContextItem, DraftImage, Workbench } from '../store/workbenchStore'
-import { DEFAULT_ROLE_PRESETS, errorText } from '../lib/api'
+import { errorText } from '../lib/api'
 import {
   extractDroppedBatch, formatBytes, groupDirectoryInputFiles, imageMimeTypes, isImageFile,
   maxContextFileBytes, maxImageBytes, maxImages, readFileBase64,
@@ -16,7 +16,7 @@ import { isFileDrag, useGlobalDragReset } from '../lib/useGlobalDragReset'
 import { agentStatusLabels } from './AgentStatusRow'
 import { useContextMenu } from './ContextMenu'
 import { StyledSelect } from './StyledSelect'
-import { AgentMark, BrandMark, ErrorLine, IconButton } from './ui'
+import { AgentMark, BrandMark, ErrorLine, IconButton, pickDefaultTarget } from './ui'
 import { SlashTemplateMenu, useSlashTemplates } from './SlashTemplateMenu'
 import { usePluginHost } from '../plugins/pluginRegistry'
 import { PLUGIN_IDS } from '../plugins/types'
@@ -42,14 +42,8 @@ export function HomeComposer({ workbench, workspace, workspaces, targets, permis
   workbench: Workbench; workspace?: WorkbenchWorkspace; workspaces: WorkbenchWorkspace[]; targets: WorkbenchAgentTarget[]
   permissionMode: WorkbenchPermissionMode; online: boolean; more: () => void; addWorkspace?: () => void
 }) {
-  const [targetKey, setTargetKey] = useState(() =>
-    targets.find((entry) => entry.instanceId === 'direct-model' && entry.availability === 'ready')?.key
-    ?? targets.find((entry) => entry.availability === 'ready')?.key
-    ?? targets[0]?.key
-    ?? '')
+  const [targetKey, setTargetKey] = useState(() => pickDefaultTarget(targets)?.key ?? '')
   const [selectedModel, setSelectedModel] = useState('')
-  const [selectedRolePresetId, setSelectedRolePresetId] = useState('')
-  const [rolePresets, setRolePresets] = useState<WorkbenchRolePreset[]>(DEFAULT_ROLE_PRESETS)
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState(() => workspace?.id ?? generalWorkspaceOption)
   const [aggregatedGroups, setAggregatedGroups] = useState<BdtoolAggregatedModelGroup[]>([])
   const [prompt, setPrompt] = useState('')
@@ -80,15 +74,6 @@ export function HomeComposer({ workbench, workspace, workspaces, targets, permis
   useEffect(() => {
     setSelectedWorkspaceId(workspace?.id ?? generalWorkspaceOption)
   }, [workspace?.id])
-
-  useEffect(() => {
-    if (!online || target?.provider !== 'dsh' || typeof workbench.api?.rolePresets !== 'function') return
-    let active = true
-    void workbench.api.rolePresets().then((res) => {
-      if (active && Array.isArray(res?.presets) && res.presets.length > 0) setRolePresets(res.presets)
-    }, () => {})
-    return () => { active = false }
-  }, [online, target?.provider, workbench.api])
 
   useEffect(() => {
     if (!online || !modelHubEnabled) {
@@ -220,7 +205,6 @@ export function HomeComposer({ workbench, workspace, workspaces, targets, permis
     const stagedSnapshot = [...staged]
     const clientRequestId = crypto.randomUUID()
     const modelToUse = selectedModel || undefined
-    const rolePresetToUse = target.provider === 'dsh' && selectedRolePresetId ? selectedRolePresetId : undefined
     creating.current = true
     setPending(text || `已附带 ${stagedSnapshot.length} 项内容`)
     setPrompt('')
@@ -234,7 +218,6 @@ export function HomeComposer({ workbench, workspace, workspaces, targets, permis
         provider: target.provider,
         instanceId: target.instanceId,
         ...(modelToUse ? { model: modelToUse } : {}),
-        ...(rolePresetToUse ? { rolePresetId: rolePresetToUse } : {}),
         deferNativeSession: true,
       })
       const current = workbench.store.getState()
@@ -292,7 +275,6 @@ export function HomeComposer({ workbench, workspace, workspaces, targets, permis
         images: uploadedImages,
         contexts: uploadedContexts,
         ...(modelToUse ? { model: modelToUse } : {}),
-        ...(rolePresetToUse ? { rolePresetId: rolePresetToUse } : {}),
       }))
       workbench.outgoing.submit(result.seat.id, {
         clientRequestId,
@@ -300,7 +282,6 @@ export function HomeComposer({ workbench, workspace, workspaces, targets, permis
         ...(attachmentIds.length ? { attachmentIds } : {}),
         ...(contextIds.length ? { contextIds } : {}),
         ...(modelToUse ? { model: modelToUse } : {}),
-        ...(rolePresetToUse ? { rolePresetId: rolePresetToUse } : {}),
         ...(target.capabilities.supportsPermissionMode ? { permissionMode } : {}),
       }, target.capabilities.supportsSteer === true)
       if (mounted.current) setStaged([])
@@ -438,7 +419,7 @@ export function HomeComposer({ workbench, workspace, workspaces, targets, permis
           <IconButton label="连接文件" title="选择文件连接到对话" disabled={!online} onClick={() => void pickNativeFiles()}><FilePlus2 size={15} /></IconButton>
           <IconButton label="连接文件夹" title="选择文件夹连接到对话" disabled={!online} onClick={() => void pickNativeFolder()}><FolderPlus size={15} /></IconButton>
           <div className="home-chip"><AgentMark target={target} />
-            <StyledSelect variant="chip" aria-label="新会话 Agent" value={targetKey} onChange={(next) => { setTargetKey(next); setSelectedModel(''); setSelectedRolePresetId('') }}>
+            <StyledSelect variant="chip" aria-label="新会话 Agent" value={targetKey} onChange={(next) => { setTargetKey(next); setSelectedModel('') }}>
               {targets.map((entry) => <option key={entry.key} value={entry.key}>
                 {entry.displayName}{entry.availability === 'ready' ? '' : `（${agentStatusLabels[entry.availability]}）`}
               </option>)}
@@ -476,16 +457,6 @@ export function HomeComposer({ workbench, workspace, workspaces, targets, permis
               {workspaces.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
             </StyledSelect>
           </div>
-          {target?.provider === 'dsh' && (
-            <div className="home-chip"><Sparkles size={13} />
-              <StyledSelect variant="chip" aria-label="角色预设" value={selectedRolePresetId} onChange={setSelectedRolePresetId}>
-                <option value="">默认角色</option>
-                {rolePresets.map((preset) => (
-                  <option key={preset.id} value={preset.id}>{preset.label}</option>
-                ))}
-              </StyledSelect>
-            </div>
-          )}
           {addWorkspace && <button type="button" className="home-chip home-more" title="添加一个本地项目作为工作区" onClick={addWorkspace}>
             <FolderPlus size={13} />添加工作区
           </button>}

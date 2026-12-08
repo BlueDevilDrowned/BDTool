@@ -75,6 +75,19 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
     public Uri BaseUri { get; private set; }
     public string SessionToken { get; }
 
+    internal bool HasConnectedPeers
+    {
+        get
+        {
+            lock (_seatGate)
+            {
+                return _peers.Count > 0;
+            }
+        }
+    }
+
+    internal CancellationToken LifetimeToken => _lifetime.Token;
+
     public WorkbenchLoopbackGateway(
         IModelProfileStore modelProfiles,
         IAgentWorkbenchService agentWorkbench,
@@ -848,6 +861,16 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 result = null;
                 break;
 
+            case ["seats", var seatId, "formation-proposals", var proposalId] when method == "POST":
+                var proposalBodyDirect = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+                result = await ResolveFormationProposalAsync(seatId, proposalId, proposalBodyDirect, cancellationToken).ConfigureAwait(false);
+                break;
+
+            case ["seats", var seatId, "formation-proposals", var proposalId, "resolve"] when method == "POST":
+                var proposalBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+                result = await ResolveFormationProposalAsync(seatId, proposalId, proposalBody, cancellationToken).ConfigureAwait(false);
+                break;
+
             case ["seats", var seatId, "user-inputs", _] when method == "POST":
                 result = null;
                 break;
@@ -1061,6 +1084,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         {
             var (provider, instanceId) = WorkbenchWorkspaceStore.MapBackendToWire(backend.Id);
             var isDirect = backend.Id == AgentWorkbenchService.DirectModelBackendId;
+            var isOpenCode = string.Equals(backend.Id, "opencode", StringComparison.OrdinalIgnoreCase);
             var modelList = isDirect
                 ? directModels
                 : profiles.Where(p => MatchesBackend(p.ProviderKind, backend.Id))
@@ -1071,7 +1095,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 ? (directModels.Count > 0 ? "ready" : "unavailable")
                 : (backend.Available ? "ready" : "unavailable");
 
-            result.Add(new WorkbenchAgentTargetDto(
+            var targetDto = new WorkbenchAgentTargetDto(
                 $"{provider}:{instanceId}",
                 provider,
                 instanceId,
@@ -1093,10 +1117,11 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                     SupportsRename: true,
                     SupportsArchive: true,
                     SupportsDelete: true,
-                    SupportsImages: isDirect || backend.Id is AgentWorkbenchService.CodexBackendId or AgentWorkbenchService.ClaudeBackendId,
+                    SupportsImages: isDirect || isOpenCode || backend.Id is AgentWorkbenchService.CodexBackendId or AgentWorkbenchService.ClaudeBackendId,
                     SupportsSteer: false,
                     SupportsPermissionMode: true,
-                    SupportsContextUsage: isDirect),
+                    SupportsContextUsage: isDirect || isOpenCode,
+                    SupportsNativeCompaction: isOpenCode),
                 isDirect && !modelHubEnabled
                     ? "「多 Key 模型与嵌合池」插件已停用，可在插件专区重新启用"
                     : isDirect && directModels.Count == 0
@@ -1105,10 +1130,20 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 DefaultThinking: isDirect ? (activeProfile?.ReasoningEffort ?? "medium") : null,
                 Badge: isDirect ? "AI" : backend.Id switch
                 {
+                    "opencode" => "OC",
                     AgentWorkbenchService.CodexBackendId => "CX",
                     AgentWorkbenchService.ClaudeBackendId => "CL",
                     _ => "AC"
-                }));
+                });
+
+            if (isOpenCode && string.Equals(availability, "ready", StringComparison.OrdinalIgnoreCase))
+            {
+                result.Insert(0, targetDto);
+            }
+            else
+            {
+                result.Add(targetDto);
+            }
         }
 
         return result;
@@ -1132,6 +1167,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
 
     private static bool MatchesBackend(ModelProviderKind kind, string backendId) => backendId switch
     {
+        "opencode" => kind == ModelProviderKind.OpenCodeCli,
         AgentWorkbenchService.CodexBackendId => kind == ModelProviderKind.CodexCli,
         AgentWorkbenchService.ClaudeBackendId => kind == ModelProviderKind.ClaudeCli,
         AgentWorkbenchService.AcpCustomBackendId => kind == ModelProviderKind.AcpCli,
@@ -1619,9 +1655,13 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         {
             seat = RequireSeat(seatId);
             existing = _store.ReadContextUsage(seatId);
-            if (existing is not null && existing.Details is { Count: > 0 })
+            var isCliSeat = IsCliReportedUsageSeat(seat);
+            if (existing is not null && (existing.Details is { Count: > 0 }
+                || (isCliSeat && (existing.UsedTokens ?? existing.TotalTokens) > 0)))
             {
-                return existing;
+                return IsOpenCodeSeat(seat) && !existing.SupportsNativeCompaction
+                    ? existing with { SupportsNativeCompaction = true }
+                    : existing;
             }
 
             workspace = _store.FindWorkspace(seat.WorkspaceId);
@@ -1709,8 +1749,22 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             overrideOut,
             overrideTotal);
 
-        return ToContextUsageDto(estimated);
+        var dto = ToContextUsageDto(estimated);
+        return IsOpenCodeSeat(seat) && !dto.SupportsNativeCompaction
+            ? dto with { SupportsNativeCompaction = true }
+            : dto;
     }
+
+    private static bool IsOpenCodeSeat(WorkbenchSeatSessionDto? seat) =>
+        seat is not null
+        && (string.Equals(seat.Provider, "opencode", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(seat.InstanceId, "opencode", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsCliReportedUsageSeat(WorkbenchSeatSessionDto? seat) =>
+        seat is not null
+        && (IsOpenCodeSeat(seat)
+            || seat.Provider is "claude" or "codex"
+            || seat.InstanceId is AgentWorkbenchService.ClaudeBackendId or AgentWorkbenchService.CodexBackendId);
 
     private static WorkbenchContextUsageDto ToContextUsageDto(AgentContextUsage usage)
     {
@@ -1726,7 +1780,10 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             usage.UsedPercentage,
             usage.UsedTokens,
             usage.WindowTokens,
-            details);
+            details,
+            usage.CostUsd,
+            string.IsNullOrWhiteSpace(usage.ContextLimitSource) ? null : usage.ContextLimitSource,
+            usage.SupportsNativeCompaction);
     }
 
     private void AppendContextUpdatedEventLocked(
@@ -1751,7 +1808,10 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 usedPercentage = usageDto.UsedPercentage,
                 provider = provider ?? string.Empty,
                 modelId = modelId ?? string.Empty,
-                details = usageDto.Details ?? []
+                details = usageDto.Details ?? [],
+                costUsd = usageDto.CostUsd,
+                contextLimitSource = usageDto.ContextLimitSource,
+                supportsNativeCompaction = usageDto.SupportsNativeCompaction
             })));
     }
 
@@ -1786,6 +1846,26 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         return DirectLlmAgentRunner.BuildCompactionSummary(entries);
     }
 
+    private sealed record NativeCompactionOutcome(
+        bool Invoked,
+        bool Succeeded,
+        string? Summary = null,
+        AgentContextUsage? UpdatedUsage = null);
+
+    private static async Task<NativeCompactionOutcome> TryInvokeNativeExternalCompactionAsync(
+        AgentWorkbenchService workbenchService,
+        AgentSessionRecord session,
+        CancellationToken cancellationToken)
+    {
+        var summary = await workbenchService
+            .CompactExternalSessionAsync(session, cancellationToken)
+            .ConfigureAwait(false);
+        return new NativeCompactionOutcome(
+            Invoked: true,
+            Succeeded: !string.IsNullOrWhiteSpace(summary),
+            Summary: summary);
+    }
+
     private async Task<object> CompactSeatConversationAsync(string seatId, CancellationToken cancellationToken)
     {
         const int keepCount = 4;
@@ -1793,12 +1873,15 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         WorkbenchSeatSessionDto seat;
         WorkbenchWorkspaceDto? workspace;
         string? sessionDir;
+        AgentSessionRecord? initialSession = null;
         bool compactingSession;
         int snapshotCount;
         string? snapshotLastId;
         List<(string Role, string Content)> olderEntries;
         ModelProfile? profile;
         string? resolvedModelId;
+        WorkbenchContextUsageDto? existingUsage;
+        bool isOpenCode;
 
         lock (_seatGate)
         {
@@ -1809,58 +1892,160 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             }
 
             workspace = _store.FindWorkspace(seat.WorkspaceId);
+            existingUsage = _store.ReadContextUsage(seatId);
+            isOpenCode = string.Equals(
+                WorkbenchWorkspaceStore.MapWireToBackend(seat.Provider, seat.InstanceId),
+                "opencode",
+                StringComparison.OrdinalIgnoreCase);
+
             var items = _store.ListItems(seatId);
             sessionDir = !string.IsNullOrWhiteSpace(seat.WorkingDirectory)
                 ? seat.WorkingDirectory
                 : workspace?.RootPath;
 
-            AgentSessionRecord? session = null;
             if (!string.IsNullOrWhiteSpace(sessionDir) && Directory.Exists(sessionDir))
             {
                 try
                 {
-                    session = _agentWorkbench.GetSession(sessionDir, seatId);
+                    initialSession = _agentWorkbench.GetSession(sessionDir, seatId);
                 }
                 catch
                 {
-                    session = null;
+                    initialSession = null;
                 }
-            }
-
-            if (session is not null && session.Messages.Count > keepCount)
-            {
-                compactingSession = true;
-                snapshotCount = session.Messages.Count;
-                snapshotLastId = session.Messages[^1].MessageId;
-                olderEntries = session.Messages
-                    .Take(session.Messages.Count - keepCount)
-                    .Select(m => (m.Role, m.Content))
-                    .ToList();
-            }
-            else if (items.Count > keepCount)
-            {
-                compactingSession = false;
-                snapshotCount = items.Count;
-                snapshotLastId = items[^1].ItemId;
-                olderEntries = items
-                    .Take(items.Count - keepCount)
-                    .Where(i => i.Kind is "userMessage" or "assistantMessage")
-                    .Select(i => (i.Kind == "userMessage" ? "user" : "assistant", i.Text))
-                    .ToList();
-            }
-            else
-            {
-                return new
-                {
-                    seatId,
-                    compactedCount = 0,
-                    summary = "当前对话历史较短，无需压缩。"
-                };
             }
 
             var (resolvedProfileId, modelId) = ResolveModelSelection(seat.Model, null);
             resolvedModelId = modelId;
             profile = ResolveDirectProfile(resolvedProfileId);
+
+            if (!isOpenCode)
+            {
+                if (initialSession is not null && initialSession.Messages.Count > keepCount)
+                {
+                    compactingSession = true;
+                    snapshotCount = initialSession.Messages.Count;
+                    snapshotLastId = initialSession.Messages[^1].MessageId;
+                    olderEntries = initialSession.Messages
+                        .Take(initialSession.Messages.Count - keepCount)
+                        .Select(m => (m.Role, m.Content))
+                        .ToList();
+                }
+                else if (items.Count > keepCount)
+                {
+                    compactingSession = false;
+                    snapshotCount = items.Count;
+                    snapshotLastId = items[^1].ItemId;
+                    olderEntries = items
+                        .Take(items.Count - keepCount)
+                        .Where(i => i.Kind is "userMessage" or "assistantMessage")
+                        .Select(i => (i.Kind == "userMessage" ? "user" : "assistant", i.Text))
+                        .ToList();
+                }
+                else
+                {
+                    return new
+                    {
+                        seatId,
+                        compactedCount = 0,
+                        summary = "当前对话历史较短，无需压缩。"
+                    };
+                }
+            }
+            else
+            {
+                compactingSession = initialSession is not null && initialSession.Messages.Count > keepCount;
+                snapshotCount = compactingSession ? initialSession!.Messages.Count : items.Count;
+                snapshotLastId = compactingSession
+                    ? initialSession!.Messages[^1].MessageId
+                    : (items.Count > 0 ? items[^1].ItemId : null);
+                olderEntries = compactingSession
+                    ? initialSession!.Messages.Take(initialSession.Messages.Count - keepCount).Select(m => (m.Role, m.Content)).ToList()
+                    : items.Take(Math.Max(0, items.Count - keepCount))
+                        .Where(i => i.Kind is "userMessage" or "assistantMessage")
+                        .Select(i => (i.Kind == "userMessage" ? "user" : "assistant", i.Text))
+                        .ToList();
+            }
+        }
+
+        if (isOpenCode && _agentWorkbench is AgentWorkbenchService aws && initialSession is not null)
+        {
+            var nativeResult = await TryInvokeNativeExternalCompactionAsync(aws, initialSession, cancellationToken)
+                .ConfigureAwait(false);
+            if (nativeResult.Invoked && nativeResult.Succeeded)
+            {
+                var nativeCompactId = "compact-" + Guid.NewGuid().ToString("N")[..10];
+                var nativeSummary = !string.IsNullOrWhiteSpace(nativeResult.Summary)
+                    ? nativeResult.Summary
+                    : "已执行 OpenCode 原生上下文压缩。";
+
+                WorkbenchContextUsageDto nextUsageDto;
+                if (nativeResult.UpdatedUsage is not null)
+                {
+                    nextUsageDto = ToContextUsageDto(nativeResult.UpdatedUsage) with { SupportsNativeCompaction = true };
+                }
+                else if (existingUsage is not null && (existingUsage.UsedTokens ?? existingUsage.TotalTokens) > 0)
+                {
+                    nextUsageDto = existingUsage with { SupportsNativeCompaction = true };
+                }
+                else
+                {
+                    var latestSession = !string.IsNullOrWhiteSpace(sessionDir) && Directory.Exists(sessionDir)
+                        ? _agentWorkbench.GetSession(sessionDir, seatId)
+                        : initialSession;
+                    nextUsageDto = ComputeSeatContextUsageDto(
+                        seat,
+                        workspace,
+                        latestSession,
+                        _store.ListItems(seatId),
+                        profile,
+                        resolvedModelId,
+                        existingUsage) with { SupportsNativeCompaction = true };
+                }
+
+                lock (_seatGate)
+                {
+                    var events = new List<WorkbenchEventEnvelopeDto>();
+                    AppendItemLocked(new WorkbenchTranscriptItemDto(
+                        nativeCompactId,
+                        seatId,
+                        nativeCompactId,
+                        "systemNotice",
+                        "completed",
+                        nativeSummary,
+                        null,
+                        null,
+                        0,
+                        DateTimeOffset.UtcNow), "item.upsert", events);
+                    _store.SaveContextUsage(seatId, nextUsageDto);
+                    AppendContextUpdatedEventLocked(
+                        seatId,
+                        nativeCompactId,
+                        nextUsageDto,
+                        "opencode",
+                        resolvedModelId ?? seat.Model,
+                        events);
+                    PublishEvents(events);
+                }
+
+                return new
+                {
+                    seatId,
+                    compactedCount = Math.Max(1, olderEntries.Count),
+                    summary = nativeSummary,
+                    nativeCompacted = true
+                };
+            }
+
+            if (snapshotCount <= keepCount)
+            {
+                return new
+                {
+                    seatId,
+                    compactedCount = 0,
+                    summary = "当前对话历史较短或尚未建立 OpenCode 外部会话，无需压缩。"
+                };
+            }
         }
 
         var summary = await SummarizeEntriesForCompactionAsync(profile, resolvedModelId, olderEntries, cancellationToken)
@@ -2615,6 +2800,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 turnRequest,
                 streamEvent =>
                 {
+                    FormationProposalRecord? autoCreateProposal = null;
                     lock (_seatGate)
                     {
                         var events = new List<WorkbenchEventEnvelopeDto>();
@@ -2714,11 +2900,20 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                                         tool = saved.Tool
                                     });
                                 }));
+
+                                if (streamEvent.Kind == AgentStreamEventKind.ToolCallFinished && !isError && IsFormationProposalToolCall(call))
+                                {
+                                    autoCreateProposal = HandleFormationProposalToolCallLocked(seatId, turn.TurnId, call, events);
+                                }
                                 break;
 
                             case AgentStreamEventKind.ContextUsageUpdated when streamEvent.Usage is not null:
                                 var usage = streamEvent.Usage;
                                 var usageDto = ToContextUsageDto(usage);
+                                if (IsOpenCodeSeat(_store.FindSeat(seatId)) && !usageDto.SupportsNativeCompaction)
+                                {
+                                    usageDto = usageDto with { SupportsNativeCompaction = true };
+                                }
                                 _store.SaveContextUsage(seatId, usageDto);
                                 AppendContextUpdatedEventLocked(
                                     seatId,
@@ -2734,6 +2929,11 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                         {
                             PublishEvents(events);
                         }
+                    }
+
+                    if (autoCreateProposal is not null)
+                    {
+                        _ = Task.Run(() => AutoCreateFormationFromProposalAsync(seatId, turn.TurnId, autoCreateProposal, _lifetime.Token), CancellationToken.None);
                     }
                 },
                 (toolCall, ct) => RequestApprovalAsync(seatId, turn.TurnId, toolCall, ct),

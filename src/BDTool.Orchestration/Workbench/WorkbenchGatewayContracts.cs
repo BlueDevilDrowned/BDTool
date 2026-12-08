@@ -142,7 +142,8 @@ public sealed record WorkbenchProviderCapabilitiesDto(
     bool SupportsImages = false,
     bool SupportsSteer = false,
     bool SupportsPermissionMode = true,
-    bool SupportsContextUsage = false);
+    bool SupportsContextUsage = false,
+    bool SupportsNativeCompaction = false);
 
 public sealed record WorkbenchAgentTargetDto(
     string Key,
@@ -176,7 +177,8 @@ public sealed record WorkbenchPreferencesDto(
     bool CompletionSound = true,
     bool AttentionSound = true,
     int SoundVolume = 70,
-    bool DesktopNotifications = true);
+    bool DesktopNotifications = true,
+    string FormationPolicy = "ask");
 
 public sealed record WorkbenchBootstrapResponseDto(
     string ProtocolVersion,
@@ -248,7 +250,8 @@ public sealed record WorkbenchTranscriptItemDto(
     long Seq,
     DateTimeOffset UpdatedAt,
     List<WorkbenchImageAttachmentDto>? Attachments = null,
-    List<WorkbenchContextAttachmentDto>? ContextAttachments = null);
+    List<WorkbenchContextAttachmentDto>? ContextAttachments = null,
+    object? FormationProposal = null);
 
 public sealed record WorkbenchCommandReceiptDto(
     string ClientRequestId,
@@ -285,7 +288,10 @@ public sealed record WorkbenchContextUsageDto(
     double? UsedPercentage = null,
     long? UsedTokens = null,
     long? WindowTokens = null,
-    List<WorkbenchContextUsageDetailDto>? Details = null)
+    List<WorkbenchContextUsageDetailDto>? Details = null,
+    double? CostUsd = null,
+    string? ContextLimitSource = null,
+    bool SupportsNativeCompaction = false)
 {
     public long? UsedTokens { get; init; } = UsedTokens ?? TotalTokens;
     public long? WindowTokens { get; init; } = WindowTokens ?? ContextWindow;

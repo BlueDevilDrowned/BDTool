@@ -161,6 +161,10 @@ public sealed partial class WorkbenchLoopbackGateway
             }
 
             var events = new List<WorkbenchEventEnvelopeDto>();
+            if (removedCount > 0)
+            {
+                _store.SaveContextUsage(seatId, null);
+            }
             updatedSeat = AppendSeatLocked(seat, events);
             PublishEvents(events);
         }

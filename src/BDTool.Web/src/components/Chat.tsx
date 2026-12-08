@@ -1,11 +1,11 @@
 import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useStore } from 'zustand'
 import { ArrowDown, ArrowUp, Brain, Check, ChevronDown, CircleAlert, CircleCheck, ClipboardPaste, Copy, Eraser, FilePlus2, FolderPlus, GitFork, Inbox, KeyRound, LoaderCircle, Monitor, Paperclip, Pencil, Quote, RotateCcw, Sparkles, Square, TerminalSquare, Undo2, Wrench, X } from 'lucide-react'
-import type { WorkbenchAgentTarget, WorkbenchApprovalDecision, WorkbenchCommandReceipt, WorkbenchPermissionMode, WorkbenchRolePreset, WorkbenchSeatSession, WorkbenchSendMessageRequest, WorkbenchSessionInboxItem, WorkbenchTranscriptItem } from '../types/workbench'
+import type { WorkbenchAgentTarget, WorkbenchApprovalDecision, WorkbenchCommandReceipt, WorkbenchPermissionMode, WorkbenchSeatSession, WorkbenchSendMessageRequest, WorkbenchSessionInboxItem, WorkbenchTranscriptItem } from '../types/workbench'
 import type { ComposerDraft, Workbench } from '../store/workbenchStore'
 import { formationMemberForSeat } from '../store/workbenchStore'
 import type { Transcript } from '../store/transcript'
-import { ApiError, DEFAULT_ROLE_PRESETS, errorText } from '../lib/api'
+import { ApiError, errorText } from '../lib/api'
 import { bdtoolApi, extractImageArtifactsFromToolOutput, formatModelSelectionLabel } from '../lib/bdtoolApi'
 import type { BdtoolAggregatedModelGroup } from '../lib/bdtoolApi'
 import { allowedThinking, baseModelSelection, defaultThinkingForModel } from '../lib/modelThinking'
@@ -24,6 +24,7 @@ import { usePluginHost } from '../plugins/pluginRegistry'
 import { PLUGIN_IDS } from '../plugins/types'
 import { TypewriterMarkdown } from './TypewriterMarkdown'
 import { UserInputCard } from './UserInputCard'
+import { FormationProposalCard } from './FormationProposalCard'
 import { PlanCard } from './PlanCard'
 import { permissionLabels, PermissionPicker } from './PermissionPicker'
 import { SlashTemplateMenu, useSlashTemplates } from './SlashTemplateMenu'
@@ -297,8 +298,17 @@ export const TranscriptRow = memo(function TranscriptRow({ item, workbench, targ
     case 'approval':
       return workbench ? <Approval item={item} workbench={workbench} target={target} online={online} /> :
         <div className="system-notice"><CircleAlert size={14} /><span>{item.approval?.title || item.text || '工具审批'}</span></div>
-    case 'userInput':
+    case 'formationProposal':
+      return item.formationProposal
+        ? <FormationProposalCard proposal={item.formationProposal} item={item} workbench={workbench} online={online} />
+        : <div className="system-notice"><CircleAlert size={14} /><span>{item.text || 'AI 编队提议'}</span></div>
+    case 'userInput': {
+      const proposal = item.formationProposal ?? item.userInput?.formationProposal
+      if (proposal) {
+        return <FormationProposalCard proposal={proposal} item={item} workbench={workbench} online={online} />
+      }
       return item.userInput && <UserInputCard item={item} input={item.userInput} workbench={workbench} online={online} />
+    }
     case 'systemNotice':
       return <div className={`system-notice ${item.status === 'failed' ? 'event-error' : ''}`}><CircleAlert size={14} /><span>{item.text}</span></div>
   }
@@ -823,21 +833,10 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
   const [dirInputValue, setDirInputValue] = useState('')
   const [dirBusy, setDirBusy] = useState(false)
   const [aggregatedGroups, setAggregatedGroups] = useState<BdtoolAggregatedModelGroup[]>([])
-  const [rolePresets, setRolePresets] = useState<WorkbenchRolePreset[]>(DEFAULT_ROLE_PRESETS)
   const seatWorkspace = useStore(workbench.store, (state) => state.workspaces.find((w) => w.id === seat.workspaceId))
-  const isDsh = seat.provider === 'dsh' || target?.provider === 'dsh'
   const { openContextMenu } = useContextMenu()
   const { isEnabled, externalQuickPrompts } = usePluginHost()
   const modelHubEnabled = isEnabled(PLUGIN_IDS.modelHub)
-
-  useEffect(() => {
-    if (!online || !isDsh || typeof workbench.api?.rolePresets !== 'function') return
-    let active = true
-    void workbench.api.rolePresets().then((res) => {
-      if (active && Array.isArray(res?.presets) && res.presets.length > 0) setRolePresets(res.presets)
-    }, () => {})
-    return () => { active = false }
-  }, [online, isDsh, workbench.api])
 
   useEffect(() => {
     if (!online || target?.instanceId !== 'direct-model' || !modelHubEnabled) {
@@ -868,7 +867,6 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
     return () => window.removeEventListener('bdtool:quote-to-composer', onQuote)
   }, [workbench, seat.id, readOnly])
   const permissionMode = draft.permissionMode ?? seat.permissionMode ?? legacyPermission ?? defaultPermissionMode
-  const rolePresetId = draft.rolePresetId !== undefined ? (draft.rolePresetId ?? '') : (seat.rolePresetId ?? '')
   const savedModel = baseModelSelection(target, seat.model || '')
   const model = draft.model ?? savedModel.model
   const thinkingList = allowedThinking(target, model)
@@ -913,16 +911,6 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
     edit({ model: next, thinking: allowedThinking(target, next).includes(thinking) ? thinking : '' })
   }
 
-  function changeRolePreset(next: string) {
-    const nextValue = next || null
-    edit({ rolePresetId: nextValue })
-    if (online && !readOnly && typeof workbench.updateSeat === 'function') {
-      void workbench.updateSeat(seat.id, { rolePresetId: nextValue }).catch((failure) => {
-        edit({ error: errorText(failure) })
-      })
-    }
-  }
-
   useLayoutEffect(() => {
     const field = input.current
     if (field) {
@@ -935,16 +923,13 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
     if (!canSend) return
     const attachmentIds = images.flatMap((image) => image.attachment ? [image.attachment.attachmentId] : [])
     const contextIds = contexts.flatMap((ctx) => ctx.context ? [ctx.context.contextId] : [])
-    const rolePresetToSend = isDsh && rolePresetId ? rolePresetId : undefined
     const data = { prompt: draft.prompt.trim() || undefined, model: target?.capabilities.supportsModelSelection ? model : undefined,
       thinking: target && (target.capabilities.supportsThinking || seat.thinking) ? thinking : undefined,
-      ...(rolePresetToSend ? { rolePresetId: rolePresetToSend } : {}),
       ...(target?.capabilities.supportsPermissionMode ? { permissionMode } : {}),
       attachmentIds: attachmentIds.length ? attachmentIds : undefined,
       contextIds: contextIds.length ? contextIds : undefined }
     const previous = draft.request
     const request: WorkbenchSendMessageRequest = previous && previous.prompt === data.prompt && previous.model === data.model && previous.thinking === data.thinking &&
-      previous.rolePresetId === data.rolePresetId &&
       previous.permissionMode === data.permissionMode &&
       JSON.stringify(previous.attachmentIds ?? []) === JSON.stringify(attachmentIds) &&
       JSON.stringify(previous.contextIds ?? []) === JSON.stringify(contextIds)
@@ -1269,14 +1254,6 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
             <span className="composer-meta-pill" title="思考档位由原生端控制">{managedThinking}</span>}
           {target && <PermissionPicker value={permissionMode} change={(permissionMode) => edit({ permissionMode })}
             supported={target.capabilities.supportsPermissionMode} disabled={readOnly} descriptions={target.capabilities.permissionModeDescriptions} />}
-          {isDsh && (
-            <StyledSelect variant="chip" aria-label="角色预设" value={rolePresetId} disabled={readOnly} onChange={changeRolePreset}>
-              <option value="">默认角色</option>
-              {rolePresets.map((preset) => (
-                <option key={preset.id} value={preset.id}>{preset.label}</option>
-              ))}
-            </StyledSelect>
-          )}
         </div>
         <div className="composer-buttons">
           {seat.running && !readOnly && typeof workbench.api?.enqueueInbox === 'function' && (

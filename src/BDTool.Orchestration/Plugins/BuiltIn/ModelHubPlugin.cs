@@ -84,6 +84,22 @@ public sealed class ModelHubPlugin : IWorkbenchPlugin
                 var discoveredList = discoveredProp.ValueKind == JsonValueKind.Array
                     ? discoveredProp.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.String).Select(e => e.GetString()!).ToList()
                     : current.DiscoveredModels.ToList();
+                var limitsProp = PluginHttpContext.Field(modelsBody, "modelContextLimits");
+                Dictionary<string, int>? modelContextLimits = null;
+                if (limitsProp.ValueKind == JsonValueKind.Object)
+                {
+                    modelContextLimits = new Dictionary<string, int>(StringComparer.Ordinal);
+                    foreach (var prop in limitsProp.EnumerateObject())
+                    {
+                        if (!string.IsNullOrWhiteSpace(prop.Name)
+                            && prop.Value.ValueKind == JsonValueKind.Number
+                            && prop.Value.TryGetInt32(out var limit)
+                            && limit > 0)
+                        {
+                            modelContextLimits[prop.Name.Trim()] = limit;
+                        }
+                    }
+                }
 
                 var updatedProfile = host.ModelProfiles.SaveProfile(new ModelProfileSaveRequest
                 {
@@ -100,6 +116,7 @@ public sealed class ModelHubPlugin : IWorkbenchPlugin
                     ApiKey = null,
                     EnabledModels = enabledList,
                     DiscoveredModels = discoveredList,
+                    ModelContextLimits = modelContextLimits,
                     SetActive = current.IsActive
                 });
                 host.BroadcastTargetsUpdated();

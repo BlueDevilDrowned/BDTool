@@ -163,15 +163,65 @@ public sealed class FormationPlugin : IWorkbenchPlugin
         };
     }
 
+    internal sealed record FormationMemberSpec(
+        string Role,
+        string? Provider,
+        string? InstanceId,
+        string Model,
+        string Effort,
+        string? DisplayName = null,
+        string? PermissionMode = null,
+        string? RolePresetId = null);
+
+    internal sealed record FormationCreateOutcome(
+        object Payload,
+        string FormationId,
+        WorkbenchThreadGroupDto Group,
+        List<WorkbenchSeatSessionDto> Seats,
+        string? StartupError);
+
     private static async Task<object> CreateFormationAsync(PluginHttpContext ctx, JsonElement body, CancellationToken cancellationToken)
     {
         var host = ctx.Host;
         var workspaceId = ctx.RequiredText(body, "workspaceId");
-        var workspace = host.RequireWorkspace(workspaceId);
-        var services = host.ResolveWorkspaceServices(workspaceId);
         var theme = PluginHttpContext.OptionalText(body, "theme")?.Trim();
         var requirement = PluginHttpContext.OptionalText(body, "requirement")?.Trim();
-        var objective = !string.IsNullOrWhiteSpace(theme) ? theme : (!string.IsNullOrWhiteSpace(requirement) ? requirement : "协作编队");
+        var memberElements = PluginHttpContext.Field(body, "members");
+        var members = new List<FormationMemberSpec>();
+        if (memberElements.ValueKind == JsonValueKind.Array && memberElements.GetArrayLength() > 0)
+        {
+            foreach (var item in memberElements.EnumerateArray())
+            {
+                var role = PluginHttpContext.OptionalText(item, "role")?.Trim() ?? "executor";
+                var provider = PluginHttpContext.OptionalText(item, "provider")?.Trim();
+                var inst = PluginHttpContext.OptionalText(item, "instanceId")?.Trim();
+                var model = PluginHttpContext.OptionalText(item, "model")?.Trim() ?? string.Empty;
+                var effort = PluginHttpContext.OptionalText(item, "effort")?.Trim()
+                    ?? PluginHttpContext.OptionalText(item, "thinking")?.Trim()
+                    ?? string.Empty;
+                var displayName = PluginHttpContext.OptionalText(item, "displayName")?.Trim()
+                    ?? PluginHttpContext.OptionalText(item, "title")?.Trim();
+                var permissionMode = PluginHttpContext.OptionalText(item, "permissionMode")?.Trim();
+                var roleConstraint = ReadRoleConstraint(item);
+                members.Add(new FormationMemberSpec(role, provider, inst, model, effort, displayName, permissionMode, roleConstraint));
+            }
+        }
+
+        var outcome = await CreateFormationCoreAsync(host, workspaceId, theme, requirement, members, cancellationToken).ConfigureAwait(false);
+        return outcome.Payload;
+    }
+
+    internal static async Task<FormationCreateOutcome> CreateFormationCoreAsync(
+        IPluginHostContext host,
+        string workspaceId,
+        string? theme,
+        string? requirement,
+        IReadOnlyList<FormationMemberSpec>? requestedMembers,
+        CancellationToken cancellationToken)
+    {
+        var workspace = host.RequireWorkspace(workspaceId);
+        var services = host.ResolveWorkspaceServices(workspaceId);
+        var objective = !string.IsNullOrWhiteSpace(theme) ? theme.Trim() : (!string.IsNullOrWhiteSpace(requirement) ? requirement.Trim() : "协作编队");
         var formationId = "fmt-" + Guid.NewGuid().ToString("N")[..12];
 
         var createRes = await services.Formation.CreateFormationAsync(new CreateFormationRequest
@@ -186,25 +236,14 @@ public sealed class FormationPlugin : IWorkbenchPlugin
             throw new InvalidOperationException(createRes.Errors.FirstOrDefault()?.Message ?? "创建编队失败");
         }
 
-        var memberElements = PluginHttpContext.Field(body, "members");
-        var members = new List<(string Role, string InstanceId, string Model, string Effort)>();
-        if (memberElements.ValueKind == JsonValueKind.Array && memberElements.GetArrayLength() > 0)
-        {
-            foreach (var item in memberElements.EnumerateArray())
-            {
-                var role = PluginHttpContext.OptionalText(item, "role") ?? "executor";
-                var inst = PluginHttpContext.OptionalText(item, "instanceId") ?? AgentWorkbenchService.DirectModelBackendId;
-                var model = PluginHttpContext.OptionalText(item, "model") ?? string.Empty;
-                var effort = PluginHttpContext.OptionalText(item, "effort") ?? string.Empty;
-                members.Add((role, inst, model, effort));
-            }
-        }
-        else
-        {
-            members.Add(("coordinator", AgentWorkbenchService.DirectModelBackendId, string.Empty, string.Empty));
-            members.Add(("executor", AgentWorkbenchService.DirectModelBackendId, string.Empty, string.Empty));
-            members.Add(("reviewer", AgentWorkbenchService.DirectModelBackendId, string.Empty, string.Empty));
-        }
+        var members = requestedMembers is { Count: > 0 }
+            ? requestedMembers.ToList()
+            :
+            [
+                new FormationMemberSpec("coordinator", null, AgentWorkbenchService.DirectModelBackendId, string.Empty, string.Empty),
+                new FormationMemberSpec("executor", null, AgentWorkbenchService.DirectModelBackendId, string.Empty, string.Empty),
+                new FormationMemberSpec("reviewer", null, AgentWorkbenchService.DirectModelBackendId, string.Empty, string.Empty)
+            ];
 
         var now = DateTimeOffset.UtcNow;
         var groupId = "grp-" + formationId;
@@ -218,12 +257,19 @@ public sealed class FormationPlugin : IWorkbenchPlugin
             for (var i = 0; i < members.Count; i++)
             {
                 var m = members[i];
-                var (provider, instanceId) = WorkbenchWorkspaceStore.MapBackendToWire(m.InstanceId);
+                var (provider, instanceId) = ResolveWireProviderAndInstance(
+                    m.Provider,
+                    m.InstanceId,
+                    "dsh",
+                    AgentWorkbenchService.DirectModelBackendId);
+                var backendId = WorkbenchWorkspaceStore.MapWireToBackend(provider, instanceId);
                 var roleLabel = RoleLabel(m.Role);
-                var seatTitle = $"{roleLabel} · {objective}";
+                var seatTitle = !string.IsNullOrWhiteSpace(m.DisplayName) ? m.DisplayName : $"{roleLabel} · {objective}";
                 var (profId, _) = host.ResolveModelSelection(m.Model, null);
-                var defaultPermission = WorkbenchWorkspaceStore.MapWireToPermission(host.WorkspaceStore.ReadPreferences().DefaultPermissionMode);
-                var session = host.AgentWorkbench.CreateSession(workspace.RootPath, seatTitle, m.InstanceId, profId ?? string.Empty, defaultPermission);
+                var prefPerm = host.WorkspaceStore.ReadPreferences().DefaultPermissionMode;
+                var effectivePermWire = m.PermissionMode is "ask" or "auto" or "full" ? m.PermissionMode : prefPerm;
+                var defaultPermission = WorkbenchWorkspaceStore.MapWireToPermission(effectivePermWire);
+                var session = host.AgentWorkbench.CreateSession(workspace.RootPath, seatTitle, backendId, profId ?? string.Empty, defaultPermission);
                 var memberId = $"{m.Role}:{i + 1}";
                 var seat = new WorkbenchSeatSessionDto(
                     session.SessionId,
@@ -245,7 +291,8 @@ public sealed class FormationPlugin : IWorkbenchPlugin
                     false,
                     0,
                     now,
-                    now);
+                    now,
+                    RolePresetId: m.RolePresetId);
                 host.WorkspaceStore.SaveSeat(seat);
                 seats.Add(seat);
                 memberSummaries.Add(new
@@ -259,7 +306,9 @@ public sealed class FormationPlugin : IWorkbenchPlugin
                     effort = m.Effort,
                     sessionId = seat.Id,
                     dispatchMode = "session",
-                    running = false
+                    running = false,
+                    rolePresetId = seat.RolePresetId,
+                    roleConstraint = seat.RolePresetId
                 });
             }
         }
@@ -297,7 +346,7 @@ public sealed class FormationPlugin : IWorkbenchPlugin
             }
         }
 
-        return new
+        var payload = new
         {
             formation = new
             {
@@ -320,6 +369,8 @@ public sealed class FormationPlugin : IWorkbenchPlugin
             seats,
             startupError
         };
+
+        return new FormationCreateOutcome(payload, formationId, group, seats, startupError);
     }
 
     private async Task<object> UpdateFormationAsync(
@@ -371,6 +422,7 @@ public sealed class FormationPlugin : IWorkbenchPlugin
                 var model = PluginHttpContext.OptionalText(item, "model")?.Trim();
                 var effort = PluginHttpContext.OptionalText(item, "effort")?.Trim();
                 var permissionMode = PluginHttpContext.OptionalText(item, "permissionMode")?.Trim();
+                var hasRoleConstraintPatch = TryReadRoleConstraintPatch(item, out var roleConstraintPatch);
 
                 var existing = existingSeats.FirstOrDefault(s =>
                     (!string.IsNullOrWhiteSpace(sessionId) && string.Equals(s.Id, sessionId, StringComparison.Ordinal)) ||
@@ -400,6 +452,7 @@ public sealed class FormationPlugin : IWorkbenchPlugin
                         Model = model ?? existing.Model,
                         Thinking = effort ?? existing.Thinking,
                         PermissionMode = permissionMode is "ask" or "auto" or "full" ? permissionMode : existing.PermissionMode,
+                        RolePresetId = hasRoleConstraintPatch ? roleConstraintPatch : existing.RolePresetId,
                         UpdatedAt = DateTimeOffset.UtcNow
                     };
                     lock (host.SeatGate)
@@ -410,10 +463,12 @@ public sealed class FormationPlugin : IWorkbenchPlugin
                 }
                 else
                 {
-                    var backendId = !string.IsNullOrWhiteSpace(instInput)
-                        ? WorkbenchWorkspaceStore.MapWireToBackend(providerInput ?? "dsh", instInput)
-                        : AgentWorkbenchService.DirectModelBackendId;
-                    var (provider, instanceId) = WorkbenchWorkspaceStore.MapBackendToWire(backendId);
+                    var (provider, instanceId) = ResolveWireProviderAndInstance(
+                        providerInput,
+                        instInput,
+                        "dsh",
+                        AgentWorkbenchService.DirectModelBackendId);
+                    var backendId = WorkbenchWorkspaceStore.MapWireToBackend(provider, instanceId);
                     var seatTitle = !string.IsNullOrWhiteSpace(displayName) ? displayName : $"{RoleLabel(role)} · {effectiveTitle}";
                     var (profId, _) = host.ResolveModelSelection(model, null);
                     var defaultPerm = WorkbenchWorkspaceStore.MapWireToPermission(permissionMode ?? host.WorkspaceStore.ReadPreferences().DefaultPermissionMode);
@@ -440,7 +495,8 @@ public sealed class FormationPlugin : IWorkbenchPlugin
                         false,
                         0,
                         now,
-                        now);
+                        now,
+                        RolePresetId: roleConstraintPatch);
                     lock (host.SeatGate)
                     {
                         host.WorkspaceStore.SaveSeat(newSeat);
@@ -498,17 +554,27 @@ public sealed class FormationPlugin : IWorkbenchPlugin
         var workspace = host.RequireWorkspace(group.WorkspaceId);
         var services = host.ResolveWorkspaceServices(workspace.Id);
         var role = (PluginHttpContext.OptionalText(body, "role")?.Trim() ?? "executor").ToLowerInvariant();
-        var instInput = PluginHttpContext.OptionalText(body, "instanceId")?.Trim() ?? AgentWorkbenchService.DirectModelBackendId;
+        var providerInput = PluginHttpContext.OptionalText(body, "provider")?.Trim();
+        var instInput = PluginHttpContext.OptionalText(body, "instanceId")?.Trim();
         var model = PluginHttpContext.OptionalText(body, "model")?.Trim() ?? string.Empty;
-        var effort = PluginHttpContext.OptionalText(body, "effort")?.Trim() ?? string.Empty;
+        var effort = PluginHttpContext.OptionalText(body, "effort")?.Trim()
+            ?? PluginHttpContext.OptionalText(body, "thinking")?.Trim()
+            ?? string.Empty;
         var permissionMode = PluginHttpContext.OptionalText(body, "permissionMode")?.Trim();
-        var displayName = PluginHttpContext.OptionalText(body, "displayName")?.Trim();
+        var displayName = PluginHttpContext.OptionalText(body, "displayName")?.Trim()
+            ?? PluginHttpContext.OptionalText(body, "title")?.Trim();
+        var roleConstraint = ReadRoleConstraint(body);
 
-        var (provider, instanceId) = WorkbenchWorkspaceStore.MapBackendToWire(instInput);
+        var (provider, instanceId) = ResolveWireProviderAndInstance(
+            providerInput,
+            instInput,
+            "dsh",
+            AgentWorkbenchService.DirectModelBackendId);
+        var backendId = WorkbenchWorkspaceStore.MapWireToBackend(provider, instanceId);
         var seatTitle = !string.IsNullOrWhiteSpace(displayName) ? displayName : $"{RoleLabel(role)} · {group.Title}";
         var (profId, _) = host.ResolveModelSelection(model, null);
         var defaultPerm = WorkbenchWorkspaceStore.MapWireToPermission(permissionMode ?? host.WorkspaceStore.ReadPreferences().DefaultPermissionMode);
-        var session = host.AgentWorkbench.CreateSession(workspace.RootPath, seatTitle, instInput, profId ?? string.Empty, defaultPerm);
+        var session = host.AgentWorkbench.CreateSession(workspace.RootPath, seatTitle, backendId, profId ?? string.Empty, defaultPerm);
         var memberId = $"{role}:{Guid.NewGuid().ToString("N")[..4]}";
         var now = DateTimeOffset.UtcNow;
         var seat = new WorkbenchSeatSessionDto(
@@ -531,7 +597,8 @@ public sealed class FormationPlugin : IWorkbenchPlugin
             false,
             0,
             now,
-            now);
+            now,
+            RolePresetId: roleConstraint);
 
         lock (host.SeatGate)
         {
@@ -586,6 +653,7 @@ public sealed class FormationPlugin : IWorkbenchPlugin
             var model = PluginHttpContext.OptionalText(body, "model");
             var effort = PluginHttpContext.OptionalText(body, "effort") ?? PluginHttpContext.OptionalText(body, "thinking");
             var permissionMode = PluginHttpContext.OptionalText(body, "permissionMode")?.Trim();
+            var hasRoleConstraintPatch = TryReadRoleConstraintPatch(body, out var roleConstraintPatch);
 
             var nextBackend = ResolveWireProviderAndInstance(providerInput, instInput, target.Provider, target.InstanceId);
             if (host.IsTurnRunning(target.Id) && (nextBackend.Provider != target.Provider || nextBackend.InstanceId != target.InstanceId))
@@ -608,6 +676,7 @@ public sealed class FormationPlugin : IWorkbenchPlugin
                 Model = model is not null ? model.Trim() : target.Model,
                 Thinking = effort is not null ? effort.Trim() : target.Thinking,
                 PermissionMode = permissionMode is "ask" or "auto" or "full" ? permissionMode : target.PermissionMode,
+                RolePresetId = hasRoleConstraintPatch ? roleConstraintPatch : target.RolePresetId,
                 UpdatedAt = DateTimeOffset.UtcNow
             };
             host.WorkspaceStore.SaveSeat(updatedSeat);
@@ -667,19 +736,7 @@ public sealed class FormationPlugin : IWorkbenchPlugin
         }
 
         var seats = host.WorkspaceStore.ListSeats(group.Id);
-        var members = seats.Select(s => new
-        {
-            id = s.FormationMemberId ?? s.Id,
-            role = s.FormationMemberId?.Split(':')[0] ?? "executor",
-            displayName = s.Title,
-            instanceId = s.InstanceId,
-            provider = s.Provider,
-            model = s.Model,
-            effort = s.Thinking,
-            sessionId = s.Id,
-            dispatchMode = "session",
-            running = host.IsTurnRunning(s.Id) || s.Running
-        }).ToList();
+        var members = seats.Select(s => BuildMemberSummaryObject(host, s)).ToList();
         return new
         {
             formation = new
@@ -786,8 +843,52 @@ public sealed class FormationPlugin : IWorkbenchPlugin
         permissionMode = s.PermissionMode,
         sessionId = s.Id,
         dispatchMode = "session",
-        running = host.IsTurnRunning(s.Id) || s.Running
+        running = host.IsTurnRunning(s.Id) || s.Running,
+        rolePresetId = s.RolePresetId,
+        roleConstraint = s.RolePresetId
     };
+
+    private static string? ReadRoleConstraint(JsonElement body)
+    {
+        TryReadRoleConstraintPatch(body, out var value);
+        return value;
+    }
+
+    private static bool TryReadRoleConstraintPatch(JsonElement body, out string? normalizedValue)
+    {
+        normalizedValue = null;
+        if (body.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        JsonElement prop;
+        if (!body.TryGetProperty("rolePresetId", out prop) && !body.TryGetProperty("roleConstraint", out prop))
+        {
+            return false;
+        }
+
+        if (prop.ValueKind == JsonValueKind.Null)
+        {
+            normalizedValue = null;
+            return true;
+        }
+
+        if (prop.ValueKind != JsonValueKind.String)
+        {
+            return false;
+        }
+
+        var trimmed = prop.GetString()?.Trim();
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            normalizedValue = null;
+            return true;
+        }
+
+        normalizedValue = RolePresetCatalog.FindById(trimmed)?.Id ?? trimmed;
+        return true;
+    }
 
     private static string RoleLabel(string role) => role.ToLowerInvariant() switch
     {
@@ -843,7 +944,8 @@ public sealed class FormationPlugin : IWorkbenchPlugin
         foreach (var s in seats)
         {
             var role = s.FormationMemberId?.Split(':')[0] ?? "executor";
-            sb.AppendLine($"- {s.Title} (role={role}, seatId=`{s.Id}`, model=`{s.Model}`)");
+            var constraint = !string.IsNullOrWhiteSpace(s.RolePresetId) ? $", roleConstraint=`{s.RolePresetId}`" : string.Empty;
+            sb.AppendLine($"- {s.Title} (role={role}, seatId=`{s.Id}`, model=`{s.Model}`{constraint})");
         }
         sb.AppendLine();
         sb.AppendLine("用户需求：");

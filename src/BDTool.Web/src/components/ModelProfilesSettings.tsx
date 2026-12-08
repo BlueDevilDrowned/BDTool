@@ -35,12 +35,23 @@ const providerLabels: Record<string, string> = {
   codexCli: 'Codex CLI',
   claudeCli: 'Claude Code CLI',
   acpCli: 'Custom ACP CLI',
+  openCodeCli: 'OpenCode CLI',
 }
 
 function normalizeKind(kind: BdtoolModelProfile['providerKind']): ModelProviderKind {
   if (typeof kind === 'string') return kind as ModelProviderKind
-  const map: ModelProviderKind[] = ['openAiCompatible', 'openAiResponses', 'anthropic', 'gemini', 'codexCli', 'claudeCli', 'acpCli']
+  const map: ModelProviderKind[] = ['openAiCompatible', 'openAiResponses', 'anthropic', 'gemini', 'codexCli', 'claudeCli', 'acpCli', 'openCodeCli']
   return map[kind] ?? 'openAiCompatible'
+}
+
+export function formatContextLimit(tokens?: number): string {
+  if (!tokens || !Number.isFinite(tokens) || tokens <= 0) return ''
+  if (tokens >= 1_000_000) {
+    const m = tokens / 1_000_000
+    return `${Number.isInteger(m) ? m : m.toFixed(1)}M`
+  }
+  if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}k`
+  return String(tokens)
 }
 
 function effectiveEnabled(profile: BdtoolModelProfile): string[] {
@@ -65,6 +76,7 @@ export function ModelProfilesSettings({ workspaceId, onProfilesChanged }: { work
   const [updatingModelsId, setUpdatingModelsId] = useState('')
   const [expandedModelIds, setExpandedModelIds] = useState<Record<string, boolean>>({})
   const [customModelInputs, setCustomModelInputs] = useState<Record<string, string>>({})
+  const [contextLimitInputs, setContextLimitInputs] = useState<Record<string, string>>({})
   const [probeResult, setProbeResult] = useState<BdtoolModelProbeResult | null>(null)
   const [syncMessage, setSyncMessage] = useState('')
   const [error, setError] = useState('')
@@ -99,12 +111,12 @@ export function ModelProfilesSettings({ workspaceId, onProfilesChanged }: { work
   useEffect(() => { void load() }, [load])
 
   const aggregatedSummary = useMemo(() => {
-    const entries: Array<{ profileId: string; profileName: string; modelId: string }> = []
+    const entries: Array<{ profileId: string; profileName: string; modelId: string; contextLimit?: number }> = []
     for (const p of profiles) {
       const kind = normalizeKind(p.providerKind)
-      if (kind === 'codexCli' || kind === 'claudeCli' || kind === 'acpCli') continue
+      if (kind === 'codexCli' || kind === 'claudeCli' || kind === 'acpCli' || kind === 'openCodeCli') continue
       for (const m of effectiveEnabled(p)) {
-        entries.push({ profileId: p.id, profileName: p.displayName, modelId: m })
+        entries.push({ profileId: p.id, profileName: p.displayName, modelId: m, contextLimit: p.modelContextLimits?.[m] })
       }
     }
     return entries
@@ -183,11 +195,21 @@ export function ModelProfilesSettings({ workspaceId, onProfilesChanged }: { work
     }
   }
 
-  async function saveModelsForProfile(profile: BdtoolModelProfile, nextEnabled: string[], nextDiscovered?: string[]) {
+  async function saveModelsForProfile(
+    profile: BdtoolModelProfile,
+    nextEnabled: string[],
+    nextDiscovered?: string[],
+    nextContextLimits?: Record<string, number>,
+  ) {
     setUpdatingModelsId(profile.id)
     setError('')
     try {
-      const res = await bdtoolApi.updateProfileModels(profile.id, nextEnabled, nextDiscovered ?? profile.discoveredModels)
+      const res = await bdtoolApi.updateProfileModels(
+        profile.id,
+        nextEnabled,
+        nextDiscovered ?? profile.discoveredModels,
+        nextContextLimits,
+      )
       setProfiles(res.profiles)
       setActiveId(res.activeProfileId)
       onProfilesChanged?.()
@@ -196,6 +218,23 @@ export function ModelProfilesSettings({ workspaceId, onProfilesChanged }: { work
     } finally {
       setUpdatingModelsId('')
     }
+  }
+
+  async function saveModelContextLimit(profile: BdtoolModelProfile, targetModel: string) {
+    const key = `${profile.id}::${targetModel}`
+    const raw = (contextLimitInputs[key] ?? '').trim()
+    const nextLimits: Record<string, number> = { ...(profile.modelContextLimits ?? {}) }
+    if (!raw) {
+      delete nextLimits[targetModel]
+    } else {
+      const parsed = Number(raw)
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        setError('上下文上限请输入正整数（单位 tokens，例如 128000）')
+        return
+      }
+      nextLimits[targetModel] = Math.round(parsed)
+    }
+    await saveModelsForProfile(profile, effectiveEnabled(profile), profile.discoveredModels, nextLimits)
   }
 
   async function toggleModel(profile: BdtoolModelProfile, targetModel: string) {
@@ -300,11 +339,14 @@ export function ModelProfilesSettings({ workspaceId, onProfilesChanged }: { work
         <p className="muted">尚未启用任何直连模型；添加 API Key 并勾选需要启用的模型后，将自动出现在对话左下角模型选择器中。</p>
       ) : (
         <div className="bdtool-chip-list">
-          {aggregatedSummary.map((entry) => (
-            <span key={`${entry.profileId}:${entry.modelId}`} className="bdtool-badge ready">
-              {entry.modelId} · {entry.profileName}
-            </span>
-          ))}
+          {aggregatedSummary.map((entry) => {
+            const limitBadge = formatContextLimit(entry.contextLimit)
+            return (
+              <span key={`${entry.profileId}:${entry.modelId}`} className="bdtool-badge ready">
+                {entry.modelId} · {entry.profileName}{limitBadge ? ` · ${limitBadge}` : ''}
+              </span>
+            )
+          })}
         </div>
       )}
     </div>
@@ -385,11 +427,46 @@ export function ModelProfilesSettings({ workspaceId, onProfilesChanged }: { work
                     <div className="bdtool-model-grid">
                       {candidates.map((m) => {
                         const checked = enabled.includes(m)
+                        const limit = p.modelContextLimits?.[m]
+                        const limitLabel = formatContextLimit(limit)
+                        const inputKey = `${p.id}::${m}`
+                        const inputValue = contextLimitInputs[inputKey] ?? (limit != null ? String(limit) : '')
                         return (
-                          <label key={m} className={`bdtool-model-toggle ${checked ? 'checked' : ''}`}>
-                            <input type="checkbox" checked={checked} disabled={busyModels} onChange={() => void toggleModel(p, m)} />
-                            <span className="mono truncate" title={m}>{m}</span>
-                          </label>
+                          <div key={m} className={`bdtool-model-row ${checked ? 'checked' : ''}`}>
+                            <label className={`bdtool-model-toggle ${checked ? 'checked' : ''}`}>
+                              <input type="checkbox" checked={checked} disabled={busyModels} onChange={() => void toggleModel(p, m)} />
+                              <span className="mono truncate" title={m}>{m}</span>
+                            </label>
+                            <div className="bdtool-model-limit-controls">
+                              {limitLabel && <span className="bdtool-badge bdtool-context-limit-badge" title={`上下文上限 ${limit?.toLocaleString()} tokens`}>{limitLabel}</span>}
+                              <input
+                                type="number"
+                                min={1024}
+                                step={1000}
+                                className="bdtool-model-limit-input mono"
+                                aria-label={`${m} 上下文上限`}
+                                placeholder="tokens"
+                                disabled={busyModels}
+                                value={inputValue}
+                                onChange={(e) => setContextLimitInputs((prev) => ({ ...prev, [inputKey]: e.target.value }))}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault()
+                                    void saveModelContextLimit(p, m)
+                                  }
+                                }}
+                              />
+                              <button
+                                type="button"
+                                className="text-button"
+                                aria-label={`保存 ${m} 上下文上限`}
+                                disabled={busyModels}
+                                onClick={() => void saveModelContextLimit(p, m)}
+                              >
+                                保存
+                              </button>
+                            </div>
+                          </div>
                         )
                       })}
                     </div>
