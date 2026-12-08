@@ -2,7 +2,7 @@
 
 **BDTool** 是面向 Unity 工程与 AI 编程协作的本地工具链与桌面工作台（**BDTool Studio**）。项目将受控的本地 Workspace、Git、Unity Editor 双向桥接、多智能体编队（Formation）、CLI / stdio MCP 服务以及基于 WebView2 + React 的 AI 对话工作台整合在同一套契约驱动架构中。
 
-> **当前版本**：`v1.3.12`（里程碑 `M8.1` · 公共契约 `1.0.0` · 内置 Unity 插件 `0.3.3`）
+> **当前版本**：`v1.4.0`（里程碑 `M8.1` · 公共契约 `1.0.0` · 内置 Unity 插件 `0.3.3`）
 
 ---
 
@@ -122,6 +122,6 @@ dotnet run --project src/BDTool.Mcp/BDTool.Mcp.csproj -- serve --project <UnityP
 
 ## 文档索引
 
-- 阶段计划与最新演进：[`docs/plans/`](docs/plans/)（最新：[`Stage 29 计划`](docs/plans/2026-12-08-bdtool-stage29-personal-workbench-and-gateway-evolution-plan.md) · 近期：[`Stage 28 计划`](docs/plans/2026-12-07-bdtool-stage28-flexible-chat-and-audit-fixes-plan.md)）
+- 阶段计划与最新演进：[`docs/plans/`](docs/plans/)（最新：[`Stage 30 (v1.4.0) 计划`](docs/plans/2026-12-08-bdtool-stage30-v140-opencode-inspired-workbench-and-architecture-plan.md) · 近期：[`Stage 29 计划`](docs/plans/2026-12-08-bdtool-stage29-personal-workbench-and-gateway-evolution-plan.md) · [`Stage 28 计划`](docs/plans/2026-12-07-bdtool-stage28-flexible-chat-and-audit-fixes-plan.md)）
 - 架构决策记录（ADR）：[`docs/support/decisions/`](docs/support/decisions/)
 - 交接与历史支持资料：[`docs/handoffs/`](docs/handoffs/)、[`docs/support/README.md`](docs/support/README.md)

@@ -33,6 +33,10 @@ namespace BDTool.Contracts.Jobs
         public ProofData? Proof { get; set; }
         public Dictionary<string, string> Metadata { get; set; } = new Dictionary<string, string>(StringComparer.Ordinal);
         public int Revision { get; set; } = 1;
+        public int? HostProcessId { get; set; }
+        public string? HostProcessStartTimeUtc { get; set; }
+        public bool Reconciled { get; set; }
+        public string ReconcileNote { get; set; } = string.Empty;
     }
 
     /// <summary>Job 分页查询条件。</summary>

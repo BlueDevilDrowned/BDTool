@@ -34,6 +34,7 @@ public sealed class WorkbenchWorkspaceStore
     private readonly object _gate = new();
     private readonly string _rootDir;
     private readonly string _stateFile;
+    private readonly string _permissionRulesFile;
     private readonly string _transcriptsDir;
     private readonly string _attachmentsDir;
     private readonly string _contextsDir;
@@ -45,12 +46,14 @@ public sealed class WorkbenchWorkspaceStore
     private readonly Dictionary<string, SeatTranscriptState> _transcripts = new(StringComparer.Ordinal);
     private readonly Dictionary<string, AttachmentRecord> _attachments = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ContextRecord> _contexts = new(StringComparer.Ordinal);
+    private List<ToolPermissionRule> _permissionRules = [];
     private WorkbenchPreferencesDto _preferences;
 
     public WorkbenchWorkspaceStore(string? storageRoot = null)
     {
         _rootDir = BDToolDataPaths.ResolveWorkbenchDirectory(storageRoot);
         _stateFile = Path.Combine(_rootDir, "topology.json");
+        _permissionRulesFile = Path.Combine(_rootDir, "permission-rules.json");
         _transcriptsDir = Path.Combine(_rootDir, "transcripts");
         _attachmentsDir = Path.Combine(_rootDir, "attachments");
         _contextsDir = Path.Combine(_rootDir, "contexts");
@@ -1177,6 +1180,8 @@ public sealed class WorkbenchWorkspaceStore
 
     private void LoadFromDisk()
     {
+        LoadPermissionRulesLocked();
+
         if (!File.Exists(_stateFile))
         {
             return;
@@ -1474,6 +1479,763 @@ public sealed class WorkbenchWorkspaceStore
         return sb.Length == 0 ? "default" : sb.ToString();
     }
 
+    #region Stage 30: Permission Rules, Session Inbox, Fork/Revert & Shadow Patches
+
+    public List<ToolPermissionRule> ListPermissionRules()
+    {
+        lock (_gate)
+        {
+            return _permissionRules.Select(ClonePermissionRule).ToList();
+        }
+    }
+
+    public List<ToolPermissionRule> SavePermissionRules(IReadOnlyList<ToolPermissionRule> rules)
+    {
+        ArgumentNullException.ThrowIfNull(rules);
+        var now = DateTimeOffset.UtcNow;
+        var normalized = new List<ToolPermissionRule>(rules.Count);
+        foreach (var raw in rules)
+        {
+            if (raw is null) continue;
+            normalized.Add(new ToolPermissionRule
+            {
+                RuleId = string.IsNullOrWhiteSpace(raw.RuleId) ? "rule-" + Guid.NewGuid().ToString("N")[..12] : raw.RuleId.Trim(),
+                OperationPattern = string.IsNullOrWhiteSpace(raw.OperationPattern) ? "*" : raw.OperationPattern.Trim(),
+                ResourcePattern = string.IsNullOrWhiteSpace(raw.ResourcePattern) ? "*" : raw.ResourcePattern.Trim().Replace('\\', '/'),
+                Decision = raw.Decision,
+                Scope = string.IsNullOrWhiteSpace(raw.Scope) ? "global" : raw.Scope.Trim(),
+                Description = raw.Description?.Trim() ?? string.Empty,
+                CreatedAtUtc = raw.CreatedAtUtc == default ? now : raw.CreatedAtUtc
+            });
+        }
+
+        lock (_gate)
+        {
+            _permissionRules = normalized;
+            var temp = _permissionRulesFile + ".tmp";
+            File.WriteAllText(temp, JsonSerializer.Serialize(_permissionRules, WorkbenchJson.Options), new UTF8Encoding(false));
+            File.Move(temp, _permissionRulesFile, overwrite: true);
+            return _permissionRules.Select(ClonePermissionRule).ToList();
+        }
+    }
+
+    public List<WorkbenchSessionInboxItem> ListInbox(string seatId)
+    {
+        lock (_gate)
+        {
+            var transcript = GetTranscriptLocked(seatId);
+            transcript.Inbox ??= [];
+            return transcript.Inbox.Select(CloneInboxItem).ToList();
+        }
+    }
+
+    public WorkbenchSessionInboxItem EnqueueInbox(string seatId, WorkbenchSessionInboxItem item)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        lock (_gate)
+        {
+            var transcript = GetTranscriptLocked(seatId);
+            transcript.Inbox ??= [];
+            if (!string.IsNullOrWhiteSpace(item.ClientRequestId))
+            {
+                var existing = transcript.Inbox.FirstOrDefault(x => string.Equals(x.ClientRequestId, item.ClientRequestId, StringComparison.Ordinal));
+                if (existing is not null)
+                {
+                    return CloneInboxItem(existing);
+                }
+            }
+
+            var saved = new WorkbenchSessionInboxItem
+            {
+                InboxId = string.IsNullOrWhiteSpace(item.InboxId) ? "inb-" + Guid.NewGuid().ToString("N")[..12] : item.InboxId.Trim(),
+                SeatId = seatId,
+                ClientRequestId = string.IsNullOrWhiteSpace(item.ClientRequestId) ? "inb-" + Guid.NewGuid().ToString("N")[..12] : item.ClientRequestId.Trim(),
+                Prompt = item.Prompt ?? string.Empty,
+                Mode = string.IsNullOrWhiteSpace(item.Mode) ? "queue" : item.Mode.Trim(),
+                Status = string.IsNullOrWhiteSpace(item.Status) ? "queued" : item.Status.Trim(),
+                CreatedAtUtc = item.CreatedAtUtc == default ? DateTimeOffset.UtcNow : item.CreatedAtUtc
+            };
+            transcript.Inbox.Add(saved);
+            SaveTranscriptLocked(seatId, transcript);
+            return CloneInboxItem(saved);
+        }
+    }
+
+    public bool RemoveInbox(string seatId, string inboxId)
+    {
+        lock (_gate)
+        {
+            var transcript = GetTranscriptLocked(seatId);
+            transcript.Inbox ??= [];
+            var removed = transcript.Inbox.RemoveAll(x => string.Equals(x.InboxId, inboxId, StringComparison.Ordinal)) > 0;
+            if (removed)
+            {
+                SaveTranscriptLocked(seatId, transcript);
+            }
+
+            return removed;
+        }
+    }
+
+    public WorkbenchSessionInboxItem? PopNextInbox(string seatId)
+    {
+        lock (_gate)
+        {
+            var transcript = GetTranscriptLocked(seatId);
+            transcript.Inbox ??= [];
+            if (transcript.Inbox.Count == 0)
+            {
+                return null;
+            }
+
+            var next = transcript.Inbox[0];
+            transcript.Inbox.RemoveAt(0);
+            SaveTranscriptLocked(seatId, transcript);
+            return CloneInboxItem(next);
+        }
+    }
+
+    public List<WorkbenchTranscriptItemDto> ForkSeatTranscript(
+        string sourceSeatId,
+        string newSeatId,
+        string? upToTurnId)
+    {
+        lock (_gate)
+        {
+            var source = GetTranscriptLocked(sourceSeatId);
+            var sourceItems = source.Items;
+
+            int takeCount;
+            if (string.IsNullOrWhiteSpace(upToTurnId))
+            {
+                takeCount = sourceItems.Count;
+            }
+            else
+            {
+                var lastMatchIndex = -1;
+                for (var i = 0; i < sourceItems.Count; i++)
+                {
+                    if (string.Equals(sourceItems[i].TurnId, upToTurnId, StringComparison.Ordinal)
+                        || string.Equals(sourceItems[i].ItemId, upToTurnId, StringComparison.Ordinal))
+                    {
+                        lastMatchIndex = i;
+                    }
+                }
+
+                if (lastMatchIndex < 0)
+                {
+                    throw new KeyNotFoundException("未找到指定的对话轮次：" + upToTurnId);
+                }
+
+                takeCount = lastMatchIndex + 1;
+            }
+
+            var forkedState = new SeatTranscriptState();
+            long seq = 0;
+            for (var i = 0; i < takeCount; i++)
+            {
+                var srcItem = sourceItems[i];
+                forkedState.Items.Add(srcItem with
+                {
+                    SeatId = newSeatId,
+                    Seq = ++seq
+                });
+            }
+
+            forkedState.WatermarkSeq = seq;
+            _transcripts[newSeatId] = forkedState;
+            SaveTranscriptLocked(newSeatId, forkedState);
+            return forkedState.Items.ToList();
+        }
+    }
+
+    public (int RemovedCount, int RemainingUserTurns, List<WorkbenchTranscriptItemDto> RemovedItems, List<WorkbenchTranscriptItemDto> RemainingItems)
+        TruncateSeatTranscriptFromTurn(string seatId, string turnId)
+    {
+        if (string.IsNullOrWhiteSpace(turnId))
+        {
+            throw new ArgumentException("turnId 不能为空", nameof(turnId));
+        }
+
+        lock (_gate)
+        {
+            var transcript = GetTranscriptLocked(seatId);
+            var cutIndex = transcript.Items.FindIndex(item =>
+                string.Equals(item.TurnId, turnId, StringComparison.Ordinal)
+                || string.Equals(item.ItemId, turnId, StringComparison.Ordinal));
+            if (cutIndex < 0)
+            {
+                throw new KeyNotFoundException("未找到指定的对话轮次：" + turnId);
+            }
+
+            var removed = transcript.Items.Skip(cutIndex).ToList();
+            var remaining = transcript.Items.Take(cutIndex).ToList();
+            transcript.Items = remaining;
+
+            var removedTurnIds = removed
+                .Select(i => i.TurnId)
+                .Where(t => !string.IsNullOrWhiteSpace(t))
+                .ToHashSet(StringComparer.Ordinal);
+            if (transcript.Plan is not null && removedTurnIds.Contains(transcript.Plan.TurnId))
+            {
+                transcript.Plan = null;
+            }
+
+            if (transcript.Receipts.Count > 0)
+            {
+                transcript.Receipts.RemoveAll(r => !string.IsNullOrWhiteSpace(r.TurnId) && removedTurnIds.Contains(r.TurnId));
+            }
+
+            SaveTranscriptLocked(seatId, transcript);
+            var remainingUserTurns = remaining.Count(i => string.Equals(i.Kind, "userMessage", StringComparison.Ordinal));
+            return (removed.Count, remainingUserTurns, removed, remaining);
+        }
+    }
+
+    public List<WorkbenchShadowPatchRecord> ListShadowPatches(string workspaceId)
+    {
+        var ws = FindWorkspace(workspaceId) ?? throw new KeyNotFoundException("工作区不存在");
+        if (string.IsNullOrWhiteSpace(ws.RootPath) || !Directory.Exists(ws.RootPath))
+        {
+            return [];
+        }
+
+        var root = PathPolicy.NormalizeProjectRoot(ws.RootPath);
+        var patchesDir = PathPolicy.ResolveRelativePath(root, ".bdtool/state/patches");
+        PathPolicy.EnsureNoReparsePoint(root, patchesDir);
+        if (!Directory.Exists(patchesDir))
+        {
+            return [];
+        }
+
+        var list = new List<WorkbenchShadowPatchRecord>();
+        foreach (var file in Directory.EnumerateFiles(patchesDir, "*.json", SearchOption.TopDirectoryOnly))
+        {
+            try
+            {
+                PathPolicy.EnsureNoReparsePoint(root, file);
+                var record = JsonSerializer.Deserialize<WorkbenchShadowPatchRecord>(File.ReadAllText(file, Encoding.UTF8), WorkbenchJson.Options);
+                if (record is not null && !string.IsNullOrWhiteSpace(record.PatchId))
+                {
+                    list.Add(record);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or PathPolicyException)
+            {
+            }
+        }
+
+        list.Sort((a, b) => b.CreatedAtUtc.CompareTo(a.CreatedAtUtc));
+        return list;
+    }
+
+    public WorkbenchShadowPatchRecord SaveShadowPatch(
+        string workspaceId,
+        string? seatId,
+        string title,
+        string unifiedDiff,
+        IReadOnlyList<string>? targetFiles = null)
+    {
+        var ws = FindWorkspace(workspaceId) ?? throw new KeyNotFoundException("工作区不存在");
+        if (string.IsNullOrWhiteSpace(unifiedDiff))
+        {
+            throw new ArgumentException("unifiedDiff 不能为空", nameof(unifiedDiff));
+        }
+
+        var root = PathPolicy.NormalizeProjectRoot(ws.RootPath);
+        var patchesDir = PathPolicy.ResolveRelativePath(root, ".bdtool/state/patches");
+        PathPolicy.EnsureNoReparsePoint(root, patchesDir);
+
+        var parsedDiffs = ParseUnifiedDiff(unifiedDiff);
+        var resolvedTargets = new List<string>();
+        var seenTargets = new HashSet<string>(PathPolicy.PathComparison == StringComparison.OrdinalIgnoreCase
+            ? StringComparer.OrdinalIgnoreCase
+            : StringComparer.Ordinal);
+
+        IEnumerable<string> rawTargets = targetFiles is { Count: > 0 }
+            ? targetFiles
+            : parsedDiffs.Select(d => d.TargetPath);
+
+        foreach (var rawTarget in rawTargets)
+        {
+            if (string.IsNullOrWhiteSpace(rawTarget)) continue;
+            var normalizedRel = PathPolicy.NormalizeRelativePath(rawTarget.Trim());
+            var absPath = PathPolicy.ResolveRelativePath(root, normalizedRel);
+            PathPolicy.EnsureNoReparsePoint(root, absPath);
+            if (seenTargets.Add(normalizedRel))
+            {
+                resolvedTargets.Add(normalizedRel);
+            }
+        }
+
+        var patchId = "patch-" + Guid.NewGuid().ToString("N")[..12];
+        var patchPath = ResolvePatchFilePath(root, patchId);
+        var record = new WorkbenchShadowPatchRecord
+        {
+            PatchId = patchId,
+            WorkspaceId = ws.Id,
+            SeatId = seatId?.Trim() ?? string.Empty,
+            Title = string.IsNullOrWhiteSpace(title) ? "暂存补丁" : title.Trim(),
+            UnifiedDiff = unifiedDiff,
+            TargetFiles = resolvedTargets,
+            Status = "pending",
+            CreatedAtUtc = DateTimeOffset.UtcNow
+        };
+
+        Directory.CreateDirectory(patchesDir);
+        WriteAtomicUtf8(patchPath, JsonSerializer.Serialize(record, WorkbenchJson.Options));
+        return record;
+    }
+
+    public WorkbenchShadowPatchRecord ApplyShadowPatch(string workspaceId, string patchId)
+    {
+        var ws = FindWorkspace(workspaceId) ?? throw new KeyNotFoundException("工作区不存在");
+        var root = PathPolicy.NormalizeProjectRoot(ws.RootPath);
+        var patchPath = ResolvePatchFilePath(root, patchId);
+        if (!File.Exists(patchPath))
+        {
+            throw new KeyNotFoundException("暂存补丁不存在：" + patchId);
+        }
+
+        var record = JsonSerializer.Deserialize<WorkbenchShadowPatchRecord>(
+            File.ReadAllText(patchPath, Encoding.UTF8),
+            WorkbenchJson.Options)
+            ?? throw new InvalidDataException("暂存补丁文件已损坏：" + patchId);
+
+        if (string.Equals(record.Status, "applied", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException("该暂存补丁已应用到主工作区。");
+        }
+
+        var fileDiffs = ParseUnifiedDiff(record.UnifiedDiff);
+        if (fileDiffs.Count == 0)
+        {
+            throw new InvalidOperationException("补丁中未包含有效的统一 diff hunk。");
+        }
+
+        // 第一阶段：全部校验路径边界、reparse point 并预演应用（不写入任何文件）
+        var stagedActions = new List<(string AbsPath, bool Delete, string? NewContent)>();
+        foreach (var fileDiff in fileDiffs)
+        {
+            var normalizedRel = PathPolicy.NormalizeRelativePath(fileDiff.TargetPath);
+            var absPath = PathPolicy.ResolveRelativePath(root, normalizedRel);
+            PathPolicy.EnsureNoReparsePoint(root, absPath);
+
+            if (fileDiff.IsDeletion)
+            {
+                if (!File.Exists(absPath))
+                {
+                    throw new InvalidOperationException($"补丁待删除文件不存在：{normalizedRel}");
+                }
+
+                var existingRaw = File.ReadAllText(absPath, Encoding.UTF8);
+                _ = ApplyFileHunks(normalizedRel, existingRaw, fileDiff.Hunks);
+                stagedActions.Add((absPath, true, null));
+            }
+            else if (fileDiff.IsCreation)
+            {
+                if (File.Exists(absPath))
+                {
+                    throw new InvalidOperationException($"补丁待新建文件已存在：{normalizedRel}");
+                }
+
+                var created = ApplyFileHunks(normalizedRel, string.Empty, fileDiff.Hunks);
+                stagedActions.Add((absPath, false, created));
+            }
+            else
+            {
+                if (!File.Exists(absPath))
+                {
+                    throw new InvalidOperationException($"补丁目标文件不存在：{normalizedRel}");
+                }
+
+                var existingRaw = File.ReadAllText(absPath, Encoding.UTF8);
+                var updated = ApplyFileHunks(normalizedRel, existingRaw, fileDiff.Hunks);
+                stagedActions.Add((absPath, false, updated));
+            }
+        }
+
+        // 第二阶段：原子写入或删除
+        foreach (var (absPath, isDelete, newContent) in stagedActions)
+        {
+            if (isDelete)
+            {
+                File.Delete(absPath);
+            }
+            else
+            {
+                WriteAtomicUtf8(absPath, newContent ?? string.Empty);
+            }
+        }
+
+        record.Status = "applied";
+        record.AppliedAtUtc = DateTimeOffset.UtcNow;
+        WriteAtomicUtf8(patchPath, JsonSerializer.Serialize(record, WorkbenchJson.Options));
+        return record;
+    }
+
+    public bool DeleteShadowPatch(string workspaceId, string patchId)
+    {
+        var ws = FindWorkspace(workspaceId) ?? throw new KeyNotFoundException("工作区不存在");
+        if (string.IsNullOrWhiteSpace(ws.RootPath) || !Directory.Exists(ws.RootPath))
+        {
+            return false;
+        }
+
+        var root = PathPolicy.NormalizeProjectRoot(ws.RootPath);
+        var patchPath = ResolvePatchFilePath(root, patchId);
+        if (!File.Exists(patchPath))
+        {
+            return false;
+        }
+
+        File.Delete(patchPath);
+        return true;
+    }
+
+    private void LoadPermissionRulesLocked()
+    {
+        if (!File.Exists(_permissionRulesFile))
+        {
+            _permissionRules = [];
+            return;
+        }
+
+        try
+        {
+            var loaded = JsonSerializer.Deserialize<List<ToolPermissionRule>>(
+                File.ReadAllText(_permissionRulesFile, Encoding.UTF8),
+                WorkbenchJson.Options);
+            _permissionRules = loaded ?? [];
+        }
+        catch
+        {
+            _permissionRules = [];
+        }
+    }
+
+    private static ToolPermissionRule ClonePermissionRule(ToolPermissionRule r) => new()
+    {
+        RuleId = r.RuleId,
+        OperationPattern = r.OperationPattern,
+        ResourcePattern = r.ResourcePattern,
+        Decision = r.Decision,
+        Scope = r.Scope,
+        Description = r.Description,
+        CreatedAtUtc = r.CreatedAtUtc
+    };
+
+    private static WorkbenchSessionInboxItem CloneInboxItem(WorkbenchSessionInboxItem item) => new()
+    {
+        InboxId = item.InboxId,
+        SeatId = item.SeatId,
+        ClientRequestId = item.ClientRequestId,
+        Prompt = item.Prompt,
+        Mode = item.Mode,
+        Status = item.Status,
+        CreatedAtUtc = item.CreatedAtUtc
+    };
+
+    private static string ResolvePatchFilePath(string normalizedRoot, string patchId)
+    {
+        if (string.IsNullOrWhiteSpace(patchId) || !System.Text.RegularExpressions.Regex.IsMatch(patchId, "^[a-zA-Z0-9_-]{1,64}$"))
+        {
+            throw new PathPolicyException(PathPolicyViolation.InvalidPath, "patchId 格式非法。");
+        }
+
+        var filePath = PathPolicy.ResolveRelativePath(normalizedRoot, ".bdtool/state/patches/" + patchId + ".json");
+        PathPolicy.EnsureNoReparsePoint(normalizedRoot, filePath);
+        return filePath;
+    }
+
+    private static void WriteAtomicUtf8(string destinationPath, string content)
+    {
+        var dir = Path.GetDirectoryName(destinationPath);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        var temp = Path.Combine(dir ?? ".", "." + Path.GetFileName(destinationPath) + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp");
+        try
+        {
+            File.WriteAllText(temp, content, new UTF8Encoding(false));
+            File.Move(temp, destinationPath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(temp))
+            {
+                try { File.Delete(temp); } catch { }
+            }
+        }
+    }
+
+    private sealed record UnifiedFileDiff(
+        string OldPath,
+        string NewPath,
+        string TargetPath,
+        bool IsCreation,
+        bool IsDeletion,
+        List<UnifiedHunk> Hunks);
+
+    private sealed record UnifiedHunk(
+        int OldStart,
+        int OldCount,
+        int NewStart,
+        int NewCount,
+        List<UnifiedHunkLine> Lines);
+
+    private sealed record UnifiedHunkLine(char Op, string Text);
+
+    private static List<UnifiedFileDiff> ParseUnifiedDiff(string unifiedDiff)
+    {
+        var normalized = unifiedDiff.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
+        var rawLines = normalized.Split('\n');
+        var files = new List<UnifiedFileDiff>();
+
+        string? pendingOld = null;
+        string? pendingNew = null;
+        List<UnifiedHunk>? currentHunks = null;
+        var idx = 0;
+
+        while (idx < rawLines.Length)
+        {
+            var line = rawLines[idx];
+
+            if (line.StartsWith("--- ", StringComparison.Ordinal))
+            {
+                if (pendingOld is not null && pendingNew is not null && currentHunks is { Count: > 0 })
+                {
+                    AddFileDiff(files, pendingOld, pendingNew, currentHunks);
+                }
+
+                pendingOld = ParseDiffHeaderPath(line[4..]);
+                pendingNew = null;
+                currentHunks = null;
+                idx++;
+                continue;
+            }
+
+            if (line.StartsWith("+++ ", StringComparison.Ordinal))
+            {
+                pendingNew = ParseDiffHeaderPath(line[4..]);
+                currentHunks = [];
+                idx++;
+                continue;
+            }
+
+            if (line.StartsWith("@@ ", StringComparison.Ordinal) && currentHunks is not null)
+            {
+                var hunkHeader = ParseHunkHeader(line);
+                if (hunkHeader is null)
+                {
+                    throw new ArgumentException("无法解析统一 diff hunk 头：" + line);
+                }
+
+                var (oldStart, oldCount, newStart, newCount) = hunkHeader.Value;
+                var hunkLines = new List<UnifiedHunkLine>();
+                idx++;
+                var seenOld = 0;
+                var seenNew = 0;
+
+                while (idx < rawLines.Length)
+                {
+                    var hl = rawLines[idx];
+                    if (hl.StartsWith("@@ ", StringComparison.Ordinal)
+                        || hl.StartsWith("--- ", StringComparison.Ordinal)
+                        || hl.StartsWith("diff --git ", StringComparison.Ordinal))
+                    {
+                        break;
+                    }
+
+                    if (hl.StartsWith("\\ ", StringComparison.Ordinal))
+                    {
+                        idx++;
+                        continue;
+                    }
+
+                    if (hl.Length == 0)
+                    {
+                        if (seenOld < oldCount && seenNew < newCount)
+                        {
+                            hunkLines.Add(new UnifiedHunkLine(' ', string.Empty));
+                            seenOld++;
+                            seenNew++;
+                            idx++;
+                            continue;
+                        }
+
+                        // Trailing newline split at end of diff
+                        idx++;
+                        break;
+                    }
+
+                    var op = hl[0];
+                    if (op is ' ' or '-' or '+')
+                    {
+                        hunkLines.Add(new UnifiedHunkLine(op, hl[1..]));
+                        if (op is ' ' or '-') seenOld++;
+                        if (op is ' ' or '+') seenNew++;
+                        idx++;
+                        continue;
+                    }
+
+                    break;
+                }
+
+                currentHunks.Add(new UnifiedHunk(oldStart, oldCount, newStart, newCount, hunkLines));
+                continue;
+            }
+
+            idx++;
+        }
+
+        if (pendingOld is not null && pendingNew is not null && currentHunks is { Count: > 0 })
+        {
+            AddFileDiff(files, pendingOld, pendingNew, currentHunks);
+        }
+
+        return files;
+    }
+
+    private static void AddFileDiff(
+        List<UnifiedFileDiff> files,
+        string oldPath,
+        string newPath,
+        List<UnifiedHunk> hunks)
+    {
+        var isCreation = string.Equals(oldPath, "/dev/null", StringComparison.Ordinal);
+        var isDeletion = string.Equals(newPath, "/dev/null", StringComparison.Ordinal);
+        var target = isDeletion ? oldPath : newPath;
+        if (string.IsNullOrWhiteSpace(target) || string.Equals(target, "/dev/null", StringComparison.Ordinal))
+        {
+            throw new ArgumentException("Unified diff 缺少目标文件路径。");
+        }
+
+        files.Add(new UnifiedFileDiff(oldPath, newPath, target, isCreation, isDeletion, hunks));
+    }
+
+    private static string ParseDiffHeaderPath(string raw)
+    {
+        var tabIdx = raw.IndexOf('\t');
+        var path = (tabIdx >= 0 ? raw[..tabIdx] : raw).Trim();
+        if (path.StartsWith("a/", StringComparison.Ordinal) || path.StartsWith("b/", StringComparison.Ordinal))
+        {
+            return path[2..];
+        }
+
+        return path;
+    }
+
+    private static (int OldStart, int OldCount, int NewStart, int NewCount)? ParseHunkHeader(string line)
+    {
+        var match = System.Text.RegularExpressions.Regex.Match(
+            line,
+            @"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@");
+        if (!match.Success)
+        {
+            return null;
+        }
+
+        var oldStart = int.Parse(match.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
+        var oldCount = match.Groups[2].Success ? int.Parse(match.Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture) : 1;
+        var newStart = int.Parse(match.Groups[3].Value, System.Globalization.CultureInfo.InvariantCulture);
+        var newCount = match.Groups[4].Success ? int.Parse(match.Groups[4].Value, System.Globalization.CultureInfo.InvariantCulture) : 1;
+        return (oldStart, oldCount, newStart, newCount);
+    }
+
+    private static string ApplyFileHunks(string relPath, string existingContent, List<UnifiedHunk> hunks)
+    {
+        var lineEnding = existingContent.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+        var normalized = existingContent.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
+        var hadTrailingNewline = normalized.EndsWith('\n');
+        var lines = normalized.Length == 0
+            ? new List<string>()
+            : (hadTrailingNewline ? normalized[..^1] : normalized).Split('\n').ToList();
+
+        var offset = 0;
+        foreach (var hunk in hunks)
+        {
+            var expectedOld = hunk.Lines
+                .Where(l => l.Op is ' ' or '-')
+                .Select(l => l.Text)
+                .ToList();
+            var replacement = hunk.Lines
+                .Where(l => l.Op is ' ' or '+')
+                .Select(l => l.Text)
+                .ToList();
+
+            var baseIndex = hunk.OldStart == 0 ? 0 : Math.Max(0, hunk.OldStart - 1 + offset);
+            var matchIndex = FindHunkMatchIndex(lines, expectedOld, baseIndex);
+            if (matchIndex < 0)
+            {
+                throw new InvalidOperationException($"补丁在文件 {relPath} 的第 {hunk.OldStart} 行上下文不匹配，无法安全应用。");
+            }
+
+            lines.RemoveRange(matchIndex, expectedOld.Count);
+            lines.InsertRange(matchIndex, replacement);
+            offset += replacement.Count - expectedOld.Count;
+        }
+
+        if (lines.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        var joined = string.Join(lineEnding, lines);
+        return hadTrailingNewline || existingContent.Length == 0 ? joined + lineEnding : joined;
+    }
+
+    private static int FindHunkMatchIndex(List<string> lines, List<string> expectedOld, int preferredIndex)
+    {
+        if (expectedOld.Count == 0)
+        {
+            return Math.Clamp(preferredIndex, 0, lines.Count);
+        }
+
+        if (MatchesAt(lines, expectedOld, preferredIndex))
+        {
+            return preferredIndex;
+        }
+
+        const int maxDrift = 50;
+        for (var delta = 1; delta <= maxDrift; delta++)
+        {
+            if (preferredIndex - delta >= 0 && MatchesAt(lines, expectedOld, preferredIndex - delta))
+            {
+                return preferredIndex - delta;
+            }
+
+            if (preferredIndex + delta + expectedOld.Count <= lines.Count && MatchesAt(lines, expectedOld, preferredIndex + delta))
+            {
+                return preferredIndex + delta;
+            }
+        }
+
+        return -1;
+    }
+
+    private static bool MatchesAt(List<string> lines, List<string> expected, int startIndex)
+    {
+        if (startIndex < 0 || startIndex + expected.Count > lines.Count)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < expected.Count; i++)
+        {
+            if (!string.Equals(lines[startIndex + i], expected[i], StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    #endregion
+
     private sealed class TopologySnapshot
     {
         public List<WorkbenchWorkspaceDto>? Workspaces { get; set; }
@@ -1489,6 +2251,7 @@ public sealed class WorkbenchWorkspaceStore
         public List<WorkbenchTranscriptItemDto> Items { get; set; } = [];
         public List<WorkbenchCommandReceiptDto> Receipts { get; set; } = [];
         public List<WorkbenchEventEnvelopeDto> Events { get; set; } = [];
+        public List<WorkbenchSessionInboxItem> Inbox { get; set; } = [];
         public WorkbenchPlanDto? Plan { get; set; }
         public WorkbenchContextUsageDto? ContextUsage { get; set; }
     }

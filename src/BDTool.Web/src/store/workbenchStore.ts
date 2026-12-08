@@ -1,11 +1,12 @@
 import { createStore } from 'zustand/vanilla'
 import { WORKBENCH_PROTOCOL_VERSION } from '../types/workbench'
 import type {
-  WorkbenchBootstrapResponse, WorkbenchCommandReceipt, WorkbenchEventEnvelope, WorkbenchFormationsResponse, WorkbenchHistoryResponse,
+  WorkbenchApprovalDecision, WorkbenchBootstrapResponse, WorkbenchCommandReceipt, WorkbenchEventEnvelope, WorkbenchFormationsResponse, WorkbenchHistoryResponse,
   WorkbenchImageAttachment, WorkbenchThreadGroup, WorkbenchWorkspace,
   WorkbenchSeatSession, WorkbenchSendMessageRequest, WorkbenchServerWsMessage,
   WorkbenchSeatNoticeMessage, WorkbenchSeatUpdateRequest,
   WorkbenchPermissionMode, WorkbenchPreferences, WorkbenchContextAttachment,
+  WorkbenchSessionInboxItem, WorkbenchToolPermissionRule,
 } from '../types/workbench'
 import { ApiError, createApi, createAuthenticationBootstrap, errorText, readToken, webSocketUrl } from '../lib/api'
 import type { WorkbenchApi } from '../lib/api'
@@ -63,6 +64,7 @@ export interface WorkbenchState extends Omit<WorkbenchBootstrapResponse, 'protoc
   unreadCompletedSeats: Record<string, number>
   backgroundAttentionSeats: Record<string, number>
   recentCompletedSeats: Record<string, number>
+  inboxBySeat: Record<string, WorkbenchSessionInboxItem[]>
 }
 
 export interface DraftImage {
@@ -152,7 +154,7 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
   const store = createStore<WorkbenchState>(() => ({
     workspaces: [], groups: [], seats: [], targets: [], workspaceId: '', seatId: '', transcripts: {}, drafts: {}, outgoing: {}, legacyPermissions: {},
     connection: 'offline', bootstrapReady: false, bootstrapError: '', notice: '', archivingGroupIds: [], preferences: defaultPreferences,
-    notifications: [], toasts: [], unreadCompletedSeats: {}, backgroundAttentionSeats: {}, recentCompletedSeats: {},
+    notifications: [], toasts: [], unreadCompletedSeats: {}, backgroundAttentionSeats: {}, recentCompletedSeats: {}, inboxBySeat: {},
   }))
   const terminalChannels = new Map<string, { onMessage: (message: TerminalMessage) => void; onAttach: () => void }>()
   const gapTimers = new Map<string, ReturnType<typeof setTimeout>>()
@@ -460,6 +462,13 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
       const item = (event.payload.item ?? event.payload) as { kind?: string; status?: string; text?: string }
       if (item.kind === 'userInput' && item.status === 'pending') {
         recordSignal('attention', event.seatId, event.itemId || String(event.seq), item.text || '等待你的回答', event.timestamp)
+      }
+    } else if (event.eventType === 'inbox.updated') {
+      const payload = event.payload as { items?: WorkbenchSessionInboxItem[] }
+      if (Array.isArray(payload.items)) {
+        store.setState((current) => ({
+          inboxBySeat: { ...current.inboxBySeat, [event.seatId]: payload.items! },
+        }))
       }
     }
   }
@@ -944,6 +953,118 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
     terminalInput: (terminalId: string, data: string) => ws.send({ type: 'terminal.input', terminalId, data }),
     resizeTerminal: (terminalId: string, columns: number, rows: number) =>
       ws.send({ type: 'terminal.resize', terminalId, columns, rows }),
+    resolveApproval(seatId: string, approvalId: string, decision: WorkbenchApprovalDecision) {
+      return api.decide?.(seatId, approvalId, decision)
+    },
+    async forkSeat(seatId: string, body?: { upToTurnId?: string; title?: string }) {
+      const state = store.getState()
+      let created
+      if (typeof api.forkSeat === 'function') {
+        created = await api.forkSeat(seatId, body)
+      } else if (typeof api.createGroup === 'function') {
+        const currentSeat = state.seats.find((entry) => entry.id === seatId)
+        if (!currentSeat) throw new Error('未找到会话')
+        created = await api.createGroup({
+          workspaceId: currentSeat.workspaceId,
+          kind: 'single',
+          title: body?.title ?? `${currentSeat.title} (分支)`,
+          provider: currentSeat.provider,
+          instanceId: currentSeat.instanceId,
+          model: currentSeat.model,
+          thinking: currentSeat.thinking,
+        })
+      } else {
+        throw new Error('当前不支持分支新会话')
+      }
+      const patch = {
+        ...(created.workspace ? { workspaces: upsert(store.getState().workspaces, created.workspace) } : {}),
+        groups: upsert(store.getState().groups, created.group),
+        seats: upsert(store.getState().seats, created.seat),
+      }
+      patchTopology(patch, created.seat.workspaceId, created.seat.id)
+      if (!created.seat.permissionMode) {
+        store.setState({ legacyPermissions: { ...store.getState().legacyPermissions, [created.seat.id]: store.getState().preferences.defaultPermissionMode } })
+      }
+      return created
+    },
+    async revertSeat(seatId: string, body: { turnId: string; restoreGitCheckpoint?: boolean }) {
+      if (typeof api.revertSeat !== 'function') return undefined
+      const result = await api.revertSeat(seatId, body)
+      updateTranscript(seatId, (transcript) => {
+        const index = transcript.items.findIndex((entry) => entry.turnId === body.turnId)
+        if (index < 0) return transcript
+        return {
+          ...transcript,
+          items: transcript.items.slice(0, index),
+          plan: transcript.plan?.turnId === body.turnId ? undefined : transcript.plan,
+        }
+      })
+      if (result?.seat) {
+        patchTopology({ seats: upsert(store.getState().seats, result.seat) })
+      }
+      if (typeof api.history === 'function' && store.getState().connection === 'online') {
+        void api.history(seatId)
+          .then((snapshot) => {
+            if (snapshot?.seat?.id) receiveSnapshot(snapshot)
+          })
+          .catch(() => {})
+      }
+      return result
+    },
+    async listPermissionRules() {
+      if (typeof api.listPermissionRules !== 'function') return []
+      const res = await api.listPermissionRules()
+      return res?.rules ?? []
+    },
+    async savePermissionRules(rules: WorkbenchToolPermissionRule[]) {
+      if (typeof api.savePermissionRules !== 'function') return rules
+      const res = await api.savePermissionRules(rules)
+      return res?.rules ?? rules
+    },
+    async listInbox(seatId: string) {
+      if (typeof api.listInbox !== 'function') return []
+      const res = await api.listInbox(seatId)
+      const items = res?.items ?? []
+      store.setState((state) => ({ inboxBySeat: { ...state.inboxBySeat, [seatId]: items } }))
+      return items
+    },
+    async enqueueInbox(seatId: string, body: { clientRequestId: string; prompt: string; mode?: string }) {
+      if (typeof api.enqueueInbox !== 'function') return undefined
+      const res = await api.enqueueInbox(seatId, body)
+      store.setState((state) => {
+        const nextItems = Array.isArray(res?.items)
+          ? res.items
+          : res?.item
+            ? [...(state.inboxBySeat[seatId] ?? []), res.item]
+            : (state.inboxBySeat[seatId] ?? [])
+        return { inboxBySeat: { ...state.inboxBySeat, [seatId]: nextItems } }
+      })
+      return res
+    },
+    async removeInbox(seatId: string, inboxId: string) {
+      if (typeof api.removeInbox !== 'function') return
+      await api.removeInbox(seatId, inboxId)
+      store.setState((state) => ({
+        inboxBySeat: {
+          ...state.inboxBySeat,
+          [seatId]: (state.inboxBySeat[seatId] ?? []).filter((entry) => entry.inboxId !== inboxId),
+        },
+      }))
+    },
+    async listShadowPatches(workspaceId: string) {
+      if (typeof api.listShadowPatches !== 'function') return []
+      const res = await api.listShadowPatches(workspaceId)
+      return res?.patches ?? []
+    },
+    async applyShadowPatch(workspaceId: string, patchId: string) {
+      if (typeof api.applyShadowPatch !== 'function') return undefined
+      const res = await api.applyShadowPatch(workspaceId, patchId)
+      return res?.patch
+    },
+    async deleteShadowPatch(workspaceId: string, patchId: string) {
+      if (typeof api.deleteShadowPatch !== 'function') return
+      await api.deleteShadowPatch(workspaceId, patchId)
+    },
   }
 }
 

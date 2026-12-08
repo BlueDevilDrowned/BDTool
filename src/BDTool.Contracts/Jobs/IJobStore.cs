@@ -12,4 +12,12 @@ namespace BDTool.Contracts.Jobs
         Task<JobRecord?> TryGetAsync(string jobId, CancellationToken cancellationToken);
         Task<JobPage> QueryAsync(JobQuery query, CancellationToken cancellationToken);
     }
+
+    /// <summary>
+    /// 可选的异步 Job 自愈核对端口：在进程重启或查询时对遗留未终结 Job 进行代际校验并收敛终态。
+    /// </summary>
+    public interface IJobReconciler
+    {
+        Task<int> ReconcileStaleJobsAsync(CancellationToken cancellationToken);
+    }
 }

@@ -157,6 +157,10 @@ namespace BDTool.Contracts.Workbench
         public bool FormationPluginEnabled { get; set; } = true;
         public string ToolExposeMode { get; set; } = "adaptive";
         public bool IncludeProjectRules { get; set; } = true;
+        public bool EnableSkillTool { get; set; } = true;
+        public int MaxParallelReadTools { get; set; } = 4;
+        public bool EnableExternalMcpTools { get; set; } = false;
+        public List<ToolPermissionRule> PermissionRules { get; set; } = new List<ToolPermissionRule>();
     }
 
     /// <summary>内建多后端 AI 对话工作台服务。</summary>

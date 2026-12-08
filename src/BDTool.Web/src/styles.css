@@ -1416,6 +1416,21 @@ button.agent-identity:hover, button.agent-identity[aria-expanded="true"] { backg
   min-height: 28px; padding: 0 10px; font-size: 11.5px;
 }
 
-.assistant-message-actions { display: flex; align-items: center; gap: 4px; color: var(--muted); }
+.assistant-message-actions { display: flex; align-items: center; gap: 4px; color: var(--muted); flex-wrap: wrap; }
 .assistant-message-actions .icon-button { width: 25px; height: 24px; opacity: .66; }
 .assistant-message-actions .icon-button:is(:hover, :focus-visible) { opacity: 1; color: var(--text); }
+
+/* ---------- Stage 30: 权限规则、回退确认、后台 Inbox 与暂存补丁 ---------- */
+.turn-revert-confirm { display: inline-flex; align-items: center; gap: 6px; margin-left: 6px; font-size: 11.5px; color: var(--text); }
+.turn-revert-confirm button { min-height: 24px; padding: 0 8px; font-size: 11px; }
+.composer-inbox-button { min-height: 28px; padding: 0 9px; font-size: 11.5px; white-space: nowrap; }
+.panel-hint { margin: 0; font-size: 11.5px; color: var(--muted); }
+.shadow-patch-list { display: grid; gap: 8px; }
+.shadow-patch-item { display: grid; gap: 6px; padding: 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+.shadow-patch-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.shadow-patch-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.shadow-patch-diff { margin: 0; padding: 8px; max-height: 220px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; background: var(--canvas); font-size: 11px; white-space: pre; }
+.settings-permission-rules { display: grid; gap: 8px; padding: 12px; }
+.permission-rules-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.permission-rule-row, .permission-rule-add { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto auto; gap: 6px; align-items: center; }
+.permission-rule-row input, .permission-rule-add input, .permission-rule-row select, .permission-rule-add select { min-width: 0; }

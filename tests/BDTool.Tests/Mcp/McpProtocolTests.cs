@@ -377,7 +377,7 @@ public sealed class McpProtocolTests
         stdout.GetStringBuilder().Clear();
         var versionExit = await McpEntrypoint.RunAsync(new[] { "--version" }, stdout, stderr);
         Assert.Equal(0, versionExit);
-        Assert.Contains("bdtool-mcp 1.3.12", stdout.ToString(), StringComparison.Ordinal);
+        Assert.Contains("bdtool-mcp 1.4.0", stdout.ToString(), StringComparison.Ordinal);
     }
 
     /// <summary>忽略返回顺序，但不先去重，以免漏项被相同数量的重复项掩盖。</summary>

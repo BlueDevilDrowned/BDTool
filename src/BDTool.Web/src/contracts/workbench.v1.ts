@@ -60,7 +60,41 @@ export type WorkbenchItemStatus =
   | "failed"
   | "cancelled";
 
-export type WorkbenchApprovalDecision = "approve" | "reject";
+export type WorkbenchApprovalDecision = "approve" | "acceptForSession" | "reject";
+
+export type WorkbenchPermissionDecision = "allow" | "ask" | "deny";
+
+export interface WorkbenchToolPermissionRule {
+  ruleId: string;
+  operationPattern: string;
+  resourcePattern: string;
+  decision: WorkbenchPermissionDecision;
+  scope: string;
+  description?: string;
+  createdAtUtc?: string;
+}
+
+export interface WorkbenchSessionInboxItem {
+  inboxId: string;
+  seatId: string;
+  clientRequestId: string;
+  prompt: string;
+  mode: string;
+  status: string;
+  createdAtUtc: string;
+}
+
+export interface WorkbenchShadowPatch {
+  patchId: string;
+  workspaceId: string;
+  seatId: string;
+  title: string;
+  unifiedDiff: string;
+  targetFiles: string[];
+  status: string;
+  createdAtUtc: string;
+  appliedAtUtc?: string | null;
+}
 
 export type WorkbenchActivitySource = "workbench" | "relay" | "formation";
 
@@ -86,6 +120,8 @@ export type WorkbenchEventType =
   | "turn.cancelled"
   | "seat.updated"
   | "receipt.updated"
+  | "inbox.updated"
+  | "patch.updated"
   | "error";
 
 export interface WorkbenchWorkspace {

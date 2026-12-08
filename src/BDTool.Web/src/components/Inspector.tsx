@@ -1,15 +1,15 @@
-import { memo, useEffect, useId, useState } from 'react'
+import { memo, useCallback, useEffect, useId, useState } from 'react'
 import { useStore } from 'zustand'
 import { Download, PanelRightClose, Pencil, RefreshCw } from 'lucide-react'
 import type {
-  WorkbenchAgentTarget, WorkbenchSeatSession, WorkbenchSeatSubagentCard, WorkbenchSeatSubagentsResponse, WorkbenchTranscriptItem, WorkbenchWorkspace,
+  WorkbenchAgentTarget, WorkbenchSeatSession, WorkbenchSeatSubagentCard, WorkbenchSeatSubagentsResponse, WorkbenchShadowPatch, WorkbenchTranscriptItem, WorkbenchWorkspace,
 } from '../types/workbench'
 import { formatModelSelectionLabel } from '../lib/bdtoolApi'
 import { totalBadgeCounts } from '../store/workbenchStore'
 import type { Workbench } from '../store/workbenchStore'
 import { errorText } from '../lib/api'
 import { relativeTime } from '../lib/time'
-import { AgentMark, IconButton } from './ui'
+import { AgentMark, ErrorLine, IconButton } from './ui'
 import { RedDotBadge } from './NotificationCenter'
 import { paneStyle } from './PaneResize'
 import { SubagentContextDrawer } from './SubagentContextDrawer'
@@ -300,6 +300,146 @@ function SessionInfo({ workbench, seat, target }: { workbench: Workbench; seat: 
   </section>
 }
 
+function ShadowPatchesPanel({ workbench, workspaceId, active, revision }: {
+  workbench: Workbench; workspaceId: string; active: boolean; revision: number
+}) {
+  const [patches, setPatches] = useState<WorkbenchShadowPatch[]>([])
+  const [loading, setLoading] = useState(false)
+  const [busyId, setBusyId] = useState('')
+  const [error, setError] = useState('')
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({})
+  const supported = typeof workbench.api?.listShadowPatches === 'function'
+
+  const load = useCallback(async (surfaceError = false) => {
+    if (!supported || !workspaceId || !active) return
+    setLoading(true)
+    if (surfaceError) setError('')
+    try {
+      const list = typeof workbench.listShadowPatches === 'function'
+        ? await workbench.listShadowPatches(workspaceId)
+        : (await workbench.api.listShadowPatches(workspaceId)).patches ?? []
+      setPatches(list)
+      setError('')
+    } catch (failure) {
+      if (surfaceError) setError(errorText(failure))
+    } finally {
+      setLoading(false)
+    }
+  }, [supported, workbench, workspaceId, active])
+
+  useEffect(() => {
+    if (!supported || !workspaceId || !active) return
+    void load(false)
+  }, [load, revision, supported, workspaceId, active])
+
+  if (!supported || !workspaceId) return null
+
+  const pendingPatches = patches.filter((patch) => patch.status !== 'applied')
+
+  async function applyPatch(patchId: string) {
+    if (busyId || !active) return
+    setBusyId(patchId)
+    setError('')
+    try {
+      const updated = typeof workbench.applyShadowPatch === 'function'
+        ? await workbench.applyShadowPatch(workspaceId, patchId)
+        : (await workbench.api.applyShadowPatch(workspaceId, patchId)).patch
+      setPatches((current) => updated
+        ? current.map((entry) => entry.patchId === patchId ? updated : entry)
+        : current.filter((entry) => entry.patchId !== patchId))
+    } catch (failure) {
+      setError(errorText(failure))
+    } finally {
+      setBusyId('')
+    }
+  }
+
+  async function discardPatch(patchId: string) {
+    if (busyId || !active) return
+    setBusyId(patchId)
+    setError('')
+    try {
+      if (typeof workbench.deleteShadowPatch === 'function') {
+        await workbench.deleteShadowPatch(workspaceId, patchId)
+      } else {
+        await workbench.api.deleteShadowPatch(workspaceId, patchId)
+      }
+      setPatches((current) => current.filter((entry) => entry.patchId !== patchId))
+    } catch (failure) {
+      setError(errorText(failure))
+    } finally {
+      setBusyId('')
+    }
+  }
+
+  return (
+    <section className="inspector-card shadow-patches-card" aria-label="暂存补丁 (Shadow Patches)">
+      <header className="inspector-section-header">
+        <h3>暂存补丁 (Shadow Patches)</h3>
+        <div className="bdtool-actions">
+          {pendingPatches.length > 0 && <span className="count">{pendingPatches.length}</span>}
+          <IconButton label="刷新暂存补丁" disabled={loading || !active} onClick={() => void load(true)}>
+            <RefreshCw size={14} className={loading ? 'spin' : ''} />
+          </IconButton>
+        </div>
+      </header>
+      <p className="panel-hint">补丁直接原位合入主工作区，无需创建或维护分散的 Git Worktree。</p>
+      <ErrorLine>{error}</ErrorLine>
+      {!pendingPatches.length ? (
+        <p className="panel-empty">{loading ? '正在读取暂存补丁…' : '暂无待审阅的暂存补丁'}</p>
+      ) : (
+        <div className="shadow-patch-list">
+          {pendingPatches.map((patch) => {
+            const expanded = !!expandedIds[patch.patchId]
+            return (
+              <article key={patch.patchId} className="shadow-patch-item">
+                <div className="shadow-patch-header">
+                  <strong className="truncate" title={patch.title}>{patch.title || patch.patchId}</strong>
+                  <span className="bdtool-badge">{patch.status === 'pending' ? '待合入' : patch.status}</span>
+                </div>
+                {!!patch.targetFiles?.length && (
+                  <div className="formation-trace-paths">
+                    {patch.targetFiles.map((file) => <code key={file} className="lease-chip">{file}</code>)}
+                  </div>
+                )}
+                <div className="shadow-patch-actions">
+                  <button
+                    type="button"
+                    className="text-button"
+                    aria-expanded={expanded}
+                    onClick={() => setExpandedIds((prev) => ({ ...prev, [patch.patchId]: !expanded }))}
+                  >
+                    {expanded ? '收起 Diff' : '预览 Diff'}
+                  </button>
+                  <div className="bdtool-actions">
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      disabled={busyId === patch.patchId || !active}
+                      onClick={() => void discardPatch(patch.patchId)}
+                    >
+                      丢弃
+                    </button>
+                    <button
+                      type="button"
+                      className="primary-button"
+                      disabled={busyId === patch.patchId || !active}
+                      onClick={() => void applyPatch(patch.patchId)}
+                    >
+                      {busyId === patch.patchId ? '正在合入…' : '应用到主工作区'}
+                    </button>
+                  </div>
+                </div>
+                {expanded && <pre className="shadow-patch-diff mono">{patch.unifiedDiff}</pre>}
+              </article>
+            )
+          })}
+        </div>
+      )}
+    </section>
+  )
+}
+
 export default function Inspector({ workbench, workspace, seat, target, visible, online, revision, width, close, tabRequest, previewRequest, onUnityStatus }: {
   workbench: Workbench; workspace?: WorkbenchWorkspace; seat?: WorkbenchSeatSession; target?: WorkbenchAgentTarget;
   visible: boolean; online: boolean; revision: number; width: number; close: () => void
@@ -358,6 +498,7 @@ export default function Inspector({ workbench, workspace, seat, target, visible,
     <ContextMeter key={JSON.stringify([seat?.id, seat?.externalSessionId])} workbench={workbench} seat={seat} active={active} />
     {gitEnabled && <div className="inspector-scroll" role="tabpanel" id={`${id}-changes`} aria-labelledby={`${id}-changes-tab`} hidden={currentTab !== 'changes'}>
       <GitPanel workbench={workbench} workspaceId={workspace?.id ?? ''} active={active} revision={revision} />
+      <ShadowPatchesPanel workbench={workbench} workspaceId={workspace?.id ?? ''} active={active && currentTab === 'changes'} revision={revision} />
     </div>}
     <div className="inspector-scroll" role="tabpanel" id={`${id}-preview`} aria-labelledby={`${id}-preview-tab`} hidden={currentTab !== 'preview'}>
       <PreviewPanel seatId={seat?.id} target={previewRequest} api={workbench.api} />

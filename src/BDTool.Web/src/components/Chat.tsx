@@ -1,7 +1,7 @@
 import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useStore } from 'zustand'
-import { ArrowDown, ArrowUp, Brain, Check, ChevronDown, CircleAlert, CircleCheck, ClipboardPaste, Copy, Eraser, FilePlus2, FolderPlus, Inbox, KeyRound, LoaderCircle, Monitor, Paperclip, Pencil, Quote, RotateCcw, Sparkles, Square, TerminalSquare, Wrench, X } from 'lucide-react'
-import type { WorkbenchAgentTarget, WorkbenchApprovalDecision, WorkbenchCommandReceipt, WorkbenchPermissionMode, WorkbenchSeatSession, WorkbenchSendMessageRequest, WorkbenchTranscriptItem } from '../types/workbench'
+import { ArrowDown, ArrowUp, Brain, Check, ChevronDown, CircleAlert, CircleCheck, ClipboardPaste, Copy, Eraser, FilePlus2, FolderPlus, GitFork, Inbox, KeyRound, LoaderCircle, Monitor, Paperclip, Pencil, Quote, RotateCcw, Sparkles, Square, TerminalSquare, Undo2, Wrench, X } from 'lucide-react'
+import type { WorkbenchAgentTarget, WorkbenchApprovalDecision, WorkbenchCommandReceipt, WorkbenchPermissionMode, WorkbenchSeatSession, WorkbenchSendMessageRequest, WorkbenchSessionInboxItem, WorkbenchTranscriptItem } from '../types/workbench'
 import type { ComposerDraft, Workbench } from '../store/workbenchStore'
 import { formationMemberForSeat } from '../store/workbenchStore'
 import type { Transcript } from '../store/transcript'
@@ -55,7 +55,11 @@ function Approval({ item, workbench, target, online }: {
     setWaiting(true)
     setError('')
     try {
-      await workbench.api.decide(item.seatId, approval.approvalId, decision)
+      if (typeof workbench.resolveApproval === 'function') {
+        await workbench.resolveApproval(item.seatId, approval.approvalId, decision)
+      } else {
+        await workbench.api.decide(item.seatId, approval.approvalId, decision)
+      }
     } catch (failure) {
       setError(errorText(failure))
       setWaiting(false)
@@ -64,7 +68,7 @@ function Approval({ item, workbench, target, online }: {
 
   return <article className={`approval-card ${desktopOnly ? 'approval-readonly' : ''} ${pending && !desktopOnly ? 'approval-pending' : ''}`}>
     <div className="approval-title">{desktopOnly ? <Monitor size={17} /> : <CircleAlert size={17} />}<strong>{approval.title || '请求审批'}</strong><span>{approval.resolved ?
-      approval.decision === 'approve' ? '已批准' : approval.decision === 'reject' ? '已拒绝' : '已处理' : desktopOnly && pending ? '桌面审批' : itemLabels[item.status]}</span></div>
+      approval.decision === 'approve' ? '已批准' : approval.decision === 'acceptForSession' ? '本会话已允许' : approval.decision === 'reject' ? '已拒绝' : '已处理' : desktopOnly && pending ? '桌面审批' : itemLabels[item.status]}</span></div>
     {approval.description && <p>{approval.description}</p>}
     {approval.commandText && <pre>{approval.commandText}</pre>}
     {approval.pathText && <p className="mono">{approval.pathText}</p>}
@@ -73,6 +77,7 @@ function Approval({ item, workbench, target, online }: {
       <p className="approval-guidance">{desktopHint || (target ? `前往 ${target.displayName} 桌面端处理此审批` : '前往桌面处理此审批')}</p>}
     {pending && !desktopOnly && <div className="approval-actions">
       <button className="secondary-button" disabled={waiting || !online} onClick={() => void decide('reject')}>拒绝</button>
+      <button className="secondary-button" disabled={waiting || !online} onClick={() => void decide('acceptForSession')}>本会话始终允许</button>
       <button className="primary-button" disabled={waiting || !online} onClick={() => void decide('approve')}>{waiting ? '正在提交…' : '批准'}</button>
     </div>}
   </article>
@@ -157,13 +162,45 @@ function UserMessage({ item, workbench, actions, resend }: {
   </article>
 }
 
-export const TranscriptRow = memo(function TranscriptRow({ item, workbench, target, speaker, online = false, typewriter, reveal, copyReply, onRegenerate, userActions, resend }: {
+export const TranscriptRow = memo(function TranscriptRow({ item, workbench, target, speaker, online = false, typewriter, reveal, copyReply, onRegenerate, onFork, onRevert, userActions, resend }: {
   item: WorkbenchTranscriptItem; workbench?: Workbench; target?: WorkbenchAgentTarget; speaker?: string; online?: boolean; typewriter?: boolean; reveal?: boolean;
-  copyReply?: boolean; onRegenerate?: () => void; userActions?: boolean; resend?: (text: string) => boolean
+  copyReply?: boolean; onRegenerate?: () => void; onFork?: () => Promise<void> | void; onRevert?: () => Promise<void> | void; userActions?: boolean; resend?: (text: string) => boolean
 }) {
   const { openContextMenu } = useContextMenu()
   const outputContext = useContext(ChatOutputContext)
+  const [forking, setForking] = useState(false)
+  const [confirmRevert, setConfirmRevert] = useState(false)
+  const [reverting, setReverting] = useState(false)
+  const [actionError, setActionError] = useState('')
   const status = itemLabels[item.status]
+
+  async function handleFork() {
+    if (!onFork || forking) return
+    setForking(true)
+    setActionError('')
+    try {
+      await onFork()
+    } catch (failure) {
+      setActionError(errorText(failure))
+    } finally {
+      setForking(false)
+    }
+  }
+
+  async function handleRevert() {
+    if (!onRevert || reverting) return
+    setReverting(true)
+    setActionError('')
+    try {
+      await onRevert()
+      setConfirmRevert(false)
+    } catch (failure) {
+      setActionError(errorText(failure))
+    } finally {
+      setReverting(false)
+    }
+  }
+
   switch (item.kind) {
     case 'userMessage':
       return <UserMessage item={item} workbench={workbench} actions={!!userActions} resend={resend} />
@@ -187,8 +224,28 @@ export const TranscriptRow = memo(function TranscriptRow({ item, workbench, targ
           <div className="assistant-message-actions">
             <MessageCopy text={text} label="回复" />
             {onRegenerate && <IconButton label="重新生成" title="重新生成" onClick={onRegenerate}><RotateCcw size={14} /></IconButton>}
+            {onFork && (
+              <IconButton label="分支新会话" title="分支新会话" disabled={forking} onClick={() => void handleFork()}>
+                <GitFork size={14} />
+              </IconButton>
+            )}
+            {onRevert && !confirmRevert && (
+              <IconButton label="回退到此轮前" title="回退到此轮前" disabled={reverting} onClick={() => { setActionError(''); setConfirmRevert(true) }}>
+                <Undo2 size={14} />
+              </IconButton>
+            )}
+            {onRevert && confirmRevert && (
+              <span className="turn-revert-confirm" role="group" aria-label="确认回退到此轮前">
+                <span>确认回退到此轮前？</span>
+                <button type="button" className="secondary-button" disabled={reverting} onClick={() => setConfirmRevert(false)}>取消</button>
+                <button type="button" className="primary-button" disabled={reverting} onClick={() => void handleRevert()}>
+                  {reverting ? '正在回退…' : '确认回退'}
+                </button>
+              </span>
+            )}
           </div>
         )}
+        {copyReply && actionError && <ErrorLine>{actionError}</ErrorLine>}
       </article>
     }
     case 'reasoning':
@@ -409,7 +466,7 @@ function ProcessSteps({ entries, collapse, active, startedAt, workbench, target,
 }
 
 type TurnProps = { entries: TimelineEntry[]; seatId: string; workbench: Workbench; target?: WorkbenchAgentTarget; online: boolean
-  collapse: boolean; typewriter: boolean; active: boolean; revealThrough: number; historical: boolean; editableItemId?: string; detachProcess?: boolean; onRegenerate?: (prompt: string) => void }
+  collapse: boolean; typewriter: boolean; active: boolean; revealThrough: number; historical: boolean; editableItemId?: string; detachProcess?: boolean; onRegenerate?: (prompt: string) => void; onFork?: (turnId: string) => Promise<void> | void; onRevert?: (turnId: string) => Promise<void> | void }
 
 function turnProcess(entries: TimelineEntry[]) {
   const answer = finalResponse(entries)
@@ -418,7 +475,7 @@ function turnProcess(entries: TimelineEntry[]) {
   return { answer, process }
 }
 
-const TimelineTurn = memo(function TimelineTurn({ entries, seatId, workbench, target, online, collapse, typewriter, active, revealThrough, historical, editableItemId, detachProcess, onRegenerate }: TurnProps) {
+const TimelineTurn = memo(function TimelineTurn({ entries, seatId, workbench, target, online, collapse, typewriter, active, revealThrough, historical, editableItemId, detachProcess, onRegenerate, onFork, onRevert }: TurnProps) {
   const outputContext = useContext(ChatOutputContext)
   const { answer, process } = turnProcess(entries)
   const processEntries = new Set(process)
@@ -455,6 +512,8 @@ const TimelineTurn = memo(function TimelineTurn({ entries, seatId, workbench, ta
           {showEntry && <TranscriptRow item={item} workbench={workbench} target={target} online={online} typewriter={typewriter} reveal={item.seq <= revealThrough}
             copyReply={isFinalAnswer}
             onRegenerate={regenerate}
+            onFork={onFork && isFinalAnswer && item.turnId ? () => onFork(item.turnId) : undefined}
+            onRevert={onRevert && isFinalAnswer && item.turnId ? () => onRevert(item.turnId) : undefined}
             userActions resend={item.itemId === editableItemId ? (text) => workbench.outgoing.resendStoppedMessage(seatId, item.itemId, text) : undefined} />}
           {receipts.map((receipt) => <Receipt key={`${receipt.seatId}:${receipt.clientRequestId}`}
             receipt={receipt} routeSeatId={seatId} workbench={workbench} online={online} />)}
@@ -477,6 +536,7 @@ const TimelineTurn = memo(function TimelineTurn({ entries, seatId, workbench, ta
   left.workbench === right.workbench && left.seatId === right.seatId && left.target === right.target && left.online === right.online &&
   left.collapse === right.collapse && left.typewriter === right.typewriter && left.active === right.active && left.historical === right.historical &&
   left.editableItemId === right.editableItemId && left.detachProcess === right.detachProcess && left.onRegenerate === right.onRegenerate &&
+  left.onFork === right.onFork && left.onRevert === right.onRevert &&
   left.entries.length === right.entries.length && left.entries.every(({ item, receipts }, index) => {
     const next = right.entries[index]
     return item === next.item && receipts.length === next.receipts.length && receipts.every((receipt, i) => receipt === next.receipts[i]) &&
@@ -529,6 +589,36 @@ export const Chat = memo(function Chat({ workbench, seat, title, target, transcr
   )
   const seatRunning = seat.running || observedRunning || !!activeTurn
   const canRegenerate = !seatRunning && online && !seat.archived && !seat.nativeFormationSeat && seat.owner !== 'relay'
+  const canFork = online && !seat.archived && !seat.nativeFormationSeat && seat.owner !== 'relay'
+  const canRevert = canRegenerate
+  const handleFork = useCallback(async (turnId: string) => {
+    if (!online || seat.archived) return
+    if (typeof workbench.forkSeat === 'function') {
+      await workbench.forkSeat(seat.id, { upToTurnId: turnId })
+    } else if (typeof workbench.api?.forkSeat === 'function') {
+      const created = await workbench.api.forkSeat(seat.id, { upToTurnId: turnId })
+      workbench.saveSession(created.group, created.seat, true, created.workspace)
+    } else {
+      const created = await workbench.api.createGroup({
+        workspaceId: seat.workspaceId,
+        kind: 'single',
+        title: `${seat.title} (分支)`,
+        provider: seat.provider,
+        instanceId: seat.instanceId,
+        model: seat.model,
+        thinking: seat.thinking,
+      })
+      workbench.saveSession(created.group, created.seat, true, created.workspace)
+    }
+  }, [workbench, seat.id, seat.workspaceId, seat.title, seat.provider, seat.instanceId, seat.model, seat.thinking, seat.archived, online])
+  const handleRevert = useCallback(async (turnId: string) => {
+    if (seat.running || observedRunning || !!activeTurn || !online) return
+    if (typeof workbench.revertSeat === 'function') {
+      await workbench.revertSeat(seat.id, { turnId })
+    } else if (typeof workbench.api?.revertSeat === 'function') {
+      await workbench.api.revertSeat(seat.id, { turnId })
+    }
+  }, [workbench, seat.id, seat.running, observedRunning, activeTurn, online])
   const handleRegenerate = useCallback((promptText: string) => {
     if (seat.running || observedRunning || !!activeTurn || !online) return
     const previousDraft = workbench.store.getState().drafts[seat.id]
@@ -670,7 +760,9 @@ export const Chat = memo(function Chat({ workbench, seat, title, target, transcr
           active={!!activeTurn && entries[0].item.turnId === activeTurn} revealThrough={revealThrough}
           editableItemId={entries.some(({ item }) => item.itemId === editableItemId) ? editableItemId : undefined}
           historical={index < turns.length - 1 && !entries.some(({ item }) => inProgress(item))} detachProcess={detachProcess && index === turns.length - 1}
-          onRegenerate={canRegenerate ? handleRegenerate : undefined} />)}
+          onRegenerate={canRegenerate ? handleRegenerate : undefined}
+          onFork={canFork ? handleFork : undefined}
+          onRevert={canRevert ? handleRevert : undefined} />)}
         {unboundFailures.map((receipt) => <Receipt key={`${receipt.seatId}:${receipt.clientRequestId}`} receipt={receipt} routeSeatId={seat.id} workbench={workbench} online={online} />)}
         {!!plan?.steps.length && <PlanCard key={plan.turnId} steps={plan.steps} title="计划" live={!!activeTurn} />}
         {detachProcess && lastTurn && lastProcess && <div className="plan-activity">
@@ -685,17 +777,20 @@ export const Chat = memo(function Chat({ workbench, seat, title, target, transcr
 })
 
 const emptyDraft: ComposerDraft = { prompt: '' }
+const emptyInbox: WorkbenchSessionInboxItem[] = []
 
 const Composer = memo(function Composer({ workbench, seat, target, transcript, online, defaultPermissionMode, onDropDone }: {
   workbench: Workbench; seat: WorkbenchSeatSession; target?: WorkbenchAgentTarget; transcript: Transcript; online: boolean; defaultPermissionMode: WorkbenchPermissionMode; onDropDone: () => void
 }) {
   const draft = useStore(workbench.store, (state) => state.drafts[seat.id] ?? emptyDraft)
   const outgoing = useStore(workbench.store, (state) => state.outgoing[seat.id] ?? emptyOutgoing)
+  const inboxItems = useStore(workbench.store, (state) => state.inboxBySeat?.[seat.id] ?? emptyInbox)
   const legacyPermission = useStore(workbench.store, (state) => state.legacyPermissions[seat.id])
   const followUpMode = useStore(workbench.store, (state) => state.preferences.followUpMode)
   const formationMember = useStore(workbench.store, (state) => formationMemberForSeat(state, seat))
   const targets = useStore(workbench.store, (state) => state.targets)
   const cancelling = !!draft.busy
+  const [inboxBusy, setInboxBusy] = useState(false)
   const input = useRef<HTMLTextAreaElement>(null)
   const filePicker = useRef<HTMLInputElement>(null)
   const contextFilePicker = useRef<HTMLInputElement>(null)
@@ -872,6 +967,11 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
     }
   }
 
+  useEffect(() => {
+    if (!seat.running || !online || typeof workbench.api?.listInbox !== 'function') return
+    void workbench.listInbox?.(seat.id).catch(() => {})
+  }, [workbench, seat.id, seat.running, online])
+
   async function cancel() {
     if (workbench.store.getState().drafts[seat.id]?.busy || !online) return
     edit({ busy: true, error: '' })
@@ -881,6 +981,51 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
       edit({ error: errorText(failure) })
     } finally {
       edit({ busy: false })
+    }
+  }
+
+  const canEnqueueInbox = seat.running && !readOnly && online && !!draft.prompt.trim() && !inboxBusy && typeof workbench.api?.enqueueInbox === 'function'
+
+  async function handleEnqueueInbox() {
+    const promptText = draft.prompt.trim()
+    if (!promptText || !seat.running || !online || inboxBusy || typeof workbench.api?.enqueueInbox !== 'function') return
+    setInboxBusy(true)
+    edit({ error: '' })
+    try {
+      if (typeof workbench.enqueueInbox === 'function') {
+        await workbench.enqueueInbox(seat.id, {
+          clientRequestId: crypto.randomUUID(),
+          prompt: promptText,
+          mode: followUpMode,
+        })
+      } else {
+        await workbench.api.enqueueInbox(seat.id, {
+          clientRequestId: crypto.randomUUID(),
+          prompt: promptText,
+          mode: followUpMode,
+        })
+      }
+      edit({ prompt: '' })
+    } catch (failure) {
+      edit({ error: errorText(failure) })
+    } finally {
+      setInboxBusy(false)
+    }
+  }
+
+  async function handleRemoveInbox(inboxId: string) {
+    if (!online || inboxBusy) return
+    setInboxBusy(true)
+    try {
+      if (typeof workbench.removeInbox === 'function') {
+        await workbench.removeInbox(seat.id, inboxId)
+      } else if (typeof workbench.api?.removeInbox === 'function') {
+        await workbench.api.removeInbox(seat.id, inboxId)
+      }
+    } catch (failure) {
+      edit({ error: errorText(failure) })
+    } finally {
+      setInboxBusy(false)
     }
   }
 
@@ -910,6 +1055,14 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
         <span className="truncate" title={job.prompt}>{job.prompt || `${job.images.length} 张图片`}</span>
         <IconButton label={`移除排队消息 ${index + 1}`} disabled={delivery?.jobKeys.includes(job.key)}
           onClick={() => workbench.outgoing.discard(seat.id, job.key)}><X size={13} /></IconButton>
+      </li>)}</ol>
+    </section>}
+    {seat.running && !!inboxItems.length && <section className="message-queue session-inbox" aria-label="后台 Inbox 队列">
+      <header><strong>后台 Inbox ({inboxItems.length})</strong></header>
+      <ol>{inboxItems.map((entry) => <li key={entry.inboxId}>
+        <span className="truncate" title={entry.prompt}>{entry.prompt}</span>
+        <button type="button" className="text-button" disabled={!online || inboxBusy}
+          onClick={() => void handleRemoveInbox(entry.inboxId)}>取消</button>
       </li>)}</ol>
     </section>}
     <ErrorLine>{draft.error}</ErrorLine>
@@ -1076,6 +1229,10 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
             supported={target.capabilities.supportsPermissionMode} disabled={readOnly} descriptions={target.capabilities.permissionModeDescriptions} />}
         </div>
         <div className="composer-buttons">
+          {seat.running && !readOnly && typeof workbench.api?.enqueueInbox === 'function' && (
+            <button type="button" className="secondary-button composer-inbox-button" disabled={!canEnqueueInbox}
+              onClick={() => void handleEnqueueInbox()}>加入后台 Inbox</button>
+          )}
           {active && <IconButton className="send-button stop-button" label="停止" disabled={cancelling || !online || readOnly || !target?.capabilities.supportsCancel}
             onClick={() => void cancel()}><Square size={14} fill="currentColor" /></IconButton>}
           <button type="submit" className="icon-button send-button" aria-label="发送" title="发送" disabled={!canSend}><ArrowUp size={18} /></button>

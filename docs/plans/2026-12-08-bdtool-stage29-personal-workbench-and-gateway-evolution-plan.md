@@ -2,9 +2,9 @@
 
 - 日期：2026-12-08
 - 基线版本：`v1.3.11`（`1341506`，Milestone `M8.1`）
-- 当前进度：`v1.3.12` 已交付（完成 Track A1/A2/A3、Track B1/B2/B3、Track C1 进程代际校验与 Track C2 网关加固；剩余 Track A3 外部 MCP 桥接、Track C1 弹窗探测/崩溃 Reconcile、Track C3 遗留 WPF 下线与大文件拆分计划于 `v1.4.0` 推进）
-- 目标版本：`v1.4.0`（分批交付：`v1.3.12` [completed] -> `v1.4.0` [planned]）
-- 文档状态：`in_progress`
+- 当前进度：`v1.3.12` 已交付；后续演进已整合至 [Stage 30 (`v1.4.0`) 计划](2026-12-08-bdtool-stage30-v140-opencode-inspired-workbench-and-architecture-plan.md)（路线 A：保持自有底座 + 吸收 OpenCode 权限/Inbox/Fork/Revert/Skill/并发读与 Gateway 拆分，禁用散落 Git Worktree）
+- 目标版本：`v1.4.0`（分批交付：`v1.3.12` [completed] -> `v1.4.0` [completed]）
+- 文档状态：`completed`
 - 参考输入：
   1. 个人 AI 工作台全维度代码与体验审计（2026-12-08）；
   2. `BBBUE-MCP-Tools`（`E:/AI/BDTools/BBBUE-MCP-Tools`）协议与任务调度设计思路借鉴。

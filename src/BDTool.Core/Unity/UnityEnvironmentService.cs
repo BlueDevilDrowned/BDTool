@@ -12,6 +12,16 @@ using BDTool.Contracts.Unity;
 namespace BDTool.Core.Unity;
 
 /// <summary>
+/// Unity Editor 阻塞弹窗或无响应窗口的只读诊断信息。
+/// </summary>
+public sealed record BlockingEditorDialogInfo(
+    int ProcessId,
+    string WindowTitle,
+    string Kind,
+    bool IsResponding,
+    string Hint);
+
+/// <summary>
 /// 跨平台/Windows Unity 环境发现与关联服务：
 /// 1. 探测本机已安装的 Unity.exe 版本；
 /// 2. 识别当前正在运行的真实 Unity Editor（排除 Hub/Auth 辅助进程与 -adb2 导入子进程）及桥接端口；
@@ -547,6 +557,149 @@ public sealed class UnityEnvironmentService : IUnityEnvironmentService
         }
     }
 
+    private static readonly (string Keyword, string Kind, string Hint)[] s_blockingDialogRules =
+    [
+        ("Enter Safe Mode", "SafeMode", "Unity Editor 检测到编译错误并停留在 Enter Safe Mode 对话框，需人工确认是否进入 Safe Mode 或修复编译错误。"),
+        ("Safe Mode", "SafeMode", "Unity Editor 当前处于 Safe Mode 或等待确认 Safe Mode，请检查脚本编译错误并退出 Safe Mode。"),
+        ("API Update Required", "ApiUpdate", "Unity Editor 弹出 API Update Required 阻塞弹窗，需人工确认 API 自动升级或取消。"),
+        ("API Updater", "ApiUpdate", "Unity Editor 正在等待 API Updater 弹窗确认。"),
+        ("Save Scene", "SavePrompt", "Unity Editor 弹出 Save Scene 未保存场景确认框，阻塞后续切换或退出操作。"),
+        ("Hold On", "HoldOn", "Unity Editor 正在显示 Hold On 模态进度窗口，当前主线程被阻塞。"),
+        ("Import", "ImportDialog", "Unity Editor 正在显示导入/资源弹窗（Import），请等待导入完成或确认弹窗。"),
+        ("Error", "ErrorDialog", "Unity Editor 窗口标题包含 Error 错误提示，可能存在阻塞弹窗。")
+    ];
+
+    /// <summary>
+    /// 只读探测正在运行的 Unity Editor 进程是否存在阻塞弹窗或无响应状态（不强杀、不发送合成输入）。
+    /// </summary>
+    public static IReadOnlyList<BlockingEditorDialogInfo> DetectBlockingEditorDialogs(int? processId = null)
+    {
+        if (processId is int targetPid)
+        {
+            if (targetPid <= 0)
+            {
+                return Array.Empty<BlockingEditorDialogInfo>();
+            }
+
+            try
+            {
+                using var proc = Process.GetProcessById(targetPid);
+                var detected = TryInspectProcessWindow(proc);
+                return detected is not null
+                    ? new[] { detected }
+                    : Array.Empty<BlockingEditorDialogInfo>();
+            }
+            catch
+            {
+                return Array.Empty<BlockingEditorDialogInfo>();
+            }
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            return Array.Empty<BlockingEditorDialogInfo>();
+        }
+
+        Process[] processes;
+        try
+        {
+            processes = Process.GetProcessesByName("Unity");
+        }
+        catch
+        {
+            return Array.Empty<BlockingEditorDialogInfo>();
+        }
+
+        var results = new List<BlockingEditorDialogInfo>();
+        foreach (var proc in processes)
+        {
+            using (proc)
+            {
+                string exePath;
+                try
+                {
+                    exePath = proc.MainModule?.FileName ?? string.Empty;
+                }
+                catch
+                {
+                    exePath = string.Empty;
+                }
+
+                if (IsHubOrAuthHelperPath(exePath))
+                {
+                    continue;
+                }
+
+                var cmdLine = TryReadProcessCommandLine(proc.Id) ?? string.Empty;
+                var args = SplitCommandLineArguments(cmdLine);
+                if (args.Any(a => string.Equals(a, "-adb2", StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+
+                var detected = TryInspectProcessWindow(proc);
+                if (detected is not null)
+                {
+                    results.Add(detected);
+                }
+            }
+        }
+
+        return results;
+    }
+
+    /// <summary>
+    /// 按窗口标题与响应状态分类是否为 Unity 阻塞弹窗或无响应状态（纯只读分类辅助方法）。
+    /// </summary>
+    public static BlockingEditorDialogInfo? ClassifyBlockingEditorWindow(
+        int processId,
+        string? windowTitle,
+        bool isResponding)
+    {
+        var title = windowTitle?.Trim() ?? string.Empty;
+        if (!string.IsNullOrEmpty(title))
+        {
+            foreach (var (keyword, kind, hint) in s_blockingDialogRules)
+            {
+                if (title.Contains(keyword, StringComparison.OrdinalIgnoreCase))
+                {
+                    return new BlockingEditorDialogInfo(processId, title, kind, isResponding, hint);
+                }
+            }
+        }
+
+        if (!isResponding)
+        {
+            return new BlockingEditorDialogInfo(
+                processId,
+                title,
+                "Unresponsive",
+                false,
+                "Unity Editor 主窗口当前无响应（Not Responding），可能卡死在同步加载、编译或模态对话框中。");
+        }
+
+        return null;
+    }
+
+    private static BlockingEditorDialogInfo? TryInspectProcessWindow(Process proc)
+    {
+        try
+        {
+            if (proc.HasExited)
+            {
+                return null;
+            }
+
+            var title = proc.MainWindowTitle ?? string.Empty;
+            var responding = proc.Responding;
+            return ClassifyBlockingEditorWindow(proc.Id, title, responding);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     internal static List<HubUnityProjectInfo> DiscoverHubProjects(IReadOnlyList<RunningUnityEditorInfo> running)
     {
         var items = new List<HubUnityProjectInfo>();
@@ -830,8 +983,13 @@ public sealed class UnityEnvironmentService : IUnityEnvironmentService
         }
     }
 
-    private static bool IsProcessAlive(int pid)
+    public static bool IsProcessAlive(int pid)
     {
+        if (pid <= 0)
+        {
+            return false;
+        }
+
         try
         {
             using var proc = Process.GetProcessById(pid);

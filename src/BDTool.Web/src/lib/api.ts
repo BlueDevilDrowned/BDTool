@@ -19,6 +19,7 @@ import type {
   WorkbenchStorageStatus, WorkbenchStorageMigrateResult,
   WorkbenchOutputReference, WorkbenchOutputPreview,
   WorkbenchSearchMessagesResponse, WorkbenchCompactSeatResponse,
+  WorkbenchToolPermissionRule, WorkbenchSessionInboxItem, WorkbenchShadowPatch,
 } from '../types/workbench'
 
 declare global {
@@ -207,6 +208,26 @@ export function createApi(token: string | (() => string)) {
       request<WorkbenchGitGraph>(`${workspace(value)}/git/graph?${query({ scope, limit: String(limit) })}`),
     gitCommit: (value: string, sha: string) =>
       request<WorkbenchGitCommitDetail>(`${workspace(value)}/git/commit?${query({ sha })}`),
+    listPermissionRules: () => request<{ rules: WorkbenchToolPermissionRule[] }>('/permissions/rules'),
+    savePermissionRules: (rules: WorkbenchToolPermissionRule[]) =>
+      request<{ rules: WorkbenchToolPermissionRule[] }>('/permissions/rules', 'PUT', { rules }),
+    listInbox: (seatId: string) => request<{ items: WorkbenchSessionInboxItem[] }>(`${seat(seatId)}/inbox`),
+    enqueueInbox: (seatId: string, body: { clientRequestId: string; prompt: string; mode?: string }) =>
+      request<{ item: WorkbenchSessionInboxItem; items: WorkbenchSessionInboxItem[] }>(`${seat(seatId)}/inbox`, 'POST', body),
+    removeInbox: (seatId: string, inboxId: string) =>
+      request<void>(`${seat(seatId)}/inbox/${id(inboxId)}`, 'DELETE'),
+    forkSeat: (seatId: string, body?: { upToTurnId?: string; title?: string }) =>
+      request<WorkbenchCreateGroupResponse>(`${seat(seatId)}/fork`, 'POST', body ?? {}),
+    revertSeat: (seatId: string, body: { turnId: string; restoreGitCheckpoint?: boolean }) =>
+      request<{ seat: WorkbenchSeatSession; revertedCount: number }>(`${seat(seatId)}/revert`, 'POST', body),
+    listShadowPatches: (workspaceId: string) =>
+      request<{ patches: WorkbenchShadowPatch[] }>(`${workspace(workspaceId)}/patches`),
+    createShadowPatch: (workspaceId: string, body: { seatId?: string; title: string; unifiedDiff: string; targetFiles?: string[] }) =>
+      request<{ patch: WorkbenchShadowPatch }>(`${workspace(workspaceId)}/patches`, 'POST', body),
+    applyShadowPatch: (workspaceId: string, patchId: string) =>
+      request<{ patch: WorkbenchShadowPatch }>(`${workspace(workspaceId)}/patches/${id(patchId)}/apply`, 'POST', {}),
+    deleteShadowPatch: (workspaceId: string, patchId: string) =>
+      request<void>(`${workspace(workspaceId)}/patches/${id(patchId)}`, 'DELETE'),
     terminals: (workspaceId: string) => request<WorkbenchTerminalInfo[]>(`/terminals?${query({ workspaceId })}`),
     createTerminal: (workspaceId: string, columns: number, rows: number) =>
       request<WorkbenchTerminalInfo>('/terminals', 'POST', { workspaceId, columns, rows }),

@@ -12,7 +12,7 @@ namespace BDTool.Orchestration.Workbench;
 /// Direct LLM API 运行器：支持 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages
 /// 与 Google Gemini 的 SSE 流式解析和多轮 Tool-Calling 循环（经 GatewayToolBridge 接入 BDTool）。
 /// </summary>
-public sealed class DirectLlmAgentRunner
+public sealed partial class DirectLlmAgentRunner
 {
     private const int DefaultMaxToolRounds = 24;
     private const string SubagentDispatchToolName = "subagent__dispatch";
@@ -42,18 +42,21 @@ public sealed class DirectLlmAgentRunner
     private readonly HttpClient _httpClient;
     private readonly int _maxToolRounds;
     private readonly Func<string, string, string?, CancellationToken, Task<string>>? _dispatchSubagentAsync;
+    private readonly ExternalMcpStdioBridge? _externalMcpBridge;
 
     public DirectLlmAgentRunner(
         IModelProfileStore profileStore,
         GatewayToolBridge toolBridge,
         HttpMessageHandler? httpMessageHandler = null,
         int maxToolRounds = DefaultMaxToolRounds,
-        Func<string, string, string?, CancellationToken, Task<string>>? dispatchSubagentAsync = null)
+        Func<string, string, string?, CancellationToken, Task<string>>? dispatchSubagentAsync = null,
+        ExternalMcpStdioBridge? externalMcpBridge = null)
     {
         _profileStore = profileStore ?? throw new ArgumentNullException(nameof(profileStore));
         _toolBridge = toolBridge ?? throw new ArgumentNullException(nameof(toolBridge));
         _maxToolRounds = Math.Clamp(maxToolRounds, 1, 64);
         _dispatchSubagentAsync = dispatchSubagentAsync;
+        _externalMcpBridge = externalMcpBridge;
 
         _httpClient = httpMessageHandler is not null
             ? new HttpClient(httpMessageHandler, disposeHandler: false) { Timeout = TimeSpan.FromMinutes(10) }
@@ -144,6 +147,36 @@ public sealed class DirectLlmAgentRunner
             ? ambientActor.AgentId
             : (string.IsNullOrWhiteSpace(profile.Id) ? "direct-model" : profile.Id);
 
+        ExternalMcpStdioBridge? ownedMcpBridge = null;
+        ExternalMcpStdioBridge? activeMcpBridge = null;
+        IReadOnlyList<ExternalMcpToolDescriptor> mcpTools = Array.Empty<ExternalMcpToolDescriptor>();
+        if (request.EnableExternalMcpTools)
+        {
+            if (_externalMcpBridge is not null)
+            {
+                activeMcpBridge = _externalMcpBridge;
+            }
+            else
+            {
+                ownedMcpBridge = new ExternalMcpStdioBridge();
+                activeMcpBridge = ownedMcpBridge;
+            }
+
+            try
+            {
+                mcpTools = await activeMcpBridge.DiscoverToolsAsync(request.ProjectPath, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                ownedMcpBridge?.Dispose();
+                throw;
+            }
+            catch
+            {
+                mcpTools = Array.Empty<ExternalMcpToolDescriptor>();
+            }
+        }
+
         try
         {
             switch (profile.ProviderKind)
@@ -152,6 +185,7 @@ public sealed class DirectLlmAgentRunner
                     await RunOpenAiCompatibleLoopAsync(
                         session, request, profile, apiKey, modelId, systemPrompt,
                         assistantMessage, turnId, traceId, agentId, permissionMode,
+                        activeMcpBridge, mcpTools,
                         onEvent, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
                     break;
 
@@ -159,6 +193,7 @@ public sealed class DirectLlmAgentRunner
                     await RunOpenAiResponsesLoopAsync(
                         session, request, profile, apiKey, modelId, systemPrompt,
                         assistantMessage, turnId, traceId, agentId, permissionMode,
+                        activeMcpBridge, mcpTools,
                         onEvent, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
                     break;
 
@@ -166,6 +201,7 @@ public sealed class DirectLlmAgentRunner
                     await RunAnthropicLoopAsync(
                         session, request, profile, apiKey, modelId, systemPrompt,
                         assistantMessage, turnId, traceId, agentId, permissionMode,
+                        activeMcpBridge, mcpTools,
                         onEvent, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
                     break;
 
@@ -173,6 +209,7 @@ public sealed class DirectLlmAgentRunner
                     await RunGeminiLoopAsync(
                         session, request, profile, apiKey, modelId, systemPrompt,
                         assistantMessage, turnId, traceId, agentId, permissionMode,
+                        activeMcpBridge, mcpTools,
                         onEvent, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
                     break;
 
@@ -195,6 +232,10 @@ public sealed class DirectLlmAgentRunner
             var sanitized = RedactSecret(ex.Message, apiKey);
             throw new InvalidOperationException(sanitized);
         }
+        finally
+        {
+            ownedMcpBridge?.Dispose();
+        }
     }
 
     private async Task RunOpenAiCompatibleLoopAsync(
@@ -209,6 +250,8 @@ public sealed class DirectLlmAgentRunner
         string traceId,
         string agentId,
         AgentPermissionMode permissionMode,
+        ExternalMcpStdioBridge? mcpBridge,
+        IReadOnlyList<ExternalMcpToolDescriptor> mcpTools,
         Action<AgentStreamEvent> onEvent,
         Func<AgentToolCallRecord, CancellationToken, Task<bool>>? approveMutatingToolAsync,
         CancellationToken cancellationToken)
@@ -216,7 +259,9 @@ public sealed class DirectLlmAgentRunner
         var endpoint = BuildOpenAiCompatibleEndpoint(profile.BaseUrl);
         var tools = _toolBridge.BuildOpenAiChatTools(CreateToolBridgeContext(request));
         AppendContextToolsForOpenAiChat(tools, session, request);
+        AppendSkillToolsForOpenAiChat(tools, request);
         AppendSubagentToolsForOpenAiChat(tools);
+        AppendExternalMcpToolsForOpenAiChat(tools, mcpTools);
         var messages = BuildOpenAiMessages(session, request, systemPrompt);
 
         for (var round = 0; round <= _maxToolRounds; round++)
@@ -383,6 +428,7 @@ public sealed class DirectLlmAgentRunner
 
             var assistantToolCallsJson = new JsonArray();
             var toolResults = new List<(string CallId, string Content)>();
+            var pendingCallList = new List<(string CallId, string ToolName, string ArgsJson)>();
 
             foreach (var pending in pendingCalls.Values)
             {
@@ -402,11 +448,16 @@ public sealed class DirectLlmAgentRunner
                     }
                 });
 
-                var execResult = await ExecuteToolWithEventsAsync(
-                    session, request, turnId, traceId, agentId, request.ProjectPath, permissionMode,
-                    pending.ToolName, argsJson, callId, assistantMessage,
-                    onEvent, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
+                pendingCallList.Add((callId, pending.ToolName, argsJson));
+            }
 
+            var batchResults = await ExecuteToolBatchAsync(
+                session, request, turnId, traceId, agentId, permissionMode,
+                pendingCallList, assistantMessage, mcpBridge,
+                onEvent, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
+
+            foreach (var execResult in batchResults)
+            {
                 toolResults.Add((execResult.ToolCall.CallId, execResult.ResultJson));
             }
 
@@ -442,6 +493,8 @@ public sealed class DirectLlmAgentRunner
         string traceId,
         string agentId,
         AgentPermissionMode permissionMode,
+        ExternalMcpStdioBridge? mcpBridge,
+        IReadOnlyList<ExternalMcpToolDescriptor> mcpTools,
         Action<AgentStreamEvent> onEvent,
         Func<AgentToolCallRecord, CancellationToken, Task<bool>>? approveMutatingToolAsync,
         CancellationToken cancellationToken)
@@ -449,7 +502,9 @@ public sealed class DirectLlmAgentRunner
         var endpoint = BuildOpenAiResponsesEndpoint(profile.BaseUrl);
         var tools = _toolBridge.BuildOpenAiResponsesTools(CreateToolBridgeContext(request));
         AppendContextToolsForOpenAiResponses(tools, session, request);
+        AppendSkillToolsForOpenAiResponses(tools, request);
         AppendSubagentToolsForOpenAiResponses(tools);
+        AppendExternalMcpToolsForOpenAiResponses(tools, mcpTools);
         var inputItems = BuildOpenAiResponsesInput(session, request);
 
         for (var round = 0; round <= _maxToolRounds; round++)
@@ -726,6 +781,7 @@ public sealed class DirectLlmAgentRunner
                 break;
             }
 
+            var pendingCallList = new List<(string CallId, string ToolName, string ArgsJson)>();
             foreach (var pending in orderedPending)
             {
                 var callId = string.IsNullOrWhiteSpace(pending.CallId)
@@ -741,11 +797,16 @@ public sealed class DirectLlmAgentRunner
                     ["arguments"] = argsJson
                 });
 
-                var execResult = await ExecuteToolWithEventsAsync(
-                    session, request, turnId, traceId, agentId, request.ProjectPath, permissionMode,
-                    pending.ToolName, argsJson, callId, assistantMessage,
-                    onEvent, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
+                pendingCallList.Add((callId, pending.ToolName, argsJson));
+            }
 
+            var batchResults = await ExecuteToolBatchAsync(
+                session, request, turnId, traceId, agentId, permissionMode,
+                pendingCallList, assistantMessage, mcpBridge,
+                onEvent, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
+
+            foreach (var execResult in batchResults)
+            {
                 inputItems.Add(new JsonObject
                 {
                     ["type"] = "function_call_output",
@@ -768,6 +829,8 @@ public sealed class DirectLlmAgentRunner
         string traceId,
         string agentId,
         AgentPermissionMode permissionMode,
+        ExternalMcpStdioBridge? mcpBridge,
+        IReadOnlyList<ExternalMcpToolDescriptor> mcpTools,
         Action<AgentStreamEvent> onEvent,
         Func<AgentToolCallRecord, CancellationToken, Task<bool>>? approveMutatingToolAsync,
         CancellationToken cancellationToken)
@@ -775,7 +838,9 @@ public sealed class DirectLlmAgentRunner
         var endpoint = BuildAnthropicEndpoint(profile.BaseUrl);
         var tools = _toolBridge.BuildAnthropicTools(CreateToolBridgeContext(request));
         AppendContextToolsForAnthropic(tools, session, request);
+        AppendSkillToolsForAnthropic(tools, request);
         AppendSubagentToolsForAnthropic(tools);
+        AppendExternalMcpToolsForAnthropic(tools, mcpTools);
         var messages = BuildAnthropicMessages(session, request);
 
         for (var round = 0; round <= _maxToolRounds; round++)
@@ -987,6 +1052,7 @@ public sealed class DirectLlmAgentRunner
             }
 
             var toolResultBlocks = new JsonArray();
+            var pendingCallList = new List<(string CallId, string ToolName, string ArgsJson)>();
             foreach (var pending in pendingCalls.Values)
             {
                 var callId = string.IsNullOrWhiteSpace(pending.CallId)
@@ -1003,11 +1069,16 @@ public sealed class DirectLlmAgentRunner
                     ["input"] = parsedInput
                 });
 
-                var execResult = await ExecuteToolWithEventsAsync(
-                    session, request, turnId, traceId, agentId, request.ProjectPath, permissionMode,
-                    pending.ToolName, argsJson, callId, assistantMessage,
-                    onEvent, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
+                pendingCallList.Add((callId, pending.ToolName, argsJson));
+            }
 
+            var batchResults = await ExecuteToolBatchAsync(
+                session, request, turnId, traceId, agentId, permissionMode,
+                pendingCallList, assistantMessage, mcpBridge,
+                onEvent, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
+
+            foreach (var execResult in batchResults)
+            {
                 toolResultBlocks.Add(new JsonObject
                 {
                     ["type"] = "tool_result",
@@ -1042,6 +1113,8 @@ public sealed class DirectLlmAgentRunner
         string traceId,
         string agentId,
         AgentPermissionMode permissionMode,
+        ExternalMcpStdioBridge? mcpBridge,
+        IReadOnlyList<ExternalMcpToolDescriptor> mcpTools,
         Action<AgentStreamEvent> onEvent,
         Func<AgentToolCallRecord, CancellationToken, Task<bool>>? approveMutatingToolAsync,
         CancellationToken cancellationToken)
@@ -1049,7 +1122,9 @@ public sealed class DirectLlmAgentRunner
         var endpoint = BuildGeminiEndpoint(profile.BaseUrl, modelId);
         var declarations = _toolBridge.BuildGeminiFunctionDeclarations(CreateToolBridgeContext(request));
         AppendContextToolsForGemini(declarations, session, request);
+        AppendSkillToolsForGemini(declarations, request);
         AppendSubagentToolsForGemini(declarations);
+        AppendExternalMcpToolsForGemini(declarations, mcpTools);
         var contents = BuildGeminiContents(session, request);
 
         for (var round = 0; round <= _maxToolRounds; round++)
@@ -1226,12 +1301,15 @@ public sealed class DirectLlmAgentRunner
             }
 
             var userResponseParts = new JsonArray();
-            foreach (var (callId, name, argsJson) in functionCalls)
+            var batchResults = await ExecuteToolBatchAsync(
+                session, request, turnId, traceId, agentId, permissionMode,
+                functionCalls, assistantMessage, mcpBridge,
+                onEvent, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
+
+            for (var idx = 0; idx < functionCalls.Count; idx++)
             {
-                var execResult = await ExecuteToolWithEventsAsync(
-                    session, request, turnId, traceId, agentId, request.ProjectPath, permissionMode,
-                    name, argsJson, callId, assistantMessage,
-                    onEvent, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
+                var name = functionCalls[idx].Name;
+                var execResult = batchResults[idx];
 
                 JsonNode responseContent;
                 try
@@ -1281,19 +1359,12 @@ public sealed class DirectLlmAgentRunner
         string argumentsJson,
         string callId,
         AgentMessageRecord assistantMessage,
+        ExternalMcpStdioBridge? mcpBridge,
         Action<AgentStreamEvent> onEvent,
         Func<AgentToolCallRecord, CancellationToken, Task<bool>>? approveMutatingToolAsync,
         CancellationToken cancellationToken)
     {
-        var isContextTool = IsScopedContextTool(toolName);
-        var isSubagentTool = IsSubagentTool(toolName);
-        var isMutating = !isContextTool && !isSubagentTool && GatewayToolBridge.IsEffectMutating(
-            _toolBridge.GetToolDefinitions()
-                .FirstOrDefault(t => string.Equals(t.ToolName, toolName, StringComparison.Ordinal))
-                ?.IsMutating == false
-                ? "read"
-                : "mutating");
-
+        var isMutating = ResolveIsToolMutating(toolName, mcpBridge);
         var startedRecord = new AgentToolCallRecord
         {
             CallId = callId,
@@ -1311,21 +1382,9 @@ public sealed class DirectLlmAgentRunner
             ToolCall = startedRecord
         });
 
-        var result = isContextTool
-            ? ExecuteScopedContextTool(session, request, toolName, argumentsJson, callId)
-            : isSubagentTool
-                ? await ExecuteSubagentToolAsync(toolName, argumentsJson, callId, cancellationToken).ConfigureAwait(false)
-                : await _toolBridge.ExecuteToolAsync(
-                    toolName,
-                    argumentsJson,
-                    callId,
-                    projectPath,
-                    permissionMode,
-                    agentId,
-                    FormationWorkspaceScopeGuard.GetCurrentActorScope().SessionId ?? session.SessionId,
-                    traceId,
-                    approveMutatingToolAsync,
-                    cancellationToken).ConfigureAwait(false);
+        var result = await ExecuteToolCoreAsync(
+            session, request, traceId, agentId, projectPath, permissionMode,
+            toolName, argumentsJson, callId, mcpBridge, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
 
         assistantMessage.ToolCalls.Add(result.ToolCall);
         onEvent(new AgentStreamEvent
@@ -1337,6 +1396,113 @@ public sealed class DirectLlmAgentRunner
         });
 
         return result;
+    }
+
+    private async Task<GatewayToolExecutionResult> ExecuteToolCoreAsync(
+        AgentSessionRecord session,
+        AgentTurnRequest request,
+        string traceId,
+        string agentId,
+        string projectPath,
+        AgentPermissionMode permissionMode,
+        string toolName,
+        string argumentsJson,
+        string callId,
+        ExternalMcpStdioBridge? mcpBridge,
+        Func<AgentToolCallRecord, CancellationToken, Task<bool>>? approveMutatingToolAsync,
+        CancellationToken cancellationToken)
+    {
+        var rulesSnapshot = SnapshotPermissionRules(request);
+
+        if (IsScopedContextTool(toolName))
+        {
+            var normalizedArgs = string.IsNullOrWhiteSpace(argumentsJson) ? "{}" : argumentsJson;
+            var ruleDecision = ToolPermissionRuleEngine.Evaluate(rulesSnapshot, toolName, toolName, normalizedArgs);
+            if (ruleDecision == PermissionDecisionKind.Deny)
+            {
+                var denied = new AgentToolCallRecord
+                {
+                    CallId = callId,
+                    ToolName = toolName,
+                    ArgumentsJson = normalizedArgs,
+                    Status = "rejected",
+                    ErrorCode = "PERMISSION_DENIED",
+                    ResultSummary = $"Context tool '{toolName}' rejected by permission rule.",
+                    IsMutating = false
+                };
+                return new GatewayToolExecutionResult
+                {
+                    ToolCall = denied,
+                    IsError = true,
+                    ResultJson = JsonSerializer.Serialize(new { status = "rejected", errorCode = "PERMISSION_DENIED", error = denied.ResultSummary })
+                };
+            }
+
+            if (ruleDecision == PermissionDecisionKind.Ask)
+            {
+                var pending = new AgentToolCallRecord
+                {
+                    CallId = callId,
+                    ToolName = toolName,
+                    ArgumentsJson = normalizedArgs,
+                    Status = "running",
+                    IsMutating = false
+                };
+                var approved = approveMutatingToolAsync is not null
+                    && await approveMutatingToolAsync(pending, cancellationToken).ConfigureAwait(false);
+                if (!approved)
+                {
+                    pending.Status = "rejected";
+                    pending.ErrorCode = "USER_REJECTED";
+                    pending.ResultSummary = "Context tool call was not approved.";
+                    return new GatewayToolExecutionResult
+                    {
+                        ToolCall = pending,
+                        IsError = true,
+                        ResultJson = JsonSerializer.Serialize(new { status = "rejected", errorCode = "USER_REJECTED", error = pending.ResultSummary })
+                    };
+                }
+            }
+
+            return ExecuteScopedContextTool(session, request, toolName, argumentsJson, callId);
+        }
+
+        if (IsScopedSkillTool(toolName))
+        {
+            return await ExecuteSkillToolAsync(
+                request, toolName, argumentsJson, callId, rulesSnapshot, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (IsSubagentTool(toolName))
+        {
+            return await ExecuteSubagentToolAsync(toolName, argumentsJson, callId, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (mcpBridge is not null && mcpBridge.TryGetTool(toolName, out _))
+        {
+            return await mcpBridge.InvokeToolAsync(
+                toolName,
+                argumentsJson,
+                callId,
+                projectPath,
+                permissionMode,
+                rulesSnapshot,
+                approveMutatingToolAsync,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        return await _toolBridge.ExecuteToolAsync(
+            toolName,
+            argumentsJson,
+            callId,
+            projectPath,
+            permissionMode,
+            agentId,
+            FormationWorkspaceScopeGuard.GetCurrentActorScope().SessionId ?? session.SessionId,
+            traceId,
+            approveMutatingToolAsync,
+            rulesSnapshot,
+            cancellationToken).ConfigureAwait(false);
     }
 
     private static ToolBridgeContext CreateToolBridgeContext(AgentTurnRequest request)
@@ -1696,6 +1862,12 @@ public sealed class DirectLlmAgentRunner
         {
             sb.AppendLine();
             sb.AppendLine("Adaptive tool exposure is active: use operations__find to search additional catalog tools on demand and operations__invoke or operations__batch to run them.");
+        }
+
+        if (request.EnableSkillTool)
+        {
+            sb.AppendLine();
+            sb.AppendLine("Skills can be discovered and read on demand via skill__list and skill__read (SKILL.md and skill reference files).");
         }
 
         if (request.IncludeProjectRules)

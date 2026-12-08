@@ -384,6 +384,31 @@ public sealed class GatewayToolBridge
     }
 
     /// <summary>通过 IApplicationGateway 执行一次受权限门禁保护的工具调用。</summary>
+    public Task<GatewayToolExecutionResult> ExecuteToolAsync(
+        string toolNameOrOperationId,
+        string? argumentsJson,
+        string callId,
+        string projectPath,
+        AgentPermissionMode permissionMode,
+        string agentId,
+        string sessionId,
+        string traceId,
+        Func<AgentToolCallRecord, CancellationToken, Task<bool>>? approveMutatingToolAsync,
+        CancellationToken cancellationToken) =>
+        ExecuteToolAsync(
+            toolNameOrOperationId,
+            argumentsJson,
+            callId,
+            projectPath,
+            permissionMode,
+            agentId,
+            sessionId,
+            traceId,
+            approveMutatingToolAsync,
+            permissionRules: null,
+            cancellationToken);
+
+    /// <summary>通过 IApplicationGateway 执行一次受细粒度规则表与权限模式双重门禁保护的工具调用。</summary>
     public async Task<GatewayToolExecutionResult> ExecuteToolAsync(
         string toolNameOrOperationId,
         string? argumentsJson,
@@ -394,6 +419,7 @@ public sealed class GatewayToolBridge
         string sessionId,
         string traceId,
         Func<AgentToolCallRecord, CancellationToken, Task<bool>>? approveMutatingToolAsync,
+        IReadOnlyList<ToolPermissionRule>? permissionRules,
         CancellationToken cancellationToken)
     {
         var descriptor = ResolveDescriptor(toolNameOrOperationId);
@@ -440,41 +466,60 @@ public sealed class GatewayToolBridge
             };
         }
 
-        if (isMutating && !dryRun)
+        var ruleDecision = ToolPermissionRuleEngine.Evaluate(
+            permissionRules,
+            operationId,
+            normalizedToolName,
+            normalizedArgs);
+
+        if (ruleDecision == PermissionDecisionKind.Deny)
         {
-            switch (permissionMode)
+            record.Status = "rejected";
+            record.ErrorCode = "PERMISSION_DENIED";
+            record.ResultSummary = $"Operation '{operationId}' rejected by permission rule.";
+            return new GatewayToolExecutionResult
             {
-                case AgentPermissionMode.ReadOnly:
-                    record.Status = "rejected";
-                    record.ErrorCode = "PERMISSION_DENIED";
-                    record.ResultSummary = "Mutating operation rejected in ReadOnly mode (pass dryRun: true to preview).";
-                    return new GatewayToolExecutionResult
-                    {
-                        ToolCall = record,
-                        IsError = true,
-                        ResultJson = SerializeToolError("rejected", string.Empty, "PERMISSION_DENIED", record.ResultSummary)
-                    };
+                ToolCall = record,
+                IsError = true,
+                ResultJson = SerializeToolError("rejected", string.Empty, "PERMISSION_DENIED", record.ResultSummary)
+            };
+        }
 
-                case AgentPermissionMode.ConfirmWrites:
-                    var approved = approveMutatingToolAsync is not null
-                        && await approveMutatingToolAsync(record, cancellationToken).ConfigureAwait(false);
-                    if (!approved)
-                    {
-                        record.Status = "rejected";
-                        record.ErrorCode = "USER_REJECTED";
-                        record.ResultSummary = "Mutating operation was not approved.";
-                        return new GatewayToolExecutionResult
-                        {
-                            ToolCall = record,
-                            IsError = true,
-                            ResultJson = SerializeToolError("rejected", string.Empty, "USER_REJECTED", record.ResultSummary)
-                        };
-                    }
+        if (isMutating && !dryRun && permissionMode == AgentPermissionMode.ReadOnly)
+        {
+            record.Status = "rejected";
+            record.ErrorCode = "PERMISSION_DENIED";
+            record.ResultSummary = "Mutating operation rejected in ReadOnly mode (pass dryRun: true to preview).";
+            return new GatewayToolExecutionResult
+            {
+                ToolCall = record,
+                IsError = true,
+                ResultJson = SerializeToolError("rejected", string.Empty, "PERMISSION_DENIED", record.ResultSummary)
+            };
+        }
 
-                    break;
+        var requiresApproval = ruleDecision switch
+        {
+            PermissionDecisionKind.Allow => false,
+            PermissionDecisionKind.Ask => true,
+            _ => isMutating && !dryRun && permissionMode == AgentPermissionMode.ConfirmWrites
+        };
 
-                case AgentPermissionMode.AutoApprove:
-                    break;
+        if (requiresApproval)
+        {
+            var approved = approveMutatingToolAsync is not null
+                && await approveMutatingToolAsync(record, cancellationToken).ConfigureAwait(false);
+            if (!approved)
+            {
+                record.Status = "rejected";
+                record.ErrorCode = "USER_REJECTED";
+                record.ResultSummary = "Operation was not approved.";
+                return new GatewayToolExecutionResult
+                {
+                    ToolCall = record,
+                    IsError = true,
+                    ResultJson = SerializeToolError("rejected", string.Empty, "USER_REJECTED", record.ResultSummary)
+                };
             }
         }
 
@@ -828,7 +873,7 @@ public sealed class GatewayToolBridge
         return parsed;
     }
 
-    private static JsonObject SanitizeSchemaForGemini(JsonObject schema)
+    internal static JsonObject SanitizeSchemaForGemini(JsonObject schema)
     {
         var clone = schema.DeepClone() as JsonObject ?? new JsonObject();
         SanitizeNodeForGemini(clone);

@@ -159,6 +159,11 @@ public sealed class JobListHandler : IOperationHandler
             return OperationResults.Failure<JobListData>(ErrorCodes.InvalidArgument, "input", exception.Message);
         }
 
+        if (_jobStore is IJobReconciler reconciler)
+        {
+            await reconciler.ReconcileStaleJobsAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         var page = await _jobStore.QueryAsync(query, cancellationToken).ConfigureAwait(false);
         return new OperationResult<JobListData>
         {
@@ -210,6 +215,11 @@ public sealed class JobStatusHandler : IOperationHandler
         catch (OperationInputException exception)
         {
             return OperationResults.InputFailure<JobStatusData>(exception);
+        }
+
+        if (_jobStore is IJobReconciler reconciler)
+        {
+            await reconciler.ReconcileStaleJobsAsync(cancellationToken).ConfigureAwait(false);
         }
 
         JobRecord? record;

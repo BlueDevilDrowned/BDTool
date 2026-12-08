@@ -449,4 +449,13 @@ public sealed record WorkbenchSubagentContextResponseDto(
     string SourceLabel,
     DateTimeOffset UpdatedAt);
 
+public sealed record WorkbenchPermissionRulesResponseDto(
+    List<ToolPermissionRule> Rules);
+
+public sealed record WorkbenchInboxResponseDto(
+    List<WorkbenchSessionInboxItem> Items);
+
+public sealed record WorkbenchShadowPatchesResponseDto(
+    List<WorkbenchShadowPatchRecord> Patches);
+
 #endregion

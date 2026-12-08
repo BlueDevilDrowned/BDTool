@@ -12,6 +12,7 @@ using BDTool.Contracts.Jobs;
 using BDTool.Contracts.Operations;
 using BDTool.Core.IO;
 using BDTool.Core.Projects;
+using BDTool.Core.Unity;
 
 namespace BDTool.Activity;
 
@@ -19,9 +20,11 @@ namespace BDTool.Activity;
 /// 持久化 Job 存储的本地文件实现。记录位于 &lt;project&gt;/.bdtool/state/jobs/&lt;jobId&gt;.json，
 /// 使用同目录临时文件原子替换写入，并严格校验 JobId 与符号链接边界。
 /// </summary>
-public sealed class FileJobStore : IJobStore
+public sealed class FileJobStore : IJobStore, IJobReconciler
 {
     private const int MaxJobIdLength = 128;
+    private const string DeliveryUnknownErrorCode = "DELIVERY_UNKNOWN";
+    private static readonly TimeSpan DefaultStaleFallbackAge = TimeSpan.FromMinutes(10);
 
     private static readonly JsonSerializerOptions s_jsonOptions = CreateJsonOptions();
 
@@ -179,6 +182,124 @@ public sealed class FileJobStore : IJobStore
             Offset = offset,
             Limit = limit
         };
+    }
+
+    public Task<int> ReconcileStaleJobsAsync(CancellationToken cancellationToken)
+    {
+        return ReconcileStaleJobsAsync(DefaultStaleFallbackAge, cancellationToken);
+    }
+
+    public async Task<int> ReconcileStaleJobsAsync(TimeSpan staleFallbackAge, CancellationToken cancellationToken)
+    {
+        if (staleFallbackAge < TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(staleFallbackAge), "过期阈值不能为负数。");
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (!Directory.Exists(_jobsRoot))
+        {
+            return 0;
+        }
+
+        var rootInfo = new DirectoryInfo(_jobsRoot);
+        if ((rootInfo.Attributes & FileAttributes.ReparsePoint) != 0)
+        {
+            return 0;
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        var reconciledCount = 0;
+
+        foreach (var file in Directory.EnumerateFiles(_jobsRoot, "*.json", SearchOption.TopDirectoryOnly))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            JobRecord? record;
+            try
+            {
+                var info = new FileInfo(file);
+                if (!info.Exists || (info.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    continue;
+                }
+
+                var json = await File.ReadAllTextAsync(file, cancellationToken).ConfigureAwait(false);
+                record = JsonSerializer.Deserialize<JobRecord>(json, s_jsonOptions);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException)
+            {
+                continue;
+            }
+
+            if (record is null || !IsValidJobId(record.JobId))
+            {
+                continue;
+            }
+
+            if (record.Reconciled || record.Status is not (OperationStatus.Queued or OperationStatus.Running))
+            {
+                continue;
+            }
+
+            if (!TryGetStaleReason(record, now, staleFallbackAge, out var reconcileNote))
+            {
+                continue;
+            }
+
+            record.Status = OperationStatus.Uncertain;
+            record.CanCancel = false;
+            record.CompletedAtUtc ??= now;
+            record.ErrorCode = DeliveryUnknownErrorCode;
+            if (string.IsNullOrWhiteSpace(record.ErrorMessage))
+            {
+                record.ErrorMessage = reconcileNote;
+            }
+
+            record.Reconciled = true;
+            record.ReconcileNote = reconcileNote;
+            record.UpdatedAtUtc = now;
+            record.Revision = record.Revision < 1 ? 2 : record.Revision + 1;
+
+            await UpsertAsync(record, cancellationToken).ConfigureAwait(false);
+            reconciledCount++;
+        }
+
+        return reconciledCount;
+    }
+
+    private static bool TryGetStaleReason(
+        JobRecord record,
+        DateTimeOffset now,
+        TimeSpan staleFallbackAge,
+        out string reconcileNote)
+    {
+        if (record.HostProcessId is int hostPid)
+        {
+            if (!UnityEnvironmentService.IsProcessAlive(hostPid)
+                || !UnityEnvironmentService.VerifyProcessEpoch(hostPid, record.HostProcessStartTimeUtc))
+            {
+                reconcileNote = $"宿主进程 (PID {hostPid}) 已退出或进程纪元不匹配，任务状态无法确认（DELIVERY_UNKNOWN）。";
+                return true;
+            }
+
+            reconcileNote = string.Empty;
+            return false;
+        }
+
+        if (now - record.UpdatedAtUtc >= staleFallbackAge)
+        {
+            reconcileNote = $"任务缺少宿主进程信息且超过 {staleFallbackAge.TotalMinutes:F1} 分钟未更新，已收敛为 uncertain（DELIVERY_UNKNOWN）。";
+            return true;
+        }
+
+        reconcileNote = string.Empty;
+        return false;
     }
 
     private string ResolveJobPath(string jobId)

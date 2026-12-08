@@ -59,6 +59,8 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
     private readonly Dictionary<string, long> _exchangeCodes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ActiveTurn> _activeTurns = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> _pendingApprovals = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, AgentToolCallRecord> _pendingApprovalTools = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, List<ToolPermissionRule>> _sessionPermissionRules = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _workspaceProviders = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _outputPreviewTokens = new(StringComparer.Ordinal);
     private readonly ConcurrentQueue<string> _outputPreviewTokenOrder = new();
@@ -690,6 +692,35 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 result = await _git.GetCommitDetailAsync(RequireWorkspace(wsId), Required(query["sha"], "sha"), cancellationToken).ConfigureAwait(false);
                 break;
 
+            case ["workspaces", var wsId, "patches"] when method == "GET":
+                result = ListWorkspaceShadowPatches(wsId);
+                break;
+
+            case ["workspaces", var wsId, "patches"] when method == "POST":
+                var patchBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+                result = CreateWorkspaceShadowPatch(wsId, patchBody);
+                status = 201;
+                break;
+
+            case ["workspaces", var wsId, "patches", var patchId, "apply"] when method == "POST":
+                await ReadBodyAsync(context.Request, cancellationToken, optional: true).ConfigureAwait(false);
+                result = ApplyWorkspaceShadowPatch(wsId, patchId);
+                break;
+
+            case ["workspaces", var wsId, "patches", var patchId] when method == "DELETE":
+                DeleteWorkspaceShadowPatch(wsId, patchId);
+                result = null;
+                break;
+
+            case ["permissions", "rules"] when method == "GET":
+                result = GetPermissionRules();
+                break;
+
+            case ["permissions", "rules"] when method == "PUT":
+                var rulesBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+                result = PutPermissionRules(rulesBody);
+                break;
+
             case ["groups"] when method == "POST":
                 var groupBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
                 var requestedWsId = OptionalText(groupBody, "workspaceId")?.Trim();
@@ -737,6 +768,31 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             case ["seats", var seatId, "compact"] when method == "POST":
                 await ReadBodyAsync(context.Request, cancellationToken, optional: true).ConfigureAwait(false);
                 result = CompactSeatConversation(seatId);
+                break;
+
+            case ["seats", var seatId, "inbox"] when method == "GET":
+                result = ListSeatInbox(seatId);
+                break;
+
+            case ["seats", var seatId, "inbox"] when method == "POST":
+                var inboxBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+                result = EnqueueSeatInbox(seatId, inboxBody);
+                break;
+
+            case ["seats", var seatId, "inbox", var inboxId] when method == "DELETE":
+                RemoveSeatInbox(seatId, inboxId);
+                result = null;
+                break;
+
+            case ["seats", var seatId, "fork"] when method == "POST":
+                var forkBody = await ReadBodyAsync(context.Request, cancellationToken, optional: true).ConfigureAwait(false);
+                result = ForkSeatSession(seatId, forkBody);
+                status = 201;
+                break;
+
+            case ["seats", var seatId, "revert"] when method == "POST":
+                var revertBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+                result = await RevertSeatToTurnAsync(seatId, revertBody, cancellationToken).ConfigureAwait(false);
                 break;
 
             case ["seats", var seatId, "subagents"] when method == "GET":
@@ -1226,6 +1282,8 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 {
                     _agentWorkbench.DeleteSession(seat.WorkingDirectory, seat.Id);
                 }
+
+                _sessionPermissionRules.TryRemove(seat.Id, out _);
             }
 
             _store.DeleteGroup(groupId);
@@ -1371,6 +1429,8 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             {
                 _agentWorkbench.DeleteSession(seat.WorkingDirectory, seatId);
             }
+
+            _sessionPermissionRules.TryRemove(seatId, out _);
 
             var group = _store.FindGroup(seat.GroupId);
             if (group is { Kind: "single" } && _store.ListSeats(group.Id).Count <= 1)
@@ -1640,9 +1700,10 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         }
 
         var requestedModel = OptionalText(body, "model");
-        var (resolvedProfileId, resolvedModelId) = ResolveModelSelection(requestedModel, OptionalText(body, "profileId"));
+        var explicitProfileId = OptionalText(body, "profileId");
         var thinking = OptionalText(body, "thinking");
         var permissionWire = OptionalText(body, "permissionMode");
+        var enqueueWhenBusy = OptionalBool(body, "enqueueWhenBusy") ?? false;
 
         lock (_seatGate)
         {
@@ -1655,164 +1716,215 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
 
             if (_activeTurns.ContainsKey(seatId))
             {
-                throw Conflict("当前席位正在执行上一轮对话");
-            }
-
-            var workspace = RequireWorkspace(seat.WorkspaceId);
-            var effectiveModel = !string.IsNullOrWhiteSpace(requestedModel) ? requestedModel : seat.Model;
-            if (string.IsNullOrWhiteSpace(resolvedProfileId) && string.IsNullOrWhiteSpace(resolvedModelId))
-            {
-                (resolvedProfileId, resolvedModelId) = ResolveModelSelection(seat.Model, null);
-            }
-            var effectiveThinking = thinking ?? seat.Thinking;
-            var effectivePermission = permissionWire ?? seat.PermissionMode;
-            var turnId = "turn-" + Guid.NewGuid().ToString("N")[..12];
-            var userItemId = "user:" + clientRequestId;
-
-            var imageDtos = new List<WorkbenchImageAttachmentDto>();
-            var turnAttachments = new List<AgentAttachmentInput>();
-            var linkedPaths = new List<string>();
-            foreach (var attId in attachmentIds)
-            {
-                if (_store.TryGetAttachment(attId, out var meta, out var filePath))
+                if (!enqueueWhenBusy)
                 {
-                    imageDtos.Add(meta);
-                    turnAttachments.Add(new AgentAttachmentInput
-                    {
-                        Kind = "image",
-                        AttachmentId = meta.AttachmentId,
-                        Name = meta.FileName,
-                        MimeType = meta.MimeType,
-                        Path = filePath,
-                        Source = "upload",
-                        SizeBytes = meta.SizeBytes
-                    });
+                    throw Conflict("当前席位正在执行上一轮对话");
                 }
+
+                var inboxItem = _store.EnqueueInbox(seatId, new WorkbenchSessionInboxItem
+                {
+                    SeatId = seatId,
+                    ClientRequestId = clientRequestId,
+                    Prompt = prompt,
+                    Mode = "queue",
+                    Status = "queued",
+                    CreatedAtUtc = DateTimeOffset.UtcNow
+                });
+                var inboxList = _store.ListInbox(seatId);
+                var inboxEvents = new List<WorkbenchEventEnvelopeDto>();
+                AppendInboxUpdatedLocked(seatId, inboxList, inboxEvents);
+                PublishEvents(inboxEvents);
+                return (new { queued = true, inboxItem, items = inboxList, seat = WithActiveTurn(seat) }, null, string.Empty);
             }
 
-            var messageContextDtos = new List<WorkbenchContextAttachmentDto>();
-            var seenContextIds = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var ctxId in contextIds)
-            {
-                if (!seenContextIds.Add(ctxId)) continue;
-                if (_store.TryGetContext(ctxId, out var ctxMeta, out var ctxPath, out var ctxFullText))
-                {
-                    messageContextDtos.Add(ctxMeta);
-                    turnAttachments.Add(new AgentAttachmentInput
-                    {
-                        Kind = ctxMeta.Kind,
-                        AttachmentId = ctxMeta.ContextId,
-                        Name = ctxMeta.Name,
-                        MimeType = ctxMeta.MimeType,
-                        Path = ctxPath,
-                        Source = ctxMeta.Source,
-                        SizeBytes = ctxMeta.SizeBytes,
-                        FileCount = ctxMeta.FileCount,
-                        LineCount = ctxMeta.LineCount,
-                        IsText = ctxMeta.IsText,
-                        Truncated = ctxMeta.Truncated,
-                        PreviewText = ctxFullText is { Length: > 0 } && ctxFullText.Length <= 24_000
-                            ? ctxFullText
-                            : ctxMeta.PreviewText
-                    });
-                    if (!string.IsNullOrWhiteSpace(ctxPath))
-                    {
-                        linkedPaths.Add(ctxPath);
-                    }
-                }
-            }
-
-            foreach (var seatCtx in seat.LinkedContexts ?? [])
-            {
-                if (!string.IsNullOrWhiteSpace(seatCtx.Path))
-                {
-                    linkedPaths.Add(seatCtx.Path);
-                }
-                if (seenContextIds.Add(seatCtx.ContextId))
-                {
-                    var preview = seatCtx.PreviewText;
-                    if (_store.TryGetContext(seatCtx.ContextId, out var refreshedMeta, out var refreshedPath, out var fullText))
-                    {
-                        preview = fullText is { Length: > 0 } && fullText.Length <= 24_000 ? fullText : refreshedMeta.PreviewText;
-                        turnAttachments.Add(new AgentAttachmentInput
-                        {
-                            Kind = refreshedMeta.Kind,
-                            AttachmentId = refreshedMeta.ContextId,
-                            Name = refreshedMeta.Name,
-                            MimeType = refreshedMeta.MimeType,
-                            Path = refreshedPath,
-                            Source = refreshedMeta.Source,
-                            SizeBytes = refreshedMeta.SizeBytes,
-                            FileCount = refreshedMeta.FileCount,
-                            LineCount = refreshedMeta.LineCount,
-                            IsText = refreshedMeta.IsText,
-                            Truncated = refreshedMeta.Truncated,
-                            PreviewText = preview
-                        });
-                    }
-                }
-            }
-
-            var events = new List<WorkbenchEventEnvelopeDto>();
-            var receipt = AppendReceiptLocked(seatId, clientRequestId, turnId, "accepted", string.Empty, events);
-            AppendItemLocked(new WorkbenchTranscriptItemDto(
-                userItemId,
-                seatId,
-                turnId,
-                "userMessage",
-                "completed",
+            return StartTurnLocked(
+                seat,
+                clientRequestId,
                 prompt,
-                null,
-                null,
-                0,
-                DateTimeOffset.UtcNow,
-                Attachments: imageDtos.Count > 0 ? imageDtos : null,
-                ContextAttachments: messageContextDtos.Count > 0 ? messageContextDtos : null), "item.upsert", events);
-
-            var runningSeat = AppendSeatLocked(seat with
-            {
-                Running = true,
-                ActiveTurnId = turnId,
-                Model = effectiveModel,
-                Thinking = effectiveThinking,
-                PermissionMode = effectivePermission
-            }, events);
-
-            var turn = new ActiveTurn(turnId, clientRequestId, _lifetime.Token);
-            _activeTurns[seatId] = turn;
-            PublishEvents(events);
-
-            var backendId = WorkbenchWorkspaceStore.MapWireToBackend(seat.Provider, seat.InstanceId);
-            var activeProviderId = _workspaceProviders.GetValueOrDefault(workspace.Id, _options.InitialProviderId);
-            var effectiveProjectPath = !string.IsNullOrWhiteSpace(seat.WorkingDirectory) && Directory.Exists(seat.WorkingDirectory)
-                ? seat.WorkingDirectory
-                : workspace.RootPath;
-            var distinctLinkedPaths = linkedPaths
-                .Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
-                .ToList();
-            if (distinctLinkedPaths.Count > 0)
-            {
-                _store.SyncWorkspaceExternalReadRoots(workspace.Id, distinctLinkedPaths);
-            }
-
-            var turnRequest = new AgentTurnRequest
-            {
-                SessionId = seat.Id,
-                ProjectPath = effectiveProjectPath,
-                Prompt = prompt,
-                BackendId = backendId,
-                ProfileId = resolvedProfileId ?? _modelProfiles.GetActiveProfile()?.Id ?? string.Empty,
-                ModelId = resolvedModelId ?? string.Empty,
-                PermissionMode = WorkbenchWorkspaceStore.MapWireToPermission(effectivePermission),
-                Attachments = turnAttachments,
-                LinkedPaths = distinctLinkedPaths,
-                IsGeneralWorkspace = workspace.IsGeneral && string.Equals(effectiveProjectPath, workspace.RootPath, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal),
-                ActiveProviderId = activeProviderId
-            };
-
-            turn.Completion = Task.Run(() => ExecuteTurnAsync(seatId, turn, turnRequest));
-            return (new { receipt, seat = WithActiveTurn(runningSeat) }, turn.Completion, turnId);
+                attachmentIds,
+                contextIds,
+                requestedModel,
+                explicitProfileId,
+                thinking,
+                permissionWire);
         }
+    }
+
+    private (object Response, Task? Completion, string TurnId) StartTurnLocked(
+        WorkbenchSeatSessionDto seat,
+        string clientRequestId,
+        string prompt,
+        List<string> attachmentIds,
+        List<string> contextIds,
+        string? requestedModel,
+        string? explicitProfileId,
+        string? thinking,
+        string? permissionWire)
+    {
+        var seatId = seat.Id;
+        var (resolvedProfileId, resolvedModelId) = ResolveModelSelection(requestedModel, explicitProfileId);
+        var workspace = RequireWorkspace(seat.WorkspaceId);
+        var effectiveModel = !string.IsNullOrWhiteSpace(requestedModel) ? requestedModel : seat.Model;
+        if (string.IsNullOrWhiteSpace(resolvedProfileId) && string.IsNullOrWhiteSpace(resolvedModelId))
+        {
+            (resolvedProfileId, resolvedModelId) = ResolveModelSelection(seat.Model, null);
+        }
+        var effectiveThinking = thinking ?? seat.Thinking;
+        var effectivePermission = permissionWire ?? seat.PermissionMode;
+        var turnId = "turn-" + Guid.NewGuid().ToString("N")[..12];
+        var userItemId = "user:" + clientRequestId;
+
+        var imageDtos = new List<WorkbenchImageAttachmentDto>();
+        var turnAttachments = new List<AgentAttachmentInput>();
+        var linkedPaths = new List<string>();
+        foreach (var attId in attachmentIds)
+        {
+            if (_store.TryGetAttachment(attId, out var meta, out var filePath))
+            {
+                imageDtos.Add(meta);
+                turnAttachments.Add(new AgentAttachmentInput
+                {
+                    Kind = "image",
+                    AttachmentId = meta.AttachmentId,
+                    Name = meta.FileName,
+                    MimeType = meta.MimeType,
+                    Path = filePath,
+                    Source = "upload",
+                    SizeBytes = meta.SizeBytes
+                });
+            }
+        }
+
+        var messageContextDtos = new List<WorkbenchContextAttachmentDto>();
+        var seenContextIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var ctxId in contextIds)
+        {
+            if (!seenContextIds.Add(ctxId)) continue;
+            if (_store.TryGetContext(ctxId, out var ctxMeta, out var ctxPath, out var ctxFullText))
+            {
+                messageContextDtos.Add(ctxMeta);
+                turnAttachments.Add(new AgentAttachmentInput
+                {
+                    Kind = ctxMeta.Kind,
+                    AttachmentId = ctxMeta.ContextId,
+                    Name = ctxMeta.Name,
+                    MimeType = ctxMeta.MimeType,
+                    Path = ctxPath,
+                    Source = ctxMeta.Source,
+                    SizeBytes = ctxMeta.SizeBytes,
+                    FileCount = ctxMeta.FileCount,
+                    LineCount = ctxMeta.LineCount,
+                    IsText = ctxMeta.IsText,
+                    Truncated = ctxMeta.Truncated,
+                    PreviewText = ctxFullText is { Length: > 0 } && ctxFullText.Length <= 24_000
+                        ? ctxFullText
+                        : ctxMeta.PreviewText
+                });
+                if (!string.IsNullOrWhiteSpace(ctxPath))
+                {
+                    linkedPaths.Add(ctxPath);
+                }
+            }
+        }
+
+        foreach (var seatCtx in seat.LinkedContexts ?? [])
+        {
+            if (!string.IsNullOrWhiteSpace(seatCtx.Path))
+            {
+                linkedPaths.Add(seatCtx.Path);
+            }
+            if (seenContextIds.Add(seatCtx.ContextId))
+            {
+                var preview = seatCtx.PreviewText;
+                if (_store.TryGetContext(seatCtx.ContextId, out var refreshedMeta, out var refreshedPath, out var fullText))
+                {
+                    preview = fullText is { Length: > 0 } && fullText.Length <= 24_000 ? fullText : refreshedMeta.PreviewText;
+                    turnAttachments.Add(new AgentAttachmentInput
+                    {
+                        Kind = refreshedMeta.Kind,
+                        AttachmentId = refreshedMeta.ContextId,
+                        Name = refreshedMeta.Name,
+                        MimeType = refreshedMeta.MimeType,
+                        Path = refreshedPath,
+                        Source = refreshedMeta.Source,
+                        SizeBytes = refreshedMeta.SizeBytes,
+                        FileCount = refreshedMeta.FileCount,
+                        LineCount = refreshedMeta.LineCount,
+                        IsText = refreshedMeta.IsText,
+                        Truncated = refreshedMeta.Truncated,
+                        PreviewText = preview
+                    });
+                }
+            }
+        }
+
+        var events = new List<WorkbenchEventEnvelopeDto>();
+        var receipt = AppendReceiptLocked(seatId, clientRequestId, turnId, "accepted", string.Empty, events);
+        AppendItemLocked(new WorkbenchTranscriptItemDto(
+            userItemId,
+            seatId,
+            turnId,
+            "userMessage",
+            "completed",
+            prompt,
+            null,
+            null,
+            0,
+            DateTimeOffset.UtcNow,
+            Attachments: imageDtos.Count > 0 ? imageDtos : null,
+            ContextAttachments: messageContextDtos.Count > 0 ? messageContextDtos : null), "item.upsert", events);
+
+        var runningSeat = AppendSeatLocked(seat with
+        {
+            Running = true,
+            ActiveTurnId = turnId,
+            Model = effectiveModel,
+            Thinking = effectiveThinking,
+            PermissionMode = effectivePermission
+        }, events);
+
+        var turn = new ActiveTurn(turnId, clientRequestId, _lifetime.Token);
+        _activeTurns[seatId] = turn;
+        PublishEvents(events);
+
+        var backendId = WorkbenchWorkspaceStore.MapWireToBackend(seat.Provider, seat.InstanceId);
+        var activeProviderId = _workspaceProviders.GetValueOrDefault(workspace.Id, _options.InitialProviderId);
+        var effectiveProjectPath = !string.IsNullOrWhiteSpace(seat.WorkingDirectory) && Directory.Exists(seat.WorkingDirectory)
+            ? seat.WorkingDirectory
+            : workspace.RootPath;
+        var distinctLinkedPaths = linkedPaths
+            .Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
+            .ToList();
+        if (distinctLinkedPaths.Count > 0)
+        {
+            _store.SyncWorkspaceExternalReadRoots(workspace.Id, distinctLinkedPaths);
+        }
+
+        var isGeneral = workspace.IsGeneral && string.Equals(effectiveProjectPath, workspace.RootPath, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+        var hasProjectMcpJson = !isGeneral
+            && !string.IsNullOrWhiteSpace(effectiveProjectPath)
+            && File.Exists(Path.Combine(effectiveProjectPath, ".mcp.json"));
+        var permissionRules = MergePermissionRules(seat.Id);
+        var turnRequest = new AgentTurnRequest
+        {
+            SessionId = seat.Id,
+            ProjectPath = effectiveProjectPath,
+            Prompt = prompt,
+            BackendId = backendId,
+            ProfileId = resolvedProfileId ?? _modelProfiles.GetActiveProfile()?.Id ?? string.Empty,
+            ModelId = resolvedModelId ?? string.Empty,
+            PermissionMode = WorkbenchWorkspaceStore.MapWireToPermission(effectivePermission),
+            Attachments = turnAttachments,
+            LinkedPaths = distinctLinkedPaths,
+            IsGeneralWorkspace = isGeneral,
+            ActiveProviderId = activeProviderId,
+            EnableExternalMcpTools = hasProjectMcpJson,
+            PermissionRules = permissionRules
+        };
+        turn.PermissionRules = permissionRules;
+
+        turn.Completion = Task.Run(() => ExecuteTurnAsync(seatId, turn, turnRequest));
+        return (new { receipt, seat = WithActiveTurn(runningSeat) }, turn.Completion, turnId);
     }
 
     private static List<string> ReadOptionalStringArray(JsonElement body, string propertyName)
@@ -1849,6 +1961,12 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             var currentSeat = _store.FindSeat(seatId);
             turnRequest.UnityPluginEnabled = _plugins.Store.IsPluginEnabled(UnityWorkbenchPlugin.PluginId, currentSeat?.WorkspaceId);
             turnRequest.FormationPluginEnabled = _plugins.Store.IsPluginEnabled(FormationPlugin.PluginId, currentSeat?.WorkspaceId);
+            var latestRules = MergePermissionRules(seatId);
+            lock (turnRequest.PermissionRules)
+            {
+                turnRequest.PermissionRules.Clear();
+                turnRequest.PermissionRules.AddRange(latestRules);
+            }
             var services = ResolveWorkspaceServices(currentSeat?.WorkspaceId);
             var workbench = services.AgentWorkbench ?? _agentWorkbench;
             var actorAgentId = !string.IsNullOrWhiteSpace(currentSeat?.FormationMemberId)
@@ -2062,6 +2180,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         var itemId = turnId + ":approval:" + approvalId;
         var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         _pendingApprovals[approvalId] = tcs;
+        _pendingApprovalTools[approvalId] = toolCall;
 
         using var reg = cancellationToken.Register(() => tcs.TrySetCanceled(cancellationToken));
         lock (_seatGate)
@@ -2099,12 +2218,34 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         finally
         {
             _pendingApprovals.TryRemove(approvalId, out _);
+            _pendingApprovalTools.TryRemove(approvalId, out _);
         }
     }
 
     private void ResolveApproval(string seatId, string approvalId, string decision)
     {
         var approved = decision is "approve" or "accept" or "acceptForSession";
+        if (string.Equals(decision, "acceptForSession", StringComparison.Ordinal))
+        {
+            string? toolName = _pendingApprovalTools.TryGetValue(approvalId, out var pendingTool)
+                ? pendingTool.ToolName
+                : null;
+            if (string.IsNullOrWhiteSpace(toolName))
+            {
+                lock (_seatGate)
+                {
+                    toolName = _store.ListItems(seatId)
+                        .FirstOrDefault(i => i.Approval?.ApprovalId == approvalId)
+                        ?.Approval?.ToolName;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(toolName))
+            {
+                RecordSessionAllowRule(seatId, toolName, approvalId);
+            }
+        }
+
         if (_pendingApprovals.TryGetValue(approvalId, out var tcs))
         {
             tcs.TrySetResult(approved);
@@ -2115,7 +2256,10 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             var item = _store.ListItems(seatId).FirstOrDefault(i => i.Approval?.ApprovalId == approvalId);
             if (item is not null && item.Approval is not null)
             {
-                var updatedDetail = item.Approval with { Resolved = true, Decision = approved ? "approve" : "reject" };
+                var recordedDecision = string.Equals(decision, "acceptForSession", StringComparison.Ordinal)
+                    ? "acceptForSession"
+                    : (approved ? "approve" : "reject");
+                var updatedDetail = item.Approval with { Resolved = true, Decision = recordedDecision };
                 var updatedItem = item with { Status = approved ? "completed" : "failed", Approval = updatedDetail };
                 var events = new List<WorkbenchEventEnvelopeDto>();
                 events.Add(_store.AppendEvent(seatId, item.TurnId, item.ItemId, "approval.resolved", (seq, ts) =>
@@ -2175,6 +2319,11 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             events.Add(_store.AppendEvent(seatId, turn.TurnId, string.Empty, eventType, (_, _) =>
                 WorkbenchJson.ToElement(new { state = terminalState, errorMessage })));
             PublishEvents(events);
+
+            if (string.Equals(terminalState, "completed", StringComparison.Ordinal))
+            {
+                TryDrainNextInboxLocked(seatId);
+            }
         }
 
         turn.Dispose();
@@ -3366,6 +3515,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         public string ClientRequestId { get; } = clientRequestId;
         public CancellationToken Token => _cts.Token;
         public Task Completion { get; set; } = Task.CompletedTask;
+        public List<ToolPermissionRule>? PermissionRules { get; set; }
         public void Cancel() => _cts.Cancel();
         public void Dispose() => _cts.Dispose();
     }
