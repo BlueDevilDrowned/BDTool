@@ -356,7 +356,7 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
             onClick={() => openInspectorTab('unity')}
             onContextMenu={(event) => openContextMenu(event, [
               { id: 'open-unity', label: '打开 Unity 状态面板', icon: <Cpu size={13} />, onSelect: () => openInspectorTab('unity') },
-              { id: 'open-ops', label: '打开 71 项操作目录', icon: <TerminalSquare size={13} />, onSelect: () => openInspectorTab('operations') },
+              { id: 'open-ops', label: '打开操作目录', icon: <TerminalSquare size={13} />, onSelect: () => openInspectorTab('operations') },
               { id: 'open-act', label: '查看活动与产物审计', onSelect: () => openInspectorTab('activity') },
               { id: 'sep-u', separator: true },
               { id: 'refresh-u', label: '刷新 Unity 状态', icon: <RefreshCw size={13} />, onSelect: () => { void bdtoolApi.unityStatus(workspace?.id).then(setUnityStatus, () => {}) } },

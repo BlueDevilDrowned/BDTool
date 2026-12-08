@@ -63,6 +63,18 @@ namespace BDTool.Contracts.Workbench
         public string PreviewText { get; set; } = string.Empty;
     }
 
+    /// <summary>单轮对话的上下文与 Token 用量统计。</summary>
+    public sealed class AgentContextUsage
+    {
+        public int UsedTokens { get; set; }
+        public int InputTokens { get; set; }
+        public int OutputTokens { get; set; }
+        public int? WindowTokens { get; set; }
+        public double? UsedPercentage { get; set; }
+        public string Provider { get; set; } = string.Empty;
+        public string ModelId { get; set; } = string.Empty;
+    }
+
     /// <summary>对话线程内的单条消息。</summary>
     public sealed class AgentMessageRecord
     {
@@ -77,6 +89,7 @@ namespace BDTool.Contracts.Workbench
         public List<AgentToolCallRecord> ToolCalls { get; set; } = new List<AgentToolCallRecord>();
         public List<AgentAttachmentInput> Attachments { get; set; } = new List<AgentAttachmentInput>();
         public string ErrorMessage { get; set; } = string.Empty;
+        public AgentContextUsage? Usage { get; set; }
     }
 
     /// <summary>按项目或自由工作区隔离持久化的 AI 对话线程。</summary>
@@ -106,7 +119,8 @@ namespace BDTool.Contracts.Workbench
         ApprovalRequested = 5,
         SessionUpdated = 6,
         Completed = 7,
-        Failed = 8
+        Failed = 8,
+        ContextUsageUpdated = 9
     }
 
     /// <summary>工作台流式增量事件。</summary>
@@ -121,6 +135,7 @@ namespace BDTool.Contracts.Workbench
         public string ApprovalPrompt { get; set; } = string.Empty;
         public AgentSessionRecord? Session { get; set; }
         public string ErrorMessage { get; set; } = string.Empty;
+        public AgentContextUsage? Usage { get; set; }
     }
 
     /// <summary>发起单轮对话的请求。</summary>
@@ -138,6 +153,10 @@ namespace BDTool.Contracts.Workbench
         public List<string> LinkedPaths { get; set; } = new List<string>();
         public bool IsGeneralWorkspace { get; set; }
         public string ActiveProviderId { get; set; } = "akio";
+        public bool UnityPluginEnabled { get; set; } = true;
+        public bool FormationPluginEnabled { get; set; } = true;
+        public string ToolExposeMode { get; set; } = "adaptive";
+        public bool IncludeProjectRules { get; set; } = true;
     }
 
     /// <summary>内建多后端 AI 对话工作台服务。</summary>

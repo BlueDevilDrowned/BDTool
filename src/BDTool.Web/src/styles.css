@@ -1350,3 +1350,72 @@ button.agent-identity:hover, button.agent-identity[aria-expanded="true"] { backg
   background: var(--canvas); color: var(--text);
   font: 12px/1.5 var(--mono); white-space: pre-wrap; word-break: break-word;
 }
+
+/* ---------- Stage 29: 快捷指令模板、跨会话搜索、上下文压缩、会话导出与重新生成 ---------- */
+.composer { position: relative; }
+.slash-template-menu {
+  position: absolute; bottom: calc(100% + 6px); left: 0; right: 0; z-index: 30;
+  display: grid; gap: 2px; padding: 5px;
+  border: 1px solid var(--line-strong); border-radius: 12px;
+  background: var(--panel); box-shadow: var(--elev-2);
+}
+.slash-template-option {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  padding: 6px 9px; border-radius: 8px; text-align: left;
+  color: var(--text); font-size: 12px;
+}
+.slash-template-option:hover, .slash-template-option.is-active {
+  background: var(--raised);
+}
+.slash-template-cmd {
+  flex: none; padding: 1px 6px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--surface); color: var(--brand); font-size: 11px; font-weight: 600;
+}
+.slash-template-label { flex: none; font-weight: 600; }
+.slash-template-desc { flex: 1; min-width: 0; color: var(--muted); font-size: 11.5px; }
+
+.sidebar-search-matches {
+  display: grid; gap: 4px; margin-bottom: 10px; padding-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+}
+.sidebar-search-heading {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 2px 6px 4px; color: var(--muted); font-size: 11px; font-weight: 650;
+}
+.sidebar-search-hit {
+  display: grid; gap: 2px; width: 100%; padding: 6px 8px; border-radius: 8px;
+  text-align: left; color: var(--text); background: transparent;
+}
+.sidebar-search-hit:hover, .sidebar-search-hit.selected { background: var(--raised); }
+.sidebar-search-hit-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11.5px;
+}
+.sidebar-search-hit-head strong { font-weight: 600; }
+.sidebar-search-hit-head span { color: var(--muted); font-size: 10.5px; flex-shrink: 0; max-width: 45%; }
+.sidebar-search-snippet {
+  margin: 0; color: var(--muted); font-size: 11px; line-height: 1.4;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+
+.context-actions {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+  padding-top: 6px; border-top: 1px solid var(--line);
+}
+.context-compact-button {
+  padding: 4px 10px; border: 1px solid var(--line-strong); border-radius: 7px;
+  background: var(--surface); color: var(--text); font-size: 11.5px;
+}
+.context-compact-button:hover:not(:disabled) { border-color: var(--brand); background: var(--raised); }
+.context-compact-button:disabled { opacity: .6; }
+.context-feedback-ok { color: var(--success-ink); font-size: 11px; }
+.context-feedback-error { color: var(--danger-ink); font-size: 11px; }
+
+.session-info-actions { display: flex; justify-content: flex-end; margin-top: 6px; }
+.session-export-button {
+  display: inline-flex; align-items: center; gap: 6px;
+  min-height: 28px; padding: 0 10px; font-size: 11.5px;
+}
+
+.assistant-message-actions { display: flex; align-items: center; gap: 4px; color: var(--muted); }
+.assistant-message-actions .icon-button { width: 25px; height: 24px; opacity: .66; }
+.assistant-message-actions .icon-button:is(:hover, :focus-visible) { opacity: 1; color: var(--text); }

@@ -32,6 +32,7 @@ namespace BDTool.Contracts.Jobs
         public List<ArtifactReference> Artifacts { get; set; } = new List<ArtifactReference>();
         public ProofData? Proof { get; set; }
         public Dictionary<string, string> Metadata { get; set; } = new Dictionary<string, string>(StringComparer.Ordinal);
+        public int Revision { get; set; } = 1;
     }
 
     /// <summary>Job 分页查询条件。</summary>
@@ -71,6 +72,8 @@ namespace BDTool.Contracts.Jobs
     {
         public JobRecord Job { get; set; } = new JobRecord();
         public bool IsTerminal { get; set; }
+        public int Revision { get; set; } = 1;
+        public bool Changed { get; set; } = true;
     }
 
     /// <summary>job.cancel 公开输出 DTO。</summary>

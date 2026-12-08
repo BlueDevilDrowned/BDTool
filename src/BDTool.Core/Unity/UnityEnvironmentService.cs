@@ -428,6 +428,15 @@ public sealed class UnityEnvironmentService : IUnityEnvironmentService
 
                     var officialPort = TryReadOfficialPipelinePort(normalizedProject);
                     var akioPort = akioLocks.TryGetValue(proc.Id, out var akio) ? akio.Port : 0;
+                    string? processStartTimeUtc = null;
+                    try
+                    {
+                        processStartTimeUtc = proc.StartTime.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
+                    }
+                    catch
+                    {
+                        processStartTimeUtc = null;
+                    }
 
                     result[proc.Id] = new RunningUnityEditorInfo
                     {
@@ -440,6 +449,7 @@ public sealed class UnityEnvironmentService : IUnityEnvironmentService
                         OfficialPort = officialPort,
                         AkioBridgeConnected = akioPort > 0,
                         AkioPort = akioPort,
+                        ProcessStartTimeUtc = processStartTimeUtc,
                         InstalledPlugins = Directory.Exists(normalizedProject)
                             ? DetectInstalledPlugins(normalizedProject)
                             : new List<string>()
@@ -458,6 +468,17 @@ public sealed class UnityEnvironmentService : IUnityEnvironmentService
 
             var normalizedProject = Path.TrimEndingDirectorySeparator(Path.GetFullPath(kv.Value.ProjectPath));
             var officialPort = TryReadOfficialPipelinePort(normalizedProject);
+            string? lockStartTimeUtc = null;
+            try
+            {
+                using var lockProc = Process.GetProcessById(kv.Key);
+                lockStartTimeUtc = lockProc.StartTime.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
+            }
+            catch
+            {
+                lockStartTimeUtc = null;
+            }
+
             result[kv.Key] = new RunningUnityEditorInfo
             {
                 ProcessId = kv.Key,
@@ -471,6 +492,7 @@ public sealed class UnityEnvironmentService : IUnityEnvironmentService
                 OfficialPort = officialPort,
                 AkioBridgeConnected = kv.Value.Port > 0,
                 AkioPort = kv.Value.Port,
+                ProcessStartTimeUtc = lockStartTimeUtc,
                 InstalledPlugins = Directory.Exists(normalizedProject)
                     ? DetectInstalledPlugins(normalizedProject)
                     : new List<string>()
@@ -480,6 +502,49 @@ public sealed class UnityEnvironmentService : IUnityEnvironmentService
         return result.Values
             .OrderBy(r => r.ProjectPath, StringComparer.OrdinalIgnoreCase)
             .ToList();
+    }
+
+    /// <summary>
+    /// 校验目标 PID 是否仍对应同一进程纪元（防止进程退出后 PID 被新进程复用）。
+    /// 当 expectedStartTimeUtc 为空时兼容返回 true；若进程已退出或启动时间相差超过 2 秒则返回 false。
+    /// </summary>
+    public static bool VerifyProcessEpoch(int processId, string? expectedStartTimeUtc)
+    {
+        if (processId <= 0)
+        {
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(expectedStartTimeUtc))
+        {
+            return true;
+        }
+
+        if (!DateTimeOffset.TryParse(
+                expectedStartTimeUtc,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+                out var expectedUtc))
+        {
+            return false;
+        }
+
+        try
+        {
+            using var proc = Process.GetProcessById(processId);
+            if (proc.HasExited)
+            {
+                return false;
+            }
+
+            var actualUtc = new DateTimeOffset(
+                DateTime.SpecifyKind(proc.StartTime.ToUniversalTime(), DateTimeKind.Utc));
+            return Math.Abs((actualUtc - expectedUtc).TotalSeconds) <= 2.0;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     internal static List<HubUnityProjectInfo> DiscoverHubProjects(IReadOnlyList<RunningUnityEditorInfo> running)

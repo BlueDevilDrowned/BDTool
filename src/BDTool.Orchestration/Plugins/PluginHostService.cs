@@ -44,6 +44,7 @@ public sealed class PluginHostService
             : host.WorkspaceStore.ListWorkspaces().FirstOrDefault()?.RootPath;
         var snapshot = _store.GetSnapshot(workspaceId, rootPath);
 
+        var healthTasks = new List<Task>();
         foreach (var info in snapshot.Plugins)
         {
             if (!info.Enabled)
@@ -59,19 +60,7 @@ public sealed class PluginHostService
 
             if (_pluginMap.TryGetValue(info.Manifest.Id, out var plugin))
             {
-                try
-                {
-                    info.Health = await plugin.CheckHealthAsync(host, workspaceId, cancellationToken).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    info.Health = new PluginHealthStatus
-                    {
-                        Healthy = false,
-                        Message = ex.Message,
-                        CheckedAtUtc = DateTimeOffset.UtcNow
-                    };
-                }
+                healthTasks.Add(CheckPluginHealthWithTimeoutAsync(info, plugin, host, workspaceId, cancellationToken));
             }
             else if (info.Manifest.SourceKind == PluginSourceKinds.External)
             {
@@ -85,7 +74,59 @@ public sealed class PluginHostService
             }
         }
 
+        if (healthTasks.Count > 0)
+        {
+            await Task.WhenAll(healthTasks).ConfigureAwait(false);
+        }
+
         return snapshot;
+    }
+
+    private static async Task CheckPluginHealthWithTimeoutAsync(
+        PluginRuntimeInfo info,
+        IWorkbenchPlugin plugin,
+        IPluginHostContext host,
+        string? workspaceId,
+        CancellationToken cancellationToken)
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(3));
+        try
+        {
+            var checkTask = plugin.CheckHealthAsync(host, workspaceId, timeoutCts.Token);
+            var completed = await Task.WhenAny(checkTask, Task.Delay(TimeSpan.FromSeconds(3), cancellationToken)).ConfigureAwait(false);
+            if (completed == checkTask)
+            {
+                info.Health = await checkTask.ConfigureAwait(false);
+            }
+            else
+            {
+                info.Health = new PluginHealthStatus
+                {
+                    Healthy = false,
+                    Message = "健康检查超时（3s）",
+                    CheckedAtUtc = DateTimeOffset.UtcNow
+                };
+            }
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            info.Health = new PluginHealthStatus
+            {
+                Healthy = false,
+                Message = "健康检查超时（3s）",
+                CheckedAtUtc = DateTimeOffset.UtcNow
+            };
+        }
+        catch (Exception ex)
+        {
+            info.Health = new PluginHealthStatus
+            {
+                Healthy = false,
+                Message = ex.Message,
+                CheckedAtUtc = DateTimeOffset.UtcNow
+            };
+        }
     }
 
     public async Task<PluginRouteResult?> TryHandleManagementOrPluginRouteAsync(

@@ -777,6 +777,28 @@ export interface WorkbenchContextUsage {
   usedPercentage?: number | null;
 }
 
+export interface WorkbenchSearchMessageHit {
+  workspaceId: string;
+  workspaceName: string;
+  seatId: string;
+  seatTitle: string;
+  itemId: string;
+  kind: string;
+  snippet: string;
+  updatedAt: string;
+}
+
+export interface WorkbenchSearchMessagesResponse {
+  query: string;
+  results: WorkbenchSearchMessageHit[];
+}
+
+export interface WorkbenchCompactSeatResponse {
+  seatId: string;
+  compactedCount: number;
+  summary: string;
+}
+
 export type WorkbenchPlanStepStatus = "pending" | "in_progress" | "completed";
 
 export interface WorkbenchPlanStep {

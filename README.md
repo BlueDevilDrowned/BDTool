@@ -2,13 +2,13 @@
 
 **BDTool** 是面向 Unity 工程与 AI 编程协作的本地工具链与桌面工作台（**BDTool Studio**）。项目将受控的本地 Workspace、Git、Unity Editor 双向桥接、多智能体编队（Formation）、CLI / stdio MCP 服务以及基于 WebView2 + React 的 AI 对话工作台整合在同一套契约驱动架构中。
 
-> **当前版本**：`v1.3.11`（里程碑 `M8.1` · 公共契约 `1.0.0` · 内置 Unity 插件 `0.3.3`）
+> **当前版本**：`v1.3.12`（里程碑 `M8.1` · 公共契约 `1.0.0` · 内置 Unity 插件 `0.3.3`）
 
 ---
 
 ## 核心特性
 
-### 1. 统一操作目录与受控网关（133 项公共操作）
+### 1. 统一操作目录与受控网关（136 项公共操作）
 所有能力通过 [`catalog/operations.json`](catalog/operations.json) 统一声明 JSON Schema，并经由 `ApplicationGateway` 进行输入校验、能力门禁、写作用域隔离、Editor 独占写锁与 Activity 审计追踪，CLI、stdio MCP 与桌面工作台共享同一套执行语义：
 
 | 领域前缀 | 数量 | 核心能力 |
@@ -19,8 +19,8 @@
 | `workflow.*` | 12 | 一键项目自举（`workflow.bootstrap`）、静态/编译诊断、代码修改验证、Prefab 检查/安全修改、性能剖析、UI/渲染巡检与工作流汇总 |
 | `project.*` | 10 | 项目上下文（含细粒度宿主派发能力标志）、资产快照、Console 状态/日志/清理、Prefabs 激活、探针与僵尸状态清理（`project.gc`） |
 | `git.*` | 6 | Git 状态、Diff、提交查看、检查点创建与恢复 |
-| `job.*` | 3 | 异步长任务（编译、测试、截图、构建等）状态查询、等待与取消 |
-| `operations.*` / `capabilities.*` / `system.*` | 5 | 操作目录枚举/Schema 查询、运行时能力快照与 `system.doctor` 诊断 |
+| `job.*` | 3 | 异步长任务（编译、测试、截图、构建等）状态查询、增量长轮询等待与取消 |
+| `operations.*` / `capabilities.*` / `system.*` | 8 | 操作目录检索/动态调用/异构批处理（`operations.find`/`invoke`/`batch`）、Schema 查询、运行时能力快照与 `system.doctor` 诊断 |
 
 ### 2. 双 Editor Provider 架构与 Unity 端配套插件
 - **`BDTool.Provider.Local`**：本地 Workspace 读写、索引、文件指纹与写租约。
@@ -52,7 +52,7 @@ BDTool/
 │  ├─ BDTool.Provider.Local/    # 本地工作区 Provider
 │  ├─ BDTool.Provider.Akio/     # Akio unity-cli Editor Provider
 │  ├─ BDTool.Provider.Official/ # Unity 官方 Pipeline Provider
-│  ├─ BDTool.Operations/        # 133 项公共 Operation Handler
+│  ├─ BDTool.Operations/        # 136 项公共 Operation Handler
 │  ├─ BDTool.Application/       # ApplicationGateway 网关、权限与并发锁门禁
 │  ├─ BDTool.Orchestration/     # Formation 服务、Workbench 网关与多后端 LLM Runner
 │  ├─ BDTool.Composition/       # 依赖装配、CompositeEditorKernel 与热刷新槽位
@@ -122,6 +122,6 @@ dotnet run --project src/BDTool.Mcp/BDTool.Mcp.csproj -- serve --project <UnityP
 
 ## 文档索引
 
-- 阶段计划与最新演进：[`docs/plans/`](docs/plans/)（最新：[`Stage 28 计划`](docs/plans/2026-12-07-bdtool-stage28-flexible-chat-and-audit-fixes-plan.md)）
+- 阶段计划与最新演进：[`docs/plans/`](docs/plans/)（最新：[`Stage 29 计划`](docs/plans/2026-12-08-bdtool-stage29-personal-workbench-and-gateway-evolution-plan.md) · 近期：[`Stage 28 计划`](docs/plans/2026-12-07-bdtool-stage28-flexible-chat-and-audit-fixes-plan.md)）
 - 架构决策记录（ADR）：[`docs/support/decisions/`](docs/support/decisions/)
 - 交接与历史支持资料：[`docs/handoffs/`](docs/handoffs/)、[`docs/support/README.md`](docs/support/README.md)

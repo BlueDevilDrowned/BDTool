@@ -15,6 +15,7 @@ using BDTool.Contracts.Agents;
 using BDTool.Contracts.Capabilities;
 using BDTool.Contracts.Editor;
 using BDTool.Contracts.Errors;
+using BDTool.Contracts.Gateway;
 using BDTool.Contracts.Jobs;
 using BDTool.Contracts.Operations;
 using BDTool.Contracts.Providers;
@@ -31,6 +32,7 @@ using BDTool.Core.Skills;
 using BDTool.Core.Settings;
 using BDTool.Core.Unity;
 using BDTool.Core.Workbench;
+using BDTool.Core.Workspace;
 using BDTool.Operations.Catalog;
 using BDTool.Operations.Capabilities;
 using BDTool.Operations.Diagnostics;
@@ -229,6 +231,10 @@ public static class BDToolComposition
             editorSlot));
         handlers.Register(new OperationsListHandler(catalog));
         handlers.Register(new OperationsDescribeHandler(catalog));
+        handlers.Register(new OperationsFindHandler(catalog));
+        var deferredSubExecutor = new DeferredGatewayExecutor();
+        handlers.Register(new OperationsInvokeHandler(catalog, deferredSubExecutor));
+        handlers.Register(new OperationsBatchHandler(catalog, deferredSubExecutor));
         handlers.Register(new CapabilitiesListHandler(capabilityRegistry));
         handlers.Register(new CapabilitiesDescribeHandler(capabilityRegistry));
         handlers.Register(new ProjectContextHandler());
@@ -397,6 +403,7 @@ public static class BDToolComposition
             jobStore: jobStore,
             providerSource: () => editorSlot.CurrentProviders,
             editorWriteMutex: editorWriteMutex);
+        deferredSubExecutor.Gateway = gateway;
 
         var formation = new FileFormationService(projectPath);
         // 文件态查询和受控写入是独立端口；未指定本机服务位置时不开放写入。
@@ -1666,6 +1673,31 @@ public static class BDToolComposition
 
                 return _cachedRegistry;
             }
+        }
+    }
+
+    private sealed class DeferredGatewayExecutor : IOperationSubExecutor
+    {
+        public IApplicationGateway? Gateway { get; set; }
+
+        public Task<OperationResult> ExecuteAsync(OperationRequest request, CancellationToken cancellationToken)
+        {
+            var gateway = Gateway ?? throw new InvalidOperationException("ApplicationGateway 尚未装配完成。");
+            var actor = FormationWorkspaceScopeGuard.GetCurrentActorScope();
+            var id = Guid.NewGuid().ToString("N");
+            var activity = new ActivityContext
+            {
+                ActivityId = id,
+                TraceId = id,
+                Source = ActivitySources.Cli,
+                Actor = new ActivityActor
+                {
+                    Type = string.IsNullOrWhiteSpace(actor.AgentId) ? ActorTypes.Human : ActorTypes.Ai,
+                    AgentId = actor.AgentId ?? string.Empty,
+                    SessionId = actor.SessionId ?? string.Empty
+                }
+            };
+            return gateway.ExecuteAsync(request, activity, cancellationToken);
         }
     }
 }

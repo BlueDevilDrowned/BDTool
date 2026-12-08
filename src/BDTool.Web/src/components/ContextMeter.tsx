@@ -32,7 +32,13 @@ export function ContextMeter({ workbench, seat, active }: { workbench: Workbench
   const latest = useStore(workbench.store, state => id ? state.transcripts[id]?.contextUsage : undefined)
   const endSeq = useStore(workbench.store, state => id ? state.transcripts[id]?.turnEndedSeq : undefined)
   const [report, setReport] = useState<{ usage?: WorkbenchContextUsage | null; error?: string }>()
+  const [compacting, setCompacting] = useState(false)
+  const [compactFeedback, setCompactFeedback] = useState<{ text: string; isError?: boolean }>()
   const query = active && open && !!seat?.externalSessionId && !seat.running && (seat.provider === 'claude' || seat.provider === 'dsh')
+  useEffect(() => {
+    setCompactFeedback(undefined)
+    setCompacting(false)
+  }, [id])
   useEffect(() => {
     let live = true
     setReport(undefined)
@@ -41,6 +47,23 @@ export function ContextMeter({ workbench, seat, active }: { workbench: Workbench
     }, error => { if (live) setReport({ error: errorText(error) }) })
     return () => { live = false }
   }, [query, id, endSeq, workbench])
+
+  async function compactContext() {
+    if (!id || !workbench.api.compactSeat || compacting) return
+    setCompacting(true)
+    setCompactFeedback(undefined)
+    try {
+      const result = await workbench.api.compactSeat(id)
+      const detail = result.compactedCount > 0
+        ? `已压缩 ${result.compactedCount} 条消息${result.summary ? ` · ${result.summary}` : ''}`
+        : (result.summary || '上下文已精简')
+      setCompactFeedback({ text: detail })
+    } catch (error) {
+      setCompactFeedback({ text: errorText(error), isError: true })
+    } finally {
+      setCompacting(false)
+    }
+  }
   const sample = query ? report?.usage : undefined
   const used = sample?.usedTokens ?? latest?.usedTokens
   const capacity = sample?.windowTokens ?? latest?.windowTokens
@@ -78,6 +101,18 @@ export function ContextMeter({ workbench, seat, active }: { workbench: Workbench
       {query && !report && <small>正在读取明细…</small>}
       {query && report?.error && <small role="status">{report.error}</small>}
       {groups.size === 0 && (!query || report && !report.error) && <small>当前会话暂无分类数据</small>}
+      {used != null && !!workbench.api.compactSeat && !!seat?.id && !seat.running && (
+        <div className="context-actions">
+          <button type="button" className="context-compact-button" disabled={compacting} onClick={() => void compactContext()}>
+            {compacting ? '正在压缩…' : '压缩上下文'}
+          </button>
+          {compactFeedback && (
+            <small role="status" className={compactFeedback.isError ? 'context-feedback-error' : 'context-feedback-ok'}>
+              {compactFeedback.text}
+            </small>
+          )}
+        </div>
+      )}
     </div>}
   </section>
 }

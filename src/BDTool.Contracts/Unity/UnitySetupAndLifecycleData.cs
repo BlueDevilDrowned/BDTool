@@ -21,6 +21,7 @@ namespace BDTool.Contracts.Unity
         public int OfficialPort { get; set; }
         public bool AkioBridgeConnected { get; set; }
         public int AkioPort { get; set; }
+        public string? ProcessStartTimeUtc { get; set; }
         public List<string> InstalledPlugins { get; set; } = new List<string>();
     }
 

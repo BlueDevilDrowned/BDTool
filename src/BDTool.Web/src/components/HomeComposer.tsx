@@ -17,6 +17,7 @@ import { agentStatusLabels } from './AgentStatusRow'
 import { useContextMenu } from './ContextMenu'
 import { StyledSelect } from './StyledSelect'
 import { AgentMark, BrandMark, ErrorLine, IconButton } from './ui'
+import { SlashTemplateMenu, useSlashTemplates } from './SlashTemplateMenu'
 import { usePluginHost } from '../plugins/pluginRegistry'
 import { PLUGIN_IDS } from '../plugins/types'
 
@@ -67,6 +68,10 @@ export function HomeComposer({ workbench, workspace, workspaces, targets, permis
   const ready = target?.availability === 'ready'
   const supportsImages = target?.capabilities.supportsImages === true
   const canSend = online && ready && (!!prompt.trim() || staged.length > 0)
+  const slash = useSlashTemplates(prompt, !online, (text) => {
+    setPrompt(text)
+    input.current?.focus()
+  })
   const clearDragging = useCallback(() => setDragging(false), [])
   useGlobalDragReset(clearDragging)
 
@@ -355,6 +360,7 @@ export function HomeComposer({ workbench, workspace, workspaces, targets, permis
           ))}
         </div>
       )}
+      <SlashTemplateMenu open={slash.open} matches={slash.matches} activeIndex={slash.activeIndex} onSelect={slash.select} />
       <textarea ref={input} rows={2} value={prompt} aria-label="新会话首条消息"
         placeholder={online ? `向 ${target?.displayName ?? 'Agent'} 描述任务，或直接拖入图片 / 文件 / 文件夹…` : '等待网关连接…'}
         onChange={(event) => setPrompt(event.target.value)}
@@ -389,6 +395,7 @@ export function HomeComposer({ workbench, workspace, workspaces, targets, permis
           })),
         ])}
         onKeyDown={(event) => {
+          if (slash.handleKeyDown(event)) return
           if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
             event.preventDefault()
             void submit()

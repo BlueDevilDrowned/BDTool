@@ -1,6 +1,6 @@
 import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useStore } from 'zustand'
-import { ArrowDown, ArrowUp, Brain, Check, ChevronDown, CircleAlert, CircleCheck, ClipboardPaste, Copy, Eraser, FilePlus2, FolderPlus, Inbox, KeyRound, LoaderCircle, Monitor, Paperclip, Pencil, Quote, Sparkles, Square, TerminalSquare, Wrench, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, Brain, Check, ChevronDown, CircleAlert, CircleCheck, ClipboardPaste, Copy, Eraser, FilePlus2, FolderPlus, Inbox, KeyRound, LoaderCircle, Monitor, Paperclip, Pencil, Quote, RotateCcw, Sparkles, Square, TerminalSquare, Wrench, X } from 'lucide-react'
 import type { WorkbenchAgentTarget, WorkbenchApprovalDecision, WorkbenchCommandReceipt, WorkbenchPermissionMode, WorkbenchSeatSession, WorkbenchSendMessageRequest, WorkbenchTranscriptItem } from '../types/workbench'
 import type { ComposerDraft, Workbench } from '../store/workbenchStore'
 import { formationMemberForSeat } from '../store/workbenchStore'
@@ -26,13 +26,13 @@ import { TypewriterMarkdown } from './TypewriterMarkdown'
 import { UserInputCard } from './UserInputCard'
 import { PlanCard } from './PlanCard'
 import { permissionLabels, PermissionPicker } from './PermissionPicker'
+import { SlashTemplateMenu, useSlashTemplates } from './SlashTemplateMenu'
 import { copyText } from '../lib/clipboard'
 import { deliveryIsLocked, editableStoppedMessage, emptyOutgoing, pendingFollowUpQuestion, pendingReceipt } from '../store/outgoing'
 
 const itemLabels = { streaming: '生成中', running: '运行中', pending: '待处理', completed: '已完成', failed: '失败', cancelled: '已停止' }
 const receiptLabels = { queued: '已排队', accepted: '已受理', active: '运行中', completed: '已完成', failed: '失败', cancelled: '已停止', deliveryUnknown: '送达状态待确认' }
 const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' })
-const questionMarker = /^<miedeck-questions token=[a-f0-9]{32}>/m
 
 function formattedTime(value: string) {
   const date = new Date(value)
@@ -157,9 +157,9 @@ function UserMessage({ item, workbench, actions, resend }: {
   </article>
 }
 
-export const TranscriptRow = memo(function TranscriptRow({ item, workbench, target, speaker, online = false, typewriter, reveal, copyReply, userActions, resend }: {
+export const TranscriptRow = memo(function TranscriptRow({ item, workbench, target, speaker, online = false, typewriter, reveal, copyReply, onRegenerate, userActions, resend }: {
   item: WorkbenchTranscriptItem; workbench?: Workbench; target?: WorkbenchAgentTarget; speaker?: string; online?: boolean; typewriter?: boolean; reveal?: boolean;
-  copyReply?: boolean; userActions?: boolean; resend?: (text: string) => boolean
+  copyReply?: boolean; onRegenerate?: () => void; userActions?: boolean; resend?: (text: string) => boolean
 }) {
   const { openContextMenu } = useContextMenu()
   const outputContext = useContext(ChatOutputContext)
@@ -168,8 +168,7 @@ export const TranscriptRow = memo(function TranscriptRow({ item, workbench, targ
     case 'userMessage':
       return <UserMessage item={item} workbench={workbench} actions={!!userActions} resend={resend} />
     case 'assistantMessage': {
-      const markerStart = item.text.search(questionMarker)
-      const text = markerStart < 0 ? item.text : item.text.slice(0, markerStart).trimEnd()
+      const text = item.text
       return <article className={`message-assistant ${item.status === 'streaming' ? 'streaming' : ''}`}
         onContextMenu={(event) => openContextMenu(event, [
           { id: 'copy-reply', label: '复制回复原文', icon: <Copy size={13} />, disabled: !text, onSelect: () => { void copyText(text).catch(() => {}) } },
@@ -184,7 +183,12 @@ export const TranscriptRow = memo(function TranscriptRow({ item, workbench, targ
         <AgentMark target={target} /><strong>{target?.displayName ?? speaker ?? 'Agent'}</strong><time dateTime={item.updatedAt}>{formattedTime(item.updatedAt)}</time>
         {item.status === 'streaming' && <span className="activity-dot" aria-label={status} />}
       </header><TypewriterMarkdown text={text} streaming={item.status === 'streaming'} enabled={!!typewriter} reveal={!!reveal} />
-        {copyReply && markerStart < 0 && <MessageCopy text={text} label="回复" />}
+        {copyReply && (
+          <div className="assistant-message-actions">
+            <MessageCopy text={text} label="回复" />
+            {onRegenerate && <IconButton label="重新生成" title="重新生成" onClick={onRegenerate}><RotateCcw size={14} /></IconButton>}
+          </div>
+        )}
       </article>
     }
     case 'reasoning':
@@ -405,7 +409,7 @@ function ProcessSteps({ entries, collapse, active, startedAt, workbench, target,
 }
 
 type TurnProps = { entries: TimelineEntry[]; seatId: string; workbench: Workbench; target?: WorkbenchAgentTarget; online: boolean
-  collapse: boolean; typewriter: boolean; active: boolean; revealThrough: number; historical: boolean; editableItemId?: string; detachProcess?: boolean }
+  collapse: boolean; typewriter: boolean; active: boolean; revealThrough: number; historical: boolean; editableItemId?: string; detachProcess?: boolean; onRegenerate?: (prompt: string) => void }
 
 function turnProcess(entries: TimelineEntry[]) {
   const answer = finalResponse(entries)
@@ -414,7 +418,7 @@ function turnProcess(entries: TimelineEntry[]) {
   return { answer, process }
 }
 
-const TimelineTurn = memo(function TimelineTurn({ entries, seatId, workbench, target, online, collapse, typewriter, active, revealThrough, historical, editableItemId, detachProcess }: TurnProps) {
+const TimelineTurn = memo(function TimelineTurn({ entries, seatId, workbench, target, online, collapse, typewriter, active, revealThrough, historical, editableItemId, detachProcess, onRegenerate }: TurnProps) {
   const outputContext = useContext(ChatOutputContext)
   const { answer, process } = turnProcess(entries)
   const processEntries = new Set(process)
@@ -427,9 +431,21 @@ const TimelineTurn = memo(function TimelineTurn({ entries, seatId, workbench, ta
       ? extractImageArtifactsFromToolOutput(item.tool.outputText, outputContext?.workspaceId)
       : [])
   return <div className={`timeline-turn ${historical ? 'timeline-history' : ''}`}>
-    {entries.flatMap((entry) => {
+    {entries.flatMap((entry, entryIndex) => {
       const { item, receipts } = entry
       const showEntry = !processEntries.has(entry) && (item.kind !== 'assistantMessage' || entry === answer)
+      const isFinalAnswer = entry === answer && item.status === 'completed' && (item.phase === 'final' || !active)
+      let regenerate: (() => void) | undefined
+      if (onRegenerate && isFinalAnswer) {
+        for (let i = entryIndex - 1; i >= 0; i--) {
+          const prev = entries[i].item
+          if (prev.kind === 'userMessage' && prev.text.trim()) {
+            const promptText = prev.text.trim()
+            regenerate = () => onRegenerate(promptText)
+            break
+          }
+        }
+      }
       const rows = []
       if (entry === processAnchor && process.length && !detachProcess) rows.push(<div className="timeline-entry" key="process">
           <ProcessSteps entries={process} collapse={collapse} active={active && !answer || process.some(({ item }) => inProgress(item))}
@@ -437,7 +453,8 @@ const TimelineTurn = memo(function TimelineTurn({ entries, seatId, workbench, ta
         </div>)
       if (showEntry || receipts.length) rows.push(<div className="timeline-entry" key={`item:${item.itemId}`}>
           {showEntry && <TranscriptRow item={item} workbench={workbench} target={target} online={online} typewriter={typewriter} reveal={item.seq <= revealThrough}
-            copyReply={entry === answer && item.status === 'completed' && (item.phase === 'final' || !active)}
+            copyReply={isFinalAnswer}
+            onRegenerate={regenerate}
             userActions resend={item.itemId === editableItemId ? (text) => workbench.outgoing.resendStoppedMessage(seatId, item.itemId, text) : undefined} />}
           {receipts.map((receipt) => <Receipt key={`${receipt.seatId}:${receipt.clientRequestId}`}
             receipt={receipt} routeSeatId={seatId} workbench={workbench} online={online} />)}
@@ -459,7 +476,7 @@ const TimelineTurn = memo(function TimelineTurn({ entries, seatId, workbench, ta
 }, (left, right) =>
   left.workbench === right.workbench && left.seatId === right.seatId && left.target === right.target && left.online === right.online &&
   left.collapse === right.collapse && left.typewriter === right.typewriter && left.active === right.active && left.historical === right.historical &&
-  left.editableItemId === right.editableItemId && left.detachProcess === right.detachProcess &&
+  left.editableItemId === right.editableItemId && left.detachProcess === right.detachProcess && left.onRegenerate === right.onRegenerate &&
   left.entries.length === right.entries.length && left.entries.every(({ item, receipts }, index) => {
     const next = right.entries[index]
     return item === next.item && receipts.length === next.receipts.length && receipts.every((receipt, i) => receipt === next.receipts[i]) &&
@@ -510,6 +527,23 @@ export const Chat = memo(function Chat({ workbench, seat, title, target, transcr
     () => ({ seatId: seat.id, workspaceId: seat.workspaceId, api: workbench.api, openOutput: onOpenOutput }),
     [seat.id, seat.workspaceId, workbench.api, onOpenOutput],
   )
+  const seatRunning = seat.running || observedRunning || !!activeTurn
+  const canRegenerate = !seatRunning && online && !seat.archived && !seat.nativeFormationSeat && seat.owner !== 'relay'
+  const handleRegenerate = useCallback((promptText: string) => {
+    if (seat.running || observedRunning || !!activeTurn || !online) return
+    const previousDraft = workbench.store.getState().drafts[seat.id]
+    workbench.editDraft(seat.id, (d) => ({ ...d, prompt: promptText }))
+    workbench.outgoing.submit(seat.id, {
+      clientRequestId: crypto.randomUUID(),
+      prompt: promptText,
+      ...(target?.capabilities.supportsModelSelection && seat.model ? { model: seat.model } : {}),
+      ...(target?.capabilities.supportsThinking && seat.thinking ? { thinking: seat.thinking } : {}),
+      ...(target?.capabilities.supportsPermissionMode && seat.permissionMode ? { permissionMode: seat.permissionMode } : {}),
+    }, target?.capabilities.supportsSteer === true)
+    if (previousDraft && (previousDraft.prompt || previousDraft.images?.length || previousDraft.contexts?.length)) {
+      workbench.editDraft(seat.id, () => previousDraft)
+    }
+  }, [workbench, seat.id, seat.running, seat.model, seat.thinking, seat.permissionMode, observedRunning, activeTurn, online, target])
 
   useLayoutEffect(() => {
     const list = scroller.current
@@ -635,7 +669,8 @@ export const Chat = memo(function Chat({ workbench, seat, title, target, transcr
           workbench={workbench} target={target} online={online} collapse={collapseSteps} typewriter={typewriter}
           active={!!activeTurn && entries[0].item.turnId === activeTurn} revealThrough={revealThrough}
           editableItemId={entries.some(({ item }) => item.itemId === editableItemId) ? editableItemId : undefined}
-          historical={index < turns.length - 1 && !entries.some(({ item }) => inProgress(item))} detachProcess={detachProcess && index === turns.length - 1} />)}
+          historical={index < turns.length - 1 && !entries.some(({ item }) => inProgress(item))} detachProcess={detachProcess && index === turns.length - 1}
+          onRegenerate={canRegenerate ? handleRegenerate : undefined} />)}
         {unboundFailures.map((receipt) => <Receipt key={`${receipt.seatId}:${receipt.clientRequestId}`} receipt={receipt} routeSeatId={seat.id} workbench={workbench} online={online} />)}
         {!!plan?.steps.length && <PlanCard key={plan.turnId} steps={plan.steps} title="计划" live={!!activeTurn} />}
         {detachProcess && lastTurn && lastProcess && <div className="plan-activity">
@@ -744,6 +779,11 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
   function edit(patch: Partial<ComposerDraft>) {
     workbench.editDraft(seat.id, (draft) => ({ ...draft, ...patch }))
   }
+
+  const slash = useSlashTemplates(draft.prompt, readOnly || !online, (text) => {
+    edit({ prompt: text })
+    input.current?.focus()
+  })
 
   function changeModel(next: string) {
     edit({ model: next, thinking: allowedThinking(target, next).includes(thinking) ? thinking : '' })
@@ -936,6 +976,7 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
       />
       <ErrorLine>{draft.imageError}</ErrorLine>
       <ErrorLine>{draft.contextError}</ErrorLine>
+      <SlashTemplateMenu open={slash.open} matches={slash.matches} activeIndex={slash.activeIndex} onSelect={slash.select} />
       <textarea ref={input} rows={1} value={draft.prompt} readOnly={readOnly} aria-label="消息内容"
         placeholder={observing ? '此席位正在原生 Agent 中执行' : readOnly ? '此席位由编队或联调控制' :
           !online ? '等待网关连接…' : questionPending ? '请先回答或跳过 Agent 的提问' : '给 Agent 发消息…'} onChange={(event) => edit({ prompt: event.target.value })}
@@ -969,6 +1010,7 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
           if (others.length) void workbench.addContextFiles(seat.id, others)
         }}
         onKeyDown={(event) => {
+          if (slash.handleKeyDown(event)) return
           if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
             event.preventDefault()
             submit()

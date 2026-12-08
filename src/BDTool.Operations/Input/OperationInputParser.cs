@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text.Json;
+using BDTool.Contracts.Operations;
 
 namespace BDTool.Operations.Input;
 
@@ -27,14 +29,29 @@ public static class OperationInputParser
         }
         catch (JsonException exception)
         {
-            throw new OperationInputException("输入不是合法 JSON：" + exception.Message, exception);
+            throw new OperationInputException(
+                "输入不是合法 JSON：" + exception.Message,
+                exception,
+                new OperationFieldRequirement
+                {
+                    Path = "/arguments",
+                    Rule = "type",
+                    ExpectedType = "object"
+                });
         }
 
         var root = document.RootElement;
         if (root.ValueKind != JsonValueKind.Object)
         {
             document.Dispose();
-            throw new OperationInputException("输入必须是 JSON 对象。");
+            throw new OperationInputException(
+                "输入必须是 JSON 对象。",
+                new OperationFieldRequirement
+                {
+                    Path = "/arguments",
+                    Rule = "type",
+                    ExpectedType = "object"
+                });
         }
 
         var allowed = new HashSet<string>(allowedProperties, StringComparer.Ordinal);
@@ -46,13 +63,26 @@ public static class OperationInputParser
             if (!allowed.Contains(propertyName))
             {
                 document.Dispose();
-                throw new OperationInputException("输入包含未知字段：" + propertyName);
+                throw new OperationInputException(
+                    "输入包含未知字段：" + propertyName,
+                    new OperationFieldRequirement
+                    {
+                        Path = "/arguments/" + propertyName,
+                        Rule = "additionalProperties",
+                        AllowedFields = allowed.OrderBy(x => x, StringComparer.Ordinal).ToList()
+                    });
             }
 
             if (!seen.Add(propertyName))
             {
                 document.Dispose();
-                throw new OperationInputException("输入包含重复字段：" + propertyName);
+                throw new OperationInputException(
+                    "输入包含重复字段：" + propertyName,
+                    new OperationFieldRequirement
+                    {
+                        Path = "/arguments/" + propertyName,
+                        Rule = "uniqueProperties"
+                    });
             }
         }
 
@@ -65,7 +95,14 @@ public static class OperationInputParser
         var value = GetString(root, propertyName);
         if (string.IsNullOrWhiteSpace(value))
         {
-            throw new OperationInputException($"字段 {propertyName} 不能为空。");
+            throw new OperationInputException(
+                $"字段 {propertyName} 不能为空。",
+                new OperationFieldRequirement
+                {
+                    Path = "/arguments/" + propertyName,
+                    Rule = "required",
+                    ExpectedType = "string"
+                });
         }
 
         return value;
@@ -80,12 +117,26 @@ public static class OperationInputParser
     {
         if (!root.TryGetProperty(propertyName, out var value))
         {
-            throw new OperationInputException($"字段 {propertyName} 不能缺失。");
+            throw new OperationInputException(
+                $"字段 {propertyName} 不能缺失。",
+                new OperationFieldRequirement
+                {
+                    Path = "/arguments/" + propertyName,
+                    Rule = "required",
+                    ExpectedType = "string"
+                });
         }
 
         if (value.ValueKind != JsonValueKind.String)
         {
-            throw new OperationInputException($"字段 {propertyName} 必须是字符串。");
+            throw new OperationInputException(
+                $"字段 {propertyName} 必须是字符串。",
+                new OperationFieldRequirement
+                {
+                    Path = "/arguments/" + propertyName,
+                    Rule = "type",
+                    ExpectedType = "string"
+                });
         }
 
         return value.GetString() ?? string.Empty;
@@ -101,7 +152,14 @@ public static class OperationInputParser
 
         if (value.ValueKind != JsonValueKind.String)
         {
-            throw new OperationInputException($"字段 {propertyName} 必须是字符串。");
+            throw new OperationInputException(
+                $"字段 {propertyName} 必须是字符串。",
+                new OperationFieldRequirement
+                {
+                    Path = "/arguments/" + propertyName,
+                    Rule = "type",
+                    ExpectedType = "string"
+                });
         }
 
         return value.GetString();
@@ -117,7 +175,14 @@ public static class OperationInputParser
 
         if (value.ValueKind != JsonValueKind.String)
         {
-            throw new OperationInputException($"字段 {propertyName} 必须是字符串或 null。");
+            throw new OperationInputException(
+                $"字段 {propertyName} 必须是字符串或 null。",
+                new OperationFieldRequirement
+                {
+                    Path = "/arguments/" + propertyName,
+                    Rule = "type",
+                    ExpectedType = "string"
+                });
         }
 
         return value.GetString();
@@ -135,7 +200,14 @@ public static class OperationInputParser
         {
             JsonValueKind.True => true,
             JsonValueKind.False => false,
-            _ => throw new OperationInputException($"字段 {propertyName} 必须是布尔值。")
+            _ => throw new OperationInputException(
+                $"字段 {propertyName} 必须是布尔值。",
+                new OperationFieldRequirement
+                {
+                    Path = "/arguments/" + propertyName,
+                    Rule = "type",
+                    ExpectedType = "boolean"
+                })
         };
     }
 
@@ -149,7 +221,14 @@ public static class OperationInputParser
 
         if (value.ValueKind != JsonValueKind.Number || !value.TryGetInt32(out var number))
         {
-            throw new OperationInputException($"字段 {propertyName} 必须是 32 位整数。");
+            throw new OperationInputException(
+                $"字段 {propertyName} 必须是 32 位整数。",
+                new OperationFieldRequirement
+                {
+                    Path = "/arguments/" + propertyName,
+                    Rule = "type",
+                    ExpectedType = "integer"
+                });
         }
 
         return number;
@@ -164,12 +243,26 @@ public static class OperationInputParser
     {
         if (!root.TryGetProperty(propertyName, out var value))
         {
-            throw new OperationInputException($"字段 {propertyName} 不能缺失。");
+            throw new OperationInputException(
+                $"字段 {propertyName} 不能缺失。",
+                new OperationFieldRequirement
+                {
+                    Path = "/arguments/" + propertyName,
+                    Rule = "required",
+                    ExpectedType = "array"
+                });
         }
 
         if (value.ValueKind != JsonValueKind.Array)
         {
-            throw new OperationInputException($"字段 {propertyName} 必须是字符串数组。");
+            throw new OperationInputException(
+                $"字段 {propertyName} 必须是字符串数组。",
+                new OperationFieldRequirement
+                {
+                    Path = "/arguments/" + propertyName,
+                    Rule = "type",
+                    ExpectedType = "array"
+                });
         }
 
         return ReadStringArray(value, propertyName);
@@ -182,7 +275,14 @@ public static class OperationInputParser
         {
             if (item.ValueKind != JsonValueKind.String)
             {
-                throw new OperationInputException($"字段 {propertyName} 必须是字符串数组。");
+                throw new OperationInputException(
+                    $"字段 {propertyName} 必须是字符串数组。",
+                    new OperationFieldRequirement
+                    {
+                        Path = "/arguments/" + propertyName,
+                        Rule = "type",
+                        ExpectedType = "array"
+                    });
             }
 
             result.Add(item.GetString() ?? string.Empty);

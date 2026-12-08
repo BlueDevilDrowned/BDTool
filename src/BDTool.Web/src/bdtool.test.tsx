@@ -529,8 +529,8 @@ describe('BDTool Studio Web Fusion', () => {
     await waitFor(() => expect(screen.getByText('Unity 6000.6.0f1')).toBeTruthy())
     fireEvent.contextMenu(screen.getByText('Unity 6000.6.0f1'))
     const headerMenu = await screen.findByRole('menu')
-    expect(headerMenu.textContent).toContain('打开 71 项操作目录')
-    fireEvent.click(screen.getByRole('menuitem', { name: '打开 71 项操作目录' }))
+    expect(headerMenu.textContent).toContain('打开操作目录')
+    fireEvent.click(screen.getByRole('menuitem', { name: '打开操作目录' }))
 
     // Context menu on Operations item
     const opItems = await screen.findAllByText('unity.scene.inspect')

@@ -23,6 +23,7 @@ internal static class JobInputParser
 {
     private static readonly string[] s_listProperties = ["operationId", "status", "offset", "limit", "includeNoise"];
     private static readonly string[] s_idProperties = ["jobId"];
+    private static readonly string[] s_statusProperties = ["jobId", "afterRevision", "waitSeconds"];
 
     public static JobQuery ParseList(string? inputJson)
     {
@@ -76,6 +77,40 @@ internal static class JobInputParser
     {
         using var document = OperationInputParser.ParseObject(inputJson, s_idProperties);
         return OperationInputParser.RequireString(document.RootElement, "jobId").Trim();
+    }
+
+    public static (string JobId, int AfterRevision, int WaitSeconds) ParseStatus(string? inputJson)
+    {
+        using var document = OperationInputParser.ParseObject(inputJson, s_statusProperties);
+        var root = document.RootElement;
+        var jobId = OperationInputParser.RequireString(root, "jobId").Trim();
+        var afterRevision = OperationInputParser.GetInt32(root, "afterRevision", 0);
+        if (afterRevision < 0)
+        {
+            throw new OperationInputException(
+                "字段 afterRevision 不能小于 0。",
+                new OperationFieldRequirement
+                {
+                    Path = "/arguments/afterRevision",
+                    Rule = "minimum",
+                    ExpectedType = "integer"
+                });
+        }
+
+        var waitSeconds = OperationInputParser.GetInt32(root, "waitSeconds", 0);
+        if (waitSeconds < 0)
+        {
+            throw new OperationInputException(
+                "字段 waitSeconds 不能小于 0。",
+                new OperationFieldRequirement
+                {
+                    Path = "/arguments/waitSeconds",
+                    Rule = "minimum",
+                    ExpectedType = "integer"
+                });
+        }
+
+        return (jobId, afterRevision, Math.Clamp(waitSeconds, 0, 15));
     }
 
     public static bool IsTerminal(OperationStatus status) =>
@@ -166,13 +201,15 @@ public sealed class JobStatusHandler : IOperationHandler
         ArgumentNullException.ThrowIfNull(context);
 
         string jobId;
+        int afterRevision;
+        int waitSeconds;
         try
         {
-            jobId = JobInputParser.ParseRequiredJobId(request.InputJson);
+            (jobId, afterRevision, waitSeconds) = JobInputParser.ParseStatus(request.InputJson);
         }
         catch (OperationInputException exception)
         {
-            return OperationResults.Failure<JobStatusData>(ErrorCodes.InvalidArgument, "input", exception.Message);
+            return OperationResults.InputFailure<JobStatusData>(exception);
         }
 
         JobRecord? record;
@@ -199,13 +236,48 @@ public sealed class JobStatusHandler : IOperationHandler
                 .ConfigureAwait(false);
         }
 
+        if (waitSeconds > 0
+            && !JobInputParser.IsTerminal(record.Status)
+            && record.Revision <= afterRevision)
+        {
+            var deadline = DateTimeOffset.UtcNow.AddSeconds(waitSeconds);
+            while (DateTimeOffset.UtcNow < deadline
+                && !JobInputParser.IsTerminal(record.Status)
+                && record.Revision <= afterRevision)
+            {
+                var remaining = deadline - DateTimeOffset.UtcNow;
+                var delay = remaining < TimeSpan.FromMilliseconds(300)
+                    ? remaining
+                    : TimeSpan.FromMilliseconds(300);
+                if (delay > TimeSpan.Zero)
+                {
+                    await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+                }
+
+                var latest = await _jobStore.TryGetAsync(jobId, cancellationToken).ConfigureAwait(false);
+                if (latest is not null)
+                {
+                    record = latest;
+                }
+
+                if (!JobInputParser.IsTerminal(record.Status))
+                {
+                    record = await TryRefreshActiveJobAsync(record, context, request.ProjectPath, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+            }
+        }
+
+        var isTerminal = JobInputParser.IsTerminal(record.Status);
         var result = new OperationResult<JobStatusData>
         {
             Status = OperationStatus.Completed,
             Data = new JobStatusData
             {
                 Job = record,
-                IsTerminal = JobInputParser.IsTerminal(record.Status)
+                IsTerminal = isTerminal,
+                Revision = record.Revision,
+                Changed = afterRevision <= 0 || record.Revision != afterRevision || isTerminal
             },
             Proof = record.Proof ?? new ProofData()
         };
@@ -234,6 +306,11 @@ public sealed class JobStatusHandler : IOperationHandler
                     .ConfigureAwait(false);
                 if (JobInputParser.IsTerminal(editorResult.Status))
                 {
+                    if (editorResult.Status != record.Status)
+                    {
+                        record.Revision = record.Revision < 1 ? 2 : record.Revision + 1;
+                    }
+
                     record.Status = editorResult.Status;
                     record.CanCancel = false;
                     record.UpdatedAtUtc = DateTimeOffset.UtcNow;
@@ -244,6 +321,14 @@ public sealed class JobStatusHandler : IOperationHandler
                         record.ErrorMessage = editorResult.Errors[0].Message;
                     }
 
+                    await _jobStore.UpsertAsync(record, cancellationToken).ConfigureAwait(false);
+                    return record;
+                }
+                else if (editorResult.Status != record.Status)
+                {
+                    record.Status = editorResult.Status;
+                    record.UpdatedAtUtc = DateTimeOffset.UtcNow;
+                    record.Revision = record.Revision < 1 ? 2 : record.Revision + 1;
                     await _jobStore.UpsertAsync(record, cancellationToken).ConfigureAwait(false);
                     return record;
                 }
@@ -332,6 +417,11 @@ public sealed class JobStatusHandler : IOperationHandler
                             var summary = string.IsNullOrWhiteSpace(testStatus.Message)
                                 ? $"unity.tests.run ({mode}: {testStatus.RunState}, passed={testStatus.Passed}/{testStatus.Total}, failed={testStatus.Failed})"
                                 : testStatus.Message;
+
+                            if (convergedStatus != record.Status)
+                            {
+                                record.Revision = record.Revision < 1 ? 2 : record.Revision + 1;
+                            }
 
                             await UnityTestReportFormatter.TryUpdateJobStoreAsync(
                                     _jobStore,
@@ -506,6 +596,11 @@ public sealed class JobCancelHandler : IOperationHandler
 
         if (confirmedCancelled)
         {
+            if (record.Status != OperationStatus.Cancelled)
+            {
+                record.Revision = record.Revision < 1 ? 2 : record.Revision + 1;
+            }
+
             record.Status = OperationStatus.Cancelled;
             record.CanCancel = false;
             record.CompletedAtUtc ??= DateTimeOffset.UtcNow;
@@ -527,6 +622,11 @@ public sealed class JobCancelHandler : IOperationHandler
                     Message = "已成功取消 Job 并确认停止。"
                 }
             };
+        }
+
+        if (record.Status != OperationStatus.Uncertain)
+        {
+            record.Revision = record.Revision < 1 ? 2 : record.Revision + 1;
         }
 
         record.Status = OperationStatus.Uncertain;

@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -9,6 +10,14 @@ using BDTool.Contracts.Operations;
 using BDTool.Contracts.Workbench;
 
 namespace BDTool.Orchestration.Workbench;
+
+/// <summary>工具暴露上下文（决定自适应裁剪策略）。</summary>
+public sealed record ToolBridgeContext(
+    bool IsGeneralWorkspace = false,
+    bool IsUnityProject = true,
+    bool UnityPluginEnabled = true,
+    bool FormationPluginEnabled = true,
+    string ToolExposeMode = "adaptive");
 
 /// <summary>投影为 LLM Tool 的操作条目。</summary>
 public sealed class GatewayToolDefinition
@@ -36,9 +45,69 @@ public sealed class GatewayToolExecutionResult
 /// </summary>
 public sealed class GatewayToolBridge
 {
-    private const int DefaultMaxTools = 128;
+    private const int DefaultMaxTools = 256;
     private const int DefaultMaxResultChars = 16_000;
     private const int MaxDescriptionChars = 360;
+
+    private static readonly HashSet<string> s_metaDiscoveryOps = new(StringComparer.Ordinal)
+    {
+        "operations.find",
+        "operations.describe",
+        "operations.invoke",
+        "operations.batch",
+        "system.doctor"
+    };
+
+    private static readonly HashSet<string> s_generalWorkspaceOps = new(StringComparer.Ordinal)
+    {
+        "operations.find",
+        "operations.describe",
+        "operations.invoke",
+        "system.doctor"
+    };
+
+    private static readonly HashSet<string> s_coreWorkspaceAndGitOps = new(StringComparer.Ordinal)
+    {
+        "workspace.read",
+        "workspace.search",
+        "workspace.list",
+        "workspace.patch",
+        "workspace.patch-batch",
+        "git.status",
+        "git.diff"
+    };
+
+    private static readonly HashSet<string> s_coreFormationOps = new(StringComparer.Ordinal)
+    {
+        "formation.status",
+        "formation.create",
+        "formation.task-claim",
+        "formation.task-submit"
+    };
+
+    private static readonly HashSet<string> s_coreUnityHighFrequencyOps = new(StringComparer.Ordinal)
+    {
+        "project.context",
+        "project.console-status",
+        "project.console-get",
+        "workspace.read",
+        "workspace.search",
+        "workspace.list",
+        "workspace.patch",
+        "workspace.patch-batch",
+        "git.status",
+        "git.diff",
+        "unity.editor.discover",
+        "unity.compile.diagnose",
+        "unity.scene.inspect",
+        "unity.gameobject.inspect",
+        "unity.script.create",
+        "unity.script.recompile",
+        "unity.tests.run",
+        "unity.screenshot.capture",
+        "workflow.verify-code-change",
+        "job.status"
+    };
 
     private static readonly JsonSerializerOptions s_jsonOptions = CreateJsonOptions();
 
@@ -140,13 +209,18 @@ public sealed class GatewayToolBridge
     }
 
     /// <summary>获取已投影的工具定义列表（仅包含 Implemented == true 且符合 Profile 策略的操作）。</summary>
-    public IReadOnlyList<GatewayToolDefinition> GetToolDefinitions()
+    public IReadOnlyList<GatewayToolDefinition> GetToolDefinitions() =>
+        GetToolDefinitions(context: null);
+
+    /// <summary>根据工作区与插件上下文获取已投影的工具定义列表。</summary>
+    public IReadOnlyList<GatewayToolDefinition> GetToolDefinitions(ToolBridgeContext? context)
     {
         var candidates = _catalog.GetAll()
             .Where(d => d is not null
                 && d.Implemented
                 && !string.IsNullOrWhiteSpace(d.Id)
-                && OperationProfilePolicy.MatchesProfile(d, _profile))
+                && OperationProfilePolicy.MatchesProfile(d, _profile)
+                && MatchesToolBridgeContext(d.Id, context))
             .OrderBy(GetPriorityScore)
             .ThenBy(d => d.Id, StringComparer.Ordinal)
             .Take(_maxTools);
@@ -178,11 +252,57 @@ public sealed class GatewayToolBridge
         return definitions;
     }
 
+    private static bool MatchesToolBridgeContext(string operationId, ToolBridgeContext? context)
+    {
+        if (context is null || !string.Equals(context.ToolExposeMode, "adaptive", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (context.IsGeneralWorkspace)
+        {
+            return s_generalWorkspaceOps.Contains(operationId);
+        }
+
+        if (s_metaDiscoveryOps.Contains(operationId))
+        {
+            return true;
+        }
+
+        if (!context.IsUnityProject || !context.UnityPluginEnabled)
+        {
+            if (operationId.StartsWith("unity.", StringComparison.Ordinal)
+                || operationId.StartsWith("project.", StringComparison.Ordinal)
+                || operationId.StartsWith("workflow.", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            if (s_coreWorkspaceAndGitOps.Contains(operationId))
+            {
+                return true;
+            }
+
+            return context.FormationPluginEnabled && s_coreFormationOps.Contains(operationId);
+        }
+
+        if (s_coreUnityHighFrequencyOps.Contains(operationId))
+        {
+            return true;
+        }
+
+        return context.FormationPluginEnabled && s_coreFormationOps.Contains(operationId);
+    }
+
     /// <summary>投影为 OpenAI Chat Completions (/v1/chat/completions) 工具数组。</summary>
-    public JsonArray BuildOpenAiChatTools()
+    public JsonArray BuildOpenAiChatTools() =>
+        BuildOpenAiChatTools(context: null);
+
+    /// <summary>按上下文投影为 OpenAI Chat Completions (/v1/chat/completions) 工具数组。</summary>
+    public JsonArray BuildOpenAiChatTools(ToolBridgeContext? context)
     {
         var array = new JsonArray();
-        foreach (var tool in GetToolDefinitions())
+        foreach (var tool in GetToolDefinitions(context))
         {
             array.Add(new JsonObject
             {
@@ -200,10 +320,14 @@ public sealed class GatewayToolBridge
     }
 
     /// <summary>投影为 OpenAI Responses (/v1/responses) 工具数组。</summary>
-    public JsonArray BuildOpenAiResponsesTools()
+    public JsonArray BuildOpenAiResponsesTools() =>
+        BuildOpenAiResponsesTools(context: null);
+
+    /// <summary>按上下文投影为 OpenAI Responses (/v1/responses) 工具数组。</summary>
+    public JsonArray BuildOpenAiResponsesTools(ToolBridgeContext? context)
     {
         var array = new JsonArray();
-        foreach (var tool in GetToolDefinitions())
+        foreach (var tool in GetToolDefinitions(context))
         {
             array.Add(new JsonObject
             {
@@ -218,10 +342,14 @@ public sealed class GatewayToolBridge
     }
 
     /// <summary>投影为 Anthropic Messages (/v1/messages) 工具数组。</summary>
-    public JsonArray BuildAnthropicTools()
+    public JsonArray BuildAnthropicTools() =>
+        BuildAnthropicTools(context: null);
+
+    /// <summary>按上下文投影为 Anthropic Messages (/v1/messages) 工具数组。</summary>
+    public JsonArray BuildAnthropicTools(ToolBridgeContext? context)
     {
         var array = new JsonArray();
-        foreach (var tool in GetToolDefinitions())
+        foreach (var tool in GetToolDefinitions(context))
         {
             array.Add(new JsonObject
             {
@@ -235,10 +363,14 @@ public sealed class GatewayToolBridge
     }
 
     /// <summary>投影为 Google Gemini functionDeclarations 数组。</summary>
-    public JsonArray BuildGeminiFunctionDeclarations()
+    public JsonArray BuildGeminiFunctionDeclarations() =>
+        BuildGeminiFunctionDeclarations(context: null);
+
+    /// <summary>按上下文投影为 Google Gemini functionDeclarations 数组。</summary>
+    public JsonArray BuildGeminiFunctionDeclarations(ToolBridgeContext? context)
     {
         var array = new JsonArray();
-        foreach (var tool in GetToolDefinitions())
+        foreach (var tool in GetToolDefinitions(context))
         {
             array.Add(new JsonObject
             {
@@ -485,6 +617,16 @@ public sealed class GatewayToolBridge
             {
                 envelope["artifacts"] = artifacts.DeepClone();
             }
+
+            if (result.Next is not null && serialized.TryGetPropertyValue("next", out var nextNode) && nextNode is not null)
+            {
+                envelope["next"] = nextNode.DeepClone();
+            }
+
+            if (result.Needs is { Count: > 0 } && serialized.TryGetPropertyValue("needs", out var needsNode) && needsNode is not null)
+            {
+                envelope["needs"] = needsNode.DeepClone();
+            }
         }
 
         var json = envelope.ToJsonString(s_jsonOptions);
@@ -493,6 +635,8 @@ public sealed class GatewayToolBridge
             return json;
         }
 
+        var fullBytes = Encoding.UTF8.GetBytes(json);
+        var sha256 = Convert.ToHexString(SHA256.HashData(fullBytes)).ToLowerInvariant();
         var fullOutputPath = TryPersistFullOutput(projectPath, callId, json);
         var previewLen = Math.Min(json.Length, Math.Max(256, _maxResultChars - 512));
         var truncatedEnvelope = new JsonObject
@@ -500,6 +644,8 @@ public sealed class GatewayToolBridge
             ["status"] = result.Status.ToString().ToLowerInvariant(),
             ["activityId"] = activityId,
             ["truncated"] = true,
+            ["bytes"] = fullBytes.LongLength,
+            ["sha256"] = sha256,
             ["preview"] = json[..previewLen] + "..."
         };
 
@@ -512,6 +658,11 @@ public sealed class GatewayToolBridge
         if (envelope.TryGetPropertyValue("errors", out var errNode) && errNode is not null)
         {
             truncatedEnvelope["errors"] = errNode.DeepClone();
+        }
+
+        if (envelope.TryGetPropertyValue("needs", out var needsTruncatedNode) && needsTruncatedNode is not null)
+        {
+            truncatedEnvelope["needs"] = needsTruncatedNode.DeepClone();
         }
 
         return truncatedEnvelope.ToJsonString(s_jsonOptions);

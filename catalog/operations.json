@@ -326,6 +326,428 @@
       "notes": "输入严格为 {operationId}；未知 ID 返回 NOT_FOUND，多余字段返回 INVALID_ARGUMENT。"
     },
     {
+      "id": "operations.find",
+      "description": "按中英文关键词、域前缀或效果检索目录中的可用操作，仅对最匹配的第一条返回完整 inputSchema，减少上下文占用。",
+      "effect": "read",
+      "environment": [
+        "workspace"
+      ],
+      "requiredCapabilities": [],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "query"
+        ],
+        "properties": {
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "description": "检索关键词或短语（内置中英文同义词扩展）。"
+          },
+          "domain": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "可选操作域前缀过滤，例如 unity、unity.scene、workspace、git。"
+          },
+          "effect": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "可选操作效果过滤（read、workspace-write、editor-write、runtime、build、destructive）。"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 15,
+            "default": 5,
+            "description": "最多返回条数（1..15，默认 5）。"
+          }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": [
+          "status",
+          "data"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "data": {
+            "type": "object",
+            "required": [
+              "query",
+              "catalogVersion",
+              "totalMatched",
+              "matches"
+            ],
+            "properties": {
+              "query": {
+                "type": "string"
+              },
+              "catalogVersion": {
+                "type": "integer"
+              },
+              "totalMatched": {
+                "type": "integer"
+              },
+              "matches": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "description",
+                    "effect",
+                    "environment",
+                    "requiredCapabilities",
+                    "score",
+                    "isPrimaryMatch"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "description": {
+                      "type": "string"
+                    },
+                    "effect": {
+                      "type": "string"
+                    },
+                    "environment": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "requiredCapabilities": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "score": {
+                      "type": "integer"
+                    },
+                    "isPrimaryMatch": {
+                      "type": "boolean"
+                    },
+                    "inputSchemaJson": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "changedAssets": {
+            "type": "array"
+          },
+          "warnings": {
+            "type": "array"
+          },
+          "errors": {
+            "type": "array"
+          },
+          "artifacts": {
+            "type": "array"
+          },
+          "proof": {
+            "type": "object"
+          },
+          "next": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "needs": {
+            "type": "array"
+          }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "M29",
+      "availability": "available",
+      "notes": "返回 OperationsFindData；仅第一条主匹配携带完整 inputSchemaJson。"
+    },
+    {
+      "id": "operations.invoke",
+      "description": "按 operationId 动态调用任意已实现的目录操作，经统一应用网关执行能力门禁与审计。",
+      "effect": "runtime",
+      "environment": [
+        "workspace",
+        "editor"
+      ],
+      "requiredCapabilities": [],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "operationId"
+        ],
+        "properties": {
+          "operationId": {
+            "type": "string",
+            "minLength": 1,
+            "description": "要调用的目标操作 ID（禁止递归调用 operations.invoke 或 operations.batch）。"
+          },
+          "arguments": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "传递给目标操作的 JSON 对象参数，默认 {}。"
+          },
+          "dryRun": {
+            "type": "boolean",
+            "default": false,
+            "description": "是否以预演模式执行目标操作。"
+          }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": [
+          "status",
+          "data"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "data": {
+            "type": "object",
+            "required": [
+              "operationId",
+              "executedStatus",
+              "resultJson",
+              "succeeded"
+            ],
+            "properties": {
+              "operationId": {
+                "type": "string"
+              },
+              "executedStatus": {
+                "type": "string"
+              },
+              "resultJson": {
+                "type": "string"
+              },
+              "succeeded": {
+                "type": "boolean"
+              }
+            }
+          },
+          "changedAssets": {
+            "type": "array"
+          },
+          "warnings": {
+            "type": "array"
+          },
+          "errors": {
+            "type": "array"
+          },
+          "artifacts": {
+            "type": "array"
+          },
+          "proof": {
+            "type": "object"
+          },
+          "next": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "needs": {
+            "type": "array"
+          }
+        }
+      },
+      "timeoutSeconds": 120,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "M29",
+      "availability": "available",
+      "notes": "内置递归深度限制与元操作禁止规则；转发子操作的 changedAssets/warnings/errors/artifacts/proof/next/needs。"
+    },
+    {
+      "id": "operations.batch",
+      "description": "顺序批量执行 1..16 个目录操作；执行前先对全部条目做单遍契约校验，任一条目不合法则立即整体拒绝。",
+      "effect": "runtime",
+      "environment": [
+        "workspace",
+        "editor"
+      ],
+      "requiredCapabilities": [],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "operations"
+        ],
+        "properties": {
+          "operations": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "operationId"
+              ],
+              "properties": {
+                "operationId": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "arguments": {
+                  "type": "object",
+                  "additionalProperties": true
+                },
+                "dryRun": {
+                  "type": "boolean",
+                  "default": false
+                }
+              }
+            },
+            "description": "要顺序执行的子操作列表（1..16 项）。"
+          },
+          "stopOnError": {
+            "type": "boolean",
+            "default": true,
+            "description": "遇到失败时是否立即停止后续操作，默认 true。"
+          },
+          "dryRun": {
+            "type": "boolean",
+            "default": false,
+            "description": "是否强制所有子操作以 dryRun 模式执行。"
+          }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": [
+          "status",
+          "data"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "data": {
+            "type": "object",
+            "required": [
+              "total",
+              "succeededCount",
+              "failedCount",
+              "stoppedOnError",
+              "results"
+            ],
+            "properties": {
+              "total": {
+                "type": "integer"
+              },
+              "succeededCount": {
+                "type": "integer"
+              },
+              "failedCount": {
+                "type": "integer"
+              },
+              "stoppedOnError": {
+                "type": "boolean"
+              },
+              "results": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "index",
+                    "operationId",
+                    "status",
+                    "succeeded",
+                    "resultJson",
+                    "errorCode",
+                    "errorMessage",
+                    "changedAssets"
+                  ],
+                  "properties": {
+                    "index": {
+                      "type": "integer"
+                    },
+                    "operationId": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string"
+                    },
+                    "succeeded": {
+                      "type": "boolean"
+                    },
+                    "resultJson": {
+                      "type": "string"
+                    },
+                    "errorCode": {
+                      "type": "string"
+                    },
+                    "errorMessage": {
+                      "type": "string"
+                    },
+                    "changedAssets": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "changedAssets": {
+            "type": "array"
+          },
+          "warnings": {
+            "type": "array"
+          },
+          "errors": {
+            "type": "array"
+          },
+          "artifacts": {
+            "type": "array"
+          },
+          "proof": {
+            "type": "object"
+          },
+          "next": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "needs": {
+            "type": "array"
+          }
+        }
+      },
+      "timeoutSeconds": 300,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "M29",
+      "availability": "available",
+      "notes": "先对所有子操作执行单遍前置校验并聚合 Needs，再按顺序经 IOperationSubExecutor 执行。"
+    },
+    {
       "id": "capabilities.list",
       "description": "列出 BDTool 当前能力及其 Provider 状态；不执行 Unity 操作。",
       "effect": "read",
@@ -5313,6 +5735,17 @@
           "jobId": {
             "type": "string",
             "minLength": 1
+          },
+          "afterRevision": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 0
+          },
+          "waitSeconds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 15,
+            "default": 0
           }
         }
       },
@@ -5337,6 +5770,12 @@
                 "type": "object"
               },
               "isTerminal": {
+                "type": "boolean"
+              },
+              "revision": {
+                "type": "integer"
+              },
+              "changed": {
                 "type": "boolean"
               }
             }

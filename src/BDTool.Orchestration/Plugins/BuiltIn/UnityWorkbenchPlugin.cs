@@ -25,7 +25,7 @@ public sealed class UnityWorkbenchPlugin : IWorkbenchPlugin
         Id = PluginId,
         Name = "Unity 工程与操作套件",
         Version = "1.0.0",
-        Description = "Unity 编辑器自动发现与启动、Akio/Official 双轨 Provider 切换、UPM 插件管理、71 项工程操作执行与 Activity/产物审计。",
+        Description = "Unity 编辑器自动发现与启动、Akio/Official 双轨 Provider 切换、UPM 插件管理、全量 Catalog 工程操作执行与 Activity/产物审计。",
         Author = "BDTool",
         Category = PluginCategories.Engine,
         CoreRequired = false,

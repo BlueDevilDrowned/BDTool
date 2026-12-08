@@ -6,7 +6,7 @@
     <Deterministic>true</Deterministic>
     <DebugType>portable</DebugType>
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
-    <Version>1.3.11</Version>
+    <Version>1.3.12</Version>
     <Product>BDTool</Product>
     <Company>BDTool</Company>
   </PropertyGroup>

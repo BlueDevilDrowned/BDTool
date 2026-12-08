@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using BDTool.Contracts.Workbench;
+using BDTool.Core;
 using BDTool.Core.Workspace;
 
 namespace BDTool.Orchestration.Workbench;
@@ -213,7 +214,7 @@ public sealed class DirectLlmAgentRunner
         CancellationToken cancellationToken)
     {
         var endpoint = BuildOpenAiCompatibleEndpoint(profile.BaseUrl);
-        var tools = _toolBridge.BuildOpenAiChatTools();
+        var tools = _toolBridge.BuildOpenAiChatTools(CreateToolBridgeContext(request));
         AppendContextToolsForOpenAiChat(tools, session, request);
         AppendSubagentToolsForOpenAiChat(tools);
         var messages = BuildOpenAiMessages(session, request, systemPrompt);
@@ -245,14 +246,23 @@ public sealed class DirectLlmAgentRunner
             var pendingCalls = new SortedDictionary<int, PendingToolCall>();
             var sawDone = false;
             string? finishReason = null;
+            var roundInputTokens = 0;
+            var roundOutputTokens = 0;
+            var roundTotalTokens = 0;
 
-            using var httpRequest = CreateJsonPostRequest(endpoint, payload, profile.ExtraHeadersJson);
-            if (!string.IsNullOrWhiteSpace(apiKey))
-            {
-                httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
-            }
+            using var response = await SendAsync(
+                () =>
+                {
+                    var req = CreateJsonPostRequest(endpoint, payload, profile.ExtraHeadersJson);
+                    if (!string.IsNullOrWhiteSpace(apiKey))
+                    {
+                        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+                    }
 
-            using var response = await SendAsync(httpRequest, apiKey, cancellationToken).ConfigureAwait(false);
+                    return req;
+                },
+                apiKey,
+                cancellationToken).ConfigureAwait(false);
             await ReadSseStreamAsync(
                 response,
                 (_, data) =>
@@ -268,6 +278,24 @@ public sealed class DirectLlmAgentRunner
                     if (root.TryGetProperty("error", out var errProp))
                     {
                         throw new InvalidOperationException(ExtractErrorMessage(errProp));
+                    }
+
+                    if (root.TryGetProperty("usage", out var usageProp) && usageProp.ValueKind == JsonValueKind.Object)
+                    {
+                        if (TryReadInt32(usageProp, "prompt_tokens", out var pt) || TryReadInt32(usageProp, "input_tokens", out pt))
+                        {
+                            roundInputTokens = pt;
+                        }
+
+                        if (TryReadInt32(usageProp, "completion_tokens", out var ct) || TryReadInt32(usageProp, "output_tokens", out ct))
+                        {
+                            roundOutputTokens = ct;
+                        }
+
+                        if (TryReadInt32(usageProp, "total_tokens", out var tt))
+                        {
+                            roundTotalTokens = tt;
+                        }
                     }
 
                     if (!root.TryGetProperty("choices", out var choices) || choices.GetArrayLength() == 0)
@@ -334,6 +362,8 @@ public sealed class DirectLlmAgentRunner
                     }
                 },
                 cancellationToken).ConfigureAwait(false);
+
+            RecordAndEmitContextUsage(session, profile, modelId, turnId, assistantMessage, onEvent, roundInputTokens, roundOutputTokens, roundTotalTokens);
 
             if (!allowTools || pendingCalls.Count == 0)
             {
@@ -417,7 +447,7 @@ public sealed class DirectLlmAgentRunner
         CancellationToken cancellationToken)
     {
         var endpoint = BuildOpenAiResponsesEndpoint(profile.BaseUrl);
-        var tools = _toolBridge.BuildOpenAiResponsesTools();
+        var tools = _toolBridge.BuildOpenAiResponsesTools(CreateToolBridgeContext(request));
         AppendContextToolsForOpenAiResponses(tools, session, request);
         AppendSubagentToolsForOpenAiResponses(tools);
         var inputItems = BuildOpenAiResponsesInput(session, request);
@@ -451,14 +481,23 @@ public sealed class DirectLlmAgentRunner
             var roundText = new StringBuilder();
             var sawCompleted = false;
             string? stopReason = null;
+            var roundInputTokens = 0;
+            var roundOutputTokens = 0;
+            var roundTotalTokens = 0;
 
-            using var httpRequest = CreateJsonPostRequest(endpoint, payload, profile.ExtraHeadersJson);
-            if (!string.IsNullOrWhiteSpace(apiKey))
-            {
-                httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
-            }
+            using var response = await SendAsync(
+                () =>
+                {
+                    var req = CreateJsonPostRequest(endpoint, payload, profile.ExtraHeadersJson);
+                    if (!string.IsNullOrWhiteSpace(apiKey))
+                    {
+                        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+                    }
 
-            using var response = await SendAsync(httpRequest, apiKey, cancellationToken).ConfigureAwait(false);
+                    return req;
+                },
+                apiKey,
+                cancellationToken).ConfigureAwait(false);
             await ReadSseStreamAsync(
                 response,
                 (eventName, data) =>
@@ -577,22 +616,80 @@ public sealed class DirectLlmAgentRunner
 
                         case "response.completed":
                             sawCompleted = true;
-                            if (root.TryGetProperty("response", out var completedResp)
-                                && TryGetString(completedResp, "status", out var respStatus)
-                                && !string.Equals(respStatus, "completed", StringComparison.OrdinalIgnoreCase))
+                            if (root.TryGetProperty("response", out var completedResp))
                             {
-                                stopReason = respStatus;
+                                if (TryGetString(completedResp, "status", out var respStatus)
+                                    && !string.Equals(respStatus, "completed", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    stopReason = respStatus;
+                                }
+
+                                if (completedResp.TryGetProperty("usage", out var respUsage) && respUsage.ValueKind == JsonValueKind.Object)
+                                {
+                                    if (TryReadInt32(respUsage, "input_tokens", out var it) || TryReadInt32(respUsage, "prompt_tokens", out it))
+                                    {
+                                        roundInputTokens = it;
+                                    }
+
+                                    if (TryReadInt32(respUsage, "output_tokens", out var ot) || TryReadInt32(respUsage, "completion_tokens", out ot))
+                                    {
+                                        roundOutputTokens = ot;
+                                    }
+
+                                    if (TryReadInt32(respUsage, "total_tokens", out var tt))
+                                    {
+                                        roundTotalTokens = tt;
+                                    }
+                                }
+                            }
+
+                            if (root.TryGetProperty("usage", out var topUsage) && topUsage.ValueKind == JsonValueKind.Object)
+                            {
+                                if (TryReadInt32(topUsage, "input_tokens", out var it) || TryReadInt32(topUsage, "prompt_tokens", out it))
+                                {
+                                    roundInputTokens = it;
+                                }
+
+                                if (TryReadInt32(topUsage, "output_tokens", out var ot) || TryReadInt32(topUsage, "completion_tokens", out ot))
+                                {
+                                    roundOutputTokens = ot;
+                                }
+
+                                if (TryReadInt32(topUsage, "total_tokens", out var tt))
+                                {
+                                    roundTotalTokens = tt;
+                                }
                             }
 
                             break;
 
                         case "response.incomplete":
                             stopReason = "incomplete";
-                            if (root.TryGetProperty("response", out var incResp)
-                                && incResp.TryGetProperty("incomplete_details", out var incDetails)
-                                && TryGetString(incDetails, "reason", out var incReason))
+                            if (root.TryGetProperty("response", out var incResp))
                             {
-                                stopReason = incReason;
+                                if (incResp.TryGetProperty("incomplete_details", out var incDetails)
+                                    && TryGetString(incDetails, "reason", out var incReason))
+                                {
+                                    stopReason = incReason;
+                                }
+
+                                if (incResp.TryGetProperty("usage", out var incUsage) && incUsage.ValueKind == JsonValueKind.Object)
+                                {
+                                    if (TryReadInt32(incUsage, "input_tokens", out var it) || TryReadInt32(incUsage, "prompt_tokens", out it))
+                                    {
+                                        roundInputTokens = it;
+                                    }
+
+                                    if (TryReadInt32(incUsage, "output_tokens", out var ot) || TryReadInt32(incUsage, "completion_tokens", out ot))
+                                    {
+                                        roundOutputTokens = ot;
+                                    }
+
+                                    if (TryReadInt32(incUsage, "total_tokens", out var tt))
+                                    {
+                                        roundTotalTokens = tt;
+                                    }
+                                }
                             }
 
                             break;
@@ -615,6 +712,8 @@ public sealed class DirectLlmAgentRunner
                     }
                 },
                 cancellationToken).ConfigureAwait(false);
+
+            RecordAndEmitContextUsage(session, profile, modelId, turnId, assistantMessage, onEvent, roundInputTokens, roundOutputTokens, roundTotalTokens);
 
             if (!allowTools || orderedPending.Count == 0)
             {
@@ -674,7 +773,7 @@ public sealed class DirectLlmAgentRunner
         CancellationToken cancellationToken)
     {
         var endpoint = BuildAnthropicEndpoint(profile.BaseUrl);
-        var tools = _toolBridge.BuildAnthropicTools();
+        var tools = _toolBridge.BuildAnthropicTools(CreateToolBridgeContext(request));
         AppendContextToolsForAnthropic(tools, session, request);
         AppendSubagentToolsForAnthropic(tools);
         var messages = BuildAnthropicMessages(session, request);
@@ -708,16 +807,23 @@ public sealed class DirectLlmAgentRunner
             var pendingCalls = new SortedDictionary<int, PendingToolCall>();
             var sawMessageStop = false;
             string? stopReason = null;
+            var roundInputTokens = 0;
+            var roundOutputTokens = 0;
 
-            using var httpRequest = CreateJsonPostRequest(endpoint, payload, profile.ExtraHeadersJson);
-            if (!string.IsNullOrWhiteSpace(apiKey))
-            {
-                httpRequest.Headers.TryAddWithoutValidation("x-api-key", apiKey);
-            }
+            using var response = await SendAsync(
+                () =>
+                {
+                    var req = CreateJsonPostRequest(endpoint, payload, profile.ExtraHeadersJson);
+                    if (!string.IsNullOrWhiteSpace(apiKey))
+                    {
+                        req.Headers.TryAddWithoutValidation("x-api-key", apiKey);
+                    }
 
-            httpRequest.Headers.TryAddWithoutValidation("anthropic-version", "2023-06-01");
-
-            using var response = await SendAsync(httpRequest, apiKey, cancellationToken).ConfigureAwait(false);
+                    req.Headers.TryAddWithoutValidation("anthropic-version", "2023-06-01");
+                    return req;
+                },
+                apiKey,
+                cancellationToken).ConfigureAwait(false);
             await ReadSseStreamAsync(
                 response,
                 (eventName, data) =>
@@ -728,6 +834,28 @@ public sealed class DirectLlmAgentRunner
 
                     switch (type)
                     {
+                        case "message_start":
+                            if (root.TryGetProperty("message", out var startMsg)
+                                && startMsg.TryGetProperty("usage", out var startUsage)
+                                && startUsage.ValueKind == JsonValueKind.Object)
+                            {
+                                var baseInput = TryReadInt32(startUsage, "input_tokens", out var inp) ? inp : 0;
+                                var cacheCreate = TryReadInt32(startUsage, "cache_creation_input_tokens", out var cc) ? cc : 0;
+                                var cacheRead = TryReadInt32(startUsage, "cache_read_input_tokens", out var cr) ? cr : 0;
+                                var totalInp = baseInput + cacheCreate + cacheRead;
+                                if (totalInp > 0)
+                                {
+                                    roundInputTokens = totalInp;
+                                }
+
+                                if (TryReadInt32(startUsage, "output_tokens", out var startOut) && startOut > 0)
+                                {
+                                    roundOutputTokens = startOut;
+                                }
+                            }
+
+                            break;
+
                         case "content_block_start":
                             if (root.TryGetProperty("content_block", out var block)
                                 && TryGetString(block, "type", out var blockType)
@@ -805,6 +933,19 @@ public sealed class DirectLlmAgentRunner
                                 stopReason = sr;
                             }
 
+                            if (root.TryGetProperty("usage", out var deltaUsage) && deltaUsage.ValueKind == JsonValueKind.Object)
+                            {
+                                if (TryReadInt32(deltaUsage, "input_tokens", out var deltaIn) && deltaIn > 0)
+                                {
+                                    roundInputTokens = deltaIn;
+                                }
+
+                                if (TryReadInt32(deltaUsage, "output_tokens", out var deltaOut) && deltaOut > 0)
+                                {
+                                    roundOutputTokens = deltaOut;
+                                }
+                            }
+
                             break;
 
                         case "message_stop":
@@ -821,6 +962,8 @@ public sealed class DirectLlmAgentRunner
                     }
                 },
                 cancellationToken).ConfigureAwait(false);
+
+            RecordAndEmitContextUsage(session, profile, modelId, turnId, assistantMessage, onEvent, roundInputTokens, roundOutputTokens, roundInputTokens + roundOutputTokens);
 
             if (!allowTools || pendingCalls.Count == 0)
             {
@@ -904,7 +1047,7 @@ public sealed class DirectLlmAgentRunner
         CancellationToken cancellationToken)
     {
         var endpoint = BuildGeminiEndpoint(profile.BaseUrl, modelId);
-        var declarations = _toolBridge.BuildGeminiFunctionDeclarations();
+        var declarations = _toolBridge.BuildGeminiFunctionDeclarations(CreateToolBridgeContext(request));
         AppendContextToolsForGemini(declarations, session, request);
         AppendSubagentToolsForGemini(declarations);
         var contents = BuildGeminiContents(session, request);
@@ -952,14 +1095,23 @@ public sealed class DirectLlmAgentRunner
             var roundText = new StringBuilder();
             var sawDone = false;
             string? finishReason = null;
+            var roundInputTokens = 0;
+            var roundOutputTokens = 0;
+            var roundTotalTokens = 0;
 
-            using var httpRequest = CreateJsonPostRequest(endpoint, payload, profile.ExtraHeadersJson);
-            if (!string.IsNullOrWhiteSpace(apiKey))
-            {
-                httpRequest.Headers.TryAddWithoutValidation("x-goog-api-key", apiKey);
-            }
+            using var response = await SendAsync(
+                () =>
+                {
+                    var req = CreateJsonPostRequest(endpoint, payload, profile.ExtraHeadersJson);
+                    if (!string.IsNullOrWhiteSpace(apiKey))
+                    {
+                        req.Headers.TryAddWithoutValidation("x-goog-api-key", apiKey);
+                    }
 
-            using var response = await SendAsync(httpRequest, apiKey, cancellationToken).ConfigureAwait(false);
+                    return req;
+                },
+                apiKey,
+                cancellationToken).ConfigureAwait(false);
             await ReadSseStreamAsync(
                 response,
                 (_, data) =>
@@ -981,6 +1133,26 @@ public sealed class DirectLlmAgentRunner
                         && TryGetString(feedback, "blockReason", out var blockReason))
                     {
                         throw new InvalidOperationException($"Gemini 请求被拦截（blockReason={blockReason}）。");
+                    }
+
+                    if (root.TryGetProperty("usageMetadata", out var usageMeta) && usageMeta.ValueKind == JsonValueKind.Object)
+                    {
+                        if (TryReadInt32(usageMeta, "promptTokenCount", out var pt))
+                        {
+                            roundInputTokens = pt;
+                        }
+
+                        var candTokens = TryReadInt32(usageMeta, "candidatesTokenCount", out var ct) ? ct : 0;
+                        var thoughtTokens = TryReadInt32(usageMeta, "thoughtsTokenCount", out var th) ? th : 0;
+                        if (candTokens + thoughtTokens > 0)
+                        {
+                            roundOutputTokens = candTokens + thoughtTokens;
+                        }
+
+                        if (TryReadInt32(usageMeta, "totalTokenCount", out var tt))
+                        {
+                            roundTotalTokens = tt;
+                        }
                     }
 
                     if (!root.TryGetProperty("candidates", out var candidates) || candidates.GetArrayLength() == 0)
@@ -1039,6 +1211,8 @@ public sealed class DirectLlmAgentRunner
                     }
                 },
                 cancellationToken).ConfigureAwait(false);
+
+            RecordAndEmitContextUsage(session, profile, modelId, turnId, assistantMessage, onEvent, roundInputTokens, roundOutputTokens, roundTotalTokens);
 
             if (!allowTools || functionCalls.Count == 0)
             {
@@ -1165,18 +1339,146 @@ public sealed class DirectLlmAgentRunner
         return result;
     }
 
+    private static ToolBridgeContext CreateToolBridgeContext(AgentTurnRequest request)
+    {
+        var isUnityProject = !string.IsNullOrWhiteSpace(request.ProjectPath)
+            && Directory.Exists(Path.Combine(request.ProjectPath, "Assets"))
+            && Directory.Exists(Path.Combine(request.ProjectPath, "ProjectSettings"));
+        return new ToolBridgeContext(
+            IsGeneralWorkspace: request.IsGeneralWorkspace,
+            IsUnityProject: isUnityProject,
+            UnityPluginEnabled: request.UnityPluginEnabled,
+            FormationPluginEnabled: request.FormationPluginEnabled,
+            ToolExposeMode: string.IsNullOrWhiteSpace(request.ToolExposeMode) ? "adaptive" : request.ToolExposeMode);
+    }
+
+    private static int? InferContextWindowTokens(string? modelId)
+    {
+        if (string.IsNullOrWhiteSpace(modelId))
+        {
+            return null;
+        }
+
+        var normalized = modelId.Trim();
+        var slashIdx = normalized.LastIndexOf('/');
+        if (slashIdx >= 0 && slashIdx < normalized.Length - 1)
+        {
+            normalized = normalized[(slashIdx + 1)..];
+        }
+
+        if (normalized.StartsWith("claude", StringComparison.OrdinalIgnoreCase))
+        {
+            return 200_000;
+        }
+
+        if (normalized.StartsWith("gemini-2", StringComparison.OrdinalIgnoreCase)
+            || normalized.StartsWith("gemini-3", StringComparison.OrdinalIgnoreCase)
+            || normalized.StartsWith("gemini-1.5", StringComparison.OrdinalIgnoreCase))
+        {
+            return 1_000_000;
+        }
+
+        if (normalized.StartsWith("gpt-5", StringComparison.OrdinalIgnoreCase)
+            || normalized.StartsWith("o3", StringComparison.OrdinalIgnoreCase)
+            || normalized.StartsWith("o4", StringComparison.OrdinalIgnoreCase))
+        {
+            return 200_000;
+        }
+
+        if (normalized.StartsWith("gpt-4o", StringComparison.OrdinalIgnoreCase)
+            || normalized.StartsWith("gpt-4.1", StringComparison.OrdinalIgnoreCase)
+            || normalized.StartsWith("deepseek", StringComparison.OrdinalIgnoreCase))
+        {
+            return 128_000;
+        }
+
+        return null;
+    }
+
+    private static void RecordAndEmitContextUsage(
+        AgentSessionRecord session,
+        ModelProfile profile,
+        string modelId,
+        string turnId,
+        AgentMessageRecord assistantMessage,
+        Action<AgentStreamEvent> onEvent,
+        int inputTokens,
+        int outputTokens,
+        int totalTokens)
+    {
+        var usedTokens = totalTokens > 0 ? totalTokens : inputTokens + outputTokens;
+        if (usedTokens <= 0 && inputTokens <= 0 && outputTokens <= 0)
+        {
+            return;
+        }
+
+        var windowTokens = InferContextWindowTokens(modelId);
+        double? usedPct = windowTokens is > 0
+            ? Math.Round(usedTokens * 100.0 / windowTokens.Value, 2)
+            : null;
+
+        var usage = new AgentContextUsage
+        {
+            UsedTokens = usedTokens,
+            InputTokens = inputTokens,
+            OutputTokens = outputTokens,
+            WindowTokens = windowTokens,
+            UsedPercentage = usedPct,
+            Provider = profile.ProviderKind.ToString(),
+            ModelId = modelId
+        };
+
+        assistantMessage.Usage = usage;
+        onEvent(new AgentStreamEvent
+        {
+            SessionId = session.SessionId,
+            TurnId = turnId,
+            Kind = AgentStreamEventKind.ContextUsageUpdated,
+            Usage = usage
+        });
+    }
+
+    private static bool TryReadInt32(JsonElement element, string propertyName, out int value)
+    {
+        value = 0;
+        return element.ValueKind == JsonValueKind.Object
+            && element.TryGetProperty(propertyName, out var prop)
+            && prop.ValueKind == JsonValueKind.Number
+            && prop.TryGetInt32(out value);
+    }
+
     private async Task<HttpResponseMessage> SendAsync(
-        HttpRequestMessage httpRequest,
+        Func<HttpRequestMessage> requestFactory,
         string? apiKey,
         CancellationToken cancellationToken)
     {
-        var response = await _httpClient.SendAsync(
-            httpRequest,
-            HttpCompletionOption.ResponseHeadersRead,
-            cancellationToken).ConfigureAwait(false);
-
-        if (!response.IsSuccessStatusCode)
+        const int maxAttempts = 3;
+        for (var attempt = 0; attempt < maxAttempts; attempt++)
         {
+            using var httpRequest = requestFactory();
+            var response = await _httpClient.SendAsync(
+                httpRequest,
+                HttpCompletionOption.ResponseHeadersRead,
+                cancellationToken).ConfigureAwait(false);
+
+            if (response.IsSuccessStatusCode)
+            {
+                return response;
+            }
+
+            var statusCode = (int)response.StatusCode;
+            if (attempt < maxAttempts - 1 && statusCode is 429 or 502 or 503)
+            {
+                var delay = ResolveRetryDelay(response, attempt);
+                response.Dispose();
+                if (delay > TimeSpan.Zero)
+                {
+                    await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+                }
+
+                continue;
+            }
+
             string body = string.Empty;
             try
             {
@@ -1186,14 +1488,40 @@ public sealed class DirectLlmAgentRunner
             {
             }
 
-            var statusCode = (int)response.StatusCode;
             response.Dispose();
 
             var snippet = RedactSecret(body.Length > 600 ? body[..600] : body, apiKey);
             throw new HttpRequestException($"LLM API returned HTTP {statusCode}: {snippet}");
         }
 
-        return response;
+        throw new InvalidOperationException("Unreachable retry loop exit.");
+    }
+
+    private static TimeSpan ResolveRetryDelay(HttpResponseMessage response, int attempt)
+    {
+        var maxDelay = TimeSpan.FromSeconds(5);
+        TimeSpan delay;
+        var retryAfter = response.Headers.RetryAfter;
+        if (retryAfter?.Delta is { } delta && delta > TimeSpan.Zero)
+        {
+            delay = delta;
+        }
+        else if (retryAfter?.Date is { } date)
+        {
+            var computed = date - DateTimeOffset.UtcNow;
+            delay = computed > TimeSpan.Zero ? computed : TimeSpan.FromMilliseconds(500 * (1 << attempt));
+        }
+        else
+        {
+            delay = TimeSpan.FromMilliseconds(500 * (1 << attempt));
+        }
+
+        if (delay > maxDelay)
+        {
+            return maxDelay;
+        }
+
+        return delay < TimeSpan.Zero ? TimeSpan.Zero : delay;
     }
 
     private static async Task ReadSseStreamAsync(
@@ -1364,7 +1692,177 @@ public sealed class DirectLlmAgentRunner
             sb.AppendLine("Workbench multi-seat subagent dispatch is active: you may call subagent__dispatch(prompt, seatId?, role?, formationId?, taskId?, async?) to delegate an isolated subtask turn to a formation/group seat or workspace worker (set async=true for parallel execution and monitor with subagent__status, subagent__wait, subagent__cancel).");
         }
 
+        if (string.Equals(request.ToolExposeMode, "adaptive", StringComparison.OrdinalIgnoreCase))
+        {
+            sb.AppendLine();
+            sb.AppendLine("Adaptive tool exposure is active: use operations__find to search additional catalog tools on demand and operations__invoke or operations__batch to run them.");
+        }
+
+        if (request.IncludeProjectRules)
+        {
+            var personalRulesPath = Path.Combine(BDToolDataPaths.ResolveDefaultDataDirectory(), "personal-rules.md");
+            var personalRules = TryReadCappedText(personalRulesPath, 3000);
+            if (!string.IsNullOrWhiteSpace(personalRules))
+            {
+                sb.AppendLine();
+                sb.AppendLine("Personal Rules (personal-rules.md):");
+                sb.AppendLine(personalRules);
+            }
+
+            if (!request.IsGeneralWorkspace
+                && !string.IsNullOrWhiteSpace(request.ProjectPath)
+                && Directory.Exists(request.ProjectPath))
+            {
+                var agentsMdPath = Path.Combine(request.ProjectPath, "AGENTS.md");
+                var projectRules = TryReadCappedText(agentsMdPath, 6000);
+                if (!string.IsNullOrWhiteSpace(projectRules))
+                {
+                    sb.AppendLine();
+                    sb.AppendLine("Project Rules (AGENTS.md):");
+                    sb.AppendLine(projectRules);
+                }
+
+                var skills = TryScanProjectSkills(request.ProjectPath, maxSkills: 12);
+                if (skills.Count > 0)
+                {
+                    sb.AppendLine();
+                    sb.AppendLine("Available Project Skills:");
+                    foreach (var (skillName, skillDesc) in skills)
+                    {
+                        sb.Append("- ").Append(skillName);
+                        if (!string.IsNullOrWhiteSpace(skillDesc))
+                        {
+                            sb.Append(": ").Append(skillDesc);
+                        }
+
+                        sb.AppendLine();
+                    }
+                }
+            }
+        }
+
         return sb.ToString().Trim();
+    }
+
+    private static string? TryReadCappedText(string path, int maxChars)
+    {
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return null;
+            }
+
+            var content = File.ReadAllText(path, Encoding.UTF8).Trim();
+            if (string.IsNullOrWhiteSpace(content))
+            {
+                return null;
+            }
+
+            return content.Length <= maxChars ? content : content[..maxChars];
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static List<(string Name, string Description)> TryScanProjectSkills(string projectPath, int maxSkills)
+    {
+        var result = new List<(string Name, string Description)>();
+        try
+        {
+            var skillsRoot = Path.Combine(projectPath, ".agents", "skills");
+            if (!Directory.Exists(skillsRoot))
+            {
+                return result;
+            }
+
+            foreach (var skillDir in Directory.EnumerateDirectories(skillsRoot).OrderBy(d => d, StringComparer.OrdinalIgnoreCase))
+            {
+                if (result.Count >= maxSkills)
+                {
+                    break;
+                }
+
+                var skillMd = Path.Combine(skillDir, "SKILL.md");
+                if (!File.Exists(skillMd))
+                {
+                    continue;
+                }
+
+                var dirName = Path.GetFileName(skillDir);
+                var (name, desc) = ParseSkillFrontmatter(skillMd, dirName);
+                result.Add((name, desc));
+            }
+        }
+        catch
+        {
+        }
+
+        return result;
+    }
+
+    private static (string Name, string Description) ParseSkillFrontmatter(string skillMdPath, string fallbackName)
+    {
+        var name = fallbackName;
+        var description = string.Empty;
+        try
+        {
+            var lines = File.ReadLines(skillMdPath, Encoding.UTF8).Take(60).ToList();
+            var startIdx = -1;
+            for (var i = 0; i < lines.Count; i++)
+            {
+                if (string.IsNullOrWhiteSpace(lines[i]))
+                {
+                    continue;
+                }
+
+                if (lines[i].Trim() == "---")
+                {
+                    startIdx = i + 1;
+                }
+
+                break;
+            }
+
+            if (startIdx < 0)
+            {
+                return (name, description);
+            }
+
+            for (var i = startIdx; i < lines.Count; i++)
+            {
+                var line = lines[i];
+                var trimmed = line.Trim();
+                if (trimmed == "---")
+                {
+                    break;
+                }
+
+                var colonIdx = line.IndexOf(':');
+                if (colonIdx <= 0)
+                {
+                    continue;
+                }
+
+                var key = line[..colonIdx].Trim().ToLowerInvariant();
+                var val = line[(colonIdx + 1)..].Trim().Trim('"', '\'');
+                if (key == "name" && !string.IsNullOrWhiteSpace(val))
+                {
+                    name = val;
+                }
+                else if (key == "description" && !string.IsNullOrWhiteSpace(val))
+                {
+                    description = val;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return (name, description);
     }
 
     private static JsonArray BuildOpenAiMessages(AgentSessionRecord session, AgentTurnRequest request, string systemPrompt)
@@ -1579,6 +2077,39 @@ public sealed class DirectLlmAgentRunner
         {
             var images = request.Attachments.Where(a => string.Equals(a.Kind, "image", StringComparison.OrdinalIgnoreCase)).ToList();
             list.Add(("user", BuildUserTextWithAttachments(request.Prompt, request.Attachments), images));
+        }
+
+        const int maxRetainedImageTurns = 3;
+        var seenImageTurns = 0;
+        for (var i = list.Count - 1; i >= 0; i--)
+        {
+            var (role, text, images) = list[i];
+            if (role != "user" || images.Count == 0)
+            {
+                continue;
+            }
+
+            seenImageTurns++;
+            if (seenImageTurns <= maxRetainedImageTurns)
+            {
+                continue;
+            }
+
+            var sb = new StringBuilder(text);
+            foreach (var img in images)
+            {
+                var imgName = !string.IsNullOrWhiteSpace(img.Name)
+                    ? img.Name
+                    : (!string.IsNullOrWhiteSpace(img.AttachmentId) ? img.AttachmentId : "image");
+                if (sb.Length > 0)
+                {
+                    sb.AppendLine();
+                }
+
+                sb.Append($"[历史图片已省略: {imgName}]");
+            }
+
+            list[i] = (role, sb.ToString(), Array.Empty<AgentAttachmentInput>());
         }
 
         return list;

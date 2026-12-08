@@ -4,6 +4,7 @@ using BDTool.Contracts;
 using BDTool.Contracts.Errors;
 using BDTool.Contracts.Operations;
 using BDTool.Core.Workspace;
+using BDTool.Operations.Input;
 
 namespace BDTool.Operations.Handlers;
 
@@ -37,6 +38,37 @@ internal static class OperationResults
                 ? new Dictionary<string, string>(StringComparer.Ordinal)
                 : new Dictionary<string, string>(details, StringComparer.Ordinal)
         });
+        return result;
+    }
+
+    /// <summary>
+    /// 构造带结构化字段要求（Needs）与 operations.describe 下一步引导的输入参数失败结果。
+    /// </summary>
+    public static OperationResult<TData> InputFailure<TData>(
+        OperationInputException exception,
+        OperationDescriptor? descriptor = null)
+        where TData : new()
+    {
+        ArgumentNullException.ThrowIfNull(exception);
+        var result = Failure<TData>(
+            ErrorCodes.InvalidArgument,
+            "input",
+            exception.Message);
+
+        if (exception.Requirement is not null)
+        {
+            result.Needs.Add(exception.Requirement);
+        }
+
+        if (descriptor is not null)
+        {
+            result.Next = new NextAction
+            {
+                Command = $"bdtool run operations.describe --input-json '{{\"operationId\":\"{descriptor.Id}\"}}'",
+                Description = $"请调用 operations.describe 查看 {descriptor.Id} 的输入参数 Schema。"
+            };
+        }
+
         return result;
     }
 

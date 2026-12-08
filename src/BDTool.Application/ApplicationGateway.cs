@@ -465,6 +465,11 @@ public sealed class ApplicationGateway : IApplicationGateway
 
     private static bool RequiresEditorWriteLock(OperationDescriptor descriptor, OperationRequest request)
     {
+        if (descriptor.Id is "operations.invoke" or "operations.batch")
+        {
+            return false;
+        }
+
         if (!(string.Equals(descriptor.Effect, OperationEffects.EditorWrite, StringComparison.Ordinal)
               || string.Equals(descriptor.Effect, OperationEffects.Runtime, StringComparison.Ordinal)))
         {

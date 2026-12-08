@@ -61,6 +61,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
     private readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> _pendingApprovals = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _workspaceProviders = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _outputPreviewTokens = new(StringComparer.Ordinal);
+    private readonly ConcurrentQueue<string> _outputPreviewTokenOrder = new();
     private readonly Dictionary<string, TerminalReplay> _terminalReplays = new(StringComparer.Ordinal);
     private HttpListener? _listener;
     private Task? _acceptTask;
@@ -578,6 +579,11 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 result = BuildActivitySnapshot();
                 break;
 
+            case ["search"] when method == "GET":
+                var searchLimit = int.TryParse(query["limit"], out var parsedSearchLimit) ? parsedSearchLimit : 50;
+                result = SearchWorkbench(query["q"], searchLimit);
+                break;
+
             case ["workspaces"] when method == "GET":
                 result = _store.ListWorkspaces().Select(ToWorkspaceWireDto).ToList();
                 break;
@@ -726,6 +732,11 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
 
             case ["seats", var seatId, "context-usage"] when method == "GET":
                 result = new { usage = _store.ReadContextUsage(seatId) };
+                break;
+
+            case ["seats", var seatId, "compact"] when method == "POST":
+                await ReadBodyAsync(context.Request, cancellationToken, optional: true).ConfigureAwait(false);
+                result = CompactSeatConversation(seatId);
                 break;
 
             case ["seats", var seatId, "subagents"] when method == "GET":
@@ -1016,7 +1027,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                     SupportsImages: isDirect || backend.Id is AgentWorkbenchService.CodexBackendId or AgentWorkbenchService.ClaudeBackendId,
                     SupportsSteer: false,
                     SupportsPermissionMode: true,
-                    SupportsContextUsage: false),
+                    SupportsContextUsage: isDirect),
                 isDirect && !modelHubEnabled
                     ? "「多 Key 模型与嵌合池」插件已停用，可在插件专区重新启用"
                     : isDirect && directModels.Count == 0
@@ -1389,6 +1400,230 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         }
     }
 
+    private object SearchWorkbench(string? queryText, int limit)
+    {
+        var trimmedQuery = queryText?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(trimmedQuery))
+        {
+            return new { query = string.Empty, results = Array.Empty<object>() };
+        }
+
+        var clampedLimit = Math.Clamp(limit, 1, 200);
+        var matches = new List<WorkbenchSearchHit>();
+
+        lock (_seatGate)
+        {
+            var workspaces = _store.ListWorkspaces().ToDictionary(w => w.Id, StringComparer.Ordinal);
+            foreach (var seat in _store.ListSeats())
+            {
+                var wsName = workspaces.TryGetValue(seat.WorkspaceId, out var ws) ? ws.Name : string.Empty;
+                if (!string.IsNullOrWhiteSpace(seat.Title)
+                    && seat.Title.Contains(trimmedQuery, StringComparison.OrdinalIgnoreCase))
+                {
+                    matches.Add(new WorkbenchSearchHit(
+                        seat.WorkspaceId,
+                        wsName,
+                        seat.Id,
+                        seat.Title,
+                        null,
+                        "seat",
+                        seat.Title,
+                        seat.UpdatedAt));
+                }
+
+                foreach (var item in _store.ListItems(seat.Id))
+                {
+                    if (item.Kind is not ("userMessage" or "assistantMessage")
+                        || string.IsNullOrWhiteSpace(item.Text))
+                    {
+                        continue;
+                    }
+
+                    var matchIndex = item.Text.IndexOf(trimmedQuery, StringComparison.OrdinalIgnoreCase);
+                    if (matchIndex < 0)
+                    {
+                        continue;
+                    }
+
+                    var snippet = BuildSearchSnippet(item.Text, matchIndex, trimmedQuery.Length);
+                    matches.Add(new WorkbenchSearchHit(
+                        seat.WorkspaceId,
+                        wsName,
+                        seat.Id,
+                        seat.Title,
+                        item.ItemId,
+                        item.Kind,
+                        snippet,
+                        item.UpdatedAt));
+                }
+            }
+        }
+
+        var ordered = matches
+            .OrderByDescending(m => m.UpdatedAt)
+            .Take(clampedLimit)
+            .Select(m => new
+            {
+                workspaceId = m.WorkspaceId,
+                workspaceName = m.WorkspaceName,
+                seatId = m.SeatId,
+                seatTitle = m.SeatTitle,
+                itemId = m.ItemId,
+                kind = m.Kind,
+                snippet = m.Snippet,
+                updatedAt = m.UpdatedAt
+            })
+            .ToList();
+
+        return new { query = trimmedQuery, results = ordered };
+    }
+
+    private static string BuildSearchSnippet(string text, int matchIndex, int matchLength)
+    {
+        var start = Math.Max(0, matchIndex - 48);
+        var end = Math.Min(text.Length, matchIndex + matchLength + 96);
+        var slice = text[start..end].Replace('\r', ' ').Replace('\n', ' ').Trim();
+        if (start > 0) slice = "..." + slice;
+        if (end < text.Length) slice += "...";
+        return slice;
+    }
+
+    private sealed record WorkbenchSearchHit(
+        string WorkspaceId,
+        string WorkspaceName,
+        string SeatId,
+        string SeatTitle,
+        string? ItemId,
+        string Kind,
+        string Snippet,
+        DateTimeOffset UpdatedAt);
+
+    private object CompactSeatConversation(string seatId)
+    {
+        lock (_seatGate)
+        {
+            var seat = RequireSeat(seatId);
+            if (_activeTurns.ContainsKey(seatId))
+            {
+                throw Conflict("当前席位仍有运行中的轮次");
+            }
+
+            var items = _store.ListItems(seatId);
+            var sessionDir = !string.IsNullOrWhiteSpace(seat.WorkingDirectory)
+                ? seat.WorkingDirectory
+                : _store.FindWorkspace(seat.WorkspaceId)?.RootPath;
+
+            AgentSessionRecord? session = null;
+            if (!string.IsNullOrWhiteSpace(sessionDir) && Directory.Exists(sessionDir))
+            {
+                try
+                {
+                    session = _agentWorkbench.GetSession(sessionDir, seatId);
+                }
+                catch
+                {
+                    session = null;
+                }
+            }
+
+            var compactedCount = 0;
+            string summary;
+            const int keepCount = 4;
+
+            if (session is not null && session.Messages.Count > keepCount)
+            {
+                var olderMessages = session.Messages.Take(session.Messages.Count - keepCount).ToList();
+                var keptMessages = session.Messages.Skip(session.Messages.Count - keepCount).ToList();
+                summary = BuildCompactionSummary(
+                    olderMessages.Select(m => (m.Role, m.Content)));
+                compactedCount = olderMessages.Count;
+
+                var summaryRecord = new AgentMessageRecord
+                {
+                    MessageId = "compact-" + Guid.NewGuid().ToString("N")[..10],
+                    Role = "assistant",
+                    Content = "[对话历史压缩摘要]\n" + summary,
+                    TimestampUtc = DateTimeOffset.UtcNow
+                };
+                session.Messages = [summaryRecord, .. keptMessages];
+                session.UpdatedAtUtc = DateTimeOffset.UtcNow;
+
+                try
+                {
+                    new AgentSessionStore().Save(session);
+                }
+                catch
+                {
+                }
+            }
+            else if (items.Count > keepCount)
+            {
+                var olderItems = items.Take(items.Count - keepCount).ToList();
+                compactedCount = olderItems.Count;
+                summary = BuildCompactionSummary(
+                    olderItems
+                        .Where(i => i.Kind is "userMessage" or "assistantMessage")
+                        .Select(i => (i.Kind == "userMessage" ? "user" : "assistant", i.Text)));
+            }
+            else
+            {
+                return new
+                {
+                    seatId,
+                    compactedCount = 0,
+                    summary = "当前对话历史较短，无需压缩。"
+                };
+            }
+
+            var compactId = "compact-" + Guid.NewGuid().ToString("N")[..10];
+            var events = new List<WorkbenchEventEnvelopeDto>();
+            AppendItemLocked(new WorkbenchTranscriptItemDto(
+                compactId,
+                seatId,
+                compactId,
+                "systemNotice",
+                "completed",
+                $"已压缩 {compactedCount} 条早期消息：{summary}",
+                null,
+                null,
+                0,
+                DateTimeOffset.UtcNow), "item.upsert", events);
+            PublishEvents(events);
+
+            return new { seatId, compactedCount, summary };
+        }
+    }
+
+    private static string BuildCompactionSummary(IEnumerable<(string Role, string Content)> entries)
+    {
+        var snippets = new List<string>();
+        var totalEntries = 0;
+        foreach (var (role, content) in entries)
+        {
+            totalEntries++;
+            if (string.IsNullOrWhiteSpace(content) || snippets.Count >= 4)
+            {
+                continue;
+            }
+
+            var singleLine = string.Join(' ', content.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+            if (singleLine.Length > 72)
+            {
+                singleLine = singleLine[..72] + "...";
+            }
+
+            var label = string.Equals(role, "user", StringComparison.OrdinalIgnoreCase) ? "用户" : "助手";
+            snippets.Add($"{label}: {singleLine}");
+        }
+
+        if (snippets.Count == 0)
+        {
+            return $"已归纳 {totalEntries} 条历史记录。";
+        }
+
+        return $"共 {totalEntries} 条历史消息（{string.Join("；", snippets)}）";
+    }
+
     private object QueueMessage(string seatId, JsonElement body) =>
         QueueMessageWithTurn(seatId, body).Response;
 
@@ -1612,6 +1847,8 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         {
             await AwaitTurnStartBarrierAsync(seatId, turn.Token).ConfigureAwait(false);
             var currentSeat = _store.FindSeat(seatId);
+            turnRequest.UnityPluginEnabled = _plugins.Store.IsPluginEnabled(UnityWorkbenchPlugin.PluginId, currentSeat?.WorkspaceId);
+            turnRequest.FormationPluginEnabled = _plugins.Store.IsPluginEnabled(FormationPlugin.PluginId, currentSeat?.WorkspaceId);
             var services = ResolveWorkspaceServices(currentSeat?.WorkspaceId);
             var workbench = services.AgentWorkbench ?? _agentWorkbench;
             var actorAgentId = !string.IsNullOrWhiteSpace(currentSeat?.FormationMemberId)
@@ -1737,6 +1974,30 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                                         tool = saved.Tool
                                     });
                                 }));
+                                break;
+
+                            case AgentStreamEventKind.ContextUsageUpdated when streamEvent.Usage is not null:
+                                var usage = streamEvent.Usage;
+                                var usageDto = new WorkbenchContextUsageDto(
+                                    usage.UsedTokens,
+                                    usage.InputTokens,
+                                    usage.OutputTokens,
+                                    usage.WindowTokens,
+                                    usage.UsedPercentage);
+                                _store.SaveContextUsage(seatId, usageDto);
+                                events.Add(_store.AppendEvent(seatId, turn.TurnId, string.Empty, "context.updated", (_, _) =>
+                                    WorkbenchJson.ToElement(new
+                                    {
+                                        usedTokens = usage.UsedTokens,
+                                        totalTokens = usage.UsedTokens,
+                                        inputTokens = usage.InputTokens,
+                                        outputTokens = usage.OutputTokens,
+                                        windowTokens = usage.WindowTokens,
+                                        contextWindow = usage.WindowTokens,
+                                        usedPercentage = usage.UsedPercentage,
+                                        provider = usage.Provider,
+                                        modelId = usage.ModelId
+                                    })));
                                 break;
                         }
 
@@ -2407,12 +2668,13 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         if (mediaKind is not null)
         {
             var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
-            if (_outputPreviewTokens.Count >= MaxOutputPreviewTokens)
-            {
-                _outputPreviewTokens.Clear();
-            }
-
             _outputPreviewTokens[token] = fullPath;
+            _outputPreviewTokenOrder.Enqueue(token);
+            while (_outputPreviewTokens.Count > MaxOutputPreviewTokens
+                && _outputPreviewTokenOrder.TryDequeue(out var oldestToken))
+            {
+                _outputPreviewTokens.TryRemove(oldestToken, out _);
+            }
             return new WorkbenchOutputPreviewDto(
                 fullPath,
                 $"/outputs/{token}",

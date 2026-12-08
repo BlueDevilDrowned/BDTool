@@ -7,7 +7,7 @@ import {
   Moon, Network, PanelLeftClose, Pause, Pencil, Pin, Play, Plus, Radio, RefreshCw, Search, Settings, Sparkles, Sun, Trash2,
 } from 'lucide-react'
 import type {
-  WorkbenchAgentTarget, WorkbenchExternalSession, WorkbenchSeatSession, WorkbenchThreadGroup, WorkbenchWorkspace,
+  WorkbenchAgentTarget, WorkbenchExternalSession, WorkbenchSearchMessageHit, WorkbenchSeatSession, WorkbenchThreadGroup, WorkbenchWorkspace,
 } from '../types/workbench'
 import {
   formationMemberForSeat, seatAttentionCount, seatUnreadCompletedCount, totalBadgeCounts,
@@ -61,6 +61,8 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
   const [refreshing, setRefreshing] = useState(false)
   const [agentTrayOpen, setAgentTrayOpen] = useState(false)
   const [query, setQuery] = useState('')
+  const [searchResults, setSearchResults] = useState<WorkbenchSearchMessageHit[]>([])
+  const [searchingMessages, setSearchingMessages] = useState(false)
   const [filter, setFilter] = useState<Filter>('all')
   const [pendingAction, setPendingAction] = useState('')
   const bottom = useRef<HTMLDivElement>(null)
@@ -102,6 +104,37 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
       document.removeEventListener('keydown', escape)
     }
   }, [agentTrayOpen])
+
+  useEffect(() => {
+    const trimmed = query.trim()
+    if (trimmed.length < 2 || typeof workbench.api.searchMessages !== 'function') {
+      setSearchResults([])
+      setSearchingMessages(false)
+      return
+    }
+    let live = true
+    setSearchingMessages(true)
+    const timer = setTimeout(() => {
+      void workbench.api.searchMessages(trimmed, 12).then(
+        (res) => {
+          if (live) {
+            setSearchResults(Array.isArray(res?.results) ? res.results : [])
+            setSearchingMessages(false)
+          }
+        },
+        () => {
+          if (live) {
+            setSearchResults([])
+            setSearchingMessages(false)
+          }
+        },
+      )
+    }, 250)
+    return () => {
+      live = false
+      clearTimeout(timer)
+    }
+  }, [query, workbench])
 
   function seatAttention(seat: WorkbenchSeatSession) {
     return seatAttentionCount(state, seat.id) > 0
@@ -300,6 +333,28 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
             { id: 'ws-add', label: '添加工作区', icon: <FolderPlus size={13} />, disabled: !bootstrapReady || pickingFolder, onSelect: addWorkspace },
             { id: 'ws-refresh-agents', label: '刷新本机 Agent', icon: <RefreshCw size={13} />, disabled: !bootstrapReady || refreshing, onSelect: () => void refreshTargets() },
           ])}>
+          {query.trim().length >= 2 && (searchingMessages || searchResults.length > 0) && (
+            <div className="sidebar-search-matches" aria-label="对话内容匹配">
+              <div className="sidebar-search-heading">
+                <span>对话内容匹配</span>
+                <span className="count">{searchingMessages ? '…' : searchResults.length}</span>
+              </div>
+              {searchResults.map((hit) => (
+                <button
+                  type="button"
+                  key={`${hit.seatId}:${hit.itemId}`}
+                  className={`sidebar-search-hit ${hit.seatId === seatId ? 'selected' : ''}`}
+                  onClick={() => workbench.selectSeat(hit.seatId)}
+                >
+                  <div className="sidebar-search-hit-head">
+                    <strong className="truncate">{hit.seatTitle}</strong>
+                    <span className="truncate">{hit.workspaceName}</span>
+                  </div>
+                  <p className="sidebar-search-snippet">{hit.snippet}</p>
+                </button>
+              ))}
+            </div>
+          )}
           {filter === 'recent' ? <div className="recent-list" aria-label="最近会话">
             {!recent.length && <p className="rail-empty">{search ? '没有匹配的会话' : '暂无会话'}</p>}
             {recent.map(({ seat, group, project }) => seatRow(seat, group, project))}
@@ -359,7 +414,7 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
     </aside>
     {modal?.type === 'workspace' && <WorkspaceDialog workbench={workbench} close={close} />}
     {modal?.type === 'session' && <NewSession workbench={workbench} workspace={sessionWorkspace} targets={targets} close={close} />}
-    {modal?.type === 'formation' && <FormationDialog workbench={workbench} workspaceId={workspaceId} workspaces={workspaces} targets={targets} initialEditRunId={modal.editRunId} close={close} />}
+    {formationEnabled && modal?.type === 'formation' && <FormationDialog workbench={workbench} workspaceId={workspaceId} workspaces={workspaces} targets={targets} initialEditRunId={modal.editRunId} close={close} />}
     {modal?.type === 'workspace-import' && <ImportWorkspaces workbench={workbench} sources={sources} close={close} />}
     {modal?.type === 'workspace-edit' && editedWorkspace && <EditWorkspace workbench={workbench} project={editedWorkspace} close={close}
       remove={() => setModal({ type: 'delete', entry: { kind: 'workspace', id: editedWorkspace.id, title: editedWorkspace.name } })} />}

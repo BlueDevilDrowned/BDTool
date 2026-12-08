@@ -18,6 +18,7 @@ import type {
   WorkbenchSubagentContextResponse, WorkbenchSteerRequest, WorkbenchSteerResponse, WorkbenchSystemFontsResponse,
   WorkbenchStorageStatus, WorkbenchStorageMigrateResult,
   WorkbenchOutputReference, WorkbenchOutputPreview,
+  WorkbenchSearchMessagesResponse, WorkbenchCompactSeatResponse,
 } from '../types/workbench'
 
 declare global {
@@ -162,6 +163,9 @@ export function createApi(token: string | (() => string)) {
     deleteSeat: (value: string) => request<void>(seat(value), 'DELETE'),
     history: (value: string) => request<WorkbenchHistoryResponse>(`${seat(value)}/history`),
     contextUsage: (value: string) => request<{ usage?: WorkbenchContextUsage | null }>(`${seat(value)}/context-usage`),
+    compactSeat: (value: string) => request<WorkbenchCompactSeatResponse>(`${seat(value)}/compact`, 'POST'),
+    searchMessages: (q: string, limit?: number) =>
+      request<WorkbenchSearchMessagesResponse>(`/search?${query({ q, ...(limit !== undefined ? { limit: String(limit) } : {}) })}`),
     uploadAttachment: (value: string, body: WorkbenchUploadAttachmentRequest) =>
       request<WorkbenchImageAttachment>(`${seat(value)}/attachments`, 'POST', body),
     uploadContextFile: (value: string, body: WorkbenchUploadContextFileRequest) =>
