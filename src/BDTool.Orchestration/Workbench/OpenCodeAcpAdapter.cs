@@ -110,7 +110,7 @@ public sealed class OpenCodeAcpAdapter
             var nextId = 1;
             var initId = nextId++;
             await SendInitializeAsync(process.StandardInput, initId, cancellationToken).ConfigureAwait(false);
-            using (await WaitForResponseAsync(process.StandardOutput, initId, cancellationToken).ConfigureAwait(false))
+            using (await WaitForResponseAsync(process.StandardOutput, initId, cancellationToken, "initialize").ConfigureAwait(false))
             {
             }
 
@@ -392,7 +392,7 @@ public sealed class OpenCodeAcpAdapter
             var nextId = 1;
             var initId = nextId++;
             await SendInitializeAsync(process.StandardInput, initId, cancellationToken).ConfigureAwait(false);
-            using (await WaitForResponseAsync(process.StandardOutput, initId, cancellationToken).ConfigureAwait(false))
+            using (await WaitForResponseAsync(process.StandardOutput, initId, cancellationToken, "initialize").ConfigureAwait(false))
             {
             }
 
@@ -602,17 +602,7 @@ public sealed class OpenCodeAcpAdapter
                         ["name"] = "bdtool-workbench",
                         ["version"] = BDTool.Core.BDToolIdentity.Version
                     },
-                    ["clientCapabilities"] = new JsonObject
-                    {
-                        ["session"] = new JsonObject
-                        {
-                            ["compaction"] = true
-                        },
-                        ["elicitation"] = new JsonObject
-                        {
-                            ["form"] = true
-                        }
-                    }
+                    ["clientCapabilities"] = new JsonObject()
                 }
             },
             cancellationToken).ConfigureAwait(false);
@@ -1165,7 +1155,8 @@ public sealed class OpenCodeAcpAdapter
     private static async Task<JsonDocument> WaitForResponseAsync(
         StreamReader stdout,
         int expectedId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? method = null)
     {
         while (true)
         {
@@ -1201,7 +1192,7 @@ public sealed class OpenCodeAcpAdapter
                 {
                     var msg = ExtractJsonRpcError(errProp);
                     doc.Dispose();
-                    throw new InvalidOperationException(msg);
+                    throw new InvalidOperationException(method is null ? msg : $"OpenCode ACP {method} 失败：{msg}");
                 }
 
                 return doc;

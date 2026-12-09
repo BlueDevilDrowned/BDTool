@@ -207,7 +207,11 @@ public sealed class Stage32EndToEndTests : IDisposable
             rl.on('line', (line) => {
               if (!line.trim()) return;
               const msg = JSON.parse(line);
-              if (msg.method === 'initialize') {
+               if (msg.method === 'initialize') {
+                if (msg.params.protocolVersion !== 1 || JSON.stringify(msg.params.clientCapabilities) !== '{}') {
+                  console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'Invalid params' } }));
+                  return;
+                }
                 process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } }) + '\n');
                 return;
               }
