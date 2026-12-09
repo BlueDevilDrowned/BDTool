@@ -32,7 +32,13 @@ public sealed partial class DirectLlmAgentRunner
         bool Async,
         string? DispatchId,
         IReadOnlyList<string>? DispatchIds,
-        int? TimeoutSeconds);
+        int? TimeoutSeconds,
+        string? RequestId = null,
+        bool NotifyOnCompletion = false,
+        string? CallId = null,
+        string? Model = null,
+        bool FreshContext = true,
+        string? TaskCardJson = null);
 
     private static readonly AsyncLocal<Func<string, string, string?, CancellationToken, Task<string>>?> s_ambientSubagentDispatcher = new();
     private static readonly AsyncLocal<Func<SubagentToolRequest, CancellationToken, Task<string>>?> s_ambientSubagentBridge = new();
@@ -137,9 +143,19 @@ public sealed partial class DirectLlmAgentRunner
             : (string.IsNullOrWhiteSpace(profile.ModelId)
                 ? GetDefaultModelId(profile.ProviderKind)
                 : profile.ModelId.Trim());
-        assistantMessage.ModelId = modelId;
+        assistantMessage.ModelId = string.Empty;
 
-        var systemPrompt = BuildSystemPrompt(profile, request, HasSubagentSupport());
+        var restricted = DispatchReadScope.Current.Value is not null;
+        if (restricted)
+        {
+            // Never expose a shared seat's old messages, attachment previews, MCP discovery, or project rules.
+            session = new AgentSessionRecord { SessionId = session.SessionId, ProjectPath = request.ProjectPath };
+            if (request.Attachments.Count != 0 || request.LinkedPaths.Count != 0)
+                throw new InvalidOperationException("TASK_SCOPE_DENIED: 受限派发不接受附加上下文。");
+        }
+        var systemPrompt = restricted
+            ? profile.SystemPrompt + "\nUse only the available tools. Read and fingerprint exact files in readScope. workspace__apply may write exact files in writeScope with permission and a lease. No nested delegation."
+            : BuildSystemPrompt(profile, request, HasSubagentSupport());
         var permissionMode = request.PermissionMode;
         var traceId = string.IsNullOrWhiteSpace(turnId) ? Guid.NewGuid().ToString("N") : turnId;
         var ambientActor = FormationWorkspaceScopeGuard.GetCurrentActorScope();
@@ -150,7 +166,7 @@ public sealed partial class DirectLlmAgentRunner
         ExternalMcpStdioBridge? ownedMcpBridge = null;
         ExternalMcpStdioBridge? activeMcpBridge = null;
         IReadOnlyList<ExternalMcpToolDescriptor> mcpTools = Array.Empty<ExternalMcpToolDescriptor>();
-        if (request.EnableExternalMcpTools)
+        if (!restricted && request.EnableExternalMcpTools)
         {
             if (_externalMcpBridge is not null)
             {
@@ -264,6 +280,7 @@ public sealed partial class DirectLlmAgentRunner
         AppendFormationProposeToolForOpenAiChat(tools, request);
         AppendSubagentToolsForOpenAiChat(tools);
         AppendExternalMcpToolsForOpenAiChat(tools, mcpTools);
+        RestrictDispatchTools(tools);
         var messages = BuildOpenAiMessages(session, request, systemPrompt);
         var systemPromptTokens = EstimateTokenCount(systemPrompt);
         var compactionState = new MidLoopCompactionState();
@@ -312,9 +329,8 @@ public sealed partial class DirectLlmAgentRunner
             var pendingCalls = new SortedDictionary<int, PendingToolCall>();
             var sawDone = false;
             string? finishReason = null;
-            var roundInputTokens = 0;
-            var roundOutputTokens = 0;
-            var roundTotalTokens = 0;
+            double? reportedCostUsd = null;
+            int? roundInputTokens = null, roundOutputTokens = null, roundTotalTokens = null;
 
             await ExecuteRoundWithContextRecoveryAsync(
                 session, profile, modelId, turnId, messages, "openai_chat",
@@ -327,9 +343,8 @@ public sealed partial class DirectLlmAgentRunner
                     pendingCalls.Clear();
                     sawDone = false;
                     finishReason = null;
-                    roundInputTokens = 0;
-                    roundOutputTokens = 0;
-                    roundTotalTokens = 0;
+                    reportedCostUsd = null;
+                    roundInputTokens = roundOutputTokens = roundTotalTokens = null;
                 },
                 sendAndReadAsync: async payload =>
                 {
@@ -358,6 +373,7 @@ public sealed partial class DirectLlmAgentRunner
 
                             using var doc = JsonDocument.Parse(data);
                             var root = doc.RootElement;
+                            ReadReportedModel(root, "model", assistantMessage);
                             if (root.TryGetProperty("error", out var errProp))
                             {
                                 throw new InvalidOperationException(ExtractErrorMessage(errProp));
@@ -365,6 +381,9 @@ public sealed partial class DirectLlmAgentRunner
 
                             if (root.TryGetProperty("usage", out var usageProp) && usageProp.ValueKind == JsonValueKind.Object)
                             {
+                                if (usageProp.TryGetProperty("cost_usd", out var cost) && cost.ValueKind == JsonValueKind.Number
+                                    && cost.TryGetDouble(out var usd) && double.IsFinite(usd) && usd >= 0)
+                                    reportedCostUsd = usd;
                                 if (TryReadInt32(usageProp, "prompt_tokens", out var pt) || TryReadInt32(usageProp, "input_tokens", out pt))
                                 {
                                     roundInputTokens = pt;
@@ -456,7 +475,7 @@ public sealed partial class DirectLlmAgentRunner
             RecordAndEmitContextUsage(
                 session, profile, modelId, turnId, assistantMessage, onEvent,
                 roundInputTokens, roundOutputTokens, roundTotalTokens,
-                systemPromptTokens, toolsSchemaTokens, estimatedMessagesTokens, estimatedOutputTokens);
+                systemPromptTokens, toolsSchemaTokens, estimatedMessagesTokens, estimatedOutputTokens, reportedCostUsd);
 
             if (!allowTools || pendingCalls.Count == 0)
             {
@@ -555,6 +574,7 @@ public sealed partial class DirectLlmAgentRunner
         AppendFormationProposeToolForOpenAiResponses(tools, request);
         AppendSubagentToolsForOpenAiResponses(tools);
         AppendExternalMcpToolsForOpenAiResponses(tools, mcpTools);
+        RestrictDispatchTools(tools);
         var inputItems = BuildOpenAiResponsesInput(session, request);
         var systemPromptTokens = EstimateTokenCount(systemPrompt);
         var compactionState = new MidLoopCompactionState();
@@ -601,9 +621,7 @@ public sealed partial class DirectLlmAgentRunner
             var roundReasoning = new StringBuilder();
             var sawCompleted = false;
             string? stopReason = null;
-            var roundInputTokens = 0;
-            var roundOutputTokens = 0;
-            var roundTotalTokens = 0;
+            int? roundInputTokens = null, roundOutputTokens = null, roundTotalTokens = null;
 
             await ExecuteRoundWithContextRecoveryAsync(
                 session, profile, modelId, turnId, inputItems, "openai_responses",
@@ -617,9 +635,7 @@ public sealed partial class DirectLlmAgentRunner
                     roundReasoning.Clear();
                     sawCompleted = false;
                     stopReason = null;
-                    roundInputTokens = 0;
-                    roundOutputTokens = 0;
-                    roundTotalTokens = 0;
+                    roundInputTokens = roundOutputTokens = roundTotalTokens = null;
                 },
                 sendAndReadAsync: async payload =>
                 {
@@ -649,6 +665,9 @@ public sealed partial class DirectLlmAgentRunner
                             using var doc = JsonDocument.Parse(data);
                             var root = doc.RootElement;
                             var type = TryGetString(root, "type", out var t) ? t : eventName;
+
+                            if (root.TryGetProperty("response", out var envelope))
+                                ReadReportedModel(envelope, "model", assistantMessage);
 
                             switch (type)
                             {
@@ -936,6 +955,7 @@ public sealed partial class DirectLlmAgentRunner
         AppendFormationProposeToolForAnthropic(tools, request);
         AppendSubagentToolsForAnthropic(tools);
         AppendExternalMcpToolsForAnthropic(tools, mcpTools);
+        RestrictDispatchTools(tools);
         var messages = BuildAnthropicMessages(session, request);
         var systemPromptTokens = EstimateTokenCount(systemPrompt);
         var compactionState = new MidLoopCompactionState();
@@ -1001,8 +1021,7 @@ public sealed partial class DirectLlmAgentRunner
             var pendingCalls = new SortedDictionary<int, PendingToolCall>();
             var sawMessageStop = false;
             string? stopReason = null;
-            var roundInputTokens = 0;
-            var roundOutputTokens = 0;
+            int? roundInputTokens = null, roundOutputTokens = null;
 
             await ExecuteRoundWithContextRecoveryAsync(
                 session, profile, modelId, turnId, messages, "anthropic",
@@ -1015,8 +1034,7 @@ public sealed partial class DirectLlmAgentRunner
                     pendingCalls.Clear();
                     sawMessageStop = false;
                     stopReason = null;
-                    roundInputTokens = 0;
-                    roundOutputTokens = 0;
+                    roundInputTokens = roundOutputTokens = null;
                 },
                 sendAndReadAsync: async payload =>
                 {
@@ -1045,6 +1063,8 @@ public sealed partial class DirectLlmAgentRunner
                             switch (type)
                             {
                                 case "message_start":
+                                    if (root.TryGetProperty("message", out var messageEnvelope))
+                                        ReadReportedModel(messageEnvelope, "model", assistantMessage);
                                     if (root.TryGetProperty("message", out var startMsg)
                                         && startMsg.TryGetProperty("usage", out var startUsage)
                                         && startUsage.ValueKind == JsonValueKind.Object)
@@ -1053,12 +1073,12 @@ public sealed partial class DirectLlmAgentRunner
                                         var cacheCreate = TryReadInt32(startUsage, "cache_creation_input_tokens", out var cc) ? cc : 0;
                                         var cacheRead = TryReadInt32(startUsage, "cache_read_input_tokens", out var cr) ? cr : 0;
                                         var totalInp = baseInput + cacheCreate + cacheRead;
-                                        if (totalInp > 0)
+                                        if (totalInp > 0 || TryReadInt32(startUsage, "input_tokens", out _))
                                         {
                                             roundInputTokens = totalInp;
                                         }
 
-                                        if (TryReadInt32(startUsage, "output_tokens", out var startOut) && startOut > 0)
+                                        if (TryReadInt32(startUsage, "output_tokens", out var startOut))
                                         {
                                             roundOutputTokens = startOut;
                                         }
@@ -1151,7 +1171,7 @@ public sealed partial class DirectLlmAgentRunner
                                             roundInputTokens = deltaIn;
                                         }
 
-                                        if (TryReadInt32(deltaUsage, "output_tokens", out var deltaOut) && deltaOut > 0)
+                                        if (TryReadInt32(deltaUsage, "output_tokens", out var deltaOut))
                                         {
                                             roundOutputTokens = deltaOut;
                                         }
@@ -1182,7 +1202,7 @@ public sealed partial class DirectLlmAgentRunner
                 + EstimatePendingToolCallsTokens(pendingCalls.Values);
             RecordAndEmitContextUsage(
                 session, profile, modelId, turnId, assistantMessage, onEvent,
-                roundInputTokens, roundOutputTokens, roundInputTokens + roundOutputTokens,
+                roundInputTokens, roundOutputTokens, null,
                 systemPromptTokens, toolsSchemaTokens, estimatedMessagesTokens, estimatedOutputTokens);
 
             if (!allowTools || pendingCalls.Count == 0)
@@ -1282,6 +1302,7 @@ public sealed partial class DirectLlmAgentRunner
         AppendFormationProposeToolForGemini(declarations, request);
         AppendSubagentToolsForGemini(declarations);
         AppendExternalMcpToolsForGemini(declarations, mcpTools);
+        RestrictDispatchTools(declarations);
         var contents = BuildGeminiContents(session, request);
         var systemPromptTokens = EstimateTokenCount(systemPrompt);
         var compactionState = new MidLoopCompactionState();
@@ -1342,9 +1363,7 @@ public sealed partial class DirectLlmAgentRunner
             var roundReasoning = new StringBuilder();
             var sawDone = false;
             string? finishReason = null;
-            var roundInputTokens = 0;
-            var roundOutputTokens = 0;
-            var roundTotalTokens = 0;
+            int? roundInputTokens = null, roundOutputTokens = null, roundTotalTokens = null;
 
             await ExecuteRoundWithContextRecoveryAsync(
                 session, profile, modelId, turnId, contents, "gemini",
@@ -1358,9 +1377,7 @@ public sealed partial class DirectLlmAgentRunner
                     roundReasoning.Clear();
                     sawDone = false;
                     finishReason = null;
-                    roundInputTokens = 0;
-                    roundOutputTokens = 0;
-                    roundTotalTokens = 0;
+                    roundInputTokens = roundOutputTokens = roundTotalTokens = null;
                 },
                 sendAndReadAsync: async payload =>
                 {
@@ -1394,6 +1411,7 @@ public sealed partial class DirectLlmAgentRunner
                                 throw new InvalidOperationException(ExtractErrorMessage(err));
                             }
 
+                            ReadReportedModel(root, "modelVersion", assistantMessage);
                             if (root.TryGetProperty("promptFeedback", out var feedback)
                                 && TryGetString(feedback, "blockReason", out var blockReason))
                             {
@@ -1407,9 +1425,9 @@ public sealed partial class DirectLlmAgentRunner
                                     roundInputTokens = pt;
                                 }
 
-                                var candTokens = TryReadInt32(usageMeta, "candidatesTokenCount", out var ct) ? ct : 0;
-                                var thoughtTokens = TryReadInt32(usageMeta, "thoughtsTokenCount", out var th) ? th : 0;
-                                if (candTokens + thoughtTokens > 0)
+                                var hasCandidates = TryReadInt32(usageMeta, "candidatesTokenCount", out var candTokens);
+                                var hasThoughts = TryReadInt32(usageMeta, "thoughtsTokenCount", out var thoughtTokens);
+                                if (hasCandidates || hasThoughts)
                                 {
                                     roundOutputTokens = candTokens + thoughtTokens;
                                 }
@@ -1583,6 +1601,7 @@ public sealed partial class DirectLlmAgentRunner
         });
 
         if (isMutating
+            && DispatchReadScope.Current.Value is null // Workspace-wide checkpoints exceed a file-scoped task.
             && permissionMode != AgentPermissionMode.ReadOnly
             && s_ambientBeforeMutatingTool.Value is { } beforeMutatingAsync)
         {
@@ -1619,6 +1638,13 @@ public sealed partial class DirectLlmAgentRunner
         Func<AgentToolCallRecord, CancellationToken, Task<bool>>? approveMutatingToolAsync,
         CancellationToken cancellationToken)
     {
+        if (DispatchReadScope.Current.Value is { } scope && !scope.AllowsTool(toolName))
+            return new GatewayToolExecutionResult
+            {
+                IsError = true,
+                ToolCall = new AgentToolCallRecord { CallId = callId, ToolName = toolName, Status = "rejected", ErrorCode = "TASK_SCOPE_DENIED", ResultSummary = "任务卡未授权该工具。" },
+                ResultJson = """{"status":"rejected","errorCode":"TASK_SCOPE_DENIED"}"""
+            };
         var rulesSnapshot = SnapshotPermissionRules(request);
 
         if (IsScopedContextTool(toolName))
@@ -1865,26 +1891,32 @@ public sealed partial class DirectLlmAgentRunner
         string turnId,
         AgentMessageRecord assistantMessage,
         Action<AgentStreamEvent> onEvent,
-        int inputTokens,
-        int outputTokens,
-        int totalTokens,
+        int? inputTokens,
+        int? outputTokens,
+        int? totalTokens,
         int systemPromptTokens = 0,
         int toolsSchemaTokens = 0,
         int estimatedMessagesTokens = 0,
-        int estimatedOutputTokens = 0)
+        int estimatedOutputTokens = 0,
+        double? reportedCostUsd = null)
     {
         var usage = BuildAgentContextUsage(
             profile.ProviderKind.ToString(),
             modelId,
-            inputTokens,
-            outputTokens,
-            totalTokens,
+            inputTokens ?? 0,
+            outputTokens ?? 0,
+            totalTokens ?? 0,
             systemPromptTokens,
             toolsSchemaTokens,
             estimatedMessagesTokens,
             estimatedOutputTokens,
             profile);
 
+        usage.ModelId = assistantMessage.ModelId;
+        usage.CostUsd = reportedCostUsd;
+        usage.ReportedInputTokens = inputTokens;
+        usage.ReportedOutputTokens = outputTokens;
+        usage.ReportedTotalTokens = totalTokens;
         assistantMessage.Usage = usage;
         onEvent(new AgentStreamEvent
         {
@@ -2165,6 +2197,8 @@ public sealed partial class DirectLlmAgentRunner
         {
             sb.AppendLine();
             sb.AppendLine("Workbench multi-seat subagent dispatch is active: you may call subagent__dispatch(prompt, seatId?, role?, formationId?, taskId?, async?) to delegate an isolated subtask turn to a formation/group seat or workspace worker (set async=true for parallel execution and monitor with subagent__status, subagent__wait, subagent__cancel).");
+            if (s_ambientSubagentBridge.Value is not null)
+                sb.AppendLine("For a new delegation send taskCard and only necessary facts; explicitly separate read/write scope. Reserve freshContext=false for continuation of the same task. Recommend a model in the card; honor the operator's selected model override. Use deterministic checks where possible and independent review for consequential writes or conflicting evidence. Execution completion does not imply acceptance.");
         }
 
         if (string.Equals(request.ToolExposeMode, "adaptive", StringComparison.OrdinalIgnoreCase))
@@ -2678,7 +2712,7 @@ public sealed partial class DirectLlmAgentRunner
     }
 
     private static bool ShouldIncludeContextTools(AgentSessionRecord session, AgentTurnRequest request) =>
-        request.IsGeneralWorkspace
+        DispatchReadScope.Current.Value is not null || request.IsGeneralWorkspace
         || request.LinkedPaths.Count > 0
         || session.LinkedPaths.Count > 0
         || request.Attachments.Any(a => a.Kind is "file" or "folder");
@@ -2797,7 +2831,7 @@ public sealed partial class DirectLlmAgentRunner
         }
     }
 
-    private static (string Name, string Description, JsonObject Schema) GetSubagentDispatchToolSchema(bool includeAdditionalProperties = true)
+    private static (string Name, string Description, JsonObject Schema) GetSubagentDispatchToolSchema(bool includeAdditionalProperties = true, bool taskCards = false)
     {
         var schema = new JsonObject
         {
@@ -2829,6 +2863,7 @@ public sealed partial class DirectLlmAgentRunner
                     ["type"] = "string",
                     ["description"] = "Optional formation task ID to bind runtime identity and transition to Running/ManualInProgress."
                 },
+                ["requestId"] = new JsonObject { ["type"] = "string", ["description"] = "Stable request key scoped to the caller seat. Reuse the same key to recover the original attempt." },
                 ["async"] = new JsonObject
                 {
                     ["type"] = "boolean",
@@ -2837,6 +2872,8 @@ public sealed partial class DirectLlmAgentRunner
             },
             ["required"] = new JsonArray { "prompt" }
         };
+        if (taskCards)
+            AddTaskCardSchema((JsonObject)schema["properties"]!, includeAdditionalProperties);
         if (includeAdditionalProperties)
         {
             schema["additionalProperties"] = false;
@@ -2848,7 +2885,7 @@ public sealed partial class DirectLlmAgentRunner
             schema);
     }
 
-    private static IReadOnlyList<(string Name, string Description, JsonObject Schema)> GetSubagentBridgeToolSchemas(bool includeAdditionalProperties = true)
+    public static IReadOnlyList<(string Name, string Description, JsonObject Schema)> GetSubagentBridgeToolSchemas(bool includeAdditionalProperties = true)
     {
         JsonObject BuildStatusSchema()
         {
@@ -2887,6 +2924,7 @@ public sealed partial class DirectLlmAgentRunner
                         ["items"] = new JsonObject { ["type"] = "string" },
                         ["description"] = "List of dispatch IDs to wait for concurrently."
                     },
+                    ["notifyOnCompletion"] = new JsonObject { ["type"] = "boolean", ["description"] = "Register a background wait and resume the caller once when all requested attempts settle." },
                     ["timeoutSeconds"] = new JsonObject
                     {
                         ["type"] = "integer",
@@ -2919,7 +2957,7 @@ public sealed partial class DirectLlmAgentRunner
 
         return
         [
-            GetSubagentDispatchToolSchema(includeAdditionalProperties),
+            GetSubagentDispatchToolSchema(includeAdditionalProperties, taskCards: true),
             (SubagentStatusToolName, "Query the current status and output of a subagent dispatch by dispatchId.", BuildStatusSchema()),
             (SubagentWaitToolName, "Wait for one or more async subagent dispatches to complete.", BuildWaitSchema()),
             (SubagentCancelToolName, "Cancel an in-flight async subagent dispatch.", BuildCancelSchema())
@@ -3004,6 +3042,14 @@ public sealed partial class DirectLlmAgentRunner
         string callId,
         CancellationToken cancellationToken)
     {
+        return await ExecuteScopedSubagentToolAsync(toolName, argumentsJson, callId, cancellationToken, ResolveSubagentDispatcher()).ConfigureAwait(false);
+    }
+
+    internal static bool HasScopedSubagentBridge => s_ambientSubagentBridge.Value is not null;
+
+    internal static async Task<GatewayToolExecutionResult> ExecuteScopedSubagentToolAsync(string toolName, string argumentsJson, string callId,
+        CancellationToken cancellationToken, Func<string, string, string?, CancellationToken, Task<string>>? legacyDispatcher = null)
+    {
         var effectiveCallId = string.IsNullOrWhiteSpace(callId) ? Guid.NewGuid().ToString("N")[..12] : callId;
         var normalizedArgs = string.IsNullOrWhiteSpace(argumentsJson) ? "{}" : argumentsJson;
         var record = new AgentToolCallRecord
@@ -3016,7 +3062,6 @@ public sealed partial class DirectLlmAgentRunner
         };
 
         var bridge = s_ambientSubagentBridge.Value;
-        var legacyDispatcher = ResolveSubagentDispatcher();
         if (bridge is null && legacyDispatcher is null)
         {
             record.Status = "failed";
@@ -3093,17 +3138,26 @@ public sealed partial class DirectLlmAgentRunner
             string rawOutput;
             if (bridge is not null)
             {
+                var card = ReadTaskCardJson(root);
                 var req = new SubagentToolRequest(
                     toolName,
                     seatId,
-                    prompt,
+                    card is null ? prompt : BuildTaskCardPrompt(prompt, card),
                     role,
                     formationId,
                     taskId,
                     isAsync,
                     dispatchId,
                     dispatchIds,
-                    timeoutSeconds);
+                    timeoutSeconds,
+                    TryGetString(root, "requestId", out var requestKey) ? requestKey : null,
+                    root.TryGetProperty("notifyOnCompletion", out var notify) && notify.ValueKind == JsonValueKind.True,
+                    effectiveCallId,
+                    Model: OptionalDispatchString(root, "model"),
+                    FreshContext: root.TryGetProperty("freshContext", out var freshContext) ? freshContext.GetBoolean() : string.IsNullOrWhiteSpace(seatId),
+                    TaskCardJson: card);
+                if (root.TryGetProperty("freshContext", out _) && !req.FreshContext && string.IsNullOrWhiteSpace(req.TaskId))
+                    throw new ArgumentException("freshContext=false 必须明确要续办的 taskId。");
                 rawOutput = await bridge(req, cancellationToken).ConfigureAwait(false);
             }
             else
@@ -3118,36 +3172,22 @@ public sealed partial class DirectLlmAgentRunner
                     throw new InvalidOperationException("当前宿主未启用异步子智能体桥接（async=true 仅支持 Workbench Bridge）。");
                 }
 
+                if (root.TryGetProperty("model", out _) || root.TryGetProperty("freshContext", out _)
+                    || root.TryGetProperty("taskCard", out _) || root.TryGetProperty("taskCardJson", out _))
+                    throw new InvalidOperationException("当前宿主不支持结构化任务卡、模型选择或显式复用会话。");
                 rawOutput = await legacyDispatcher!(seatId, prompt, role, cancellationToken).ConfigureAwait(false);
             }
 
-            string payload;
-            var isError = false;
-            try
-            {
-                using var resDoc = JsonDocument.Parse(rawOutput);
-                payload = resDoc.RootElement.ValueKind == JsonValueKind.Object
-                    ? rawOutput
-                    : JsonSerializer.Serialize(new { status = "completed", data = new { output = rawOutput } });
-                if (resDoc.RootElement.ValueKind == JsonValueKind.Object
-                    && TryGetString(resDoc.RootElement, "status", out var statusStr)
-                    && (string.Equals(statusStr, "failed", StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(statusStr, "not_found", StringComparison.OrdinalIgnoreCase)))
-                {
-                    isError = true;
-                }
-            }
-            catch (JsonException)
-            {
-                payload = JsonSerializer.Serialize(new { status = "completed", data = new { output = rawOutput ?? string.Empty } });
-            }
+            var receipt = CompactSubagentReceipt(rawOutput);
+            var payload = receipt.ToJsonString();
+            var isError = receipt["status"]?.ToString().ToLowerInvariant() is "failed" or "not_found" or "rejected";
 
             record.Status = isError ? "failed" : "completed";
             if (isError)
             {
                 record.ErrorCode = "SUBAGENT_FAILED";
             }
-            record.ResultSummary = payload.Length > 500 ? payload[..500] : payload;
+            record.ResultSummary = ReceiptSummary(receipt);
             return new GatewayToolExecutionResult
             {
                 ToolCall = record,
@@ -3171,7 +3211,7 @@ public sealed partial class DirectLlmAgentRunner
             {
                 ToolCall = record,
                 IsError = true,
-                ResultJson = JsonSerializer.Serialize(new { status = "failed", error = ex.Message })
+                ResultJson = JsonSerializer.Serialize(new { status = "failed", error = record.ResultSummary })
             };
         }
     }
@@ -3220,7 +3260,8 @@ public sealed partial class DirectLlmAgentRunner
                         var startLine = root.TryGetProperty("startLine", out var sEl) && sEl.TryGetInt32(out var sv) ? Math.Max(1, sv) : 1;
                         var endLine = root.TryGetProperty("endLine", out var eEl) && eEl.TryGetInt32(out var ev) ? Math.Max(startLine, ev) : startLine + 239;
                         endLine = Math.Min(endLine, startLine + 499);
-                        var targetFile = ResolveAllowedTarget(requested, allowedRoots, preferDirectory: false);
+                        var targetFile = DispatchReadScope.Current.Value?.ResolveRead(requested)
+                            ?? ResolveAllowedTarget(requested, allowedRoots, preferDirectory: false);
                         if (!File.Exists(targetFile))
                         {
                             throw new FileNotFoundException("文件不存在或不在已连接上下文范围内：" + targetFile);

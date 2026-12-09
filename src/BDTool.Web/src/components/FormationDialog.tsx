@@ -6,7 +6,7 @@ import type {
   WorkbenchAgentTarget, WorkbenchCreateFormationResponse, WorkbenchFormationActionRequest,
   WorkbenchFormationSummary, WorkbenchWorkspace,
 } from '../types/workbench'
-import { errorText } from '../lib/api'
+import { ApiError, errorText } from '../lib/api'
 import type { Workbench } from '../store/workbenchStore'
 import { AgentMark, Dialog, ErrorLine } from './ui'
 import { StyledSelect } from './StyledSelect'
@@ -32,6 +32,9 @@ export function FormationDialog({ workbench, workspaceId, workspaces, targets, c
   const groups = useStore(workbench.store, (state) => state.groups)
   const [mode, setMode] = useState<'new' | 'existing'>(initialEditRunId ? 'existing' : 'new')
   const [project, setProject] = useState(workspaceId || workspaces[0]?.id || '')
+  const pendingKey = `bdtool.formation.pending:${project}`
+  const [pending, setPending] = useState(() => localStorage.getItem(pendingKey))
+  useEffect(() => setPending(localStorage.getItem(pendingKey)), [pendingKey])
   const [templateId, setTemplateId] = useState('')
   const [presetId, setPresetId] = useState('')
   const [configured, setConfigured] = useState<{ presetId: string; rows: FormationSeat[] }>()
@@ -132,11 +135,50 @@ export function FormationDialog({ workbench, workspaceId, workspaces, targets, c
     void runOperation(async () => {
       const theme = String(data.get('theme')).trim() || undefined
       const requirement = String(data.get('requirement')).trim() || undefined
-      const result = await workbench.api.createFormation({ workspaceId: project, theme, requirement,
-        ...(templateId ? { templateId } : { members }),
-      })
+      const requestId = crypto.randomUUID()
+      const existingRequest = localStorage.getItem(pendingKey)
+      if (existingRequest) {
+        setPending(existingRequest)
+        throw new Error('请先回查上一次创建请求')
+      }
+      localStorage.setItem(pendingKey, requestId)
+      setPending(requestId)
+      let result: WorkbenchCreateFormationResponse
+      try {
+        result = await workbench.api.createFormation({ workspaceId: project, requestId, theme, requirement,
+          ...(templateId ? { templateId } : { members }),
+        })
+      } catch (failure) {
+        if (failure instanceof ApiError && failure.status === 400) {
+          clearPending(requestId)
+          throw failure
+        }
+        await recover(requestId)
+        return
+      }
       await enter(result)
+      clearPending(requestId)
     })
+  }
+
+  function clearPending(requestId: string) {
+    if (localStorage.getItem(pendingKey) === requestId) localStorage.removeItem(pendingKey)
+    setPending(localStorage.getItem(pendingKey))
+  }
+
+  async function recover(requestId: string) {
+    let found
+    try {
+      found = await workbench.api.formationByRequest(project, requestId)
+    } catch (failure) {
+      if (failure instanceof ApiError && failure.status === 404)
+        throw new Error(`尚未找到请求 ${requestId} 的创建回执；可稍后再次回查。`)
+      throw failure
+    }
+    if (!found.result) throw new Error(`编队 ${found.runId} 已落盘，尚未确认全部席位绑定；请稍后回查。`)
+    await enter(found.result)
+    clearPending(requestId)
+    workbench.reportError('已找回编队与席位；如原请求包含需求，请在统筹会话核对启动状态。')
   }
 
   function changeRun(runId: string, action: FormationAction) {
@@ -161,7 +203,12 @@ export function FormationDialog({ workbench, workspaceId, workspaces, targets, c
         </StyledSelect></label>
         {loading && !formations && <p className="muted" role="status">正在读取编队…</p>}
         <ErrorLine>{error}</ErrorLine>
-        {mode === 'new' && formations && <form onSubmit={create}>
+        {mode === 'new' && pending && <div>
+          <p>上一次创建结果待确认：{pending}</p>
+          <button disabled={busy} onClick={() => void runOperation(() => recover(pending))}>回查原请求</button>
+          <button disabled={busy} onClick={() => { if (window.confirm('原编队可能仍在创建。放弃跟踪并允许新建其他编队？')) clearPending(pending) }}>放弃跟踪</button>
+        </div>}
+        {mode === 'new' && !pending && formations && <form onSubmit={create}>
           <fieldset disabled={busy}>
             <label>主题<input name="theme" placeholder="可选" /></label>
             <label>模板<StyledSelect aria-label="模板" value={templateId} onChange={setTemplateId}>

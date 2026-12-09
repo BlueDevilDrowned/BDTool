@@ -67,8 +67,11 @@ public sealed class FileWorkspaceLeaseService : IWorkspaceLeaseService
         var holderId = request.HolderId?.Trim();
         var ttlSeconds = Math.Clamp(request.TtlSeconds <= 0 ? 600 : request.TtlSeconds, 60, 86400);
         var leaseFile = Path.Combine(projectRoot, ".bdtool", "leases", "leases.json");
+        PathPolicy.EnsureNoReparsePoint(projectRoot, leaseFile);
 
         using var fileLock = await KeyedFileLock.AcquireAsync(leaseFile, cancellationToken).ConfigureAwait(false);
+        using var writerLock = !request.DryRun && action is ("acquire" or "renew" or "release")
+            ? await AcquireWriterLockAsync(projectRoot, leaseFile, cancellationToken).ConfigureAwait(false) : null;
         var now = DateTimeOffset.UtcNow;
         var entries = await ReadAndPruneAsync(leaseFile, now, cancellationToken).ConfigureAwait(false);
 
@@ -91,7 +94,7 @@ public sealed class FileWorkspaceLeaseService : IWorkspaceLeaseService
         {
             var conflict = overlapping.FirstOrDefault(e =>
                 string.IsNullOrWhiteSpace(holderId) ||
-                !string.Equals(e.HolderId, holderId, StringComparison.Ordinal));
+                !string.Equals(e.HolderId, holderId, StringComparison.Ordinal) || IsOtherClaim(e, request));
             return new WorkspaceLeaseData
             {
                 Action = "check",
@@ -111,7 +114,7 @@ public sealed class FileWorkspaceLeaseService : IWorkspaceLeaseService
         {
             var toRemove = entries.Where(e =>
                 string.Equals(e.RelativePath, normalizedPath, PathPolicy.PathComparison) &&
-                string.Equals(e.HolderId, holderId, StringComparison.Ordinal)).ToList();
+                string.Equals(e.HolderId, holderId, StringComparison.Ordinal) && !IsOtherClaim(e, request)).ToList();
             if (toRemove.Count == 0)
             {
                 return new WorkspaceLeaseData
@@ -148,7 +151,7 @@ public sealed class FileWorkspaceLeaseService : IWorkspaceLeaseService
 
         // acquire 或 renew
         var foreignConflict = overlapping.FirstOrDefault(e =>
-            !string.Equals(e.HolderId, holderId, StringComparison.Ordinal));
+            !string.Equals(e.HolderId, holderId, StringComparison.Ordinal) || IsOtherClaim(e, request));
         if (foreignConflict is not null)
         {
             throw new WorkspaceException(
@@ -162,6 +165,10 @@ public sealed class FileWorkspaceLeaseService : IWorkspaceLeaseService
             string.Equals(e.RelativePath, normalizedPath, PathPolicy.PathComparison) &&
             string.Equals(e.HolderId, holderId, StringComparison.Ordinal));
 
+        if (action == "acquire" && request.ClaimId is not null && existingSelf is not null)
+            throw new WorkspaceException(BDTool.Contracts.Errors.ErrorCodes.PreconditionFailed,
+                $"任务已认领写租约 {normalizedPath}，请回查原认领。");
+
         if (action == "renew" && existingSelf is null)
         {
             throw new WorkspaceException(
@@ -173,6 +180,7 @@ public sealed class FileWorkspaceLeaseService : IWorkspaceLeaseService
             ? new WorkspaceLeaseEntry
             {
                 LeaseId = existingSelf.LeaseId,
+                ClaimId = existingSelf.ClaimId,
                 RelativePath = existingSelf.RelativePath,
                 HolderId = existingSelf.HolderId,
                 WorktreePath = string.IsNullOrWhiteSpace(request.WorktreePath) ? existingSelf.WorktreePath : request.WorktreePath.Trim(),
@@ -183,6 +191,7 @@ public sealed class FileWorkspaceLeaseService : IWorkspaceLeaseService
             : new WorkspaceLeaseEntry
             {
                 LeaseId = "lease-" + Guid.NewGuid().ToString("N")[..10],
+                ClaimId = request.ClaimId,
                 RelativePath = normalizedPath!,
                 HolderId = holderId!,
                 WorktreePath = string.IsNullOrWhiteSpace(request.WorktreePath) ? null : request.WorktreePath.Trim(),
@@ -230,6 +239,22 @@ public sealed class FileWorkspaceLeaseService : IWorkspaceLeaseService
 
         using var fileLock = await KeyedFileLock.AcquireAsync(leaseFile, cancellationToken).ConfigureAwait(false);
         return await ReadAndPruneAsync(leaseFile, DateTimeOffset.UtcNow, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static bool IsOtherClaim(WorkspaceLeaseEntry entry, WorkspaceLeaseRequest request) =>
+        request.ClaimId is not null && !string.Equals(entry.ClaimId, request.ClaimId, StringComparison.Ordinal);
+
+    private static async Task<FileStream> AcquireWriterLockAsync(string root, string leaseFile, CancellationToken cancellationToken)
+    {
+        var path = leaseFile + ".lock";
+        PathPolicy.EnsureNoReparsePoint(root, path);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        for (var retry = 0; ; retry++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException) when (retry < 100) { await Task.Delay(25, cancellationToken).ConfigureAwait(false); }
+        }
     }
 
     private static bool PathsOverlap(string a, string b)

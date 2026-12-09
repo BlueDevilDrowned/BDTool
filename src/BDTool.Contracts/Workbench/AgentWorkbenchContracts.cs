@@ -75,6 +75,10 @@ namespace BDTool.Contracts.Workbench
     /// <summary>单轮对话的上下文与 Token 用量统计。</summary>
     public sealed class AgentContextUsage
     {
+        // Provider-reported counts for this update only; context estimates never populate these.
+        public int? ReportedInputTokens { get; set; }
+        public int? ReportedOutputTokens { get; set; }
+        public int? ReportedTotalTokens { get; set; }
         public int UsedTokens { get; set; }
         public int InputTokens { get; set; }
         public int OutputTokens { get; set; }
@@ -91,6 +95,8 @@ namespace BDTool.Contracts.Workbench
     /// <summary>对话线程内的单条消息。</summary>
     public sealed class AgentMessageRecord
     {
+        public string? TurnId { get; set; }
+        public AgentTurnEvidence? TurnEvidence { get; set; }
         public string MessageId { get; set; } = string.Empty;
         public string Role { get; set; } = "user";
         public string Content { get; set; } = string.Empty;
@@ -103,6 +109,20 @@ namespace BDTool.Contracts.Workbench
         public List<AgentAttachmentInput> Attachments { get; set; } = new List<AgentAttachmentInput>();
         public string ErrorMessage { get; set; } = string.Empty;
         public AgentContextUsage? Usage { get; set; }
+    }
+
+    /// <summary>绑定到一次执行的上报数据。缺失字段保持 null；多轮调用只累加实际收到的计数。</summary>
+    public sealed class AgentTurnEvidence
+    {
+        public string? ActualModel { get; set; }
+        public long? ReportedInputTokens { get; set; }
+        public long? ReportedOutputTokens { get; set; }
+        public long? ReportedTotalTokens { get; set; }
+        public double? ReportedCostUsd { get; set; }
+        // Null on old records, whose subtotal may omit unreported calls.
+        public bool? AllCallsReportedCost { get; set; }
+        public DateTimeOffset StartedAtUtc { get; set; }
+        public DateTimeOffset? CompletedAtUtc { get; set; }
     }
 
     /// <summary>按项目或自由工作区隔离持久化的 AI 对话线程。</summary>
@@ -154,6 +174,8 @@ namespace BDTool.Contracts.Workbench
     /// <summary>发起单轮对话的请求。</summary>
     public sealed class AgentTurnRequest
     {
+        /// <summary>宿主已分配的轮次编号。未提供时由运行器分配。</summary>
+        public string? TurnId { get; set; }
         public bool UseOpenCodeClientProfile { get; set; }
         public string SessionId { get; set; } = string.Empty;
         public string ProjectPath { get; set; } = string.Empty;

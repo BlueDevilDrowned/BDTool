@@ -4,7 +4,10 @@ import { PanelRightClose, Pencil, RefreshCw } from 'lucide-react'
 import type {
   WorkbenchAgentTarget, WorkbenchSeatSession, WorkbenchSeatSubagentCard, WorkbenchSeatSubagentsResponse, WorkbenchShadowPatch, WorkbenchWorkspace,
 } from '../types/workbench'
-import { formatModelSelectionLabel } from '../lib/bdtoolApi'
+import { TaskInspection } from './TaskInspection'
+import { SingleTaskDispatch } from './SingleTaskDispatch'
+import { readTaskNotificationMode, writeTaskNotificationMode } from '../lib/taskNotifications'
+import type { TaskNotificationMode } from '../lib/taskNotifications'
 import { totalBadgeCounts } from '../store/workbenchStore'
 import type { Workbench } from '../store/workbenchStore'
 import { errorText } from '../lib/api'
@@ -37,8 +40,6 @@ const SubagentCard = memo(function SubagentCard({ card, open }: { card: Workbenc
   const leaseCount = card.heldLeases?.length ?? 0
   const changedCount = card.changedPaths?.length ?? 0
   const metaBits = [
-    card.model ? formatModelSelectionLabel(card.model) : '',
-    card.stage,
     leaseCount > 0 ? `租约 ${leaseCount}` : '',
     changedCount > 0 ? `改动 ${changedCount}` : '',
     (card.messageCount ?? 0) > 0 ? `${card.messageCount} 消息` : '',
@@ -46,8 +47,7 @@ const SubagentCard = memo(function SubagentCard({ card, open }: { card: Workbenc
   return <button type="button" className={`subagent-header subagent-${card.state}`} aria-label={card.title} aria-haspopup="dialog" onClick={() => open(card)}>
     <AgentMark avatarUrl={card.avatarUrl} provider={card.provider} name={card.agentName} />
     <strong className="truncate" title={card.title}>{card.title}
-      {card.progressNow && (card.state === 'running' || card.state === 'attention') &&
-        <small className="subagent-action truncate" title={card.progressNow}>{card.progressNow}</small>}
+      <TaskInspection card={card} />
       {metaBits.length > 0 && (leaseCount > 0 || changedCount > 0 || !!card.model || (card.messageCount ?? 0) > 0) &&
         <small className="subagent-action truncate">{metaBits.join(' · ')}</small>}
     </strong>
@@ -75,6 +75,7 @@ function SeatSubagents({ workbench, seatId, active, revision, onJumpActivity }: 
   const [failure, setFailure] = useState<{ seatId: string; detail: string }>()
   const [selected, setSelected] = useState<WorkbenchSeatSubagentCard>()
   const [refreshTick, setRefreshTick] = useState(0)
+  const [notificationMode, setNotificationMode] = useState(readTaskNotificationMode)
   useEffect(() => {
     if (!seatId || !active) return
     let live = true
@@ -126,11 +127,19 @@ function SeatSubagents({ workbench, seatId, active, revision, onJumpActivity }: 
           <IconButton label="刷新子智能体" onClick={() => setRefreshTick((value) => value + 1)}><RefreshCw size={13} /></IconButton>
         </div>
       </header>
+      <label>席位通知（此浏览器） <select value={notificationMode} onChange={e => {
+        const mode = e.target.value as TaskNotificationMode
+        writeTaskNotificationMode(mode)
+        setNotificationMode(mode)
+      }}><option value="completionSummary">完成时汇总</option><option value="blockedOnly">仅阻塞时提醒（待操作或异常）</option></select></label>
+      {error && visible && <ErrorLine>刷新失败，正在显示上次结果：{error}</ErrorLine>}
       {visible ? <>
+        {visible.canDispatch === true && <SingleTaskDispatch workbench={workbench} seatId={seatId} updated={() => setRefreshTick(value => value + 1)} />}
         <SubagentGroup open={setSelected} label="已开启" empty="没有已开启的子代理" cards={visible.cards.filter((card) => card.state === 'running')} />
         <SubagentGroup open={setSelected} label="完成" empty="" cards={visible.cards.filter((card) => card.state === 'completed')} />
+        <SubagentGroup open={setSelected} label="已取消" cards={visible.cards.filter((card) => card.state === 'cancelled')} />
         <SubagentGroup open={setSelected} label="编队成员" cards={visible.cards.filter((card) => card.state === 'idle')} />
-        <SubagentGroup open={setSelected} label="异常与待核对" cards={visible.cards.filter((card) => card.state === 'failed' || card.state === 'attention')} />
+        <SubagentGroup open={setSelected} label="异常与待核对" cards={visible.cards.filter((card) => card.state === 'failed' || card.state === 'attention' || card.state === 'unknown')} />
       </> : <p className="panel-empty" title={error}>{!seatId ? '选择会话后查看子智能体' : !active ? '等待网关连接' : error ? '暂时无法读取子智能体' : '正在读取会话活动…'}</p>}
       {selected && active && <SubagentContextDrawer key={selected.id} workbench={workbench} seatId={seatId}
         formationRunId={visible?.formationRunId}
@@ -144,7 +153,7 @@ function SeatSubagents({ workbench, seatId, active, revision, onJumpActivity }: 
           <h3>AI 间协作轨迹 (Trace)</h3>
           <span className="count">{trace.length}</span>
         </header>
-        <ol className="formation-trace-list">
+        <details><summary>展开协作记录</summary><ol className="formation-trace-list">
           {trace.map((evt, idx) => (
             <li key={`${evt.kind}-${evt.taskId}-${idx}`} className={`formation-trace-item trace-${evt.kind.replace('.', '-')}`}>
               <div className="formation-trace-head">
@@ -164,7 +173,7 @@ function SeatSubagents({ workbench, seatId, active, revision, onJumpActivity }: 
               )}
             </li>
           ))}
-        </ol>
+        </ol></details>
       </section>
     )}
 

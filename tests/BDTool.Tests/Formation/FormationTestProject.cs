@@ -1,9 +1,9 @@
 namespace BDTool.Tests.Formation;
 
-/// <summary>M7 用例专用项目。状态固定创建在 E 盘测试区，Dispose 前校验路径边界。</summary>
+/// <summary>每个编队测试使用独立临时项目，不接触历史手工验收工程。</summary>
 internal sealed class FormationTestProject : IDisposable
 {
-    private const string TestArea = @"E:\AI\BDTools\M7TestArea";
+    private static readonly string TestArea = Path.Combine(Path.GetTempPath(), "bdtool-tests", "formations");
 
     public FormationTestProject()
     {

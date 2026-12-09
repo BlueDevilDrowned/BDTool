@@ -457,7 +457,7 @@ public sealed class Stage28Track2AuditTests : IDisposable
     [Fact]
     public void T6_IdentityVersionAndMilestone_MatchTargetOneThreeEleven()
     {
-        Assert.Equal("1.5.2", BDToolIdentity.Version);
+        Assert.Equal("1.6.0", BDToolIdentity.Version);
         Assert.Equal("M8.1", BDToolIdentity.Milestone);
         Assert.Equal(BDToolIdentity.Milestone, DoctorHandler.CurrentMilestone);
     }

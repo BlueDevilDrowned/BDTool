@@ -149,9 +149,11 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             var baseUri = new Uri($"http://127.0.0.1:{port.ToString(CultureInfo.InvariantCulture)}/");
             listener = new HttpListener();
             listener.Prefixes.Add(baseUri.AbsoluteUri);
+            RestoreSubagentDispatches();
             listener.Start();
             BaseUri = baseUri;
             _listener = listener;
+            lock (_seatGate) ResumeSubagentWaitsLocked();
             _acceptTask = Task.Run(() => AcceptLoopAsync(listener, _lifetime.Token), CancellationToken.None);
         }
 
@@ -235,6 +237,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             try { Task.WhenAll(pending).Wait(TimeSpan.FromSeconds(2)); } catch { }
         }
 
+        lock (_seatGate) _dispatchJournalOwner?.Dispose();
         _lifetime.Dispose();
     }
 
@@ -2374,7 +2377,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
     private object QueueMessage(string seatId, JsonElement body) =>
         QueueMessageWithTurn(seatId, body).Response;
 
-    private (object Response, Task? Completion, string TurnId) QueueMessageWithTurn(string seatId, JsonElement body)
+    private (object Response, Task? Completion, string TurnId) QueueMessageWithTurn(string seatId, JsonElement body, string? reservedTurnId = null)
     {
         var clientRequestId = RequiredText(body, "clientRequestId");
         var prompt = OptionalText(body, "prompt") ?? string.Empty;
@@ -2435,7 +2438,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 explicitProfileId,
                 thinking,
                 permissionWire,
-                rolePresetId);
+                rolePresetId, reservedTurnId);
         }
     }
 
@@ -2449,7 +2452,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         string? explicitProfileId,
         string? thinking,
         string? permissionWire,
-        string? rolePresetId = null)
+        string? rolePresetId = null, string? reservedTurnId = null)
     {
         var seatId = seat.Id;
         var (resolvedProfileId, resolvedModelId) = ResolveSeatModel(seat, requestedModel, explicitProfileId);
@@ -2486,7 +2489,19 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 effectiveRolePresetId = preset.Id;
             }
         }
-        var turnId = "turn-" + Guid.NewGuid().ToString("N")[..12];
+        var turnId = reservedTurnId ?? "turn-" + Guid.NewGuid().ToString("N")[..12];
+        var dispatch = reservedTurnId is null ? null : _subagentDispatches.GetValueOrDefault(clientRequestId);
+        DispatchReadScope? taskScope = null;
+        if (dispatch?.TaskCardJson is { } card)
+        {
+            if (dispatch.TurnId != turnId || dispatch.TargetSeatId != seatId || dispatch.WorkspaceId != workspace.Id)
+                throw BadRequest("TASK_SCOPE_DENIED: 派发身份与当前回合不符。");
+            taskScope = new DispatchReadScope(workspace.RootPath, WorkbenchWorkspaceStore.MapWireToBackend(seat.Provider, seat.InstanceId), card,
+                dispatch.FormationId is null ? null : $"formation:{dispatch.FormationId}:task:{dispatch.TaskId}:{dispatch.DispatchId}-start",
+                dispatch.FormationId is null ? null : seat.FormationMemberId);
+            if (attachmentIds.Count != 0 || contextIds.Count != 0)
+                throw BadRequest("TASK_SCOPE_DENIED: 范围受限的回合不能继承附件。");
+        }
         var userItemId = "user:" + clientRequestId;
 
         var imageDtos = new List<WorkbenchImageAttachmentDto>();
@@ -2542,7 +2557,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             }
         }
 
-        foreach (var seatCtx in seat.LinkedContexts ?? [])
+        foreach (var seatCtx in taskScope is null ? seat.LinkedContexts ?? [] : [])
         {
             if (!string.IsNullOrWhiteSpace(seatCtx.Path))
             {
@@ -2623,6 +2638,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         var permissionRules = MergePermissionRules(seat.Id);
         var turnRequest = new AgentTurnRequest
         {
+            TurnId = turnId,
             SessionId = seat.Id,
             ProjectPath = effectiveProjectPath,
             Prompt = prompt,
@@ -2641,7 +2657,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         };
         turn.PermissionRules = permissionRules;
 
-        turn.Completion = Task.Run(() => ExecuteTurnAsync(seatId, turn, turnRequest));
+        turn.Completion = Task.Run(() => ExecuteTurnAsync(seatId, turn, turnRequest, taskScope));
         return (new { receipt, seat = WithActiveTurn(runningSeat) }, turn.Completion, turnId);
     }
 
@@ -2664,7 +2680,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         return list;
     }
 
-    private async Task ExecuteTurnAsync(string seatId, ActiveTurn turn, AgentTurnRequest turnRequest)
+    private async Task ExecuteTurnAsync(string seatId, ActiveTurn turn, AgentTurnRequest turnRequest, DispatchReadScope? taskScope)
     {
         var assistantItemId = turn.TurnId + ":assistant";
         var reasoningItemId = turn.TurnId + ":reasoning";
@@ -2675,8 +2691,10 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
 
         try
         {
-            await AwaitTurnStartBarrierAsync(seatId, turn.Token).ConfigureAwait(false);
-            await TryAutoCompactBeforeTurnAsync(seatId, turn, turnRequest, turn.Token).ConfigureAwait(false);
+            await AwaitTurnStartBarrierAsync(turn.TurnId, turn.Token).ConfigureAwait(false);
+            DispatchReadScope.Current.Value = taskScope;
+            if (taskScope is null)
+                await TryAutoCompactBeforeTurnAsync(seatId, turn, turnRequest, turn.Token).ConfigureAwait(false);
             var currentSeat = _store.FindSeat(seatId);
             var currentWorkspace = currentSeat is not null ? _store.FindWorkspace(currentSeat.WorkspaceId) : null;
             turnRequest.UnityPluginEnabled = _plugins.Store.IsPluginEnabled(UnityWorkbenchPlugin.PluginId, currentSeat?.WorkspaceId);
@@ -2689,6 +2707,8 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             }
             var services = ResolveWorkspaceServices(currentSeat?.WorkspaceId);
             var workbench = services.AgentWorkbench ?? _agentWorkbench;
+            if (taskScope is not null && workbench is not AgentWorkbenchService)
+                throw new InvalidOperationException("TASK_SCOPE_UNSUPPORTED: 替代执行器未实现逐路径读取限制。");
             var actorAgentId = !string.IsNullOrWhiteSpace(currentSeat?.FormationMemberId)
                 ? currentSeat.FormationMemberId
                 : currentSeat?.Id;
@@ -3116,6 +3136,11 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
     {
         lock (_seatGate)
         {
+            if (_disposed && (_subagentDispatches.ContainsKey(turn.ClientRequestId) || turn.ClientRequestId.StartsWith("wait-", StringComparison.Ordinal)))
+            {
+                turn.Dispose();
+                return;
+            }
             if (_activeTurns.GetValueOrDefault(seatId) == turn)
             {
                 _activeTurns.Remove(seatId);
@@ -3144,6 +3169,8 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             }
 
             AppendReceiptLocked(seatId, turn.ClientRequestId, turn.TurnId, terminalState, errorMessage, events);
+            if (_subagentDispatches.TryGetValue(turn.ClientRequestId, out var dispatch))
+                ReconcileSubagentLocked(dispatch);
             var seat = _store.FindSeat(seatId);
             if (seat is not null)
             {
@@ -3164,6 +3191,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             {
                 TryDrainNextInboxLocked(seatId);
             }
+            ResumeSubagentWaitsLocked();
         }
 
         turn.Dispose();

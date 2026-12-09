@@ -446,7 +446,42 @@ public sealed record WorkbenchSeatSubagentCardDto(
     int ToolCallCount = 0,
     int AttentionCount = 0,
     string? TaskDescription = null,
-    string? LastError = null);
+    string? LastError = null)
+{
+    public string? DispatchId { get; init; }
+    public string? AttemptId { get; init; }
+    public string? PreviousAttemptId { get; init; }
+    public string? NextAttemptId { get; init; }
+    public string? TurnId { get; init; }
+    public string? CallerSeatId { get; init; }
+    public string? ParentTaskId { get; init; }
+    public string? FormationId { get; init; }
+    public WorkbenchDispatchTaskCardDto? TaskCard { get; init; }
+    public string? SuggestedModel { get; init; }
+    public string? RequestedModel { get; init; }
+    public string? ActualModel { get; init; }
+    public double? CostUsd { get; init; }
+    public long? InputTokens { get; init; }
+    public long? OutputTokens { get; init; }
+    public long? TotalTokens { get; init; }
+    public long? DurationMs { get; init; }
+    public string? ExecutionStatus { get; init; }
+    public string? AcceptanceStatus { get; init; }
+    public bool? NeedsIntervention { get; init; }
+    public string? BlockerReason { get; init; }
+    public string? NextStep { get; init; }
+    public List<string>? EvidenceRefs { get; init; }
+    public string? CheckpointRef { get; init; }
+    public List<string>? CheckResults { get; init; }
+    public List<string>? UnverifiedItems { get; init; }
+    public string? LatestConstraint { get; init; }
+    public string? ConstraintVersion { get; init; }
+    public string? ConstraintReceipt { get; init; }
+    public string? NotificationPreference { get; init; }
+}
+
+public sealed record WorkbenchDispatchTaskCardDto(string? Objective, string? Background, List<string> ReadScope,
+    List<string> WriteScope, List<string> AcceptanceCriteria, List<string> StopConditions);
 
 public sealed record WorkbenchSeatSubagentsResponseDto(
     string SeatId,

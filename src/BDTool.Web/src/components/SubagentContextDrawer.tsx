@@ -13,12 +13,14 @@ import type { Workbench } from '../store/workbenchStore'
 import { TranscriptRow } from './Chat'
 import { formationRoles } from './FormationSeats'
 import { Markdown } from './Markdown'
+import { TaskInspection } from './TaskInspection'
+import { DispatchActions } from './DispatchActions'
 import { permissionLabels } from './PermissionPicker'
 import { StyledSelect } from './StyledSelect'
 import { AgentMark, ErrorLine, IconButton } from './ui'
 
-const states = { running: '运行中', completed: '已完成', failed: '失败', attention: '待核对', idle: '空闲' }
-const sources = { native: '原生', relay: 'Relay', formation: '编队' }
+const states = { running: '运行中', completed: '已完成', failed: '失败', attention: '待核对', idle: '空闲', cancelled: '已取消', unknown: '结果未知' }
+const sources = { native: '原生', relay: 'Relay', formation: '编队', dispatch: '托管派发' }
 const editableRoles: WorkbenchFormationRole[] = ['coordinator', 'executor', 'reviewer', 'outsider', 'learner']
 
 export function SubagentContextDrawer({ workbench, seatId, card, formationRunId, onUpdated, close }: {
@@ -51,8 +53,9 @@ export function SubagentContextDrawer({ workbench, seatId, card, formationRunId,
   const [prompt, setPrompt] = useState('')
   const [sending, setSending] = useState(false)
   const [sendError, setSendError] = useState('')
+  const [nextModel, setNextModel] = useState('')
 
-  const current = context?.card ?? card
+  const current = context && Date.parse(context.card.updatedAt) >= Date.parse(card.updatedAt) ? context.card : card
   const linkedSeat = useMemo(
     () => (current.seatId ? seats.find((entry) => entry.id === current.seatId) : undefined),
     [seats, current.seatId],
@@ -65,14 +68,14 @@ export function SubagentContextDrawer({ workbench, seatId, card, formationRunId,
       ?? targets.find((t) => t.instanceId === instanceId)
   }, [targets, linkedSeat, current.provider, current.instanceId])
 
-  const storeTranscript = current.seatId ? transcripts[current.seatId] : undefined
+  const storeTranscript = current.seatId && !current.dispatchId ? transcripts[current.seatId] : undefined
   const items = storeTranscript?.ready && storeTranscript.items.length >= (context?.items.length ?? 0)
     ? storeTranscript.items
     : (context?.items ?? [])
   const fallback = context?.summary || current.outputPreview || current.detail
-  const isRunning = linkedSeat?.running || current.state === 'running'
-  const canEdit = current.source === 'formation' || !!current.seatId
-  const canChat = current.source === 'formation' || !!current.seatId
+  const isRunning = current.state === 'running' || (!current.dispatchId && linkedSeat?.running)
+  const canEdit = !current.dispatchId && (current.source === 'formation' || !!current.seatId)
+  const canChat = canEdit
 
   const [editTitle, setEditTitle] = useState(current.title)
   const [editRole, setEditRole] = useState<WorkbenchFormationRole>((current.role as WorkbenchFormationRole) || 'executor')
@@ -98,7 +101,7 @@ export function SubagentContextDrawer({ workbench, seatId, card, formationRunId,
         if (!live) return
         setContext(next)
         setError('')
-        if (next.card.state === 'running') {
+        if (next.card.state === 'running' || (next.card.dispatchId && next.card.constraintReceipt === 'pending')) {
           timer = setTimeout(() => void load(), next.card.source === 'relay' ? 4_000 : 2_500)
         }
       } catch (failure) {
@@ -107,7 +110,7 @@ export function SubagentContextDrawer({ workbench, seatId, card, formationRunId,
     }
     void load()
     return () => { live = false; clearTimeout(timer) }
-  }, [workbench, seatId, card.id, card.state, revision])
+  }, [workbench, seatId, card.id, card.state, card.updatedAt, revision])
 
   function openEdit() {
     setEditTitle(linkedSeat?.title ?? current.title)
@@ -133,7 +136,7 @@ export function SubagentContextDrawer({ workbench, seatId, card, formationRunId,
         targetSeatId = ensured.seat.id
       }
 
-      if (formationRunId && (current.id || targetSeatId)) {
+      if (formationRunId && current.source === 'formation') {
         const memberKey = targetSeatId ?? current.id
         await workbench.api.updateFormationMember(formationRunId, memberKey, {
           role: editRole,
@@ -169,6 +172,10 @@ export function SubagentContextDrawer({ workbench, seatId, card, formationRunId,
     event?.preventDefault()
     const trimmed = prompt.trim()
     if (!trimmed || sending || !online) return
+    if (!isRunning && nextModel && !effectiveTarget?.modelList.includes(nextModel)) {
+      setSendError('所选模型当前不可用，请重新选择')
+      return
+    }
     setSending(true)
     setSendError('')
     try {
@@ -183,6 +190,7 @@ export function SubagentContextDrawer({ workbench, seatId, card, formationRunId,
           await workbench.api.send(current.seatId, {
             clientRequestId: crypto.randomUUID(),
             prompt: trimmed,
+            ...(!isRunning && nextModel && { model: nextModel }),
           })
         }
       } else {
@@ -236,7 +244,7 @@ export function SubagentContextDrawer({ workbench, seatId, card, formationRunId,
   const editModelOptions = editTarget ? [...new Set(editTarget.modelList.filter((m) => m && m !== editTarget.defaultModel))] : []
   const editThinkingList = allowedThinking(editTarget, editModel)
   const editDefaultThinking = defaultThinkingForModel(editTarget, editModel)
-  const displayModel = linkedSeat?.model || current.model || effectiveTarget?.defaultModel || ''
+  const displayModel = current.requestedModel || (current.source === 'native' ? current.model : undefined)
   const displayThinking = linkedSeat?.thinking || current.thinking || ''
   const displayPermission = linkedSeat?.permissionMode || current.permissionMode
 
@@ -273,13 +281,34 @@ export function SubagentContextDrawer({ workbench, seatId, card, formationRunId,
       </header>
 
       <div className="subagent-drawer-content">
+        <section className="subagent-stage18-meta" aria-label="任务进展与验收">
+          <TaskInspection card={current} />
+          <p>证据位置：{current.evidenceRefs?.join('；') || '未上报'}</p>
+          <p>任务进度检查点：{current.checkpointRef || '未上报'}</p>
+          <p>检查结果：{current.checkResults?.join('；') || '未上报'}</p>
+          <p>未验证项：{current.unverifiedItems == null ? '未上报' : current.unverifiedItems.join('；') || '无'}</p>
+          <p>约束版本：{current.constraintVersion || '未上报'} · 接收情况：{current.constraintReceipt || '未上报'}</p>
+          {current.latestConstraint && <p>当前约束：{current.latestConstraint}</p>}
+          {current.dispatchId && <DispatchActions workbench={workbench} seatId={seatId} card={current} online={online} updated={() => { setRevision(value => value + 1); onUpdated?.() }} />}
+          <details><summary>原始任务卡</summary>
+            <p>目标：{current.taskCard?.objective || current.taskTitle || '未上报'}</p>
+            <p>背景：{current.taskCard?.background || '未上报'}</p>
+            <p>可读范围：{current.taskCard?.readScope?.join('；') || '未上报'}</p>
+            <p>可写范围：{current.taskCard?.writeScope?.join('；') || '未上报'}</p>
+            <p>验收标准：{current.taskCard?.acceptanceCriteria?.join('；') || '未上报'}</p>
+            <p>停止条件：{current.taskCard?.stopConditions?.join('；') || '未上报'}</p>
+          </details>
+          {canChat && <p>可在下方发送补充约束；发送回执不代表执行者已采用。</p>}
+        </section>
         <section className="subagent-info-grid" aria-label="子智能体详细信息">
           <div><span>角色</span><strong>{current.role ? (formationRoles[current.role as WorkbenchFormationRole] ?? current.role) : current.agentName}</strong></div>
           <div><span>实例</span><strong className="mono truncate">{effectiveTarget?.displayName || current.instanceId || current.provider || '默认'}</strong></div>
-          <div><span>模型</span><strong className="mono truncate">{displayModel ? formatModelSelectionLabel(displayModel) : '实例默认'}</strong></div>
+          <div><span>建议模型</span><strong>{current.suggestedModel || '未上报'}</strong></div>
+          <div><span>请求模型</span><strong className="mono truncate">{displayModel ? formatModelSelectionLabel(displayModel) : '未知'}</strong></div>
+          {current.model && current.source !== 'native' && !current.dispatchId && <div><span>席位配置模型</span><strong>{formatModelSelectionLabel(current.model)}</strong></div>}
           <div><span>思考档位</span><strong className="mono">{displayThinking || '默认'}</strong></div>
           {displayPermission && <div><span>权限模式</span><strong>{permissionLabels[displayPermission]}</strong></div>}
-          <div><span>对话统计</span><strong>{current.messageCount ?? items.length} 消息 · {current.toolCallCount ?? 0} 工具</strong></div>
+          <div><span>对话统计</span><strong>{current.messageCount ?? '未知'} 消息 · {current.toolCallCount ?? '未知'} 工具</strong></div>
         </section>
 
         {editing && (
@@ -301,11 +330,13 @@ export function SubagentContextDrawer({ workbench, seatId, card, formationRunId,
               </label>
               <div className="formation-field-grid">
                 <label>模型
-                  <StyledSelect aria-label="子智能体模型" value={editModel} onChange={setEditModel}>
+                  <StyledSelect aria-label="子智能体模型" value={editModel} disabled={!!isRunning || !editTarget?.capabilities.supportsModelSelection} onChange={setEditModel}>
+                    {editModel && !editModelOptions.includes(editModel) && <option value={editModel}>{editModel}</option>}
                     <option value="">{editTarget?.defaultModel ? formatModelSelectionLabel(editTarget.defaultModel) : '实例默认'}</option>
                     {editModelOptions.map((model) => <option key={model} value={model}>{formatModelSelectionLabel(model)}</option>)}
                   </StyledSelect>
                 </label>
+                {isRunning && <small>当前轮次运行中，不能改选模型。</small>}
                 {!!editThinkingList.length && (
                   <label>思考档位
                     <StyledSelect aria-label="子智能体思考档位" value={editThinkingList.includes(editThinking) ? editThinking : ''} onChange={setEditThinking}>
@@ -332,7 +363,7 @@ export function SubagentContextDrawer({ workbench, seatId, card, formationRunId,
         {(current.taskTitle || current.taskDescription || (current.heldLeases?.length ?? 0) > 0 || (current.changedPaths?.length ?? 0) > 0 || current.lastError) && (
           <section className="subagent-stage18-meta">
             {current.taskTitle && <p><strong>关联任务：</strong>{current.taskTitle} {current.taskState && <code>{current.taskState}</code>}</p>}
-            {current.taskDescription && <p className="subagent-task-desc"><strong>任务说明：</strong>{current.taskDescription}</p>}
+            {current.taskDescription && !current.taskCard && <p className="subagent-task-desc"><strong>任务说明：</strong>{current.taskDescription}</p>}
             {!!current.heldLeases?.length && <p><strong>写租约：</strong>{current.heldLeases.map((p) => <code key={p} className="lease-chip">{p}</code>)}</p>}
             {!!current.changedPaths?.length && <p><strong>改动文件：</strong>{current.changedPaths.map((p) => <code key={p} className="lease-chip">{p}</code>)}</p>}
             {current.lastError && <p className="subagent-last-error"><strong>异常：</strong>{current.lastError}</p>}
@@ -345,7 +376,11 @@ export function SubagentContextDrawer({ workbench, seatId, card, formationRunId,
           <button type="button" className="secondary-button" onClick={() => { setError(''); setRevision((value) => value + 1) }}>重试</button>
         </>}
 
-        <div className="subagent-transcript">
+        <details className="subagent-transcript"><summary>会话与原始执行记录</summary>
+          {current.taskId && <p>任务 ID：<code>{current.taskId}</code></p>}
+          {current.attemptId && <p>尝试 ID：<code>{current.attemptId}</code></p>}
+          {current.previousAttemptId && <p>原尝试：<code>{current.previousAttemptId}</code></p>}
+          {current.childSessionId && <p>子会话 ID：<code>{current.childSessionId}</code></p>}
           {items.length ? items.map((item) => (
             <TranscriptRow
               key={item.itemId}
@@ -358,13 +393,17 @@ export function SubagentContextDrawer({ workbench, seatId, card, formationRunId,
             />
           )) : (context || error) && (fallback ? <Markdown text={fallback} /> : <p className="muted">暂无可读对话记录，可在下方直接发送指令开始对话</p>)}
           <div ref={messagesEnd} />
-        </div>
+        </details>
       </div>
 
       <footer className="subagent-drawer-footer">
         {canChat && (
           <form className="subagent-composer" onSubmit={(e) => void sendMessage(e)}>
             <ErrorLine>{sendError}</ErrorLine>
+            {current.seatId && !isRunning && effectiveTarget?.capabilities.supportsModelSelection && <label>下一轮请求模型 <select value={nextModel} onChange={e => setNextModel(e.target.value)} disabled={!online || sending}>
+              <option value="">沿用席位配置</option>
+              {effectiveTarget.modelList.map(model => <option key={model} value={model}>{formatModelSelectionLabel(model)}</option>)}
+            </select></label>}
             <div className="subagent-composer-row">
               <textarea
                 rows={2}

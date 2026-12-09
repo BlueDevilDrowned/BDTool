@@ -12,7 +12,6 @@ using BDTool.Contracts.Formation;
 using BDTool.Contracts.Git;
 using BDTool.Contracts.Operations;
 using BDTool.Contracts.Workspace;
-using BDTool.Core.Projects;
 using BDTool.Core.Workspace;
 using BDTool.Operations.Handlers;
 using BDTool.Operations.Input;
@@ -52,16 +51,15 @@ public sealed class FormationCreateHandler(
 
             objective = OperationInputParser.RequireString(root, "objective").Trim();
             var rawFormationId = OperationInputParser.GetNullableString(root, "formationId")?.Trim();
-            formationId = string.IsNullOrWhiteSpace(rawFormationId)
-                ? "fmt-" + Guid.NewGuid().ToString("N")[..12]
-                : rawFormationId;
-            FormationStage21Input.ValidateIdentifier(formationId, "formationId");
-
             var rawRequestId = OperationInputParser.GetNullableString(root, "requestId")?.Trim();
             reqId = string.IsNullOrWhiteSpace(rawRequestId)
                 ? "create-" + Guid.NewGuid().ToString("N")[..12]
                 : rawRequestId;
             FormationStage21Input.ValidateRequestId(reqId);
+            formationId = string.IsNullOrWhiteSpace(rawFormationId)
+                ? BDTool.Core.Formation.FormationIdentity.FromCreateRequestId(reqId)
+                : rawFormationId;
+            FormationStage21Input.ValidateIdentifier(formationId, "formationId");
 
             budget = ParseBudget(root);
             seatRequests = ParseSeats(root, formationId, budget);
@@ -115,6 +113,8 @@ public sealed class FormationCreateHandler(
             Objective = objective,
             RequestId = reqId,
             Budget = budget,
+            InitialSeats = seatRequests,
+            InitialTasks = taskRequests,
             BaselineDirtyPaths = baselineDirtyPaths,
             BaselineDirtyHashes = baselineDirtyHashes
         }, cancellationToken).ConfigureAwait(false);
@@ -129,86 +129,38 @@ public sealed class FormationCreateHandler(
         }
 
         var currentFormation = created.Data.Formation;
-        var seatsAdded = 0;
-        var tasksCreated = 0;
-        try
+        var seatsAdded = created.Data.Replayed ? 0 : seatRequests.Count;
+        var tasksCreated = created.Data.Replayed ? 0 : taskRequests.Count;
+        var sessionToken = FormationWorkspaceScopeGuard.IssueSessionHolderToken(request.ProjectPath, currentFormation);
+        var proof = new ProofData();
+        proof.Evidence["formationId"] = formationId;
+        proof.Evidence["logicalRoleScopeOnly"] = logicalScopeOnly ? "true" : "false";
+        if (!string.IsNullOrWhiteSpace(sessionToken))
         {
-            foreach (var seatReq in seatRequests)
-            {
-                seatReq.RequestId = $"{reqId}-seat-{seatReq.SeatId}";
-                var seatRes = await service.AddSeatAsync(seatReq, cancellationToken).ConfigureAwait(false);
-                if (seatRes.Status != OperationStatus.Completed)
-                {
-                    RollbackIncompleteFormation(request.ProjectPath, formationId);
-                    return FormationStage21Input.ForwardFailure(seatRes, new FormationCreateData
-                    {
-                        FormationId = formationId,
-                        RequestId = reqId,
-                        Formation = currentFormation,
-                        SeatsAdded = seatsAdded
-                    });
-                }
-
-                currentFormation = seatRes.Data.Formation;
-                seatsAdded++;
-            }
-
-            foreach (var taskReq in taskRequests)
-            {
-                taskReq.RequestId = $"{reqId}-task-{taskReq.TaskId}";
-                var taskRes = await service.CreateTaskAsync(taskReq, cancellationToken).ConfigureAwait(false);
-                if (taskRes.Status != OperationStatus.Completed)
-                {
-                    RollbackIncompleteFormation(request.ProjectPath, formationId);
-                    return FormationStage21Input.ForwardFailure(taskRes, new FormationCreateData
-                    {
-                        FormationId = formationId,
-                        RequestId = reqId,
-                        Formation = currentFormation,
-                        SeatsAdded = seatsAdded,
-                        TasksCreated = tasksCreated
-                    });
-                }
-
-                currentFormation = taskRes.Data.Formation;
-                tasksCreated++;
-            }
-
-            var sessionToken = FormationWorkspaceScopeGuard.IssueSessionHolderToken(request.ProjectPath, currentFormation);
-            var proof = new ProofData();
-            proof.Evidence["formationId"] = formationId;
-            proof.Evidence["logicalRoleScopeOnly"] = logicalScopeOnly ? "true" : "false";
-            if (!string.IsNullOrWhiteSpace(sessionToken))
-            {
-                proof.Evidence["defaultHolderId"] = sessionToken;
-                proof.Evidence["sessionHolderToken"] = sessionToken;
-            }
-
-            return new OperationResult<FormationCreateData>
-            {
-                Status = OperationStatus.Completed,
-                Warnings = warnings,
-                Proof = proof,
-                Data = new FormationCreateData
-                {
-                    FormationId = formationId,
-                    RequestId = reqId,
-                    Formation = currentFormation,
-                    SeatsAdded = seatsAdded,
-                    TasksCreated = tasksCreated,
-                    DryRun = false,
-                    LogicalRoleScopeOnly = logicalScopeOnly,
-                    Message = !string.IsNullOrWhiteSpace(sessionToken)
-                        ? $"已创建编队 {formationId}（席位={seatsAdded}，任务={tasksCreated}，单会话默认令牌={sessionToken}）。"
-                        : $"已创建编队 {formationId}（席位={seatsAdded}，任务={tasksCreated}）。"
-                }
-            };
+            proof.Evidence["defaultHolderId"] = sessionToken;
+            proof.Evidence["sessionHolderToken"] = sessionToken;
         }
-        catch
+
+        return new OperationResult<FormationCreateData>
         {
-            RollbackIncompleteFormation(request.ProjectPath, formationId);
-            throw;
-        }
+            Status = OperationStatus.Completed,
+            Warnings = warnings,
+            Proof = proof,
+            Data = new FormationCreateData
+            {
+                FormationId = formationId,
+                RequestId = reqId,
+                Formation = currentFormation,
+                SeatsAdded = seatsAdded,
+                TasksCreated = tasksCreated,
+                Replayed = created.Data.Replayed,
+                DryRun = false,
+                LogicalRoleScopeOnly = logicalScopeOnly,
+                Message = created.Data.Replayed ? $"已找回原请求 {reqId} 的编队 {formationId}，未重新创建。" : !string.IsNullOrWhiteSpace(sessionToken)
+                    ? $"已创建编队 {formationId}（席位={seatsAdded}，任务={tasksCreated}，单会话默认令牌={sessionToken}）。"
+                    : $"已创建编队 {formationId}（席位={seatsAdded}，任务={tasksCreated}）。"
+            }
+        };
     }
 
     private async Task<(List<string> Paths, Dictionary<string, string> Hashes)> CaptureBaselineGitStateAsync(
@@ -216,6 +168,7 @@ public sealed class FormationCreateHandler(
         CancellationToken cancellationToken)
     {
         var paths = new List<string>();
+        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var hashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (_git is null || string.IsNullOrWhiteSpace(projectPath))
         {
@@ -233,13 +186,14 @@ public sealed class FormationCreateHandler(
             var projectRoot = PathPolicy.NormalizeProjectRoot(projectPath);
             foreach (var file in gitStatus.Files)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (string.IsNullOrWhiteSpace(file.Path))
                 {
                     continue;
                 }
 
                 var normPath = file.Path.Trim().Replace('\\', '/');
-                if (!paths.Contains(normPath, StringComparer.OrdinalIgnoreCase))
+                if (seenPaths.Add(normPath))
                 {
                     paths.Add(normPath);
                 }
@@ -251,7 +205,7 @@ public sealed class FormationCreateHandler(
                     if (File.Exists(absPath))
                     {
                         using var stream = File.OpenRead(absPath);
-                        hash = Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+                        hash = Convert.ToHexString(await SHA256.HashDataAsync(stream, cancellationToken).ConfigureAwait(false)).ToLowerInvariant();
                     }
                 }
                 catch (Exception ex) when (ex is PathPolicyException or IOException or UnauthorizedAccessException)
@@ -270,48 +224,6 @@ public sealed class FormationCreateHandler(
         return (paths, hashes);
     }
 
-    private static void RollbackIncompleteFormation(string projectPath, string formationId)
-    {
-        if (string.IsNullOrWhiteSpace(projectPath) || string.IsNullOrWhiteSpace(formationId))
-        {
-            return;
-        }
-
-        try
-        {
-            FormationWorkspaceScopeGuard.RevokeSessionHolderToken(projectPath, formationId);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
-        {
-            // 回滚清理尽力而为
-        }
-
-        try
-        {
-            var formationsRoot = ProjectLayout.GetFormationsRoot(projectPath);
-            TryDeleteFile(Path.Combine(formationsRoot, formationId + ".json"));
-            TryDeleteFile(Path.Combine(formationsRoot, formationId + ".lock"));
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
-        {
-            // 回滚清理尽力而为
-        }
-    }
-
-    private static void TryDeleteFile(string path)
-    {
-        try
-        {
-            if (File.Exists(path))
-            {
-                File.Delete(path);
-            }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            // 回滚清理尽力而为
-        }
-    }
 
     private static OperationResult<FormationCreateData>? PreValidateSeatsAndTasks(
         string projectPath,

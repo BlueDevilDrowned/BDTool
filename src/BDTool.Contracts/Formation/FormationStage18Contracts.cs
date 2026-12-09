@@ -85,6 +85,8 @@ namespace BDTool.Contracts.Formation
         public List<string> MissingArtifactPaths { get; set; } = new List<string>();
         public List<string> UnverifiedItems { get; set; } = new List<string>();
         public bool AllVerified { get; set; }
+        public List<string> VerifiedFingerprintPaths { get; set; } = new();
+        public List<string> RecheckPaths { get; set; } = new();
     }
 
     public sealed class FormationReviewBundleData

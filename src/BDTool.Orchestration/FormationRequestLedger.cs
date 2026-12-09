@@ -19,9 +19,19 @@ internal static class FormationRequestLedger
     public static string ComputePayloadSha256(object request)
     {
         // 旧客户端没有审核轮次条件。保持原来的四个字段，使升级前的回执仍可重放。
-        var element = request is TaskCommandRequest { ExpectedReviewId: null } legacy
-            ? JsonSerializer.SerializeToElement(new { legacy.FormationId, legacy.TaskId, legacy.RequestId, legacy.ActorId })
-            : JsonSerializer.SerializeToElement(request);
+        var element = request switch
+        {
+            TaskCommandRequest { ExpectedReviewId: null, InputPaths: null, ExpectedAttemptId: null } t =>
+                JsonSerializer.SerializeToElement(new { t.FormationId, t.TaskId, t.RequestId, t.ActorId }),
+            TaskCommandRequest { InputPaths: null, ExpectedAttemptId: null } t => JsonSerializer.SerializeToElement(new
+                { t.FormationId, t.TaskId, t.RequestId, t.ActorId, t.AgentId, t.SessionId, t.DispatchId, t.ExpectedReviewId }),
+            CollectFormationTaskResultRequest { ActivityIds: null, TestJobIds: null, ArtifactPaths: null, FileFingerprints: null } r =>
+                JsonSerializer.SerializeToElement(new { r.FormationId, r.TaskId, r.RequestId, r.ActorId, r.Summary,
+                    r.ChangedPaths, r.Artifacts, r.Unverified, r.HostResult }),
+            BindTaskRuntimeRequest { ExpectedAttemptId: null } r => JsonSerializer.SerializeToElement(new
+                { r.FormationId, r.TaskId, r.RequestId, r.ActorId, r.AgentId, r.SessionId, r.BindingEvidence, r.HostAttestation }),
+            _ => JsonSerializer.SerializeToElement(request)
+        };
         using var stream = new MemoryStream();
         using (var writer = new Utf8JsonWriter(stream))
         {

@@ -269,7 +269,7 @@ public sealed class AgentWorkbenchService : IAgentWorkbenchService
             }
         }
 
-        var turnId = Guid.NewGuid().ToString("N")[..16];
+        var turnId = string.IsNullOrWhiteSpace(request.TurnId) ? Guid.NewGuid().ToString("N")[..16] : request.TurnId;
         var userNow = DateTimeOffset.UtcNow;
         var userMessage = new AgentMessageRecord
         {
@@ -305,17 +305,35 @@ public sealed class AgentWorkbenchService : IAgentWorkbenchService
 
         var assistantMessage = new AgentMessageRecord
         {
+            TurnId = turnId,
+            TurnEvidence = new AgentTurnEvidence { StartedAtUtc = userNow },
             MessageId = "msg-" + Guid.NewGuid().ToString("N")[..12],
             Role = "assistant",
             TimestampUtc = DateTimeOffset.UtcNow,
             BackendId = effectiveBackendId,
             ProfileId = session.ProfileId,
-            ModelId = resolvedModelId
+            ModelId = string.Empty
         };
 
         var apiKeyForRedaction = profile is not null
             ? _modelProfileStore.ResolveDecryptedApiKey(profile.Id)
             : null;
+
+        void FinishMessage()
+        {
+            assistantMessage.TimestampUtc = DateTimeOffset.UtcNow;
+            assistantMessage.TurnEvidence!.CompletedAtUtc = assistantMessage.TimestampUtc;
+            // A failed or cancelled stream may end before its final usage event.
+            if (assistantMessage.ErrorMessage.Length != 0)
+            {
+                assistantMessage.TurnEvidence.AllCallsReportedCost = false;
+                assistantMessage.TurnEvidence.ReportedCostUsd = null;
+            }
+            if (ResolveBackendKind(effectiveBackendId) == AgentBackendKind.DirectModelProfile &&
+                !string.IsNullOrWhiteSpace(assistantMessage.ModelId))
+                assistantMessage.TurnEvidence!.ActualModel = assistantMessage.ModelId;
+            session.Messages.Add(assistantMessage);
+        }
 
         try
         {
@@ -335,7 +353,12 @@ public sealed class AgentWorkbenchService : IAgentWorkbenchService
                         profile,
                         assistantMessage,
                         turnId,
-                        onEvent,
+                        evt =>
+                        {
+                            if (evt.Kind == AgentStreamEventKind.ContextUsageUpdated && evt.Usage is { } usage)
+                                WorkbenchTurnEvidence.AddDirectCallUsage(assistantMessage.TurnEvidence!, usage);
+                            onEvent(evt);
+                        },
                         approveMutatingToolAsync,
                         cancellationToken).ConfigureAwait(false);
                     break;
@@ -395,8 +418,7 @@ public sealed class AgentWorkbenchService : IAgentWorkbenchService
                     break;
             }
 
-            assistantMessage.TimestampUtc = DateTimeOffset.UtcNow;
-            session.Messages.Add(assistantMessage);
+            FinishMessage();
             session.UpdatedAtUtc = DateTimeOffset.UtcNow;
             await _sessionStore.SaveAsync(session, cancellationToken).ConfigureAwait(false);
 
@@ -421,8 +443,7 @@ public sealed class AgentWorkbenchService : IAgentWorkbenchService
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             assistantMessage.ErrorMessage = "Turn cancelled.";
-            assistantMessage.TimestampUtc = DateTimeOffset.UtcNow;
-            session.Messages.Add(assistantMessage);
+            FinishMessage();
             session.UpdatedAtUtc = DateTimeOffset.UtcNow;
             await _sessionStore.SaveAsync(session, CancellationToken.None).ConfigureAwait(false);
 
@@ -449,8 +470,7 @@ public sealed class AgentWorkbenchService : IAgentWorkbenchService
         {
             var sanitizedError = DirectLlmAgentRunner.RedactSecret(ex.Message, apiKeyForRedaction);
             assistantMessage.ErrorMessage = sanitizedError;
-            assistantMessage.TimestampUtc = DateTimeOffset.UtcNow;
-            session.Messages.Add(assistantMessage);
+            FinishMessage();
             session.UpdatedAtUtc = DateTimeOffset.UtcNow;
             await _sessionStore.SaveAsync(session, CancellationToken.None).ConfigureAwait(false);
 

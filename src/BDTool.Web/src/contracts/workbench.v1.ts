@@ -102,8 +102,13 @@ export type WorkbenchActivitySource = "workbench" | "relay" | "formation";
 
 export type WorkbenchActivityState = "running" | "attention" | "queued";
 
-export type WorkbenchSubagentSource = "native" | "relay" | "formation";
-export type WorkbenchSubagentCardState = "running" | "completed" | "failed" | "attention" | "idle";
+export type WorkbenchSubagentSource = "native" | "relay" | "formation" | "dispatch";
+export type WorkbenchSubagentCardState = "running" | "completed" | "failed" | "attention" | "idle" | "cancelled" | "unknown";
+
+export type DispatchAction = { action: 'resume'; model?: string } | { action: 'cancel' }
+  | { action: 'notificationPreference'; notificationPreference: 'onCompletion' | 'blockedOnly' }
+  | { action: 'constraint'; baseVersion: string; prompt: string }
+  | { action: 'return'; missingItems: string[] };
 
 export type WorkbenchEventType =
   | "snapshot"
@@ -127,6 +132,8 @@ export type WorkbenchEventType =
   | "unity.status.updated"
   | "unity.console.updated"
   | "formation.proposed"
+  | "dispatch.updated"
+  | "dispatch.instruction"
   | "error";
 
 export interface WorkbenchWorkspace {
@@ -593,6 +600,28 @@ export interface WorkbenchFormationReviewBundle {
 }
 
 export interface WorkbenchSeatSubagentCard {
+  dispatchId?: string | null;
+  attemptId?: string | null;
+  previousAttemptId?: string | null;
+  nextAttemptId?: string | null;
+  turnId?: string | null;
+  latestConstraint?: string | null;
+  notificationPreference?: 'onCompletion' | 'blockedOnly' | null;
+  taskCard?: { objective?: string; background?: string; readScope?: string[]; writeScope?: string[]; acceptanceCriteria?: string[]; stopConditions?: string[] } | null;
+  constraintVersion?: string | null;
+  requestedModel?: string | null;
+  suggestedModel?: string | null;
+  actualModel?: string | null;
+  executionStatus?: string | null;
+  acceptanceStatus?: string | null;
+  needsIntervention?: boolean | null;
+  blockerReason?: string | null;
+  nextStep?: string | null;
+  evidenceRefs?: string[] | null;
+  checkpointRef?: string | null;
+  checkResults?: string[] | null;
+  unverifiedItems?: string[] | null;
+  constraintReceipt?: string | null;
   id: string;
   source: WorkbenchSubagentSource;
   state: WorkbenchSubagentCardState;
@@ -627,6 +656,7 @@ export interface WorkbenchSeatSubagentCard {
 }
 
 export interface WorkbenchSeatSubagentsResponse {
+  canDispatch?: boolean;
   seatId: string;
   runningCount: number;
   totalCount: number;

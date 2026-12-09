@@ -14994,6 +14994,11 @@
           "sessionId": {
             "type": "string"
           },
+          "inputPaths": {
+            "type": "array",
+            "description": "认领时记录 SHA-256 的关键输入文件（项目相对路径）。",
+            "items": { "type": "string" }
+          },
           "dispatchId": {
             "type": "string"
           },

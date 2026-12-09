@@ -16,6 +16,7 @@ namespace BDTool.Contracts.Workspace
 
     public sealed class WorkspaceLeaseRequest
     {
+        public string? ClaimId { get; set; }
         public string ProjectPath { get; set; } = string.Empty;
         public string Action { get; set; } = "list";
         public string? RelativePath { get; set; }
@@ -28,6 +29,7 @@ namespace BDTool.Contracts.Workspace
 
     public sealed class WorkspaceLeaseEntry
     {
+        public string? ClaimId { get; set; }
         public string LeaseId { get; set; } = string.Empty;
         public string RelativePath { get; set; } = string.Empty;
         public string HolderId { get; set; } = string.Empty;

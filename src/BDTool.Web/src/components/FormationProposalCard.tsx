@@ -1,5 +1,7 @@
 import { useRef, useState } from 'react'
 import { Network } from 'lucide-react'
+import { useStore } from 'zustand'
+import type { WorkbenchFormationProposalMember } from '../types/workbench'
 import type { WorkbenchFormationProposal, WorkbenchFormationRole, WorkbenchTranscriptItem } from '../types/workbench'
 import { errorText } from '../lib/api'
 import type { Workbench } from '../store/workbenchStore'
@@ -11,6 +13,20 @@ const roleLabels: Record<WorkbenchFormationRole, string> = {
   reviewer: '审核',
   outsider: '外部顾问',
   learner: '学习者',
+}
+
+function MemberModel({ workbench, member, seatId, value, change, disabled }: {
+  workbench: Workbench; member: WorkbenchFormationProposalMember; seatId: string; value: string; change: (model: string) => void; disabled: boolean
+}) {
+  const target = useStore(workbench.store, state => {
+    const seat = state.seats.find(s => s.id === seatId)
+    return state.targets.find(t => t.provider === (member.provider ?? seat?.provider) && t.instanceId === (member.instanceId ?? seat?.instanceId))
+  })
+  const models = target?.capabilities.supportsModelSelection ? target.modelList.filter(Boolean) : []
+  return <label>请求模型 <select aria-label={`${member.displayName || roleLabels[member.role]}请求模型`} value={value} disabled={disabled || !models.length} onChange={e => change(e.target.value)}>
+    <option value="">沿用提议</option>
+    {models.map(model => <option key={model} value={model}>{model}</option>)}
+  </select>{!models.length && <small>当前实例未提供可选模型</small>}</label>
 }
 
 export function FormationProposalCard({
@@ -28,6 +44,7 @@ export function FormationProposalCard({
   const [localDecision, setLocalDecision] = useState<'approve' | 'reject' | null>(null)
   const [error, setError] = useState('')
   const lockRef = useRef(false)
+  const [overrides, setOverrides] = useState<Record<number, string>>({})
 
   const resolvedDecision = proposal.decision ?? localDecision
   const isResolved = !!proposal.resolved || !!resolvedDecision || item.status !== 'pending'
@@ -45,11 +62,10 @@ export function FormationProposalCard({
     setSubmitting(decision)
     setError('')
     try {
-      if (typeof workbench.resolveFormationProposal === 'function') {
-        await workbench.resolveFormationProposal(item.seatId, proposal.proposalId, { decision })
-      } else if (typeof workbench.api?.resolveFormationProposal === 'function') {
-        await workbench.api.resolveFormationProposal(item.seatId, proposal.proposalId, { decision })
-      }
+      if (!workbench.api.resolveFormationProposal) throw new Error('网关不支持处理此提议')
+      const members = decision === 'approve' && Object.values(overrides).some(Boolean)
+        ? proposal.members?.map((member, i) => overrides[i] ? { ...member, model: overrides[i] } : member) : undefined
+      await workbench.resolveFormationProposal(item.seatId, proposal.proposalId, { decision, ...(members && { members }) })
       setLocalDecision(decision)
     } catch (failure) {
       setError(errorText(failure))
@@ -79,17 +95,19 @@ export function FormationProposalCard({
           </div>
         )}
         {!!proposal.members?.length && (
-          <ul className="formation-proposal-members">
+          <details open={!isResolved}><summary>成员与模型 · {proposal.members.length}</summary><ul className="formation-proposal-members">
             {proposal.members.map((member, index) => (
               <li key={`${member.role}-${member.displayName ?? index}`}>
                 <AgentMark provider={member.provider} name={member.displayName || roleLabels[member.role] || member.role} />
                 <span className="bdtool-badge">{roleLabels[member.role] ?? member.role}</span>
                 <strong>{member.displayName || member.instanceId || roleLabels[member.role]}</strong>
-                {member.model && <code className="mono">{member.model}</code>}
+                {member.model && <small>建议模型：<code className="mono">{member.model}</code></small>}
+                {!isResolved && workbench && <MemberModel workbench={workbench} member={member} seatId={item.seatId} disabled={!online || !!submitting}
+                  value={overrides[index] ?? ''} change={model => setOverrides(prev => ({ ...prev, [index]: model }))} />}
                 {member.task && <small className="truncate">{member.task}</small>}
               </li>
             ))}
-          </ul>
+          </ul></details>
         )}
       </div>
       {!isResolved && workbench && (

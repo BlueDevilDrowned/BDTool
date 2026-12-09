@@ -2,7 +2,7 @@
 
 **BDTool** 是面向 Unity 工程与 AI 编程协作的本地工具链与桌面工作台（**BDTool Studio**）。项目将受控的本地 Workspace、Git、Unity Editor 双向桥接、多智能体编队（Formation）、CLI / stdio MCP 服务以及基于 WebView2 + React 的 AI 对话工作台整合在同一套契约驱动架构中。
 
-> **当前版本**：`v1.5.2`（里程碑 `M8.1` · 公共契约 `1.0.0` · 内置 Unity 插件 `0.3.3`）
+> **当前版本**：`v1.6.0`（里程碑 `M8.1` · 公共契约 `1.0.0` · 内置 Unity 插件 `0.3.3`）
 
 ---
 
@@ -122,6 +122,6 @@ dotnet run --project src/BDTool.Mcp/BDTool.Mcp.csproj -- serve --project <UnityP
 
 ## 文档索引
 
-- 阶段计划与最新演进：[`docs/plans/`](docs/plans/)（最新：[`Stage 32 (v1.5.0) 计划`](docs/plans/2026-12-08-bdtool-stage32-v150-architecture-ux-and-opencode-plan.md) · 近期：[`Stage 31 (v1.4.1) 计划`](docs/plans/2026-12-08-bdtool-stage31-v141-e2e-closure-and-context-details-plan.md) · [`Stage 30 (v1.4.0) 计划`](docs/plans/2026-12-08-bdtool-stage30-v140-opencode-inspired-workbench-and-architecture-plan.md)）
+- 阶段计划与最新演进：[`docs/plans/`](docs/plans/)（最新：[`Stage 33：可恢复的任务委派与证据验收`](docs/plans/2026-12-09-bdtool-stage33-task-delegation-and-recovery-plan.md) · 近期：[`Stage 32 (v1.5.0) 计划`](docs/plans/2026-12-08-bdtool-stage32-v150-architecture-ux-and-opencode-plan.md) · [`Stage 31 (v1.4.1) 计划`](docs/plans/2026-12-08-bdtool-stage31-v141-e2e-closure-and-context-details-plan.md)）
 - 架构决策记录（ADR）：[`docs/support/decisions/`](docs/support/decisions/)
 - 交接与历史支持资料：[`docs/handoffs/`](docs/handoffs/)、[`docs/support/README.md`](docs/support/README.md)

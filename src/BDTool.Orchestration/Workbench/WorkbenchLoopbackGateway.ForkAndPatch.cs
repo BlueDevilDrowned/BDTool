@@ -335,6 +335,8 @@ public sealed partial class WorkbenchLoopbackGateway
     private static AgentMessageRecord CloneAgentMessage(AgentMessageRecord msg) => new()
     {
         MessageId = msg.MessageId,
+        TurnId = msg.TurnId,
+        TurnEvidence = msg.TurnEvidence,
         Role = msg.Role,
         Content = msg.Content,
         ReasoningContent = msg.ReasoningContent,

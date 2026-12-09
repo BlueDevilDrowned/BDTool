@@ -9,6 +9,8 @@ namespace BDTool.Contracts.Formation
         public string Objective { get; set; } = string.Empty;
         public string RequestId { get; set; } = string.Empty;
         public FormationBudgetData? Budget { get; set; }
+        public List<AddSeatRequest>? InitialSeats { get; set; }
+        public List<CreateFormationTaskRequest>? InitialTasks { get; set; }
         public List<string> BaselineDirtyPaths { get; set; } = new List<string>();
         public Dictionary<string, string> BaselineDirtyHashes { get; set; } =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -61,6 +63,8 @@ namespace BDTool.Contracts.Formation
 
         /// <summary>仅用于返工：在锁内校验用户确认的失败审核。null 保留旧客户端语义。</summary>
         public string? ExpectedReviewId { get; set; }
+        public string? ExpectedAttemptId { get; set; }
+        public List<string>? InputPaths { get; set; }
     }
 
     public sealed class SubmitFormationTaskRequest
@@ -123,6 +127,7 @@ namespace BDTool.Contracts.Formation
     /// </summary>
     public sealed class BindTaskRuntimeRequest
     {
+        public string? ExpectedAttemptId { get; set; }
         public string FormationId { get; set; } = string.Empty;
         public string TaskId { get; set; } = string.Empty;
         public string RequestId { get; set; } = string.Empty;
@@ -159,6 +164,10 @@ namespace BDTool.Contracts.Formation
             new List<FormationArtifactData>();
         public List<string> Unverified { get; set; } = new List<string>();
         public FormationHostResultReferenceData HostResult { get; set; } = new();
+        public List<string>? ActivityIds { get; set; }
+        public List<string>? TestJobIds { get; set; }
+        public List<string>? ArtifactPaths { get; set; }
+        public List<FormationFileFingerprint>? FileFingerprints { get; set; }
     }
 
     /// <summary>Running 任务收到宿主取消后，由 Coordinator 单独确认本地终止状态。</summary>

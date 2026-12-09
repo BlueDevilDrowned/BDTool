@@ -2,12 +2,14 @@ using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using BDTool.Contracts;
 using BDTool.Contracts.Formation;
 using BDTool.Contracts.Operations;
 using BDTool.Contracts.Workbench;
 using BDTool.Contracts.Workspace;
 using BDTool.Core.Formation;
+using BDTool.Core.IO;
 using BDTool.Core.Workspace;
 using BDTool.Orchestration.Plugins;
 using BDTool.Orchestration.Plugins.BuiltIn;
@@ -17,7 +19,6 @@ namespace BDTool.Orchestration.Workbench;
 public sealed partial class WorkbenchLoopbackGateway
 {
     private const int MaxSubagentDispatchDepth = 2;
-    private static readonly TimeSpan SubagentTurnTimeout = TimeSpan.FromMinutes(3);
     private static readonly AsyncLocal<int> s_subagentDispatchDepth = new();
     private readonly FileWorkspaceLeaseService _leaseService = new();
     private readonly ConcurrentDictionary<string, SubagentDispatchRecord> _subagentDispatches = new(StringComparer.Ordinal);
@@ -250,6 +251,7 @@ public sealed partial class WorkbenchLoopbackGateway
         }
 
         AppendNativeToolSubagentCards(seatId, cards);
+        await AppendDispatchCardsAsync(seat, cards, formation, services, cancellationToken).ConfigureAwait(false);
 
         var trace = formation is not null
             ? FormationCollaborationTraceBuilder.BuildTrace(formation)
@@ -294,6 +296,7 @@ public sealed partial class WorkbenchLoopbackGateway
         if (!string.IsNullOrWhiteSpace(card.SeatId))
         {
             items = _store.ListItems(card.SeatId);
+            if (card.DispatchId is not null) items.RemoveAll(item => item.TurnId != card.TurnId);
         }
         else if (string.Equals(card.Source, "native", StringComparison.Ordinal))
         {
@@ -349,7 +352,7 @@ public sealed partial class WorkbenchLoopbackGateway
             sb.AppendLine(card.Detail);
         }
 
-        var sourceLabel = string.Equals(card.Source, "native", StringComparison.Ordinal)
+        var sourceLabel = card.DispatchId is not null ? $"委派任务 · {card.AgentName}" : string.Equals(card.Source, "native", StringComparison.Ordinal)
             ? $"原生子代理 · {card.AgentName}"
             : $"编队成员 · {RoleDisplayName(card.Role)}";
 
@@ -510,6 +513,9 @@ public sealed partial class WorkbenchLoopbackGateway
             throw NotFound("子智能体或编队成员不存在");
         }
 
+        if (card.DispatchId is not null)
+            return await UpdateDispatchInspectionAsync(seatId, card.DispatchId, RequiredText(body, "action"), body, cancellationToken).ConfigureAwait(false);
+
         var targetSeatId = card.SeatId;
         if (string.IsNullOrWhiteSpace(targetSeatId))
         {
@@ -543,12 +549,18 @@ public sealed partial class WorkbenchLoopbackGateway
         }
     }
 
-    private async Task<string> HandleSubagentToolFromTurnAsync(
+    internal async Task<string> HandleSubagentToolFromTurnAsync(
         string callerSeatId,
         DirectLlmAgentRunner.SubagentToolRequest req,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(req);
+        if (req.ToolName != "subagent__dispatch")
+        {
+            var requested = (req.DispatchIds ?? []).Append(req.DispatchId ?? string.Empty);
+            if (requested.Any(id => _subagentDispatches.TryGetValue(id.Trim(), out var r) && r.CallerSeatId != callerSeatId))
+                return JsonSerializer.Serialize(new { status = "not_found", error = "派发记录不属于当前席位" });
+        }
 
         return req.ToolName switch
         {
@@ -560,10 +572,10 @@ public sealed partial class WorkbenchLoopbackGateway
                 req.FormationId,
                 req.TaskId,
                 req.Async,
-                cancellationToken).ConfigureAwait(false),
+                cancellationToken, req.RequestId, req.CallId, req.Model, req.FreshContext, req.TaskCardJson).ConfigureAwait(false),
             "subagent__status" => BuildSubagentStatusJson(req.DispatchId),
-            "subagent__wait" => await WaitForSubagentsAsync(req, cancellationToken).ConfigureAwait(false),
-            "subagent__cancel" => CancelSubagentDispatch(req.DispatchId),
+            "subagent__wait" => await WaitForSubagentsAsync(req, cancellationToken, callerSeatId).ConfigureAwait(false),
+            "subagent__cancel" => await CancelSubagentAndWaitAsync(req.DispatchId, cancellationToken).ConfigureAwait(false),
             _ => JsonSerializer.Serialize(new
             {
                 status = "failed",
@@ -598,7 +610,8 @@ public sealed partial class WorkbenchLoopbackGateway
         string? formationId,
         string? taskId,
         bool isAsync,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, string? requestKey = null, string? callId = null,
+        string? model = null, bool freshContext = false, string? taskCardJson = null, string? reworkOfDispatchId = null)
     {
         if (string.IsNullOrWhiteSpace(prompt))
         {
@@ -616,6 +629,13 @@ public sealed partial class WorkbenchLoopbackGateway
 
         var trimmedFormationId = string.IsNullOrWhiteSpace(formationId) ? null : formationId.Trim();
         var trimmedTaskId = string.IsNullOrWhiteSpace(taskId) ? null : taskId.Trim();
+        if (!freshContext && trimmedFormationId is null && trimmedTaskId is not null)
+        {
+            var existing = _subagentDispatches.Values.FirstOrDefault(r => r.CallerSeatId == callerSeatId &&
+                r.FormationId is null && r.TaskId == trimmedTaskId);
+            if (existing is null) return JsonSerializer.Serialize(new { status = "not_found", taskId = trimmedTaskId });
+            return SerializeDispatchSnapshot(existing, true);
+        }
         if ((trimmedFormationId is null) != (trimmedTaskId is null))
         {
             return JsonSerializer.Serialize(new
@@ -625,13 +645,28 @@ public sealed partial class WorkbenchLoopbackGateway
             }, WorkbenchJson.Options);
         }
 
-        var dispatchId = "disp-" + Guid.NewGuid().ToString("N")[..12];
+        string? parentTurnId;
+        lock (_seatGate) parentTurnId = _activeTurns.GetValueOrDefault(callerSeatId)?.TurnId;
+        var key = !string.IsNullOrWhiteSpace(requestKey) ? requestKey : $"{parentTurnId}:{callId ?? Guid.NewGuid().ToString("N")}";
+        var dispatchId = "disp-" + SubagentKey(callerSeatId, key);
+        var fingerprint = SubagentKey(requestedSeatId, prompt, role, trimmedFormationId, trimmedTaskId, model, freshContext.ToString(), taskCardJson);
+        IDisposable? admission = await KeyedFileLock.AcquireAsync(Path.Combine(DispatchDirectory, dispatchId + ".json"), cancellationToken).ConfigureAwait(false);
+        var turnId = "turn-" + Guid.NewGuid().ToString("N");
+        SubagentDispatchRecord? record = null;
         WorkbenchSeatSessionDto? targetSeat = null;
         var turnStartBarrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         string? barrierSeatId = null;
+        var acquiredLeases = new List<WorkspaceLeaseRequest>();
+        var leasesTransferred = false;
 
         try
         {
+            if (_unreadableDispatchFiles.Contains(dispatchId)) return UnreadableDispatch(dispatchId);
+            if (_subagentDispatches.TryGetValue(dispatchId, out var prior)) return ExistingDispatch(prior, fingerprint);
+            SubagentDispatchRecord? predecessor = null;
+            if (reworkOfDispatchId is not null && (!_subagentDispatches.TryGetValue(reworkOfDispatchId, out predecessor) ||
+                predecessor.CallerSeatId != callerSeatId || predecessor.TargetSeatId != requestedSeatId || predecessor.FormationId != trimmedFormationId ||
+                predecessor.Snapshot().State is not ("completed" or "cancelled"))) throw Conflict("原尝试尚不可续办");
             WorkbenchSeatSessionDto callerSeat;
             lock (_seatGate)
             {
@@ -676,6 +711,19 @@ public sealed partial class WorkbenchLoopbackGateway
 
                 targetExecutorSeat = targetFormation.Seats.FirstOrDefault(s =>
                     string.Equals(s.Id, targetTask.ExecutorSeatId, StringComparison.Ordinal));
+                if (targetExecutorSeat?.DispatchMode == DispatchModes.Session)
+                {
+                    var pending = targetTask.Attempts.LastOrDefault();
+                    var grant = targetFormation.SessionAuthorizations.FirstOrDefault(a => a.Id == pending?.SessionAuthorizationId);
+                    if (targetTask.State != FormationTaskStates.DispatchRequested || pending?.DispatchMode != DispatchModes.Session ||
+                        pending.State != AttemptStates.Dispatching || grant is null || grant.ExpiresAt <= DateTimeOffset.UtcNow ||
+                        (grant.Scope != targetTask.Id && grant.Scope != "*"))
+                        throw Conflict("Session 派发必须先由用户授权并准备本次任务尝试。");
+                }
+                if (targetTask.State is not (FormationTaskStates.Ready or FormationTaskStates.NeedsRework or FormationTaskStates.DispatchRequested))
+                    throw Conflict($"任务状态为 {targetTask.State}，不能启动新的执行回合，请回查原任务。");
+                if (targetTask.State == FormationTaskStates.DispatchRequested && targetExecutorSeat?.DispatchMode != DispatchModes.Session)
+                    throw Conflict("任务已由其他请求准备派发，请回查原请求。");
             }
 
             var effectiveRequestedSeatId = !string.IsNullOrWhiteSpace(requestedSeatId)
@@ -690,7 +738,30 @@ public sealed partial class WorkbenchLoopbackGateway
                 effectiveRequestedSeatId,
                 effectiveRole,
                 targetExecutorSeat,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken, freshContext || (callId is null && string.IsNullOrWhiteSpace(requestedSeatId))).ConfigureAwait(false);
+
+            var targetBackend = WorkbenchWorkspaceStore.MapWireToBackend(targetSeat.Provider, targetSeat.InstanceId);
+            // CLI adapters do not establish a per-turn filesystem sandbox, even for the wire "ask" mode.
+            if (targetBackend != AgentWorkbenchService.DirectModelBackendId)
+                throw BadRequest("TASK_SCOPE_UNSUPPORTED: 外部 CLI 委托无法强制限制逐路径读写或写租约。");
+
+            if (freshContext && !string.IsNullOrWhiteSpace(requestedSeatId) && targetSeat.Id != callerSeatId)
+            {
+                // The selected seat supplies its backend/model policy, never its transcript or linked contexts.
+                var backend = WorkbenchWorkspaceStore.MapWireToBackend(targetSeat.Provider, targetSeat.InstanceId);
+                var session = _agentWorkbench.CreateSession(targetSeat.WorkingDirectory ?? RequireWorkspace(callerSeat.WorkspaceId).RootPath,
+                    targetSeat.Title, backend, ResolveSeatModel(targetSeat, model ?? targetSeat.Model, null).ProfileId ?? string.Empty,
+                    WorkbenchWorkspaceStore.MapWireToPermission(NarrowDispatchPermission(callerSeat.PermissionMode, targetSeat.PermissionMode, taskCardJson)));
+                var now = DateTimeOffset.UtcNow;
+                lock (_seatGate)
+                {
+                    var events = new List<WorkbenchEventEnvelopeDto>();
+                    targetSeat = AppendSeatLocked(targetSeat with { Id = session.SessionId, ExternalSessionId = session.SessionId,
+                        Model = model ?? targetSeat.Model, Running = false, ActiveTurnId = null, LinkedContexts = null, LastSeq = 0,
+                        CreatedAt = now, UpdatedAt = now, Archived = false }, events);
+                    PublishEvents(events);
+                }
+            }
 
             if (string.Equals(targetSeat.Id, callerSeatId, StringComparison.Ordinal))
             {
@@ -720,29 +791,20 @@ public sealed partial class WorkbenchLoopbackGateway
                 }
             }
 
-            if (targetTask is not null)
-            {
-                barrierSeatId = targetSeat.Id;
-                _pendingTurnStartBarriers[barrierSeatId] = turnStartBarrier.Task;
-            }
-
             var requestBody = JsonSerializer.SerializeToElement(new
             {
-                clientRequestId = "sub-" + Guid.NewGuid().ToString("N")[..12],
+                clientRequestId = dispatchId,
+                model,
+                permissionMode = targetTask?.Workspace.Access == "read" ? "ask" : NarrowDispatchPermission(callerSeat.PermissionMode, targetSeat.PermissionMode, taskCardJson),
                 prompt
             });
 
-            Task? completion;
-            string turnId;
-            var previousDepth = s_subagentDispatchDepth.Value;
-            s_subagentDispatchDepth.Value = previousDepth + 1;
-            try
+            if (model is not null)
             {
-                (_, completion, turnId) = QueueMessageWithTurn(targetSeat.Id, requestBody);
-            }
-            finally
-            {
-                s_subagentDispatchDepth.Value = previousDepth;
+                var selected = ResolveSeatModel(targetSeat, model, null);
+                if (string.IsNullOrWhiteSpace(selected.ModelId) || (selected.ProfileId is not null &&
+                    !_modelProfiles.ListProfiles().Any(p => p.Id == selected.ProfileId && GetEffectiveEnabledModels(p).Contains(selected.ModelId))))
+                    throw BadRequest("指定的执行模型不可用：" + model);
             }
 
             var targetSessionId = !string.IsNullOrWhiteSpace(targetSeat.ExternalSessionId)
@@ -753,7 +815,60 @@ public sealed partial class WorkbenchLoopbackGateway
                 : targetSeat.Id;
             var startedAtUtc = DateTimeOffset.UtcNow;
 
-            string? attemptId = null;
+            if (targetTask is not null && targetActorId != targetTask.ExecutorSeatId)
+                throw Conflict("目标席位不是当前任务的执行席位。");
+
+            if (targetTask?.Workspace.WritePaths.Count > 0)
+            {
+                var root = RequireWorkspace(callerSeat.WorkspaceId).RootPath;
+                foreach (var path in targetTask.Workspace.WritePaths.Order(StringComparer.Ordinal))
+                {
+                    var leaseRequest = new WorkspaceLeaseRequest
+                    {
+                        ProjectPath = root, Action = "acquire", HolderId = targetTask.ExecutorSeatId, RelativePath = path,
+                        ClaimId = $"formation:{trimmedFormationId}:task:{trimmedTaskId}:{dispatchId}-start",
+                        Reason = $"formation:{trimmedFormationId}:task:{trimmedTaskId}", DryRun = false,
+                        TtlSeconds = (int)Math.Clamp((long)targetFormation!.Budget.TimeoutMinutes * 60, 600, 86400)
+                    };
+                    var lease = await _leaseService.ExecuteAsync(leaseRequest, cancellationToken).ConfigureAwait(false);
+                    if (!lease.Acquired || lease.ConflictDetected) throw Conflict(lease.Message);
+                    acquiredLeases.Add(leaseRequest);
+                }
+            }
+
+            lock (_seatGate)
+            {
+                if (_subagentDispatches.TryGetValue(dispatchId, out prior)) return ExistingDispatch(prior, fingerprint);
+                if (targetTask is not null && _subagentDispatches.Values.Where(r =>
+                    r.WorkspaceId == callerSeat.WorkspaceId && r.FormationId == trimmedFormationId && r.TaskId == trimmedTaskId)
+                    .OrderByDescending(r => r.StartedAtUtc).FirstOrDefault() is { } bound &&
+                    (bound.Snapshot().State is "running" or "unknown" ||
+                     (targetTask.State != FormationTaskStates.NeedsRework && !(targetExecutorSeat?.DispatchMode == DispatchModes.Session &&
+                        targetTask.State == FormationTaskStates.DispatchRequested && targetTask.Attempts.LastOrDefault()?.Id != bound.AttemptId))))
+                    return bound.CallerSeatId == callerSeatId ? SerializeDispatchSnapshot(bound, true) :
+                        JsonSerializer.Serialize(new { status = "failed", error = "编队任务已由其他席位派发" });
+                if (_activeTurns.ContainsKey(targetSeat.Id)) throw Conflict("当前席位正在执行上一轮对话");
+                var parent = _subagentDispatches.Values.FirstOrDefault(r => r.TargetSeatId == callerSeatId && r.TurnId == parentTurnId);
+                record = new(dispatchId, callerSeatId, targetSeat.Id, targetSessionId, turnId, effectiveRole, model ?? targetSeat.Model,
+                    trimmedFormationId, predecessor?.TaskId ?? trimmedTaskId ?? "task-" + dispatchId[5..], "attempt-" + dispatchId[5..], startedAtUtc)
+                {
+                    WorkspaceId = callerSeat.WorkspaceId, ParentTurnId = parentTurnId ?? predecessor?.ParentTurnId,
+                    ParentTaskId = parent?.TaskId ?? predecessor?.ParentTaskId, PreviousAttemptId = predecessor?.AttemptId,
+                    RequestKey = key, Fingerprint = fingerprint, TaskCardJson = taskCardJson, Prompt = prompt
+                };
+                SaveDispatch(record);
+                _subagentDispatches[dispatchId] = record;
+                barrierSeatId = turnId;
+                _pendingTurnStartBarriers[turnId] = turnStartBarrier.Task;
+                PublishDispatchUpdatedLocked(record);
+                s_subagentDispatchDepth.Value++;
+                try
+                {
+                    var queued = QueueMessageWithTurn(targetSeat.Id, requestBody, turnId);
+                    if (queued.TurnId != turnId) throw Conflict("原派发回执与预留回合不一致，请人工核对");
+                }
+                finally { s_subagentDispatchDepth.Value--; }
+            }
             if (trimmedFormationId is not null && trimmedTaskId is not null && targetTask is not null)
             {
                 var targetServices = ResolveWorkspaceServices(targetSeat.WorkspaceId);
@@ -761,11 +876,12 @@ public sealed partial class WorkbenchLoopbackGateway
                 var (boundOk, boundAttemptId, bindError) = await BindFormationTaskForSubagentDispatchAsync(
                     effectiveFormationService,
                     callerSeat,
-                    targetSeat,
+                    targetSeat with { Model = model ?? targetSeat.Model },
                     targetActorId,
                     targetSessionId,
                     trimmedFormationId,
                     trimmedTaskId,
+                    targetTask,
                     dispatchId,
                     turnId,
                     cancellationToken).ConfigureAwait(false);
@@ -773,6 +889,7 @@ public sealed partial class WorkbenchLoopbackGateway
                 if (!boundOk)
                 {
                     CancelTurnIfMatches(targetSeat.Id, turnId);
+                    lock (_seatGate) FinishSubagentLocked(record, "failed", null, bindError);
                     return JsonSerializer.Serialize(new
                     {
                         status = "failed",
@@ -786,7 +903,12 @@ public sealed partial class WorkbenchLoopbackGateway
                     }, WorkbenchJson.Options);
                 }
 
-                attemptId = boundAttemptId;
+                lock (_seatGate)
+                {
+                    record.AttemptId = boundAttemptId ?? record.AttemptId;
+                    SaveDispatch(record);
+                }
+                leasesTransferred = true;
             }
 
             if (barrierSeatId is not null)
@@ -796,123 +918,15 @@ public sealed partial class WorkbenchLoopbackGateway
                 barrierSeatId = null;
             }
 
-            var record = new SubagentDispatchRecord(
-                dispatchId,
-                callerSeatId,
-                targetSeat.Id,
-                targetSessionId,
-                turnId,
-                !string.IsNullOrWhiteSpace(effectiveRole) ? effectiveRole.Trim() : targetSeat.FormationMemberId,
-                targetSeat.Model,
-                trimmedFormationId,
-                trimmedTaskId,
-                attemptId,
-                startedAtUtc);
-            _subagentDispatches[dispatchId] = record;
-
-            _ = Task.Run(async () =>
-            {
-                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, record.Cts.Token);
-                timeoutCts.CancelAfter(SubagentTurnTimeout);
-
-                try
-                {
-                    if (completion is not null)
-                    {
-                        await completion.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
-                    }
-
-                    List<WorkbenchTranscriptItemDto> items;
-                    List<WorkbenchCommandReceiptDto> receipts;
-                    WorkbenchSeatSessionDto latestSeat;
-                    lock (_seatGate)
-                    {
-                        items = _store.ListItems(targetSeat.Id);
-                        receipts = _store.ListReceipts(targetSeat.Id);
-                        latestSeat = _store.FindSeat(targetSeat.Id) ?? targetSeat;
-                    }
-
-                    var receipt = receipts.LastOrDefault(r => string.Equals(r.TurnId, turnId, StringComparison.Ordinal));
-                    var assistantMessage = items.LastOrDefault(i =>
-                        string.Equals(i.TurnId, turnId, StringComparison.Ordinal)
-                        && string.Equals(i.Kind, "assistantMessage", StringComparison.Ordinal));
-                    var errorItem = items.LastOrDefault(i =>
-                        string.Equals(i.TurnId, turnId, StringComparison.Ordinal)
-                        && string.Equals(i.Kind, "systemNotice", StringComparison.Ordinal)
-                        && string.Equals(i.Status, "failed", StringComparison.Ordinal));
-
-                    var terminalState = receipt?.State ?? "completed";
-                    var mappedState = terminalState.ToLowerInvariant() switch
-                    {
-                        "completed" => "completed",
-                        "cancelled" => "cancelled",
-                        _ => "failed"
-                    };
-                    var errorMessage = mappedState != "completed"
-                        ? (!string.IsNullOrWhiteSpace(receipt?.ErrorMessage) ? receipt.ErrorMessage : errorItem?.Text)
-                        : null;
-
-                    record.MarkTerminal(
-                        mappedState,
-                        DateTimeOffset.UtcNow,
-                        assistantMessage?.Text ?? string.Empty,
-                        errorMessage,
-                        latestSeat.Model);
-                }
-                catch (OperationCanceledException) when (record.Cts.IsCancellationRequested)
-                {
-                    record.MarkTerminal("cancelled", DateTimeOffset.UtcNow, string.Empty, "子智能体派发已取消", targetSeat.Model);
-                }
-                catch (OperationCanceledException) when (!_lifetime.Token.IsCancellationRequested && timeoutCts.IsCancellationRequested)
-                {
-                    CancelTurnIfMatches(targetSeat.Id, turnId);
-                    record.MarkTerminal(
-                        "failed",
-                        DateTimeOffset.UtcNow,
-                        string.Empty,
-                        $"子智能体席位执行超时（>{SubagentTurnTimeout.TotalSeconds:F0}s）",
-                        targetSeat.Model);
-                }
-                catch (OperationCanceledException)
-                {
-                    record.MarkTerminal("cancelled", DateTimeOffset.UtcNow, string.Empty, "子智能体派发已取消", targetSeat.Model);
-                }
-                catch (Exception ex)
-                {
-                    record.MarkTerminal("failed", DateTimeOffset.UtcNow, string.Empty, ex.Message, targetSeat.Model);
-                }
-                finally
-                {
-                    record.CompletionTcs.TrySetResult();
-                }
-            }, CancellationToken.None);
+            admission.Dispose();
+            admission = null;
 
             if (isAsync)
             {
-                return JsonSerializer.Serialize(new
-                {
-                    status = "running",
-                    dispatchId,
-                    seatId = targetSeat.Id,
-                    sessionId = targetSessionId,
-                    turnId,
-                    formationId = trimmedFormationId,
-                    taskId = trimmedTaskId,
-                    attemptId,
-                    startedAtUtc
-                }, WorkbenchJson.Options);
+                return SerializeDispatchSnapshot(record, false);
             }
 
-            try
-            {
-                await record.CompletionTask.WaitAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                record.Cts.Cancel();
-                CancelTurnIfMatches(targetSeat.Id, turnId);
-                throw;
-            }
+            await record.CompletionTask.WaitAsync(cancellationToken).ConfigureAwait(false);
 
             return SerializeDispatchSnapshot(record, includeDetails: true);
         }
@@ -922,6 +936,12 @@ public sealed partial class WorkbenchLoopbackGateway
         }
         catch (Exception ex)
         {
+            if (record is not null && _subagentDispatches.ContainsKey(dispatchId))
+            {
+                lock (_seatGate)
+                    if (!_disposed) FinishSubagentLocked(record, "unknown", null, ex.Message);
+                return SerializeDispatchSnapshot(record, true);
+            }
             return JsonSerializer.Serialize(new
             {
                 status = "failed",
@@ -937,8 +957,21 @@ public sealed partial class WorkbenchLoopbackGateway
         {
             if (barrierSeatId is not null)
             {
+                if (targetSeat is not null) CancelTurnIfMatches(targetSeat.Id, turnId);
+                turnStartBarrier.TrySetCanceled();
                 _pendingTurnStartBarriers.TryRemove(barrierSeatId, out _);
-                turnStartBarrier.TrySetResult();
+                lock (_seatGate)
+                    if (!_disposed && record is not null && record.Snapshot().State == "running")
+                        FinishSubagentLocked(record, "unknown", null, "派发准备中断，请核对原回执");
+            }
+            admission?.Dispose();
+            if (!leasesTransferred)
+            {
+                foreach (var lease in acquiredLeases)
+                {
+                    lease.Action = "release";
+                    await _leaseService.ExecuteAsync(lease, CancellationToken.None).ConfigureAwait(false);
+                }
             }
         }
     }
@@ -951,6 +984,7 @@ public sealed partial class WorkbenchLoopbackGateway
         string targetSessionId,
         string formationId,
         string taskId,
+        FormationTaskData admittedTask,
         string dispatchId,
         string turnId,
         CancellationToken cancellationToken)
@@ -969,6 +1003,10 @@ public sealed partial class WorkbenchLoopbackGateway
         }
 
         var executorSeat = formation.Seats.FirstOrDefault(s => string.Equals(s.Id, task.ExecutorSeatId, StringComparison.Ordinal));
+        if (targetActorId != task.ExecutorSeatId || task.ExecutorSeatId != admittedTask.ExecutorSeatId ||
+            task.Workspace.Access != admittedTask.Workspace.Access || !task.Workspace.WritePaths.SequenceEqual(admittedTask.Workspace.WritePaths) ||
+            task.State != admittedTask.State || task.Attempts.LastOrDefault()?.Id != admittedTask.Attempts.LastOrDefault()?.Id)
+            return (false, null, "任务执行席位、范围或尝试已变化，请回查原任务。");
         if (executorSeat is null)
         {
             return (false, null, $"编队任务 {taskId} 的执行席位 {task.ExecutorSeatId} 不存在");
@@ -985,7 +1023,8 @@ public sealed partial class WorkbenchLoopbackGateway
                 FormationId = formationId,
                 TaskId = taskId,
                 RequestId = $"{dispatchId}-rework",
-                ActorId = callerActorId
+                ActorId = callerActorId,
+                ExpectedReviewId = task.Reviews.LastOrDefault()?.Id
             }, cancellationToken).ConfigureAwait(false);
             if (reworkRes.Status != OperationStatus.Completed)
             {
@@ -1003,7 +1042,8 @@ public sealed partial class WorkbenchLoopbackGateway
         {
             if (string.Equals(task.State, FormationTaskStates.Ready, StringComparison.Ordinal))
             {
-                var isSessionMode = string.Equals(executorSeat.DispatchMode, DispatchModes.Session, StringComparison.Ordinal);
+                if (executorSeat.DispatchMode == DispatchModes.Session)
+                    return (false, null, "Session 模式必须先授权并准备派发。");
                 var prepRes = await formationService.PrepareTaskDispatchAsync(new PrepareTaskDispatchRequest
                 {
                     FormationId = formationId,
@@ -1011,9 +1051,6 @@ public sealed partial class WorkbenchLoopbackGateway
                     RequestId = $"{dispatchId}-prepare",
                     ActorId = callerActorId,
                     DispatchMode = executorSeat.DispatchMode,
-                    UserAuthorized = isSessionMode,
-                    AuthorizationQuote = isSessionMode ? "Workbench subagent dispatch" : string.Empty,
-                    AuthorizationScope = isSessionMode ? taskId : string.Empty,
                     Model = targetSeat.Model
                 }, cancellationToken).ConfigureAwait(false);
                 if (prepRes.Status != OperationStatus.Completed)
@@ -1027,6 +1064,10 @@ public sealed partial class WorkbenchLoopbackGateway
 
             if (string.Equals(task.State, FormationTaskStates.DispatchRequested, StringComparison.Ordinal))
             {
+                var pending = task.Attempts.LastOrDefault();
+                if (pending?.DispatchMode != executorSeat.DispatchMode || pending.State != AttemptStates.Dispatching ||
+                    (executorSeat.DispatchMode == DispatchModes.Session && string.IsNullOrWhiteSpace(pending.SessionAuthorizationId)))
+                    return (false, null, "任务没有当前模式下已准备的尝试或所需的 Session 授权。");
                 var rawHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{turnId}:{targetSeat.Id}")));
                 var evidence = $"workbench seat={targetSeat.Id} turn={turnId}";
                 var bindRes = await formationService.BindTaskRuntimeAsync(new BindTaskRuntimeRequest
@@ -1037,6 +1078,7 @@ public sealed partial class WorkbenchLoopbackGateway
                     ActorId = callerActorId,
                     AgentId = targetActorId,
                     SessionId = targetSessionId,
+                    ExpectedAttemptId = pending.Id,
                     BindingEvidence = evidence,
                     HostAttestation = new FormationHostAttestationData
                     {
@@ -1055,7 +1097,7 @@ public sealed partial class WorkbenchLoopbackGateway
                 formation = bindRes.Data.Formation;
                 task = formation.Tasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.Ordinal))!;
             }
-            else if (!string.Equals(task.State, FormationTaskStates.Running, StringComparison.Ordinal))
+            else
             {
                 return (false, null, $"任务 {taskId} 当前状态为 {task.State}，无法绑定并进入 Running");
             }
@@ -1083,6 +1125,8 @@ public sealed partial class WorkbenchLoopbackGateway
 
             if (string.Equals(task.State, FormationTaskStates.DispatchRequested, StringComparison.Ordinal))
             {
+                if (task.Attempts.LastOrDefault()?.DispatchMode != DispatchModes.Manual)
+                    return (false, null, "当前任务没有待启动的手动尝试。");
                 var startRes = await formationService.StartManualTaskAsync(new TaskCommandRequest
                 {
                     FormationId = formationId,
@@ -1091,6 +1135,7 @@ public sealed partial class WorkbenchLoopbackGateway
                     ActorId = targetActorId,
                     AgentId = targetActorId,
                     SessionId = targetSessionId,
+                    ExpectedAttemptId = task.Attempts.Last().Id,
                     DispatchId = dispatchId
                 }, cancellationToken).ConfigureAwait(false);
                 if (startRes.Status != OperationStatus.Completed)
@@ -1101,13 +1146,18 @@ public sealed partial class WorkbenchLoopbackGateway
                 formation = startRes.Data.Formation;
                 task = formation.Tasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.Ordinal))!;
             }
-            else if (!string.Equals(task.State, FormationTaskStates.ManualInProgress, StringComparison.Ordinal))
+            else
             {
                 return (false, null, $"任务 {taskId} 当前状态为 {task.State}，无法启动执行");
             }
         }
 
-        return (true, task.Attempts.LastOrDefault()?.Id, null);
+        var bound = task.Attempts.LastOrDefault();
+        if (bound?.DispatchId != dispatchId || bound.SessionId != targetSessionId || bound.AgentId != targetActorId ||
+            task.ExecutorSeatId != admittedTask.ExecutorSeatId || task.Workspace.Access != admittedTask.Workspace.Access ||
+            !task.Workspace.WritePaths.SequenceEqual(admittedTask.Workspace.WritePaths))
+            return (false, null, "绑定结果与本派发或已取得的写范围不一致，未启动执行。");
+        return (true, bound.Id, null);
     }
 
     private string BuildSubagentStatusJson(string? dispatchId)
@@ -1118,6 +1168,7 @@ public sealed partial class WorkbenchLoopbackGateway
         }
 
         var trimmed = dispatchId.Trim();
+        if (_unreadableDispatchFiles.Contains(trimmed)) return UnreadableDispatch(trimmed);
         if (!_subagentDispatches.TryGetValue(trimmed, out var record))
         {
             return JsonSerializer.Serialize(new
@@ -1133,7 +1184,7 @@ public sealed partial class WorkbenchLoopbackGateway
 
     private async Task<string> WaitForSubagentsAsync(
         DirectLlmAgentRunner.SubagentToolRequest req,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, string? callerSeatId = null)
     {
         var ids = new List<string>();
         if (!string.IsNullOrWhiteSpace(req.DispatchId))
@@ -1162,6 +1213,9 @@ public sealed partial class WorkbenchLoopbackGateway
         }
 
         var timeoutSeconds = Math.Clamp(req.TimeoutSeconds ?? 120, 1, 300);
+        if (ids.FirstOrDefault(_unreadableDispatchFiles.Contains) is { } unreadable) return UnreadableDispatch(unreadable);
+        if (req.NotifyOnCompletion && callerSeatId is not null)
+            return RegisterSubagentWait(callerSeatId, ids);
         var pendingTasks = new List<Task>();
         foreach (var id in ids)
         {
@@ -1214,7 +1268,7 @@ public sealed partial class WorkbenchLoopbackGateway
                     taskId = record.TaskId,
                     attemptId = record.AttemptId,
                     role = record.Role,
-                    model = snap.Model ?? record.InitialModel,
+                    selectedModel = record.InitialModel, actualModel = snap.Model,
                     output = snap.Output ?? string.Empty,
                     error = snap.Error,
                     startedAtUtc = record.StartedAtUtc,
@@ -1232,7 +1286,8 @@ public sealed partial class WorkbenchLoopbackGateway
             }
         }
 
-        var aggregateStatus = runningCount == 0
+        var aggregateStatus = ids.Any(id => !_subagentDispatches.TryGetValue(id, out var r) || r.Snapshot().State == "unknown")
+            ? "unknown" : runningCount == 0
             ? "completed"
             : (finishedCount > 0 ? "partial" : (timedOut ? "timeout" : "partial"));
 
@@ -1251,6 +1306,7 @@ public sealed partial class WorkbenchLoopbackGateway
         }
 
         var trimmed = dispatchId.Trim();
+        if (_unreadableDispatchFiles.Contains(trimmed)) return UnreadableDispatch(trimmed);
         if (!_subagentDispatches.TryGetValue(trimmed, out var record))
         {
             return JsonSerializer.Serialize(new
@@ -1261,15 +1317,16 @@ public sealed partial class WorkbenchLoopbackGateway
             }, WorkbenchJson.Options);
         }
 
-        var snap = record.Snapshot();
-        if (string.Equals(snap.State, "running", StringComparison.Ordinal))
+        lock (_seatGate)
         {
-            record.Cts.Cancel();
-            CancelTurnIfMatches(record.TargetSeatId, record.TurnId);
-            record.MarkTerminal("cancelled", DateTimeOffset.UtcNow, string.Empty, "子智能体派发已取消", snap.Model);
-            record.CompletionTcs.TrySetResult();
-            snap = record.Snapshot();
+            if (record.Snapshot().State == "running" && _activeTurns.TryGetValue(record.TargetSeatId, out var turn) && turn.TurnId == record.TurnId)
+            {
+                record.CancelRequested = true;
+                SaveDispatch(record);
+                turn.Cancel();
+            }
         }
+        var snap = record.Snapshot();
 
         return JsonSerializer.Serialize(new
         {
@@ -1277,8 +1334,18 @@ public sealed partial class WorkbenchLoopbackGateway
             dispatchId = record.DispatchId,
             seatId = record.TargetSeatId,
             sessionId = record.SessionId,
-            turnId = record.TurnId
+            turnId = record.TurnId,
+            record.CancelRequested
         }, WorkbenchJson.Options);
+    }
+
+    private async Task<string> CancelSubagentAndWaitAsync(string? id, CancellationToken cancellationToken)
+    {
+        var response = CancelSubagentDispatch(id);
+        if (id is null || !_subagentDispatches.TryGetValue(id.Trim(), out var record)) return response;
+        try { await record.CompletionTask.WaitAsync(TimeSpan.FromSeconds(2), cancellationToken).ConfigureAwait(false); }
+        catch (TimeoutException) { }
+        return SerializeDispatchSnapshot(record, true);
     }
 
     private static string SerializeDispatchSnapshot(SubagentDispatchRecord record, bool includeDetails)
@@ -1296,6 +1363,7 @@ public sealed partial class WorkbenchLoopbackGateway
                 formationId = record.FormationId,
                 taskId = record.TaskId,
                 attemptId = record.AttemptId,
+                record.ParentTaskId, record.ParentTurnId, record.CallerSeatId, record.RequestKey,
                 startedAtUtc = record.StartedAtUtc
             }, WorkbenchJson.Options);
         }
@@ -1310,8 +1378,10 @@ public sealed partial class WorkbenchLoopbackGateway
             formationId = record.FormationId,
             taskId = record.TaskId,
             attemptId = record.AttemptId,
+            record.ParentTaskId, record.ParentTurnId, record.CallerSeatId, record.RequestKey, record.CancelRequested, record.PreviousAttemptId,
+            record.TaskCardJson, record.Prompt, record.WorkspaceId, selectedModel = record.InitialModel,
             role = record.Role,
-            model = snap.Model ?? record.InitialModel,
+            actualModel = snap.Model,
             output = snap.Output ?? string.Empty,
             error = snap.Error,
             startedAtUtc = record.StartedAtUtc,
@@ -1324,7 +1394,7 @@ public sealed partial class WorkbenchLoopbackGateway
         string requestedSeatId,
         string? role,
         FormationSeatData? formationSeat,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool freshContext = true)
     {
         WorkbenchSeatSessionDto callerSeat;
         WorkbenchThreadGroupDto? group;
@@ -1375,7 +1445,7 @@ public sealed partial class WorkbenchLoopbackGateway
                 return workspaceSeat;
             }
         }
-        else if (!string.IsNullOrWhiteSpace(trimmedRole))
+        else if (!freshContext && !string.IsNullOrWhiteSpace(trimmedRole))
         {
             var roleSeat = groupSeats.FirstOrDefault(s =>
                 !string.Equals(s.Id, callerSeatId, StringComparison.Ordinal)
@@ -1389,11 +1459,12 @@ public sealed partial class WorkbenchLoopbackGateway
         }
 
         // 2. Match against Formation / group subagent cards (materializing a seat if needed)
-        var snapshot = await ReadSeatSubagentsAsync(callerSeatId, cancellationToken).ConfigureAwait(false);
+        var snapshot = string.IsNullOrWhiteSpace(trimmedRequested) && freshContext ? null :
+            await ReadSeatSubagentsAsync(callerSeatId, cancellationToken).ConfigureAwait(false);
         WorkbenchSeatSubagentCardDto? matchedCard = null;
         if (!string.IsNullOrWhiteSpace(trimmedRequested))
         {
-            matchedCard = snapshot.Cards.FirstOrDefault(c =>
+            matchedCard = snapshot?.Cards.FirstOrDefault(c =>
                 string.Equals(c.Id, trimmedRequested, StringComparison.OrdinalIgnoreCase)
                 || string.Equals(c.SeatId, trimmedRequested, StringComparison.Ordinal)
                 || string.Equals(c.Id, "formation:" + trimmedRequested, StringComparison.OrdinalIgnoreCase)
@@ -1401,7 +1472,7 @@ public sealed partial class WorkbenchLoopbackGateway
         }
         else if (!string.IsNullOrWhiteSpace(trimmedRole))
         {
-            matchedCard = snapshot.Cards.FirstOrDefault(c =>
+            matchedCard = snapshot?.Cards.FirstOrDefault(c =>
                 !string.Equals(c.SeatId, callerSeatId, StringComparison.Ordinal)
                 && !string.Equals(c.State, "running", StringComparison.OrdinalIgnoreCase)
                 && string.Equals(c.Role, trimmedRole, StringComparison.OrdinalIgnoreCase));
@@ -2006,7 +2077,7 @@ public sealed partial class WorkbenchLoopbackGateway
         private string _state = "running";
         private string? _output;
         private string? _error;
-        private string? _model = initialModel;
+        private string? _model;
         private DateTimeOffset? _completedAtUtc;
 
         public string DispatchId { get; } = dispatchId;
@@ -2018,15 +2089,23 @@ public sealed partial class WorkbenchLoopbackGateway
         public string? InitialModel { get; } = initialModel;
         public string? FormationId { get; } = formationId;
         public string? TaskId { get; } = taskId;
-        public string? AttemptId { get; } = attemptId;
+        public string? AttemptId { get; set; } = attemptId;
+        public string? ParentTaskId { get; init; }
+        public string? PreviousAttemptId { get; init; }
+        public string? ParentTurnId { get; init; }
+        public string WorkspaceId { get; init; } = string.Empty;
+        public string RequestKey { get; init; } = string.Empty;
+        public string Fingerprint { get; init; } = string.Empty;
+        public string? TaskCardJson { get; init; }
+        public string? Prompt { get; init; }
+        public bool CancelRequested { get; set; }
         public DateTimeOffset StartedAtUtc { get; } = startedAtUtc;
         public DateTimeOffset? CompletedAtUtc
         {
             get { lock (_gate) return _completedAtUtc; }
         }
-        public CancellationTokenSource Cts { get; } = new();
-        public TaskCompletionSource CompletionTcs { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public Task CompletionTask => CompletionTcs.Task;
+        [JsonIgnore] public TaskCompletionSource CompletionTcs { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        [JsonIgnore] public Task CompletionTask => CompletionTcs.Task;
 
         public void MarkTerminal(string state, DateTimeOffset completedAtUtc, string? output, string? error, string? model)
         {
@@ -2086,9 +2165,7 @@ public sealed partial class WorkbenchLoopbackGateway
     }
 
     private static bool IsFormationProposalToolCall(AgentToolCallRecord call) =>
-        string.Equals(call.ToolName, "formation__propose", StringComparison.OrdinalIgnoreCase)
-        || (!string.IsNullOrWhiteSpace(call.ResultSummary)
-            && call.ResultSummary.Contains("[FORMATION_PROPOSAL]", StringComparison.Ordinal));
+        string.Equals(call.ToolName, "formation__propose", StringComparison.OrdinalIgnoreCase);
 
     private FormationProposalRecord? HandleFormationProposalToolCallLocked(
         string seatId,
@@ -2177,7 +2254,7 @@ public sealed partial class WorkbenchLoopbackGateway
                 proposal.Theme,
                 proposal.Requirement,
                 memberSpecs,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken, ProposalCreateRequestId(proposal), Conflict).ConfigureAwait(false);
 
             proposal.FormationRunId = outcome.FormationId;
             proposal.GroupId = outcome.Group.Id;
@@ -2224,6 +2301,10 @@ public sealed partial class WorkbenchLoopbackGateway
             }
         }
     }
+
+    private static string ProposalCreateRequestId(FormationProposalRecord proposal) =>
+        "proposal-" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new[] { proposal.SeatId, proposal.ItemId }))));
 
     private async Task<object> ResolveFormationProposalAsync(
         string seatId,
@@ -2325,7 +2406,7 @@ public sealed partial class WorkbenchLoopbackGateway
                 effectiveTheme,
                 effectiveRequirement,
                 memberSpecs,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken, ProposalCreateRequestId(proposal), Conflict).ConfigureAwait(false);
 
             proposal.Resolved = true;
             proposal.Decision = "approve";

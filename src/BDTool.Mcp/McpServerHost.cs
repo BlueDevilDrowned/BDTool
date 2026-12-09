@@ -38,6 +38,7 @@ internal static class McpServerHost
             command.Domains,
             holderId);
         var resources = new McpResources(runtime.Catalog, invoker, session);
+        var subagents = McpWorkbenchSubagents.FromEnvironment(runtime.ProjectPath);
 
         var builder = Host.CreateApplicationBuilder(Array.Empty<string>());
         builder.Logging.ClearProviders();
@@ -46,7 +47,9 @@ internal static class McpServerHost
             .AddMcpServer(options =>
             {
                 options.ServerInfo = new Implementation { Name = "BDTool", Version = new BDToolCompositionOptions().AppVersion };
-                options.ServerInstructions = "BDTool exposes only catalog operations. Use operation IDs as tool names and pass the catalog input schema directly.";
+                options.ServerInstructions = subagents is null
+                    ? "BDTool exposes only catalog operations. Use operation IDs as tool names and pass the catalog input schema directly."
+                    : "Use subagent__dispatch/status/wait/cancel for Workbench-managed delegated tasks. Other tools use catalog operation IDs.";
             })
             .WithStdioServerTransport()
             .WithMessageFilters(filters => filters.AddOutgoingFilter(next => async (message, token) =>
@@ -66,11 +69,15 @@ internal static class McpServerHost
                     await next(message, token).ConfigureAwait(false);
                 }
             }))
-            .WithListToolsHandler((_, _) => ValueTask.FromResult(
-                McpToolCatalog.CreateList(runtime.Catalog, command.Profile, command.Domains)))
+            .WithListToolsHandler((_, _) =>
+            {
+                var catalog = McpToolCatalog.CreateList(runtime.Catalog, command.Profile, command.Domains);
+                return ValueTask.FromResult(subagents?.IncludeTools(catalog) ?? catalog);
+            })
             .WithCallToolHandler(async (request, token) =>
             {
                 var parameters = request.Params ?? throw new ArgumentException("MCP 工具调用缺少参数。");
+                if (subagents?.Handles(parameters.Name) == true) return await subagents.InvokeAsync(parameters, token);
                 return await invoker.InvokeAsync(parameters, token, candidate => request.Items[CandidateKey] = candidate).ConfigureAwait(false);
             })
             .WithListResourcesHandler((_, _) => ValueTask.FromResult(McpResources.List()))

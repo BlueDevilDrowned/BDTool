@@ -95,6 +95,12 @@ public sealed class OpenCodeAcpAdapter
             startInfo.Environment["OPENCODE_API_KEY"] = apiKey;
         }
 
+        await using var bridge = DirectLlmAgentRunner.HasScopedSubagentBridge && !string.IsNullOrWhiteSpace(session.ProjectPath)
+            && string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(session.ProjectPath)),
+                Path.TrimEndingDirectorySeparator(Path.GetFullPath(effectiveProjectPath)),
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)
+            ? new WorkbenchSubagentChannel(effectiveProjectPath, cancellationToken) : null;
+        bridge?.ConfigureOpenCode(startInfo);
         using var process = Process.Start(startInfo)
             ?? throw new InvalidOperationException("Failed to start opencode acp process.");
 
@@ -114,7 +120,7 @@ public sealed class OpenCodeAcpAdapter
             {
             }
 
-            var mcpServers = BuildMcpServersNode(mcpDll, effectiveProjectPath, providerId);
+            var mcpServers = BuildMcpServersNode(mcpDll, effectiveProjectPath, providerId, bridge);
 
             if (!string.IsNullOrWhiteSpace(session.ExternalThreadId))
             {
@@ -191,6 +197,7 @@ public sealed class OpenCodeAcpAdapter
             }
 
             session.ExternalThreadId = activeSessionId;
+            bridge?.BindSession(activeSessionId);
 
             assistantMessage.ModelId = await ApplyModelAsync(process.StandardInput, process.StandardOutput,
                 nextId++, activeSessionId, sessionOptions, requestedModel, cancellationToken).ConfigureAwait(false);
@@ -608,7 +615,7 @@ public sealed class OpenCodeAcpAdapter
             cancellationToken).ConfigureAwait(false);
     }
 
-    private static JsonArray BuildMcpServersNode(string mcpDll, string projectPath, string providerId) =>
+    private static JsonArray BuildMcpServersNode(string mcpDll, string projectPath, string providerId, WorkbenchSubagentChannel? bridge) =>
     [
         new JsonObject
         {
@@ -623,7 +630,9 @@ public sealed class OpenCodeAcpAdapter
                 "--editor-provider",
                 providerId
             },
-            ["env"] = new JsonArray()
+            ["env"] = bridge is null ? new JsonArray() : new JsonArray(
+                new JsonObject { ["name"] = WorkbenchSubagentChannel.PortVariable, ["value"] = bridge.Port.ToString(System.Globalization.CultureInfo.InvariantCulture) },
+                new JsonObject { ["name"] = WorkbenchSubagentChannel.KeyFileVariable, ["value"] = bridge.KeyFile })
         }
     ];
 
@@ -827,7 +836,8 @@ public sealed class OpenCodeAcpAdapter
                     double? costUsd = null;
                     if (update.TryGetProperty("cost", out var costEl)
                         && costEl.ValueKind == JsonValueKind.Object
-                        && TryReadDouble(costEl, "amount", out var amount))
+                        && string.Equals(GetString(costEl, "currency"), "USD", StringComparison.OrdinalIgnoreCase)
+                        && TryReadDouble(costEl, "amount", out var amount) && double.IsFinite(amount) && amount >= 0)
                     {
                         costUsd = amount;
                     }
@@ -882,7 +892,7 @@ public sealed class OpenCodeAcpAdapter
         }
     }
 
-    private static void ApplyPromptResultUsage(
+    internal static void ApplyPromptResultUsage(
         AgentSessionRecord session,
         string turnId,
         AgentMessageRecord assistantMessage,
@@ -894,25 +904,26 @@ public sealed class OpenCodeAcpAdapter
             return;
         }
 
-        var inputTokens = TryReadInt32(usageEl, "inputTokens", out var it)
-            || TryReadInt32(usageEl, "input_tokens", out it)
-            ? it
-            : 0;
-        var outputTokens = TryReadInt32(usageEl, "outputTokens", out var ot)
-            || TryReadInt32(usageEl, "output_tokens", out ot)
-            ? ot
-            : 0;
-        var totalTokens = TryReadInt32(usageEl, "totalTokens", out var tt)
-            || TryReadInt32(usageEl, "total_tokens", out tt)
-            ? tt
-            : inputTokens + outputTokens;
-
-        if (inputTokens <= 0 && outputTokens <= 0 && totalTokens <= 0)
+        int? Count(string camel, string snake) =>
+            (TryReadInt32(usageEl, camel, out var n) || TryReadInt32(usageEl, snake, out n)) && n >= 0 ? n : null;
+        var reportedInput = Count("inputTokens", "input_tokens");
+        var reportedOutput = Count("outputTokens", "output_tokens");
+        var reportedTotal = Count("totalTokens", "total_tokens");
+        if (reportedInput is null && reportedOutput is null && reportedTotal is null)
         {
             return;
         }
 
         var existing = assistantMessage.Usage;
+        var inputTokens = reportedInput ?? 0;
+        var outputTokens = reportedOutput ?? 0;
+        var totalTokens = reportedTotal ?? (int)Math.Min(int.MaxValue, (long)inputTokens + outputTokens);
+        if (assistantMessage.TurnEvidence is { } evidence)
+        {
+            evidence.ReportedInputTokens = reportedInput;
+            evidence.ReportedOutputTokens = reportedOutput;
+            evidence.ReportedTotalTokens = reportedTotal;
+        }
         var windowTokens = existing?.WindowTokens;
         var usedTokens = existing is { UsedTokens: > 0 } ? existing.UsedTokens : totalTokens;
         var usedPct = windowTokens is > 0
@@ -921,6 +932,9 @@ public sealed class OpenCodeAcpAdapter
 
         var usage = new AgentContextUsage
         {
+            ReportedInputTokens = reportedInput,
+            ReportedOutputTokens = reportedOutput,
+            ReportedTotalTokens = reportedTotal,
             UsedTokens = usedTokens,
             InputTokens = inputTokens > 0 ? inputTokens : (existing?.InputTokens ?? 0),
             OutputTokens = outputTokens > 0 ? outputTokens : (existing?.OutputTokens ?? 0),

@@ -116,6 +116,8 @@ namespace BDTool.Contracts.Formation
         public string SessionId { get; set; } = string.Empty;
         public string State { get; set; } = AttemptStates.Dispatching;
         public string InitialState { get; set; } = string.Empty;
+        public List<FormationFileFingerprint> InputFingerprints { get; set; } = new();
+        public string? StartRequestId { get; set; }
         public string DispatchId { get; set; } = string.Empty;
         public string ActorKind { get; set; } = FormationActorKinds.Human;
         public string ActorId { get; set; } = string.Empty;
@@ -164,6 +166,7 @@ namespace BDTool.Contracts.Formation
         public string ActorId { get; set; } = string.Empty;
         public string ReviewerSeatId { get; set; } = string.Empty;
         public bool Passed { get; set; }
+        public FormationEvidenceVerificationData? EvidenceVerification { get; set; }
         public List<FormationReviewIssueData> Issues { get; set; } =
             new List<FormationReviewIssueData>();
         public List<string> MissingEvidence { get; set; } = new List<string>();

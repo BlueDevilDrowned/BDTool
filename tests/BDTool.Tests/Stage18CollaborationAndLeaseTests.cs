@@ -95,6 +95,23 @@ public sealed class Stage18CollaborationAndLeaseTests : IDisposable
         Assert.Equal(OperationStatus.Failed, conflictRes.Status);
         Assert.True(conflictRes.Data.ConflictDetected);
 
+        // The first lease is an independent precondition check. Release it before
+        // the formation workflow acquires its task-bound lease.
+        var initialReleaseRes = Assert.IsType<OperationResult<WorkspaceLeaseData>>(
+            await runtime.Gateway.ExecuteAsync(new OperationRequest
+            {
+                OperationId = CapabilityIds.WorkspaceLease,
+                ProjectPath = _projectDir,
+                InputJson = JsonSerializer.Serialize(new
+                {
+                    action = "release",
+                    relativePath = "Assets/Scripts/PlayerJump.cs",
+                    holderId = "executor-1",
+                    dryRun = false
+                })
+            }, NewActivity("lease-release-before-formation"), CancellationToken.None));
+        Assert.Equal(OperationStatus.Completed, initialReleaseRes.Status);
+
         // 2. Create formation + seats + task, then drive claim -> submit -> review -> review-bundle via Stage 18 operations
         var formation = new FileFormationService(_projectDir);
         const string formationId = "fmt-stage18-e2e";

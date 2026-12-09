@@ -24,7 +24,7 @@ using BDTool.Tests.Support;
 
 namespace BDTool.Tests;
 
-public sealed class Stage28FormationBindingAndParallelTests : IDisposable
+public sealed partial class Stage28FormationBindingAndParallelTests : IDisposable
 {
     private readonly string _rootDir;
     private readonly string _dataDir;
@@ -339,6 +339,12 @@ public sealed class Stage28FormationBindingAndParallelTests : IDisposable
             }));
         Assert.Equal(HttpStatusCode.OK, patchExecRes.StatusCode);
 
+        // This fixture authorizes unattended writes within the bound formation scope. The
+        // executor's full permission alone must not elevate its caller's permission.
+        using var authorizeCaller = await http.PatchAsync($"/api/v1/seats/{Uri.EscapeDataString(coordSeatId)}",
+            JsonBody(new { permissionMode = "full" }));
+        Assert.Equal(HttpStatusCode.OK, authorizeCaller.StatusCode);
+
         // Send coordinator turn
         var msgRes = await http.PostAsync($"/api/v1/seats/{Uri.EscapeDataString(coordSeatId)}/messages", JsonBody(new
         {
@@ -381,6 +387,16 @@ public sealed class Stage28FormationBindingAndParallelTests : IDisposable
         Assert.Equal(execWorkbenchSeatId, attempt.SessionId);
         Assert.Equal(dispatchId, attempt.DispatchId);
         Assert.Equal(FormationTaskStates.Running, attempt.InitialState);
+
+        // Hand the shared script scope back before the next formation claims it.
+        var nativeSubmit = await runtime.Gateway.ExecuteAsync(new OperationRequest
+        {
+            OperationId = CapabilityIds.FormationTaskSubmit,
+            ProjectPath = _projectDir,
+            InputJson = JsonSerializer.Serialize(new { formationId, taskId, seatId = "exec-1", summary = "PlayerMove.cs written",
+                changedPaths = new[] { "Assets/Scripts/PlayerMove.cs" }, dryRun = false })
+        }, NewActivity("native-submit"), CancellationToken.None);
+        Assert.Equal(OperationStatus.Completed, nativeSubmit.Status);
 
         // Verify task.claimed trace immutability on Manual claim -> submit
         const string manualFmtId = "fmt-trace-imm";

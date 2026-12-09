@@ -548,6 +548,7 @@ details:not([open]) > summary > .group-chevron { transform: rotate(-90deg); }
 .subagent-header .agent-mark { width: 17px; height: 17px; font-size: 8px; }
 .subagent-header strong { flex: 1; min-width: 0; font-size: 11px; font-weight: 570; }
 .subagent-action { display: block; color: var(--dim); font-size: 10px; font-weight: 400; }
+.subagent-header .subagent-action { white-space: normal; overflow-wrap: anywhere; }
 .subagent-header time, .subagent-header .elapsed { flex: none; color: var(--dim); font-size: 10px; font-variant-numeric: tabular-nums; }
 .subagent-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; color: var(--muted); font-size: 10px; }
 .subagent-state { padding: 1px 5px; border-radius: 10px; background: var(--surface); }

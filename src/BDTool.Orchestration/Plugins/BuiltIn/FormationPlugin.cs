@@ -3,12 +3,14 @@ using System.Text;
 using System.Text.Json;
 using BDTool.Contracts;
 using BDTool.Contracts.Activity;
+using BDTool.Contracts.Errors;
 using BDTool.Contracts.Formation;
 using BDTool.Contracts.Gateway;
 using BDTool.Contracts.Operations;
 using BDTool.Contracts.Plugins;
 using BDTool.Contracts.Providers;
 using BDTool.Contracts.Workbench;
+using BDTool.Core.Formation;
 using BDTool.Orchestration.Workbench;
 
 namespace BDTool.Orchestration.Plugins.BuiltIn;
@@ -43,6 +45,30 @@ public sealed class FormationPlugin : IWorkbenchPlugin
         var method = ctx.Method;
         switch (ctx.SubParts)
         {
+            case ["formations"] when method == "GET" && ctx.Query["requestId"] is { } requestId:
+                var workspace = ctx.Host.RequireWorkspace(ctx.Query["workspaceId"] ?? throw ctx.BadRequest("workspaceId 不能为空"));
+                var key = ValidateCreateRequestId(ctx, requestId);
+                var runIdForRequest = FormationIdentity.FromCreateRequestId(key);
+                var service = ctx.Host.ResolveWorkspaceServices(workspace.Id).Formation;
+                var result = await service.GetFormationAsync(runIdForRequest, includeReceipts: true, cancellationToken).ConfigureAwait(false);
+                if (result.Status != OperationStatus.Completed)
+                {
+                    var error = result.Errors.FirstOrDefault();
+                    throw error?.Code == ErrorCodes.NotFound ? ctx.NotFound("未找到创建回执") : new InvalidOperationException(error?.Message ?? "回查编队失败");
+                }
+                if (!result.Data.RequestReceipts.TryGetValue(key, out var receipt) || receipt.Command != FormationRequestCommands.Create)
+                {
+                    throw ctx.NotFound("未找到创建回执");
+                }
+                var group = ctx.Host.WorkspaceStore.ListGroups().FirstOrDefault(g => g.WorkspaceId == workspace.Id && g.FormationRunId == runIdForRequest);
+                var seats = group is null ? [] : ctx.Host.WorkspaceStore.ListSeats(group.Id);
+                // Create is durable before sessions and seats are bound. Only the last successful
+                // add-seat records this marker. It does not attest to coordinator startup.
+                var bound = result.Data.RequestReceipts.ContainsKey(LastSeatRequestId(runIdForRequest)) && group is not null
+                    && seats.Count > 0 && seats.Select(s => s.Id).ToHashSet(StringComparer.Ordinal).SetEquals(result.Data.Seats.Select(s => s.SessionId));
+                return new PluginRouteResult(200, new { workspaceId = workspace.Id, runId = runIdForRequest, receipt,
+                    result = bound ? BuildFormationResponsePayload(ctx.Host, runIdForRequest, group!) : null });
+
             case ["formations"] when method == "GET":
                 return new PluginRouteResult(200, await ListFormationsSummaryAsync(ctx.Host, cancellationToken).ConfigureAwait(false));
 
@@ -207,9 +233,20 @@ public sealed class FormationPlugin : IWorkbenchPlugin
             }
         }
 
-        var outcome = await CreateFormationCoreAsync(host, workspaceId, theme, requirement, members, cancellationToken).ConfigureAwait(false);
+        var requestId = PluginHttpContext.Field(body, "requestId").ValueKind == JsonValueKind.Undefined
+            ? null : ValidateCreateRequestId(ctx, ctx.RequiredText(body, "requestId"));
+        var outcome = await CreateFormationCoreAsync(host, workspaceId, theme, requirement, members, cancellationToken, requestId, ctx.Conflict).ConfigureAwait(false);
         return outcome.Payload;
     }
+
+    private static string ValidateCreateRequestId(PluginHttpContext ctx, string value)
+    {
+        if (string.IsNullOrWhiteSpace(value) || value.Length > 256 || value.IndexOfAny(['\r', '\n', '\0']) >= 0)
+            throw ctx.BadRequest("requestId 必须是 1..256 位非空字符串，不能含换行或空字符");
+        return value;
+    }
+
+    private static string LastSeatRequestId(string formationId) => "workbench-bound-" + formationId;
 
     internal static async Task<FormationCreateOutcome> CreateFormationCoreAsync(
         IPluginHostContext host,
@@ -217,23 +254,34 @@ public sealed class FormationPlugin : IWorkbenchPlugin
         string? theme,
         string? requirement,
         IReadOnlyList<FormationMemberSpec>? requestedMembers,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? requestId = null,
+        Func<string, Exception>? conflict = null)
     {
         var workspace = host.RequireWorkspace(workspaceId);
         var services = host.ResolveWorkspaceServices(workspaceId);
         var objective = !string.IsNullOrWhiteSpace(theme) ? theme.Trim() : (!string.IsNullOrWhiteSpace(requirement) ? requirement.Trim() : "协作编队");
-        var formationId = "fmt-" + Guid.NewGuid().ToString("N")[..12];
+        requestId ??= "req-" + Guid.NewGuid().ToString("N");
+        var formationId = FormationIdentity.FromCreateRequestId(requestId);
 
         var createRes = await services.Formation.CreateFormationAsync(new CreateFormationRequest
         {
             FormationId = formationId,
             Objective = objective,
-            RequestId = "req-" + Guid.NewGuid().ToString("N")[..12]
+            RequestId = requestId
         }, cancellationToken).ConfigureAwait(false);
 
         if (createRes.Status != OperationStatus.Completed)
         {
+            var error = createRes.Errors.FirstOrDefault();
+            if (conflict is not null && error?.Code == ErrorCodes.PreconditionFailed && error.Details.GetValueOrDefault("field") == "formationId")
+                throw conflict(error.Message);
             throw new InvalidOperationException(createRes.Errors.FirstOrDefault()?.Message ?? "创建编队失败");
+        }
+        if (createRes.Data.Replayed)
+        {
+            const string message = "此 requestId 已有编队创建回执，请按原请求回查";
+            throw conflict?.Invoke(message) ?? new InvalidOperationException(message);
         }
 
         var members = requestedMembers is { Count: > 0 }
@@ -318,7 +366,7 @@ public sealed class FormationPlugin : IWorkbenchPlugin
             var seat = seats[i];
             var role = members[i].Role;
             var coreRole = MapToCoreSeatRole(role);
-            await services.Formation.AddSeatAsync(new AddSeatRequest
+            var seatResult = await services.Formation.AddSeatAsync(new AddSeatRequest
             {
                 FormationId = formationId,
                 SeatId = $"{role}-{i + 1}",
@@ -330,8 +378,10 @@ public sealed class FormationPlugin : IWorkbenchPlugin
                 Access = WorkspaceAccesses.Read,
                 SubagentMax = 0,
                 SessionId = seat.Id,
-                RequestId = $"req-seat-{i + 1}-{Guid.NewGuid().ToString("N")[..8]}"
+                RequestId = i == seats.Count - 1 ? LastSeatRequestId(formationId) : $"req-seat-{i + 1}-{Guid.NewGuid().ToString("N")[..8]}"
             }, cancellationToken).ConfigureAwait(false);
+            if (seatResult.Status != OperationStatus.Completed)
+                throw new InvalidOperationException($"编队 {formationId} 席位 {role}-{i + 1} 未绑定：{seatResult.Errors.FirstOrDefault()?.Message}");
         }
 
         string? startupError = null;
@@ -348,6 +398,7 @@ public sealed class FormationPlugin : IWorkbenchPlugin
 
         var payload = new
         {
+            requestId,
             formation = new
             {
                 runId = formationId,

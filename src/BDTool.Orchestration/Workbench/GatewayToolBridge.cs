@@ -220,7 +220,8 @@ public sealed class GatewayToolBridge
                 && d.Implemented
                 && !string.IsNullOrWhiteSpace(d.Id)
                 && OperationProfilePolicy.MatchesProfile(d, _profile)
-                && MatchesToolBridgeContext(d.Id, context))
+                && (DispatchReadScope.Current.Value is { } scope
+                    ? scope.AllowsTool(ToToolName(d.Id)) : MatchesToolBridgeContext(d.Id, context)))
             .OrderBy(GetPriorityScore)
             .ThenBy(d => d.Id, StringComparer.Ordinal)
             .Take(_maxTools);
@@ -552,7 +553,14 @@ public sealed class GatewayToolBridge
         OperationResult result;
         try
         {
-            result = await _gateway.ExecuteAsync(request, activity, cancellationToken).ConfigureAwait(false);
+            if (DispatchReadScope.Current.Value is { } scope)
+                result = await scope.ExecuteAsync(operationId, projectPath, inputJson, scopedJson =>
+                {
+                    request.InputJson = scopedJson;
+                    return _gateway.ExecuteAsync(request, activity, cancellationToken);
+                }, cancellationToken).ConfigureAwait(false);
+            else
+                result = await _gateway.ExecuteAsync(request, activity, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {

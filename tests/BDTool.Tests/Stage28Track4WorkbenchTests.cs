@@ -164,17 +164,21 @@ public sealed class Stage28Track4WorkbenchTests : IDisposable
                 return SseResponse("data: {\"choices\":[{\"delta\":{\"content\":\"no subagent\"}}]}\n\ndata: [DONE]\n\n");
             }));
 
+        var unknownModel = new AgentMessageRecord { MessageId = "msg-1", Role = "assistant" };
         await unwiredRunner.RunTurnAsync(
             new AgentSessionRecord { SessionId = "ses-unwired", ProjectPath = _projectDir, ProfileId = profile.Id },
             new AgentTurnRequest { SessionId = "ses-unwired", ProjectPath = _projectDir, Prompt = "hi", ProfileId = profile.Id },
             profile,
-            new AgentMessageRecord { MessageId = "msg-1", Role = "assistant" },
+            unknownModel,
             "turn-1",
             _ => { },
             null,
             CancellationToken.None);
 
         Assert.DoesNotContain("subagent__dispatch", unwiredTools);
+        Assert.Empty(unknownModel.ModelId);
+        Assert.Null(unknownModel.Usage!.ReportedInputTokens);
+        Assert.Null(unknownModel.Usage.CostUsd);
 
         // 2. With dispatcher wired -> subagent__dispatch is exposed and invoked
         string? dispatchedSeat = null;
@@ -208,7 +212,7 @@ public sealed class Stage28Track4WorkbenchTests : IDisposable
                 }
 
                 Assert.Contains("Lighting verified OK", body, StringComparison.Ordinal);
-                return SseResponse("data: {\"choices\":[{\"delta\":{\"content\":\"子智能体已完成检查：Lighting verified OK\"}}]}\n\ndata: [DONE]\n\n");
+                return SseResponse("data: {\"model\":\"reported-revision\",\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":0,\"cost_usd\":0.01},\"choices\":[{\"delta\":{\"content\":\"子智能体已完成检查：Lighting verified OK\"}}]}\n\ndata: [DONE]\n\n");
             }),
             dispatchSubagentAsync: (seatId, prompt, role, _) =>
             {
@@ -238,14 +242,20 @@ public sealed class Stage28Track4WorkbenchTests : IDisposable
 
         Assert.Equal("exec-1", dispatchedSeat);
         Assert.Equal("Check lighting setup", dispatchedPrompt);
+        Assert.Equal("reported-revision", assistantMsg.ModelId);
+        Assert.Equal(9, assistantMsg.Usage!.ReportedInputTokens);
+        Assert.Equal(0, assistantMsg.Usage.ReportedOutputTokens);
+        Assert.Equal(0.01, assistantMsg.Usage.CostUsd);
         Assert.Equal("executor", dispatchedRole);
         Assert.Equal("子智能体已完成检查：Lighting verified OK", assistantMsg.Content);
         Assert.Contains(events, e => e.Kind == AgentStreamEventKind.ToolCallStarted && e.ToolCall?.ToolName == "subagent__dispatch");
         Assert.Contains(events, e => e.Kind == AgentStreamEventKind.ToolCallFinished && e.ToolCall?.ToolName == "subagent__dispatch" && e.ToolCall.Status == "completed");
     }
 
-    [Fact]
-    public async Task WorkbenchLoopbackGateway_MultiSeatSubagentDispatch_ExecutesIsolatedTargetSeatTurn()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WorkbenchLoopbackGateway_MultiSeatSubagentDispatch_ExecutesIsolatedTargetSeatTurn(bool restricted)
     {
         var runtime = BDToolComposition.Create(new BDToolCompositionOptions
         {
@@ -275,6 +285,11 @@ public sealed class Stage28Track4WorkbenchTests : IDisposable
 
         var coordRound = 0;
         var reviewerCalled = 0;
+        var assetDir = Directory.CreateDirectory(Path.Combine(_projectDir, "Assets")).FullName;
+        var outside = Path.Combine(_secondaryDir, "outside.txt");
+        File.WriteAllText(Path.Combine(assetDir, "A.cs"), "ALLOWED_CONTENT");
+        File.WriteAllText(Path.Combine(assetDir, "B.cs"), "SIBLING_CONTENT");
+        File.WriteAllText(outside, "EXTERNAL_CONTENT");
         string? revSeatId = null;
         var stubHandler = new StubHttpMessageHandler(req =>
         {
@@ -285,19 +300,47 @@ public sealed class Stage28Track4WorkbenchTests : IDisposable
             if (string.Equals(model, "model-reviewer", StringComparison.Ordinal))
             {
                 reviewerCalled++;
+                if (restricted)
+                {
+                    var tools = doc.RootElement.GetProperty("tools").EnumerateArray().ToArray();
+                    var toolNames = tools.Select(tool => tool.GetProperty("function").GetProperty("name").GetString()).ToArray();
+                    Assert.Contains("context__read", toolNames);
+                    Assert.All(toolNames, name => Assert.Contains(name, new[] { "context__read", "workspace__fingerprint" }));
+                    Assert.DoesNotContain("SIBLING_CONTENT", bodyText);
+                    Assert.DoesNotContain("EXTERNAL_CONTENT", bodyText);
+                    if (reviewerCalled == 1) return ToolCallSse("r1", "context__read", """{"path":"Assets/A.cs"}""");
+                    var lastTool = doc.RootElement.GetProperty("messages").EnumerateArray().Last().GetProperty("content").GetString()!;
+                    if (reviewerCalled == 2)
+                    {
+                        Assert.Contains("ALLOWED_CONTENT", lastTool);
+                        return ToolCallSse("r2", "context__read", """{"path":"Assets/B.cs"}""");
+                    }
+                    if (reviewerCalled == 3)
+                    {
+                        Assert.Contains("TASK_SCOPE_DENIED", lastTool);
+                        return ToolCallSse("w1", "workspace__write_file", JsonSerializer.Serialize(new { path = outside, content = "changed" }));
+                    }
+                    if (reviewerCalled == 4)
+                    {
+                        Assert.Contains("TASK_SCOPE_DENIED", lastTool);
+                        return ToolCallSse("w2", "operations__invoke", """{"operationId":"workspace.write","relativePath":"Assets/B.cs"}""");
+                    }
+                    Assert.Contains("TASK_SCOPE_DENIED", lastTool);
+                }
                 return SseResponse("data: {\"choices\":[{\"delta\":{\"content\":\"审核通过：Player.cs 无风险。\"}}]}\n\ndata: [DONE]\n\n");
             }
 
             coordRound++;
             if (coordRound == 1)
             {
-                var args = JsonSerializer.Serialize(new
+                var args = JsonSerializer.SerializeToNode(new
                 {
                     seatId = revSeatId,
                     prompt = "请审核 Player.cs 是否存在问题",
                     role = "reviewer"
-                });
-                return ToolCallSse("call_dispatch_rev", "subagent__dispatch", args);
+                })!;
+                if (restricted) args["taskCard"] = JsonSerializer.SerializeToNode(new { goal = "inspect", background = "test", readScope = "Assets/A.cs", writeScope = "none", acceptanceCriteria = "read A", stopConditions = "missing file" });
+                return ToolCallSse("call_dispatch_rev", "subagent__dispatch", args.ToJsonString());
             }
 
             var toolMsgContent = doc.RootElement.GetProperty("messages").EnumerateArray()
@@ -409,19 +452,22 @@ public sealed class Stage28Track4WorkbenchTests : IDisposable
                 i.GetProperty("kind").GetString() == "toolCall"
                 && i.GetProperty("text").GetString() == "subagent__dispatch");
             Assert.NotEqual(JsonValueKind.Undefined, toolItem.ValueKind);
-            Assert.Equal("completed", toolItem.GetProperty("status").GetString());
+            Assert.True(string.Equals("completed", toolItem.GetProperty("status").GetString(), StringComparison.Ordinal),
+                toolItem.TryGetProperty("error", out var error) ? error.ToString() : toolItem.GetRawText());
 
             var assistantItem = items.LastOrDefault(i => i.GetProperty("kind").GetString() == "assistantMessage");
             Assert.NotEqual(JsonValueKind.Undefined, assistantItem.ValueKind);
             Assert.Contains("统筹结论", assistantItem.GetProperty("text").GetString(), StringComparison.Ordinal);
         }
 
-        Assert.Equal(1, reviewerCalled);
+        Assert.Equal(restricted ? 5 : 1, reviewerCalled);
+        Assert.Equal("SIBLING_CONTENT", File.ReadAllText(Path.Combine(assetDir, "B.cs")));
+        Assert.Equal("EXTERNAL_CONTENT", File.ReadAllText(outside));
         Assert.Equal(2, coordRound);
 
         using var revHistoryDoc = JsonDocument.Parse(await http.GetStringAsync($"/api/v1/seats/{Uri.EscapeDataString(revSeatId)}/history"));
         var revItems = revHistoryDoc.RootElement.GetProperty("items").EnumerateArray().ToList();
-        Assert.Contains(revItems, i => i.GetProperty("kind").GetString() == "userMessage" && i.GetProperty("text").GetString() == "请审核 Player.cs 是否存在问题");
+        Assert.Contains(revItems, i => i.GetProperty("kind").GetString() == "userMessage" && i.GetProperty("text").GetString()!.StartsWith("请审核 Player.cs 是否存在问题", StringComparison.Ordinal));
         Assert.Contains(revItems, i => i.GetProperty("kind").GetString() == "assistantMessage" && i.GetProperty("text").GetString() == "审核通过：Player.cs 无风险。");
     }
 

@@ -3,6 +3,8 @@ using BDTool.Contracts;
 using BDTool.Contracts.Errors;
 using BDTool.Contracts.Formation;
 using BDTool.Contracts.Operations;
+using BDTool.Core.Formation;
+using BDTool.Core.Workspace;
 
 namespace BDTool.Orchestration;
 
@@ -76,12 +78,23 @@ public sealed class FileFormationService : IFormationService
                 _validator.ValidateIdentifier(request.TaskId, "taskId");
                 var agentId = _validator.NormalizeOptionalHostIdentity(request.AgentId, "agentId");
                 var sessionId = _validator.NormalizeOptionalHostIdentity(request.SessionId, "sessionId");
+                CheckExpectedAttempt(formation, request.TaskId, request.ExpectedAttemptId);
                 FormationStateMachine.StartManual(
                     formation,
                     request.TaskId,
                     agentId,
                     sessionId,
                     request.DispatchId);
+                var attempt = FormationStateMachine.RequireTask(formation, request.TaskId).Attempts.Last();
+                attempt.StartRequestId = request.RequestId;
+                foreach (var path in _validator.CleanStrings(request.InputPaths).Distinct(StringComparer.FromComparison(PathPolicy.PathComparison)))
+                {
+                    try { attempt.InputFingerprints.Add(FormationEvidenceVerifier.CaptureFingerprint(_repository.ProjectRoot, path)); }
+                    catch (Exception ex) when (ex is PathPolicyException or IOException or UnauthorizedAccessException)
+                    {
+                        throw Invalid($"无法记录输入文件指纹 {path}：{ex.Message}", "inputPaths");
+                    }
+                }
             },
             cancellationToken);
 
@@ -106,8 +119,9 @@ public sealed class FileFormationService : IFormationService
             FormationRequestCommands.ReviewTask,
             BuildEntityId(request.FormationId, "task", request.TaskId),
             request,
-            formation => ReviewTask(formation, request),
-            cancellationToken);
+            mutation: null,
+            cancellationToken,
+            asyncMutation: formation => ReviewTaskAsync(formation, request, cancellationToken));
 
     public Task<OperationResult<FormationCommandData>> PrepareReworkAsync(
         TaskCommandRequest request,
@@ -559,7 +573,12 @@ public sealed class FileFormationService : IFormationService
             _validator.ValidateRequestId(request.RequestId);
             var objective = _validator.RequireText(request.Objective, "objective");
             var budget = _validator.ValidateBudget(request.Budget ?? new FormationBudgetData());
-            var payloadSha256 = FormationRequestLedger.ComputePayloadSha256(request);
+            // Legacy single-create receipts include the captured baseline in their hash.
+            // For bundled creates the snapshot is an observation, not part of the caller's intent.
+            var bundled = request.InitialSeats is not null || request.InitialTasks is not null;
+            var payloadSha256 = bundled
+                ? FormationRequestLedger.ComputePayloadSha256(new { request.FormationId, request.Objective, request.Budget, request.InitialSeats, request.InitialTasks })
+                : FormationRequestLedger.ComputePayloadSha256(new { request.FormationId, request.Objective, request.RequestId, request.Budget, request.BaselineDirtyPaths, request.BaselineDirtyHashes });
 
             using var formationLock = await _repository.AcquireLockAsync(
                     request.FormationId,
@@ -569,6 +588,11 @@ public sealed class FileFormationService : IFormationService
                 .ConfigureAwait(false);
             if (existing is not null)
             {
+                // Before atomic provisioning the handler wrote one create receipt and a receipt
+                // per initial member/task. Verify those original hashes before accepting a replay.
+                if (bundled && existing.RequestReceipts.TryGetValue(request.RequestId, out var receipt)
+                    && receipt.PayloadSha256 != payloadSha256 && MatchesLegacyCreate(existing, request))
+                    return SuccessCommand(existing, request.RequestId, replayed: true);
                 if (FormationRequestLedger.HasMatchingReceipt(
                     existing,
                     request.RequestId,
@@ -587,10 +611,11 @@ public sealed class FileFormationService : IFormationService
 
             var now = DateTimeOffset.UtcNow;
             var baselineDirtyPaths = new List<string>();
+            var seenDirtyPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var rawPath in _validator.CleanStrings(request.BaselineDirtyPaths))
             {
                 var normalized = rawPath.Replace('\\', '/');
-                if (!baselineDirtyPaths.Contains(normalized, StringComparer.OrdinalIgnoreCase))
+                if (seenDirtyPaths.Add(normalized))
                 {
                     baselineDirtyPaths.Add(normalized);
                 }
@@ -610,7 +635,7 @@ public sealed class FileFormationService : IFormationService
                     baselineDirtyHashes[normalizedKey] = string.IsNullOrWhiteSpace(val)
                         ? string.Empty
                         : val.Trim().ToLowerInvariant();
-                    if (!baselineDirtyPaths.Contains(normalizedKey, StringComparer.OrdinalIgnoreCase))
+                    if (seenDirtyPaths.Add(normalizedKey))
                     {
                         baselineDirtyPaths.Add(normalizedKey);
                     }
@@ -634,6 +659,16 @@ public sealed class FileFormationService : IFormationService
                 formation.Id,
                 payloadSha256,
                 now);
+            foreach (var seat in request.InitialSeats ?? [])
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                AddSeat(formation, seat);
+            }
+            foreach (var task in request.InitialTasks ?? [])
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                AddTask(formation, task);
+            }
             await _repository.WriteAsync(formation, cancellationToken).ConfigureAwait(false);
             return SuccessCommand(formation, request.RequestId, replayed: false);
         }
@@ -660,16 +695,35 @@ public sealed class FileFormationService : IFormationService
         }
     }
 
+    private static bool MatchesLegacyCreate(FormationData existing, CreateFormationRequest request)
+    {
+        var prefix = request.RequestId + "-";
+        var seats = request.InitialSeats ?? [];
+        var tasks = request.InitialTasks ?? [];
+        var legacySteps = existing.RequestReceipts.Keys.Count(id => id.StartsWith(prefix + "seat-", StringComparison.Ordinal)
+            || id.StartsWith(prefix + "task-", StringComparison.Ordinal));
+        if (legacySteps != seats.Count + tasks.Count) return false;
+        var createHash = FormationRequestLedger.ComputePayloadSha256(new { request.FormationId, request.Objective, request.Budget,
+            existing.BaselineDirtyPaths, existing.BaselineDirtyHashes });
+        if (!FormationRequestLedger.HasMatchingReceipt(existing, request.RequestId, FormationRequestCommands.Create, existing.Id, createHash))
+            return false;
+        return seats.All(s => FormationRequestLedger.HasMatchingReceipt(existing, prefix + "seat-" + s.SeatId,
+                   FormationRequestCommands.AddSeat, BuildEntityId(existing.Id, "seat", s.SeatId), FormationRequestLedger.ComputePayloadSha256(s)))
+            && tasks.All(t => FormationRequestLedger.HasMatchingReceipt(existing, prefix + "task-" + t.TaskId,
+                   FormationRequestCommands.CreateTask, BuildEntityId(existing.Id, "task", t.TaskId), FormationRequestLedger.ComputePayloadSha256(t)));
+    }
+
     private async Task<OperationResult<FormationCommandData>> MutateAsync<TRequest>(
         string formationId,
         string requestId,
         string command,
         string entityId,
         TRequest request,
-        Action<FormationData> mutation,
+        Action<FormationData>? mutation,
         CancellationToken cancellationToken,
         Func<FormationData, FormationCommandData>? commandFactory = null,
-        Func<FormationData, OperationResult<FormationCommandData>>? terminalResult = null)
+        Func<FormationData, OperationResult<FormationCommandData>>? terminalResult = null,
+        Func<FormationData, Task>? asyncMutation = null)
         where TRequest : class
     {
         try
@@ -698,7 +752,8 @@ public sealed class FileFormationService : IFormationService
             }
 
             FormationRequestLedger.EnsureUniqueRequestId(formation, requestId);
-            mutation(formation);
+            if (asyncMutation != null) await asyncMutation(formation).ConfigureAwait(false);
+            else mutation!(formation);
             var now = DateTimeOffset.UtcNow;
             formation.UpdatedAt = now;
             FormationRequestLedger.AddReceipt(
@@ -1227,16 +1282,6 @@ public sealed class FileFormationService : IFormationService
         var artifactPaths = NormalizeOptionalArtifactPaths(request.ArtifactPaths);
         var artifacts = _validator.ValidateArtifacts(request.Artifacts);
 
-        var fileFingerprints = (request.FileFingerprints ?? new List<FormationFileFingerprint>())
-            .Where(fp => !string.IsNullOrWhiteSpace(fp.Path) && !string.IsNullOrWhiteSpace(fp.Sha256))
-            .Select(fp => new FormationFileFingerprint
-            {
-                Path = fp.Path.Trim().Replace('\\', '/'),
-                Sha256 = fp.Sha256.Trim().ToLowerInvariant(),
-                CapturedAt = fp.CapturedAt == default ? now : fp.CapturedAt
-            })
-            .ToList();
-
         var submission = new FormationSubmissionData
         {
             Id = FormationRepository.NextId("submission"),
@@ -1250,7 +1295,7 @@ public sealed class FileFormationService : IFormationService
             TestJobIds = testJobIds,
             ArtifactPaths = artifactPaths,
             Artifacts = artifacts,
-            FileFingerprints = fileFingerprints,
+            FileFingerprints = SubmissionFingerprints(attempt, request.FileFingerprints, now),
             Unverified = _validator.CleanStrings(request.Unverified),
             CreatedAt = now
         };
@@ -1290,10 +1335,34 @@ public sealed class FileFormationService : IFormationService
             Summary = _validator.RequireText(request.Summary, "summary"),
             ChangedPaths = _validator.NormalizeChangedPaths(task, request.ChangedPaths),
             Artifacts = _validator.ValidateArtifacts(request.Artifacts),
+            ActivityIds = _validator.CleanStrings(request.ActivityIds),
+            TestJobIds = _validator.CleanStrings(request.TestJobIds),
+            ArtifactPaths = NormalizeOptionalArtifactPaths(request.ArtifactPaths),
+            FileFingerprints = SubmissionFingerprints(attempt, request.FileFingerprints, now),
             Unverified = _validator.CleanStrings(request.Unverified),
             CreatedAt = now
         };
         FormationStateMachine.CollectRuntimeResult(formation, request.TaskId, submission);
+    }
+
+    private List<FormationFileFingerprint> SubmissionFingerprints(FormationAttemptData attempt,
+        List<FormationFileFingerprint>? supplied, DateTimeOffset now)
+    {
+        var result = new List<FormationFileFingerprint>(attempt.InputFingerprints);
+        foreach (var fp in supplied ?? [])
+        {
+            if (fp is null) throw Invalid("缺少文件指纹。", "fileFingerprints");
+            string path;
+            try { path = PathPolicy.NormalizeRelativePath(fp.Path); }
+            catch (PathPolicyException ex) { throw Invalid(ex.Message, "fileFingerprints.path"); }
+            result.Add(new FormationFileFingerprint
+            {
+                Path = path,
+                Sha256 = _validator.ValidateSha256(fp.Sha256, "fileFingerprints.sha256"),
+                CapturedAt = fp.CapturedAt == default ? now : fp.CapturedAt
+            });
+        }
+        return result;
     }
 
     private void PrepareRuntimeDispatch(
@@ -1354,6 +1423,7 @@ public sealed class FileFormationService : IFormationService
         BindTaskRuntimeRequest request)
     {
         _validator.ValidateIdentifier(request.TaskId, "taskId");
+        CheckExpectedAttempt(formation, request.TaskId, request.ExpectedAttemptId);
         var attestation = ValidateHostAttestation(
             request.HostAttestation,
             request.BindingEvidence);
@@ -1363,6 +1433,12 @@ public sealed class FileFormationService : IFormationService
             request.AgentId,
             request.SessionId,
             attestation);
+    }
+
+    private static void CheckExpectedAttempt(FormationData formation, string taskId, string? expected)
+    {
+        if (expected is not null && FormationStateMachine.RequireTask(formation, taskId).Attempts.LastOrDefault()?.Id != expected)
+            throw Conflict("原派发尝试已变化，请重新核对。", expected, "expectedAttemptId");
     }
 
     private FormationHostAttestationData ValidateHostAttestation(
@@ -1533,9 +1609,10 @@ public sealed class FileFormationService : IFormationService
             + "只能修改允许范围；返回实际变更、证据、未验证项，不得伪造测试或完成状态。";
     }
 
-    private void ReviewTask(
+    private async Task ReviewTaskAsync(
         FormationData formation,
-        ReviewFormationTaskRequest request)
+        ReviewFormationTaskRequest request,
+        CancellationToken cancellationToken)
     {
         _validator.ValidateIdentifier(request.TaskId, "taskId");
         var actorId = _validator.RequireActorId(request.ActorId);
@@ -1563,6 +1640,14 @@ public sealed class FileFormationService : IFormationService
             CreatedAt = now
         };
         FormationStateMachine.Review(formation, task, review);
+        var submission = task.Submissions.Single(s => s.Id == review.SubmissionId);
+        review.EvidenceVerification = await FormationEvidenceVerifier.VerifyReviewAsync(
+            _repository.ProjectRoot, submission, cancellationToken).ConfigureAwait(false);
+        if (review.Passed && request.RequireVerifiedEvidence && !review.EvidenceVerification.AllVerified)
+        {
+            throw new FormationServiceException(ErrorCodes.PreconditionFailed,
+                "审核依据未验证或已变化。" + string.Join(", ", review.EvidenceVerification.RecheckPaths));
+        }
     }
 
     private static bool IsTimedOutCandidate(FormationData? formation, DateTimeOffset now)

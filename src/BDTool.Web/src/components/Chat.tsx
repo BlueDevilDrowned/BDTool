@@ -459,14 +459,15 @@ function ProcessSteps({ entries, collapse, active, startedAt, workbench, target,
   const [selection, setSelection] = useState<{ active: boolean; open: boolean }>()
   const [visited, setVisited] = useState(false)
   const id = useId()
-  const open = selection?.active === active ? selection.open : !active && !collapse
+  const delegated = entries.some(({ item }) => item.kind === 'toolCall' && /^subagent__(dispatch|status|wait|cancel)$/i.test(item.tool?.name ?? ''))
+  const open = selection?.active === active ? selection.open : !active && !collapse && !delegated
   const latest = entries.reduce<WorkbenchTranscriptItem | undefined>((current, { item }) => inProgress(item) ? item : current, undefined)
     ?? entries.at(-1)?.item
   const started = Date.parse(startedAt)
   const finished = Date.parse(entries.at(-1)!.item.updatedAt)
   const duration = Math.round((finished - started) / 1_000)
   const label = active ? latest?.kind === 'toolCall' && latest.tool?.name ? `正在调用 · ${latest.tool.name}` : '正在思考'
-    : `已思考并执行 ${entries.length} 步`
+    : delegated ? `委派执行记录 · ${entries.length} 步` : `已思考并执行 ${entries.length} 步`
   return <section className={`process-steps ${active ? 'process-active' : ''}`} aria-label="过程步骤">
     <button type="button" className="process-toggle" aria-controls={id} aria-expanded={open} onClick={() => {
       setVisited(true)

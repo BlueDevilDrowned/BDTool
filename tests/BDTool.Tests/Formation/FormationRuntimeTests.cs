@@ -91,6 +91,10 @@ public sealed class FormationRuntimeTests
                 TaskId = "task-runtime",
                 RequestId = "agent-submit-1",
                 Summary = "Agent 完成只读检查。",
+                ActivityIds = new() { "act-reported" },
+                TestJobIds = new() { "job-reported" },
+                ArtifactPaths = new() { "Assets/report.txt" },
+                FileFingerprints = new() { new() { Path = "Assets/input.txt", Sha256 = new string('1', 64) } },
                 Unverified = new List<string> { "未运行性能测量" },
                 HostResult = HostResult("agent-real-1")
             },
@@ -102,6 +106,16 @@ public sealed class FormationRuntimeTests
         Assert.Equal("agent-real-1", submission.AttributedAgentId);
         Assert.NotNull(submission.HostResult);
         Assert.Equal(FormationTaskStates.Submitted, submitted.Data.Formation.Tasks[0].State);
+
+        Assert.Equal("act-reported", Assert.Single(submission.ActivityIds));
+        Assert.Equal("job-reported", Assert.Single(submission.TestJobIds));
+        Assert.Equal("Assets/report.txt", Assert.Single(submission.ArtifactPaths));
+        Assert.Equal("Assets/input.txt", Assert.Single(submission.FileFingerprints).Path);
+        AssertFailed(await service.ReviewTaskAsync(new ReviewFormationTaskRequest
+        {
+            FormationId = "formation-runtime", TaskId = "task-runtime", SubmissionId = submission.Id,
+            Passed = true, RequireVerifiedEvidence = true, RequestId = "strict-review"
+        }, CancellationToken.None), ErrorCodes.PreconditionFailed);
 
         var reviewed = await service.ReviewTaskAsync(
             new ReviewFormationTaskRequest
@@ -115,6 +129,9 @@ public sealed class FormationRuntimeTests
             CancellationToken.None);
         AssertCompleted(reviewed);
         Assert.Equal(FormationStatuses.Completed, reviewed.Data.Formation.Status);
+        var verification = Assert.Single(reviewed.Data.Formation.Tasks[0].Reviews).EvidenceVerification!;
+        Assert.False(verification.AllVerified);
+        Assert.Contains("Assets/input.txt", verification.RecheckPaths);
         Assert.Empty(reviewed.Data.Formation.Seats[0].AgentId);
         Assert.Empty(reviewed.Data.Formation.Seats[0].SessionId);
     }

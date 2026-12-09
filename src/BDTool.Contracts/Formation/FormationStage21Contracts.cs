@@ -7,6 +7,7 @@ namespace BDTool.Contracts.Formation
         public FormationData Formation { get; set; } = new FormationData();
         public int SeatsAdded { get; set; }
         public int TasksCreated { get; set; }
+        public bool Replayed { get; set; }
         public bool DryRun { get; set; }
         public bool LogicalRoleScopeOnly { get; set; }
         public string Message { get; set; } = string.Empty;

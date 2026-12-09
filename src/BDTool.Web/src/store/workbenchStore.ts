@@ -12,6 +12,7 @@ import { ApiError, createApi, createAuthenticationBootstrap, errorText, readToke
 import type { WorkbenchApi } from '../lib/api'
 import { defaultPreferences, mergePreferencePatch } from '../lib/preferences'
 import { isWindowUnfocused, triggerDesktopAlert } from '../lib/notifications'
+import { readTaskNotificationMode } from '../lib/taskNotifications'
 import { createWsClient } from '../lib/wsClient'
 import type { ConnectionState } from '../lib/wsClient'
 import { emptyTranscript, mergeEvent, mergeSnapshot, upsertReceipt } from './transcript'
@@ -312,6 +313,7 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
     dedupeToken: string,
     summary: string,
     timestamp: string,
+    taskNotification = false,
   ) {
     const key = `${seatId}:${kind}:${dedupeToken}`
     if (handledSignals.has(key)) return
@@ -321,6 +323,7 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
       if (oldest) handledSignals.delete(oldest)
     }
 
+    if (!taskNotification && kind === 'completed' && readTaskNotificationMode() === 'blockedOnly') return
     const state = store.getState()
     const seat = state.seats.find((entry) => entry.id === seatId)
     const seatTitle = seat?.title || seatId
@@ -452,7 +455,14 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
       })
     }
 
-    if (event.eventType === 'turn.completed') {
+    if (event.eventType === 'dispatch.updated') {
+      const { notificationId, executionStatus, taskId } = event.payload
+      if (typeof notificationId === 'string' && notificationId) {
+        const kind = executionStatus === 'completed' ? 'completed' : executionStatus === 'failed' ? 'error' : 'attention'
+        const summary = executionStatus === 'running' ? '受阻' : String(executionStatus ?? '未知')
+        recordSignal(kind, event.seatId, notificationId, `任务 ${taskId ?? '未知'} · ${summary}`, event.timestamp, true)
+      }
+    } else if (event.eventType === 'turn.completed') {
       const items = next?.items ?? []
       const lastAssistant = [...items].reverse().find((item) => item.kind === 'assistantMessage' && item.text.trim())
       const summary = lastAssistant ? lastAssistant.text.replace(/\s+/g, ' ').trim().slice(0, 80) : ''

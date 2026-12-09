@@ -591,9 +591,31 @@ it('creates a preset formation with coordinator options and selects that coordin
   fireEvent.change(dialog.getByRole('combobox', { name: '统筹思考档位' }), { target: { value: 'high' } })
   fireEvent.click(dialog.getByRole('button', { name: '创建编队' }))
   await waitFor(() => expect(workbench.store.getState().seatId).toBe(otherSeat.id))
-  expect(createFormation).toHaveBeenCalledWith({ workspaceId: workspace.id, theme: 'Work plan', requirement: undefined,
+  expect(createFormation).toHaveBeenCalledWith({ workspaceId: workspace.id, requestId: expect.any(String), theme: 'Work plan', requirement: undefined,
     members: [{ role: 'coordinator', instanceId: target.instanceId, model: 'model-b', effort: 'high', dispatchMode: 'session' },
       { role: 'executor', instanceId: target.instanceId, model: '', effort: '', dispatchMode: 'session' }] })
+})
+
+it('recovers a lost formation response by request after reopening without submitting twice', async () => {
+  const { formations, result } = formationFixture()
+  const createFormation = vi.fn<WorkbenchApi['createFormation']>(async () => { throw new Error('connection lost') })
+  const formationByRequest = vi.fn<WorkbenchApi['formationByRequest']>()
+    .mockResolvedValueOnce({ runId: result.formation.runId })
+    .mockResolvedValueOnce({ runId: result.formation.runId, result })
+  const workbench = openWorkbench(bootstrap, { formations: async () => formations, createFormation, formationByRequest,
+    bootstrap: async () => ({ ...bootstrap, groups: [result.group], seats: result.seats }) })
+  const app = render(<App workbench={workbench} />)
+  fireEvent.click(sidebar().getByRole('button', { name: '拉编队' }))
+  fireEvent.click(await screen.findByRole('button', { name: '创建编队' }))
+  await screen.findByText(/尚未确认全部席位绑定/)
+  const requestId = createFormation.mock.calls[0][0].requestId
+  app.unmount()
+  render(<App workbench={workbench} />)
+  fireEvent.click(sidebar().getByRole('button', { name: '拉编队' }))
+  fireEvent.click(await screen.findByRole('button', { name: '回查原请求' }))
+  await waitFor(() => expect(screen.queryByRole('dialog', { name: '编队' })).toBeNull())
+  expect(formationByRequest.mock.calls).toEqual([[workspace.id, requestId], [workspace.id, requestId]])
+  expect(createFormation).toHaveBeenCalledTimes(1)
 })
 
 it('lists and attaches a formation and applies the pause and resume actions', async () => {

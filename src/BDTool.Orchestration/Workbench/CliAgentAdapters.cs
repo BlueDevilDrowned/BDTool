@@ -1279,6 +1279,10 @@ public sealed class ClaudeStreamJsonAdapter
                         && assistantMsg.TryGetProperty("content", out var blocks)
                         && blocks.ValueKind == JsonValueKind.Array)
                     {
+                        if (assistantMessage.TurnEvidence is { } evidence &&
+                            (!root.TryGetProperty("parent_tool_use_id", out var parent) || parent.ValueKind == JsonValueKind.Null) &&
+                            GetString(assistantMsg, "model") is { } reported && !string.IsNullOrWhiteSpace(reported))
+                            evidence.ActualModel = reported.Trim();
                         foreach (var block in blocks.EnumerateArray())
                         {
                             var blockType = GetString(block, "type") ?? string.Empty;

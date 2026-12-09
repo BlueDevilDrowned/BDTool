@@ -93,7 +93,7 @@ export function webSocketUrl(token: string) {
 }
 
 export function createApi(token: string | (() => string)) {
-  async function request<T>(path: string, method = 'GET', body?: object, authenticated = true): Promise<T> {
+  async function request<T>(path: string, method = 'GET', body?: object, authenticated = true, signal?: AbortSignal): Promise<T> {
     const headers = new Headers({ Accept: 'application/json' })
     if (authenticated) {
       const sessionToken = typeof token === 'function' ? token() : token
@@ -101,7 +101,7 @@ export function createApi(token: string | (() => string)) {
     }
     if (body) headers.set('Content-Type', 'application/json')
     const response = await fetch(`/api/v1${path}`, {
-      method, headers, body: body ? JSON.stringify(body) : undefined, cache: 'no-store',
+      method, headers, body: body ? JSON.stringify(body) : undefined, cache: 'no-store', signal,
     })
     if (!response.ok) {
       const detail = response.headers.get('content-type')?.includes('json')
@@ -141,7 +141,10 @@ export function createApi(token: string | (() => string)) {
     openAgentData: (agentId: string) => request<WorkbenchEcosystemOpenDataResult>(`/settings/agents/${id(agentId)}/open-data`, 'POST'),
     syncSkills: (settings: WorkbenchSkillSyncRequest) => request<WorkbenchSkillSyncResult>('/settings/skills/sync', 'POST', settings),
     formations: () => request<WorkbenchFormationsResponse>('/formations'),
-    createFormation: (body: WorkbenchCreateFormationRequest) => request<WorkbenchCreateFormationResponse>('/formations', 'POST', body),
+    createFormation: (body: WorkbenchCreateFormationRequest & { requestId: string }) =>
+      request<WorkbenchCreateFormationResponse>('/formations', 'POST', body, true, AbortSignal.timeout(30_000)),
+    formationByRequest: (workspaceId: string, requestId: string) =>
+      request<{ runId: string; result?: WorkbenchCreateFormationResponse }>(`/formations?${query({ workspaceId, requestId })}`, 'GET', undefined, true, AbortSignal.timeout(30_000)),
     updateFormation: (runId: string, body: WorkbenchUpdateFormationRequest) =>
       request<WorkbenchCreateFormationResponse>(`/formations/${id(runId)}`, 'PATCH', body),
     addFormationMember: (runId: string, body: WorkbenchFormationUpdateMemberRequest) =>
@@ -190,7 +193,11 @@ export function createApi(token: string | (() => string)) {
       request<WorkbenchOutputPreview>(`${seat(value)}/outputs/preview`, 'POST', reference),
     revealOutput: (value: string, reference: WorkbenchOutputReference) =>
       request<void>(`${seat(value)}/outputs/reveal`, 'POST', reference),
+    dispatchAction: (value: string, cardId: string, body: import('../types/workbench').DispatchAction & { taskId: string; attemptId: string }) =>
+      request<{ status?: string; attemptId?: string; receipt?: WorkbenchCommandReceipt | null; constraintVersion?: string; constraintReceipt?: string }>(`${seat(value)}/subagents/${id(cardId)}/messages`, 'POST', body),
     subagents: (value: string) => request<WorkbenchSeatSubagentsResponse>(`${seat(value)}/subagents`),
+    dispatchTask: (value: string, body: { requestId: string; prompt: string; model?: string; taskCard: Record<string, string> }) =>
+      request<{ dispatchId?: string; taskId?: string; attemptId?: string; status?: string; error?: string }>(`${seat(value)}/subagents`, 'POST', body),
     subagentContext: (value: string, subagentId: string) => request<WorkbenchSubagentContextResponse>(`${seat(value)}/subagents/${id(subagentId)}`),
     ensureSubagentSession: (value: string, subagentId: string) =>
       request<{ group?: WorkbenchThreadGroup; seat: WorkbenchSeatSession; card: WorkbenchSeatSubagentsResponse['cards'][number] }>(`${seat(value)}/subagents/${id(subagentId)}/session`, 'POST'),

@@ -18,6 +18,48 @@ namespace BDTool.Core.Formation;
 /// </summary>
 public static class FormationEvidenceVerifier
 {
+    public static FormationFileFingerprint CaptureFingerprint(string projectRoot, string relativePath)
+    {
+        var path = PathPolicy.NormalizeRelativePath(relativePath);
+        var fullPath = PathPolicy.ResolveRelativePath(projectRoot, path);
+        PathPolicy.EnsureNoReparsePoint(projectRoot, fullPath);
+        using var stream = File.OpenRead(fullPath);
+        return new FormationFileFingerprint
+        {
+            Path = path,
+            Sha256 = Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant(),
+            CapturedAt = DateTimeOffset.UtcNow
+        };
+    }
+
+    public static async Task<FormationEvidenceVerificationData> VerifyReviewAsync(
+        string projectRoot, FormationSubmissionData submission, CancellationToken cancellationToken)
+    {
+        var (verification, artifacts) = await VerifySubmissionEvidenceAsync(projectRoot, submission.ActivityIds,
+            submission.TestJobIds, submission.ArtifactPaths, submission.Unverified, cancellationToken).ConfigureAwait(false);
+        var comparer = StringComparer.FromComparison(PathPolicy.PathComparison);
+        var observed = new Dictionary<string, string>(comparer);
+        foreach (var artifact in artifacts) observed[artifact.Path] = artifact.Sha256;
+        var expected = submission.FileFingerprints.Concat(submission.Artifacts.Select(a =>
+            new FormationFileFingerprint { Path = a.Path, Sha256 = a.Sha256 }));
+        foreach (var group in expected.GroupBy(fp => fp.Path, comparer))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!observed.TryGetValue(group.Key, out var hash))
+            {
+                try { hash = CaptureFingerprint(projectRoot, group.Key).Sha256; }
+                catch (Exception ex) when (ex is IOException or PathPolicyException or UnauthorizedAccessException) { hash = null; }
+            }
+            if (hash != null && group.All(fp => string.Equals(hash, fp.Sha256, StringComparison.OrdinalIgnoreCase)))
+                verification.VerifiedFingerprintPaths.Add(group.Key);
+            else
+                verification.RecheckPaths.Add(group.Key);
+        }
+        verification.VerifiedArtifactPaths.RemoveAll(path => verification.RecheckPaths.Contains(path, comparer));
+        verification.AllVerified &= verification.RecheckPaths.Count == 0;
+        return verification;
+    }
+
     public static async Task<(FormationEvidenceVerificationData Verification, List<FormationArtifactData> ResolvedArtifacts)> VerifySubmissionEvidenceAsync(
         string projectPath,
         IReadOnlyList<string>? activityIds,
