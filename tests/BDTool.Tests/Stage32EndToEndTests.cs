@@ -179,14 +179,30 @@ public sealed class Stage32EndToEndTests : IDisposable
         Assert.Equal("provider", usageEl.GetProperty("contextLimitSource").GetString());
     }
 
-    [Fact]
-    public async Task OpenCodeAcpAdapter_And_Gateway_HandlePriorityTarget_Usage_ChildTool_And_NativeCompaction()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OpenCodeAcpAdapter_And_Gateway_HandlePriorityTarget_Usage_ChildTool_And_NativeCompaction(bool useClientProfile)
     {
         var mockScript = Path.Combine(_rootDir, "mock-opencode.mjs");
         var mockCmd = Path.Combine(_rootDir, "mock-opencode.cmd");
         File.WriteAllText(mockScript, """
             import readline from 'node:readline';
+            if (process.argv.includes('models')) {
+              console.log('test/model');
+              process.exit(0);
+            }
             const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+            const runtimeConfig = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT || '{}');
+            const clientProvider = Object.entries(runtimeConfig.provider || {}).find(([id]) => id.startsWith('bdtool-'));
+            let expectedModel = 'test/model';
+            if (clientProvider) {
+              const [id, profile] = clientProvider;
+              if (profile.options.baseURL !== 'http://127.0.0.1:43871/v1' || profile.options.apiKey !== '{env:BDTOOL_PROFILE_API_KEY}' ||
+                  process.env.BDTOOL_PROFILE_API_KEY !== 'fixture-client-key' || !profile.models['client-model']) throw Error('wrong client provider');
+              expectedModel = `${id}/client-model`;
+            }
+            let selectedModel;
             let turnCount = 0;
             rl.on('line', (line) => {
               if (!line.trim()) return;
@@ -203,6 +219,12 @@ public sealed class Stage32EndToEndTests : IDisposable
                 process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: msg.params.sessionId || 'ses_oc_real_1' } }) + '\n');
                 return;
               }
+              if (msg.method === 'session/set_model') {
+                selectedModel = msg.params.modelId;
+                const response = selectedModel === expectedModel ? { result: {} } : { error: { code: -32602, message: 'Unavailable model' } };
+                console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, ...response }));
+                return;
+              }
               if (msg.method === 'session/prompt') {
                 turnCount++;
                 const promptText = (msg.params?.prompt?.[0]?.text || '');
@@ -215,6 +237,7 @@ public sealed class Stage32EndToEndTests : IDisposable
                   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\n');
                   return;
                 }
+                if (selectedModel !== expectedModel) throw Error('prompt before model selection');
                 process.stdout.write(JSON.stringify({
                   jsonrpc: '2.0',
                   method: 'session/update',
@@ -269,6 +292,12 @@ public sealed class Stage32EndToEndTests : IDisposable
             DataRoot = _dataDir
         });
         var profileStore = runtime.ModelProfiles ?? new FileModelProfileStore(_dataDir);
+        var client = profileStore.SaveProfile(new ModelProfileSaveRequest
+        {
+            DisplayName = "Client", BaseUrl = "http://127.0.0.1:43871", ApiKey = "fixture-client-key",
+            ModelId = "client-model", EnabledModels = ["client-model"], SetActive = true
+        });
+        var clientSelection = $"agg::{client.Id}::client-model";
         var workbench = new AgentWorkbenchService(
             profileStore,
             runtime.Catalog,
@@ -319,6 +348,9 @@ public sealed class Stage32EndToEndTests : IDisposable
         var firstTarget = targetsDoc.RootElement[0];
         Assert.Equal("opencode", firstTarget.GetProperty("provider").GetString());
         Assert.Equal("OC", firstTarget.GetProperty("badge").GetString());
+        Assert.True(firstTarget.GetProperty("capabilities").GetProperty("supportsModelSelection").GetBoolean());
+        Assert.Contains(firstTarget.GetProperty("modelList").EnumerateArray(), model => model.GetString() == "test/model");
+        Assert.Contains(firstTarget.GetProperty("modelList").EnumerateArray(), model => model.GetString() == clientSelection);
         Assert.True(firstTarget.GetProperty("capabilities").GetProperty("supportsContextUsage").GetBoolean());
         Assert.True(firstTarget.GetProperty("capabilities").GetProperty("supportsNativeCompaction").GetBoolean());
 
@@ -335,7 +367,8 @@ public sealed class Stage32EndToEndTests : IDisposable
                 kind = "single",
                 title = "OpenCode Seat",
                 provider = "opencode",
-                instanceId = "opencode"
+                instanceId = "opencode",
+                model = useClientProfile ? clientSelection : "test/model"
             }));
         seatResp.EnsureSuccessStatusCode();
         using var seatDoc = JsonDocument.Parse(await seatResp.Content.ReadAsStringAsync());
@@ -381,6 +414,18 @@ public sealed class Stage32EndToEndTests : IDisposable
         using var compactDoc = JsonDocument.Parse(await compactResp.Content.ReadAsStringAsync());
         Assert.True(compactDoc.RootElement.GetProperty("nativeCompacted").GetBoolean());
         Assert.Contains("OpenCode 原生摘要", compactDoc.RootElement.GetProperty("summary").GetString() ?? string.Empty, StringComparison.Ordinal);
+
+        using var rejected = await http.PostAsync($"/api/v1/seats/{seatId}/messages", JsonContent(new
+        {
+            clientRequestId = "s32-oc-rejected", prompt = "Rejected selection", model = "test/unavailable"
+        }));
+        rejected.EnsureSuccessStatusCode();
+        await WaitUntilAsync(async () =>
+        {
+            using var history = JsonDocument.Parse(await http.GetStringAsync($"/api/v1/seats/{seatId}/history"));
+            return history.RootElement.GetProperty("items").EnumerateArray().Any(item =>
+                item.GetProperty("text").GetString()?.Contains("Unavailable model", StringComparison.Ordinal) == true);
+        });
     }
 
     [Fact]

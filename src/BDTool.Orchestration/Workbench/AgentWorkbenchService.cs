@@ -240,6 +240,12 @@ public sealed class AgentWorkbenchService : IAgentWorkbenchService
                 : InferBackendIdFromProfile(profile));
 
         session.BackendId = effectiveBackendId;
+        if (string.Equals(effectiveBackendId, OpenCodeBackendId, StringComparison.OrdinalIgnoreCase)
+            && !request.UseOpenCodeClientProfile && profile?.ProviderKind != ModelProviderKind.OpenCodeCli)
+        {
+            profile = null;
+            effectiveProfileId = string.Empty;
+        }
         session.ProfileId = profile?.Id ?? effectiveProfileId;
         session.PermissionMode = request.PermissionMode;
 
@@ -335,11 +341,13 @@ public sealed class AgentWorkbenchService : IAgentWorkbenchService
                     break;
 
                 case AgentBackendKind.OpenCodeAcp:
+                    if (request.UseOpenCodeClientProfile && (profile is null || profile.Id != request.ProfileId))
+                        throw new InvalidOperationException("所选客户端模型配置已不存在。");
                     await _openCodeAdapter.RunTurnAsync(
                         session,
                         request,
                         profile,
-                        profile?.ProviderKind == ModelProviderKind.OpenCodeCli ? apiKeyForRedaction : null,
+                        apiKeyForRedaction,
                         assistantMessage,
                         turnId,
                         onEvent,
@@ -487,6 +495,15 @@ public sealed class AgentWorkbenchService : IAgentWorkbenchService
         ArgumentNullException.ThrowIfNull(session);
         if (string.Equals(session.BackendId, OpenCodeBackendId, StringComparison.OrdinalIgnoreCase))
         {
+            var lastUser = session.Messages.LastOrDefault(m => m.Role == "user");
+            if (lastUser is not null && lastUser.ProfileId.Length > 0)
+            {
+                var profile = _modelProfileStore.ListProfiles().FirstOrDefault(p => p.Id == lastUser.ProfileId);
+                if (profile is null) throw new InvalidOperationException("会话使用的模型配置已删除。");
+                if (profile.ProviderKind != ModelProviderKind.OpenCodeCli)
+                    return _openCodeAdapter.CompactSessionAsync(session, session.ProjectPath, ct, profile,
+                        lastUser.ModelId, _modelProfileStore.ResolveDecryptedApiKey(profile.Id));
+            }
             return _openCodeAdapter.CompactSessionAsync(session, session.ProjectPath, ct);
         }
 

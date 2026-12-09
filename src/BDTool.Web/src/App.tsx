@@ -390,29 +390,6 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
           </div>
         </div>
         <div className="workspace-tools">
-          {seat && (
-            <div className="context-popover-anchor" ref={contextPopoverRef}>
-              <button
-                type="button"
-                className={`bdtool-header-pill context-status-pill ${contextPercent != null && contextPercent >= 90 ? 'is-danger' : contextPercent != null && contextPercent >= 70 ? 'is-warn' : ''}`}
-                title="查看会话信息与上下文用量明细"
-                aria-label="会话与上下文"
-                aria-expanded={contextPopoverOpen}
-                aria-haspopup="true"
-                onClick={() => setContextPopoverOpen((open) => !open)}
-              >
-                <span className="context-pill-pct">{contextPercent != null ? `${Math.round(contextPercent)}%` : '上下文'}</span>
-                {contextCostLabel && <em className="bdtool-pill-sub">{contextCostLabel}</em>}
-                {contextModelLabel && <span className="context-pill-model truncate">{contextModelLabel}</span>}
-              </button>
-              {contextPopoverOpen && (
-                <section className="context-popover" role="region" aria-label="会话上下文浮层">
-                  <ContextMeter key={JSON.stringify([seat.id, seat.externalSessionId])} workbench={workbench} seat={seat} active={online && contextPopoverOpen} />
-                  <SessionInfo workbench={workbench} seat={seat} target={target} workspace={workspace} />
-                </section>
-              )}
-            </div>
-          )}
           {unityEnabled && <button type="button" className="bdtool-header-pill" title="查看与配置 Unity 编辑器/插件/工程设置"
             onClick={() => openInspectorTab('unity')}
             onContextMenu={(event) => openContextMenu(event, [
@@ -452,6 +429,29 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
             remove={() => setModal({ type: 'delete', entry: { kind: 'seat', id: seat.id, title: seat.title } })} />}
           {terminalEnabled && <IconButton label="终端" title={shortcutTitle('终端', shortcuts.toggleTerminal)} aria-pressed={terminalOpen} onClick={toggleTerminal}><TerminalSquare size={19} /></IconButton>}
           <IconButton id="workbench-inspector-toggle" label="Git Diff" title={shortcutTitle('检视面板', shortcuts.toggleInspector)} aria-pressed={gitOpen} onClick={() => showPane('inspector')}><PanelRight size={18} /></IconButton>
+          {seat && (
+            <div className="context-popover-anchor" ref={contextPopoverRef}>
+              <button
+                type="button"
+                className={`bdtool-header-pill context-status-pill ${contextPercent != null && contextPercent >= 90 ? 'is-danger' : contextPercent != null && contextPercent >= 70 ? 'is-warn' : ''}`}
+                title="查看会话信息与上下文用量明细"
+                aria-label="会话与上下文"
+                aria-expanded={contextPopoverOpen}
+                aria-controls={contextPopoverOpen ? 'session-context-popover' : undefined}
+                onClick={() => setContextPopoverOpen((open) => !open)}
+              >
+                <span className="context-pill-pct">{contextPercent != null ? `${Math.round(contextPercent)}%` : '上下文'}</span>
+                {contextCostLabel && <em className="bdtool-pill-sub">{contextCostLabel}</em>}
+                {contextModelLabel && <span className="context-pill-model truncate">{contextModelLabel}</span>}
+              </button>
+              {contextPopoverOpen && (
+                <section id="session-context-popover" className="context-popover" role="region" aria-label="会话上下文浮层">
+                  <ContextMeter key={JSON.stringify([seat.id, seat.externalSessionId])} workbench={workbench} seat={seat} active={online && contextPopoverOpen} />
+                  <SessionInfo workbench={workbench} seat={seat} target={target} workspace={workspace} />
+                </section>
+              )}
+            </div>
+          )}
         </div>
       </header>
       {showConnectionIssue && <div className="connection-banner" role="status">

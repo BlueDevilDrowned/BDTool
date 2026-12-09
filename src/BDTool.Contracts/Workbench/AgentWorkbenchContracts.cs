@@ -154,6 +154,7 @@ namespace BDTool.Contracts.Workbench
     /// <summary>发起单轮对话的请求。</summary>
     public sealed class AgentTurnRequest
     {
+        public bool UseOpenCodeClientProfile { get; set; }
         public string SessionId { get; set; } = string.Empty;
         public string ProjectPath { get; set; } = string.Empty;
         public string Prompt { get; set; } = string.Empty;

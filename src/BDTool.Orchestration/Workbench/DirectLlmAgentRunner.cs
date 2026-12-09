@@ -3410,7 +3410,7 @@ public sealed partial class DirectLlmAgentRunner
         }
     }
 
-    private static string BuildOpenAiCompatibleEndpoint(string? baseUrl)
+    internal static string BuildOpenAiCompatibleEndpoint(string? baseUrl)
     {
         var trimmed = string.IsNullOrWhiteSpace(baseUrl)
             ? "https://api.openai.com"
@@ -3429,7 +3429,7 @@ public sealed partial class DirectLlmAgentRunner
         return trimmed + "/v1/chat/completions";
     }
 
-    private static string BuildOpenAiResponsesEndpoint(string? baseUrl)
+    internal static string BuildOpenAiResponsesEndpoint(string? baseUrl)
     {
         var trimmed = string.IsNullOrWhiteSpace(baseUrl)
             ? "https://api.openai.com"
@@ -3448,7 +3448,7 @@ public sealed partial class DirectLlmAgentRunner
         return trimmed + "/v1/responses";
     }
 
-    private static string BuildAnthropicEndpoint(string? baseUrl)
+    internal static string BuildAnthropicEndpoint(string? baseUrl)
     {
         var trimmed = string.IsNullOrWhiteSpace(baseUrl)
             ? "https://api.anthropic.com"
@@ -3467,7 +3467,7 @@ public sealed partial class DirectLlmAgentRunner
         return trimmed + "/v1/messages";
     }
 
-    private static string BuildGeminiEndpoint(string? baseUrl, string modelId)
+    internal static string BuildGeminiEndpoint(string? baseUrl, string modelId)
     {
         var trimmed = string.IsNullOrWhiteSpace(baseUrl)
             ? "https://generativelanguage.googleapis.com"

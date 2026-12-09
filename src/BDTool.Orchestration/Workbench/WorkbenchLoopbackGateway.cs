@@ -47,6 +47,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
     private readonly int _requestedPort;
     private readonly IModelProfileStore _modelProfiles;
     private readonly IAgentWorkbenchService _agentWorkbench;
+    private readonly OpenCodeModelCatalog _openCodeModels = new();
     private readonly Func<string, string?, WorkbenchWorkspaceServices> _resolveServices;
     private readonly WorkbenchWorkspaceStore _store;
     private readonly string _dataDirectory;
@@ -1091,6 +1092,18 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                     .SelectMany(p => GetEffectiveEnabledModels(p).Select(m => BuildAggregatedModelKey(p.Id, m)))
                     .ToList();
             var defaultModel = isDirect ? defaultDirectModel : (modelList.FirstOrDefault() ?? backend.Id);
+            if (isOpenCode)
+            {
+                modelList.AddRange(directModels);
+            }
+            var statusNote = backend.StatusNote;
+            if (isOpenCode && backend.Available && !string.IsNullOrWhiteSpace(backend.ExecutablePath))
+            {
+                var catalog = _openCodeModels.Get(backend.ExecutablePath,
+                    _options.InitialProjectPath ?? Environment.CurrentDirectory, _lifetime.Token);
+                modelList.AddRange(catalog.Models);
+                statusNote = catalog.Error ?? statusNote;
+            }
             var availability = isDirect
                 ? (directModels.Count > 0 ? "ready" : "unavailable")
                 : (backend.Available ? "ready" : "unavailable");
@@ -1126,7 +1139,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                     ? "「多 Key 模型与嵌合池」插件已停用，可在插件专区重新启用"
                     : isDirect && directModels.Count == 0
                         ? "请先在「模型与密钥」添加 API Key 并启用至少一个模型"
-                        : backend.StatusNote,
+                        : statusNote,
                 DefaultThinking: isDirect ? (activeProfile?.ReasoningEffort ?? "medium") : null,
                 Badge: isDirect ? "AI" : backend.Id switch
                 {
@@ -1476,7 +1489,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             {
                 existingSession.Title = saved.Title;
                 existingSession.BackendId = WorkbenchWorkspaceStore.MapWireToBackend(saved.Provider, saved.InstanceId);
-                var (resolvedProfile, _) = ResolveModelSelection(saved.Model, null);
+                var (resolvedProfile, _) = ResolveSeatModel(saved, saved.Model, null);
                 if (!string.IsNullOrWhiteSpace(resolvedProfile))
                 {
                     existingSession.ProfileId = resolvedProfile;
@@ -1681,7 +1694,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             }
 
             items = _store.ListItems(seatId);
-            var (resolvedProfileId, modelId) = ResolveModelSelection(seat.Model, null);
+            var (resolvedProfileId, modelId) = ResolveSeatModel(seat, seat.Model, null);
             resolvedModelId = modelId;
             profile = ResolveDirectProfile(resolvedProfileId);
         }
@@ -1915,7 +1928,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 }
             }
 
-            var (resolvedProfileId, modelId) = ResolveModelSelection(seat.Model, null);
+            var (resolvedProfileId, modelId) = ResolveSeatModel(seat, seat.Model, null);
             resolvedModelId = modelId;
             profile = ResolveDirectProfile(resolvedProfileId);
 
@@ -2439,12 +2452,22 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         string? rolePresetId = null)
     {
         var seatId = seat.Id;
-        var (resolvedProfileId, resolvedModelId) = ResolveModelSelection(requestedModel, explicitProfileId);
+        var (resolvedProfileId, resolvedModelId) = ResolveSeatModel(seat, requestedModel, explicitProfileId);
         var workspace = RequireWorkspace(seat.WorkspaceId);
-        var effectiveModel = !string.IsNullOrWhiteSpace(requestedModel) ? requestedModel : seat.Model;
-        if (string.IsNullOrWhiteSpace(resolvedProfileId) && string.IsNullOrWhiteSpace(resolvedModelId))
+        var effectiveModel = requestedModel ?? seat.Model;
+        var useOpenCodeProfile = IsOpenCodeSeat(seat) && effectiveModel.StartsWith("agg::", StringComparison.Ordinal);
+        if (useOpenCodeProfile)
         {
-            (resolvedProfileId, resolvedModelId) = ResolveModelSelection(seat.Model, null);
+            (resolvedProfileId, resolvedModelId) = ResolveSeatModel(seat, effectiveModel, null);
+            var selected = _modelProfiles.ListProfiles().FirstOrDefault(p => p.Id == resolvedProfileId);
+            if (!_plugins.Store.IsPluginEnabled(ModelHubPlugin.PluginId) || selected is null ||
+                !GetEffectiveEnabledModels(selected).Contains(resolvedModelId, StringComparer.Ordinal))
+                throw BadRequest("所选客户端模型已停用或配置不存在，请重新选择模型。");
+        }
+        if (string.IsNullOrWhiteSpace(resolvedProfileId) && string.IsNullOrWhiteSpace(resolvedModelId)
+            && (!IsOpenCodeSeat(seat) || requestedModel is null))
+        {
+            (resolvedProfileId, resolvedModelId) = ResolveSeatModel(seat, seat.Model, null);
         }
         var effectiveThinking = thinking ?? seat.Thinking;
         var effectivePermission = permissionWire ?? seat.PermissionMode;
@@ -2605,6 +2628,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             Prompt = prompt,
             BackendId = backendId,
             ProfileId = resolvedProfileId ?? _modelProfiles.GetActiveProfile()?.Id ?? string.Empty,
+            UseOpenCodeClientProfile = useOpenCodeProfile,
             ModelId = resolvedModelId ?? string.Empty,
             PermissionMode = WorkbenchWorkspaceStore.MapWireToPermission(effectivePermission),
             Attachments = turnAttachments,
@@ -2939,10 +2963,15 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 (toolCall, ct) => RequestApprovalAsync(seatId, turn.TurnId, toolCall, ct),
                 turn.Token).ConfigureAwait(false);
 
+            var lastAssistant = sessionResult?.Messages.LastOrDefault(m =>
+                string.Equals(m.Role, "assistant", StringComparison.OrdinalIgnoreCase));
+            if (!string.IsNullOrWhiteSpace(lastAssistant?.ErrorMessage))
+            {
+                CompleteTurn(seatId, turn, "failed", lastAssistant.ErrorMessage);
+                return;
+            }
             if (assistantBuffer.Length == 0)
             {
-                var lastAssistant = sessionResult?.Messages.LastOrDefault(m =>
-                    string.Equals(m.Role, "assistant", StringComparison.OrdinalIgnoreCase));
                 if (!string.IsNullOrWhiteSpace(lastAssistant?.Content))
                 {
                     lock (_seatGate)
@@ -3164,6 +3193,14 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
 
     private string? ResolveProfileIdFromSelection(string? selection) =>
         ResolveModelSelection(selection, null).ProfileId;
+
+    private (string? ProfileId, string? ModelId) ResolveSeatModel(WorkbenchSeatSessionDto seat, string? selection, string? profileId)
+    {
+        if (IsOpenCodeSeat(seat) && selection is not null && !selection.StartsWith("agg::", StringComparison.Ordinal)
+            && OpenCodeModelCatalog.IsModelId(selection.Trim()))
+            return (profileId, selection.Trim());
+        return ResolveModelSelection(selection, profileId);
+    }
 
     private (string? ProfileId, string? ModelId) ResolveModelSelection(string? selection, string? explicitProfileId)
     {

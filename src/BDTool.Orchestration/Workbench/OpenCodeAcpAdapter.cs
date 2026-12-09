@@ -73,14 +73,9 @@ public sealed class OpenCodeAcpAdapter
             ? Environment.CurrentDirectory
             : request.ProjectPath;
 
-        if (profile?.ProviderKind == ModelProviderKind.OpenCodeCli && !string.IsNullOrWhiteSpace(profile.ModelId))
-        {
-            assistantMessage.ModelId = profile.ModelId.Trim();
-        }
-        else if (!string.IsNullOrWhiteSpace(request.ModelId))
-        {
-            assistantMessage.ModelId = request.ModelId.Trim();
-        }
+        var requestedModel = !string.IsNullOrWhiteSpace(request.ModelId) ? request.ModelId.Trim()
+            : profile?.ProviderKind == ModelProviderKind.OpenCodeCli ? profile.ModelId?.Trim() : null;
+        assistantMessage.ModelId = string.Empty;
 
         var args = new List<string>
         {
@@ -91,7 +86,11 @@ public sealed class OpenCodeAcpAdapter
         };
 
         var startInfo = CliAgentLocator.CreateProcessStartInfo(executable, args, effectiveProjectPath);
-        if (profile?.ProviderKind == ModelProviderKind.OpenCodeCli && !string.IsNullOrWhiteSpace(apiKey))
+        if (request.UseOpenCodeClientProfile && profile is not null && profile.ProviderKind != ModelProviderKind.OpenCodeCli)
+        {
+            requestedModel = OpenCodeProfileConfig.Apply(startInfo, profile, requestedModel ?? profile.ModelId ?? string.Empty, apiKey);
+        }
+        else if (profile?.ProviderKind == ModelProviderKind.OpenCodeCli && !string.IsNullOrWhiteSpace(apiKey))
         {
             startInfo.Environment["OPENCODE_API_KEY"] = apiKey;
         }
@@ -104,6 +103,7 @@ public sealed class OpenCodeAcpAdapter
         var activeTools = new Dictionary<string, AgentToolCallRecord>(StringComparer.Ordinal);
         var finishedToolIds = new HashSet<string>(StringComparer.Ordinal);
         string? activeSessionId = null;
+        JsonElement sessionOptions = default;
 
         try
         {
@@ -141,6 +141,7 @@ public sealed class OpenCodeAcpAdapter
                         .ConfigureAwait(false);
                     if (resumeDoc.RootElement.TryGetProperty("result", out var resumeRes))
                     {
+                        sessionOptions = resumeRes.Clone();
                         activeSessionId = GetString(resumeRes, "sessionId")
                             ?? GetString(resumeRes, "session_id")
                             ?? session.ExternalThreadId;
@@ -178,6 +179,7 @@ public sealed class OpenCodeAcpAdapter
                     .ConfigureAwait(false);
                 if (newDoc.RootElement.TryGetProperty("result", out var newRes))
                 {
+                    sessionOptions = newRes.Clone();
                     activeSessionId = GetString(newRes, "sessionId")
                         ?? GetString(newRes, "session_id");
                 }
@@ -189,6 +191,9 @@ public sealed class OpenCodeAcpAdapter
             }
 
             session.ExternalThreadId = activeSessionId;
+
+            assistantMessage.ModelId = await ApplyModelAsync(process.StandardInput, process.StandardOutput,
+                nextId++, activeSessionId, sessionOptions, requestedModel, cancellationToken).ConfigureAwait(false);
 
             var promptText = CliAgentLocator.BuildPromptWithAssets(request);
             var promptId = nextId++;
@@ -345,7 +350,10 @@ public sealed class OpenCodeAcpAdapter
     public async Task<string?> CompactSessionAsync(
         AgentSessionRecord session,
         string projectPath,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ModelProfile? clientProfile = null,
+        string? clientModel = null,
+        string? apiKey = null)
     {
         ArgumentNullException.ThrowIfNull(session);
 
@@ -369,6 +377,8 @@ public sealed class OpenCodeAcpAdapter
         };
 
         var startInfo = CliAgentLocator.CreateProcessStartInfo(executable, args, effectiveProjectPath);
+        if (clientProfile is not null)
+            OpenCodeProfileConfig.Apply(startInfo, clientProfile, clientModel ?? clientProfile.ModelId, apiKey);
         using var process = Process.Start(startInfo)
             ?? throw new InvalidOperationException("Failed to start opencode acp process.");
 
@@ -590,7 +600,7 @@ public sealed class OpenCodeAcpAdapter
                     ["clientInfo"] = new JsonObject
                     {
                         ["name"] = "bdtool-workbench",
-                        ["version"] = "1.5.0"
+                        ["version"] = BDTool.Core.BDToolIdentity.Version
                     },
                     ["clientCapabilities"] = new JsonObject
                     {
@@ -1094,6 +1104,62 @@ public sealed class OpenCodeAcpAdapter
             }
         };
         await SendJsonRpcAsync(stdin, errNode, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static async Task<string> ApplyModelAsync(StreamWriter stdin, StreamReader stdout, int id,
+        string sessionId, JsonElement sessionOptions, string? model, CancellationToken cancellationToken)
+    {
+        var option = FindModelOption(sessionOptions);
+        var current = GetString(option, "currentValue");
+        if (current is null && sessionOptions.ValueKind == JsonValueKind.Object
+            && sessionOptions.TryGetProperty("models", out var legacy))
+            current = GetString(legacy, "currentModelId");
+        if (string.IsNullOrWhiteSpace(model) || current == model)
+            return current ?? string.Empty;
+
+        var configId = GetString(option, "id");
+        var parameters = new JsonObject { ["sessionId"] = sessionId };
+        if (configId is not null)
+        {
+            parameters["configId"] = configId;
+            parameters["value"] = model;
+        }
+        else
+        {
+            parameters["modelId"] = model;
+        }
+        await SendJsonRpcAsync(stdin, new JsonObject
+        {
+            ["jsonrpc"] = "2.0", ["id"] = id,
+            ["method"] = configId is null ? "session/set_model" : "session/set_config_option",
+            ["params"] = parameters
+        }, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(15));
+            using var response = await WaitForResponseAsync(stdout, id, timeout.Token).ConfigureAwait(false);
+            if (!response.RootElement.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Object
+                || (configId is not null && GetString(FindModelOption(result), "currentValue") != model))
+                throw new InvalidOperationException("ACP 未确认所选模型。");
+            return model;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new InvalidOperationException($"OpenCode 未在限定时间内确认模型 {model}。");
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new InvalidOperationException($"OpenCode 无法应用模型 {model}：{ex.Message}", ex);
+        }
+    }
+
+    private static JsonElement FindModelOption(JsonElement result)
+    {
+        if (result.ValueKind == JsonValueKind.Object && result.TryGetProperty("configOptions", out var options)
+            && options.ValueKind == JsonValueKind.Array)
+            return options.EnumerateArray().FirstOrDefault(o => GetString(o, "category") == "model" || GetString(o, "id") == "model");
+        return default;
     }
 
     private static async Task<JsonDocument> WaitForResponseAsync(

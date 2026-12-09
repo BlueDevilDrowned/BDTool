@@ -839,7 +839,7 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
   const modelHubEnabled = isEnabled(PLUGIN_IDS.modelHub)
 
   useEffect(() => {
-    if (!online || target?.instanceId !== 'direct-model' || !modelHubEnabled) {
+    if (!online || (target?.instanceId !== 'direct-model' && target?.provider !== 'opencode') || !modelHubEnabled) {
       if (!modelHubEnabled) setAggregatedGroups([])
       return
     }
@@ -848,7 +848,7 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
       if (active && Array.isArray(res?.groups)) setAggregatedGroups(res.groups)
     }, () => {})
     return () => { active = false }
-  }, [online, target?.instanceId, targets, modelHubEnabled])
+  }, [online, target?.instanceId, target?.provider, targets, modelHubEnabled])
   const receipt = transcript.receipts.at(-1)
   const current = pendingReceipt(transcript.receipts)
   const active = seat.running || !!current
@@ -1244,7 +1244,11 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
               <KeyRound size={12} />配置模型
             </button>
           )}
-          {!target?.capabilities.supportsModelSelection && managedModel &&
+          {target?.provider === 'opencode' && target.modelList.length === 0 ? (
+            <span className="composer-meta-pill" title="未读取到 OpenCode 模型列表，请在当前工程运行 opencode models 检查可用模型。">
+              {seat.model || 'OpenCode 默认模型'} · 无可选模型
+            </span>
+          ) : !target?.capabilities.supportsModelSelection && managedModel &&
             <span className="composer-meta-pill" title="模型由原生端控制">{managedModel}</span>}
           {!!thinkingList.length && <StyledSelect variant="chip" aria-label="思考档位" value={thinking} disabled={readOnly} onChange={(val) => edit({ thinking: val })}>
             <option value="">{defaultThinking && thinkingList.includes(defaultThinking) ? `默认思考档位 · ${defaultThinking}` : '默认思考档位'}</option>

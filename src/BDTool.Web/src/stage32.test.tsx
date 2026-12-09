@@ -373,6 +373,26 @@ describe('Stage 32 UI/UX Upgrades', () => {
     expect((screen.getByRole('combobox', { name: '新会话 Agent' }) as HTMLSelectElement).value).toBe('dsh:direct-model')
   })
 
+  it('sends the model selected in an existing OpenCode chat with the next prompt', () => {
+    stubPluginsFetch()
+    const models = ['provider/first', 'provider/second']
+    const ocTarget = { ...opencodeTarget, defaultModel: models[0], modelList: models }
+    const ocSeat = { ...seat, provider: ocTarget.provider, instanceId: ocTarget.instanceId, model: models[0] }
+    const workbench = makeWorkbench()
+    workbench.store.setState({ targets: [ocTarget], seats: [ocSeat] })
+    const submit = vi.spyOn(workbench.outgoing, 'submit').mockImplementation(() => {})
+    render(<App workbench={workbench} />)
+
+    fireEvent.change(screen.getByRole('combobox', { name: '模型' }), { target: { value: models[1] } })
+    fireEvent.change(screen.getByRole('textbox', { name: '消息内容' }), { target: { value: '继续' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    expect(submit).toHaveBeenCalledWith(ocSeat.id, expect.objectContaining({ prompt: '继续', model: models[1] }), expect.any(Boolean))
+
+    act(() => workbench.store.setState({ targets: [{ ...ocTarget, modelList: [], capabilities: { ...ocTarget.capabilities, supportsModelSelection: false } }] }))
+    expect(screen.queryByRole('combobox', { name: '模型' })).toBeNull()
+    expect(screen.getByText(/无可选模型/).title).toContain('opencode models')
+  })
+
   it('renders top-right floating popover with ContextMeter (costUsd, contextLimitSource) and SessionInfo', async () => {
     stubPluginsFetch()
     const ocSeat = { ...seat, provider: 'opencode' as const, instanceId: 'default', model: 'claude-sonnet-4-5' }
@@ -404,6 +424,7 @@ describe('Stage 32 UI/UX Upgrades', () => {
     render(<App workbench={workbench} />)
 
     const pill = screen.getByRole('button', { name: '会话与上下文' })
+    expect(pill.closest('.workspace-tools')?.lastElementChild).toBe(pill.parentElement)
     expect(pill.textContent).toContain('32%')
     expect(pill.textContent).toContain('$0.04')
     expect(pill.textContent).toContain('claude-sonnet-4-5')
