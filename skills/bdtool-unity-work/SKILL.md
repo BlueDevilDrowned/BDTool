@@ -26,6 +26,12 @@ description: 用于用户明确要求通过 BDTool 检查或修改 Unity 项目�
    - 长任务跨轮中断前使用 **`formation.task-progress`** 记录检查点（下一轮先调用 `formation.status` 查看 `checkpoints[]` 与 `workspaceDirtySummary` 无损续接；编队超时可用 `formation.renew` 续期）。
    - 交付时汇总 `git.diff` + `Activity` / `Proof` / `activityIds` / `testJobIds` / `artifactPaths` → `formation.task-review`。
 
+### Workbench 只读二进制核验：提取与复核分工
+
+任务卡把**允许读哪些文件**和**必须能提取哪些信息**分开填写。只读 FBX 元数据任务逐个列出目标 FBX，不授权目录或写入。若执行器只提供文本视图，不从替换字符恢复数值；回报缺失字段、已取得的文件指纹和下一责任人，保留原派发 ID 供主会话等待与回查。
+
+对单位字段，Direct 执行席位的任务卡可声明 `requiredCapabilities: ["fbx.global-settings.units"]`，同时为 `readScope` 逐行填写精确文件、将 `writeScope` 设为 `none`。执行者用 `context__fbx_units` 逐文件读取 `GlobalSettings → Properties70`。主审通过 `subagent__review_evidence` 在原 `dispatchId`、`taskId`、`attemptId` 下记录方法、输入 SHA-256、实测值和决定，原执行报告留在任务详情；不确定提交是否成功时沿用同一 `requestId`，或用 `subagent__inspect_review` 回查。即使两个文件单位字段相同，也只表示这两个字段的值无差异；身体 LOD0 原始顶点及节点变换是另一项检查。缺少相应证据时不报告尺度已恢复。
+
 ### 高频复合模板：多脚本修改 → 编译 → NUnit 测试（MCP）
 
 ```json

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using BDTool.Contracts.Workspace;
+using BDTool.Contracts.Workbench;
 using BDTool.Core.Workspace;
 
 namespace BDTool.Orchestration.Workbench;
@@ -14,6 +15,8 @@ internal sealed class DispatchReadScope
     private readonly string? _formationClaim;
     private readonly string? _executor;
     private readonly string _root;
+    private readonly bool _fbxUnits;
+    private readonly HashSet<string> _required;
 
     internal DispatchReadScope(string root, string backend, string cardJson, string? formationClaim = null, string? executor = null)
     {
@@ -25,6 +28,63 @@ internal sealed class DispatchReadScope
         using var card = JsonDocument.Parse(cardJson);
         LoadPaths(card.RootElement.GetProperty("readScope").GetString(), _files, false);
         LoadPaths(card.RootElement.GetProperty("writeScope").GetString(), _writes, true);
+        _required = ReadCapabilities(card.RootElement);
+        _fbxUnits = _required.Contains(FbxGlobalSettings.Capability) && _writes.Count == 0 && _files.Any(IsFbx);
+        foreach (var capability in _required)
+        {
+            bool supported = capability switch
+            {
+                "workspace.read" or "workspace.fingerprint" => _files.Count != 0,
+                "workspace.apply" => _writes.Count != 0,
+                FbxGlobalSettings.Capability => _fbxUnits,
+                _ => false
+            };
+            if (!supported) throw new CapabilityMismatch(capability);
+        }
+    }
+
+    internal sealed class CapabilityMismatch(string capability) : InvalidOperationException($"任务卡范围或后端不支持所需能力：{capability}。请主智能体核对执行工具和精确授权文件，或交由主审补证。");
+
+    private static bool IsFbx(string relative) => string.Equals(Path.GetExtension(relative), ".fbx", StringComparison.OrdinalIgnoreCase);
+
+    internal void CheckPermissions(AgentPermissionMode permission, IReadOnlyList<ToolPermissionRule> rules)
+    {
+        foreach (var capability in _required)
+        {
+            var (operation, tool, paths) = capability switch
+            {
+                FbxGlobalSettings.Capability => (FbxGlobalSettings.Tool, FbxGlobalSettings.Tool, _files.Where(IsFbx)),
+                "workspace.read" => ("context__read", "context__read", _files),
+                "workspace.fingerprint" => (capability, "workspace__fingerprint", _files),
+                "workspace.apply" when permission != AgentPermissionMode.ReadOnly => (capability, "workspace__apply", _writes),
+                _ => throw new CapabilityMismatch(capability)
+            };
+            foreach (var path in paths)
+                if (ToolPermissionRuleEngine.Evaluate(rules, operation, tool, JsonSerializer.Serialize(new { path })) == PermissionDecisionKind.Deny)
+                    throw new CapabilityMismatch(capability);
+        }
+    }
+
+    internal FbxGlobalSettings.Result ReadFbxUnits(string relative)
+    {
+        if (!_fbxUnits || !IsFbx(relative)) throw new UnauthorizedAccessException("TASK_SCOPE_DENIED: 需要已授权的只读 .fbx 文件。");
+        return FbxGlobalSettings.Read(ResolveRead(relative));
+    }
+
+    internal static HashSet<string> ReadCapabilities(JsonElement card)
+    {
+        var result = new HashSet<string>(StringComparer.Ordinal);
+        var declarations = card.EnumerateObject().Where(p => p.NameEquals("requiredCapabilities")).ToArray();
+        if (declarations.Length == 0) return result;
+        var value = declarations[0].Value;
+        if (declarations.Length != 1 || value.ValueKind != JsonValueKind.Array || value.GetArrayLength() > 32)
+            throw new ArgumentException("requiredCapabilities 必须是最多 32 项的数组。");
+        foreach (var item in value.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String || item.GetString() is not { Length: > 0 and <= 96 } name || !result.Add(name))
+                throw new ArgumentException("requiredCapabilities 必须包含互不重复的非空能力名称。");
+        }
+        return result;
     }
 
     private void LoadPaths(string? text, HashSet<string> paths, bool write)
@@ -46,6 +106,7 @@ internal sealed class DispatchReadScope
     {
         "context__read" or "workspace__fingerprint" => _files.Count != 0,
         "workspace__apply" => _writes.Count != 0,
+        FbxGlobalSettings.Tool => _fbxUnits,
         _ => false
     };
 

@@ -136,7 +136,7 @@ function SeatSubagents({ workbench, seatId, active, revision, onJumpActivity }: 
       {visible ? <>
         {visible.canDispatch === true && <SingleTaskDispatch workbench={workbench} seatId={seatId} updated={() => setRefreshTick(value => value + 1)} />}
         <SubagentGroup open={setSelected} label="已开启" empty="没有已开启的子代理" cards={visible.cards.filter((card) => card.state === 'running')} />
-        <SubagentGroup open={setSelected} label="完成" empty="" cards={visible.cards.filter((card) => card.state === 'completed')} />
+        <SubagentGroup open={setSelected} label="执行结束" empty="" cards={visible.cards.filter((card) => card.state === 'completed')} />
         <SubagentGroup open={setSelected} label="已取消" cards={visible.cards.filter((card) => card.state === 'cancelled')} />
         <SubagentGroup open={setSelected} label="编队成员" cards={visible.cards.filter((card) => card.state === 'idle')} />
         <SubagentGroup open={setSelected} label="异常与待核对" cards={visible.cards.filter((card) => card.state === 'failed' || card.state === 'attention' || card.state === 'unknown')} />

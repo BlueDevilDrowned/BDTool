@@ -47,7 +47,7 @@ export function DispatchActions({ workbench, seatId, card, online, updated }: {
     {running && <button type="button" onClick={() => void act({ action: 'cancel' })}>取消本次派发</button>}
     {mayContinue && <><label>续办模型 <input value={model} placeholder={card.requestedModel || '沿用原选择'} onChange={e => setModel(e.target.value)} /></label>
       <button type="button" onClick={() => void act({ action: 'resume', model: model.trim() || undefined })}>按现有约束或退回缺项续办</button></>}</p>
-    {card.nextAttemptId && <p>续办尝试：{card.nextAttemptId}</p>}
+    {card.nextAttemptId && <details><summary>续办尝试标识</summary><code>{card.nextAttemptId}</code></details>}
     {running && <><label>补充任务约束<textarea value={constraint} onChange={e => setConstraint(e.target.value)} /></label>
     <button type="button" disabled={!constraint.trim() || card.constraintVersion == null} onClick={() => void act({ action: 'constraint', baseVersion: String(card.constraintVersion), prompt: constraint.trim() })}>登记约束并停止原尝试</button></>}
     {card.executionStatus === 'completed' && missing.length > 0 && <fieldset><legend>选择需退回的缺项</legend>

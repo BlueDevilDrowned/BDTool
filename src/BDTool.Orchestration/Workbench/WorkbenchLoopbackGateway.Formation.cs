@@ -275,10 +275,31 @@ public sealed partial class WorkbenchLoopbackGateway
             FormationStatus: formation?.Status ?? (group?.Archived == true ? FormationStatuses.Archived : null),
             CollaborationTrace: trace,
             ActiveLeases: activeLeases,
-            ReviewBundle: reviewBundle);
+            ReviewBundle: reviewBundle,
+            CanDispatch: CanDispatchWebTask(seat, group));
     }
 
-    private async Task<WorkbenchSubagentContextResponseDto> ReadSubagentContextAsync(
+    private static bool CanDispatchWebTask(WorkbenchSeatSessionDto seat, WorkbenchThreadGroupDto? group) =>
+        !seat.Archived && group is { Archived: false };
+
+    private async Task<JsonElement> DispatchWebTaskAsync(string seatId, JsonElement body, CancellationToken token)
+    {
+        lock (_seatGate)
+        {
+            var seat = RequireSeat(seatId);
+            if (!CanDispatchWebTask(seat, _store.FindGroup(seat.GroupId))) throw Conflict("当前席位不可派发任务");
+        }
+        if (body.ValueKind != JsonValueKind.Object || body.EnumerateObject().Any(p => p.Name is not ("requestId" or "prompt" or "model" or "taskCard")))
+            throw BadRequest("单任务派发只接受 requestId、prompt、model 和 taskCard");
+        var key = Required(RequiredText(body, "requestId"), "requestId");
+        var prompt = Required(RequiredText(body, "prompt"), "prompt");
+        var card = DirectLlmAgentRunner.ReadTaskCardJson(body) ?? throw BadRequest("缺少任务卡");
+        var receipt = await DispatchSubagentCoreAsync(seatId, string.Empty, DirectLlmAgentRunner.BuildTaskCardPrompt(prompt, card), null, null, null,
+            isAsync: true, token, requestKey: key, model: OptionalText(body, "model"), freshContext: true, taskCardJson: card).ConfigureAwait(false);
+        return JsonSerializer.Deserialize<JsonElement>(receipt);
+    }
+
+    internal async Task<WorkbenchSubagentContextResponseDto> ReadSubagentContextAsync(
         string seatId,
         string subagentId,
         CancellationToken cancellationToken)
@@ -293,6 +314,8 @@ public sealed partial class WorkbenchLoopbackGateway
         }
 
         List<WorkbenchTranscriptItemDto> items;
+        if (card.DispatchId is not null)
+            card = RecheckReviewCard(card, RequireWorkspace(RequireSeat(seatId).WorkspaceId).RootPath, cancellationToken);
         if (!string.IsNullOrWhiteSpace(card.SeatId))
         {
             items = _store.ListItems(card.SeatId);
@@ -574,6 +597,7 @@ public sealed partial class WorkbenchLoopbackGateway
                 req.Async,
                 cancellationToken, req.RequestId, req.CallId, req.Model, req.FreshContext, req.TaskCardJson).ConfigureAwait(false),
             "subagent__status" => BuildSubagentStatusJson(req.DispatchId),
+            DirectLlmAgentRunner.ReviewEvidenceTool or DirectLlmAgentRunner.InspectReviewTool => await HandleReviewToolAsync(callerSeatId, req, cancellationToken).ConfigureAwait(false),
             "subagent__wait" => await WaitForSubagentsAsync(req, cancellationToken, callerSeatId).ConfigureAwait(false),
             "subagent__cancel" => await CancelSubagentAndWaitAsync(req.DispatchId, cancellationToken).ConfigureAwait(false),
             _ => JsonSerializer.Serialize(new
@@ -733,12 +757,19 @@ public sealed partial class WorkbenchLoopbackGateway
                 ? role
                 : targetExecutorSeat?.Role;
 
+            // All worker selection paths below require Direct. Check its scoped capabilities before materializing any worker.
+            var scope = taskCardJson is null ? null : new DispatchReadScope(RequireWorkspace(callerSeat.WorkspaceId).RootPath,
+                AgentWorkbenchService.DirectModelBackendId, taskCardJson);
+            string Permission(WorkbenchSeatSessionDto seat) => targetTask?.Workspace.Access == "read" ? "ask" :
+                NarrowDispatchPermission(callerSeat.PermissionMode, seat.PermissionMode, taskCardJson);
+            void CheckSeat(WorkbenchSeatSessionDto seat) => scope?.CheckPermissions(WorkbenchWorkspaceStore.MapWireToPermission(Permission(seat)), MergePermissionRules(seat.Id));
+            CheckSeat(callerSeat);
             targetSeat = await ResolveOrCreateSubagentTargetSeatAsync(
                 callerSeatId,
                 effectiveRequestedSeatId,
                 effectiveRole,
                 targetExecutorSeat,
-                cancellationToken, freshContext || (callId is null && string.IsNullOrWhiteSpace(requestedSeatId))).ConfigureAwait(false);
+                cancellationToken, freshContext || (callId is null && string.IsNullOrWhiteSpace(requestedSeatId)), CheckSeat, Permission).ConfigureAwait(false);
 
 
             if (freshContext && !string.IsNullOrWhiteSpace(requestedSeatId) && targetSeat.Id != callerSeatId)
@@ -747,13 +778,13 @@ public sealed partial class WorkbenchLoopbackGateway
                 var backend = WorkbenchWorkspaceStore.MapWireToBackend(targetSeat.Provider, targetSeat.InstanceId);
                 var session = _agentWorkbench.CreateSession(targetSeat.WorkingDirectory ?? RequireWorkspace(callerSeat.WorkspaceId).RootPath,
                     targetSeat.Title, backend, ResolveSeatModel(targetSeat, model ?? targetSeat.Model, null).ProfileId ?? string.Empty,
-                    WorkbenchWorkspaceStore.MapWireToPermission(NarrowDispatchPermission(callerSeat.PermissionMode, targetSeat.PermissionMode, taskCardJson)));
+                    WorkbenchWorkspaceStore.MapWireToPermission(Permission(targetSeat)));
                 var now = DateTimeOffset.UtcNow;
                 lock (_seatGate)
                 {
                     var events = new List<WorkbenchEventEnvelopeDto>();
                     targetSeat = AppendSeatLocked(targetSeat with { Id = session.SessionId, ExternalSessionId = session.SessionId,
-                        Model = model ?? targetSeat.Model, Running = false, ActiveTurnId = null, LinkedContexts = null, LastSeq = 0,
+                        Model = model ?? targetSeat.Model, PermissionMode = Permission(targetSeat), Running = false, ActiveTurnId = null, LinkedContexts = null, LastSeq = 0,
                         CreatedAt = now, UpdatedAt = now, Archived = false }, events);
                     PublishEvents(events);
                 }
@@ -791,7 +822,7 @@ public sealed partial class WorkbenchLoopbackGateway
             {
                 clientRequestId = dispatchId,
                 model,
-                permissionMode = targetTask?.Workspace.Access == "read" ? "ask" : NarrowDispatchPermission(callerSeat.PermissionMode, targetSeat.PermissionMode, taskCardJson),
+                permissionMode = Permission(targetSeat),
                 prompt
             });
 
@@ -929,6 +960,10 @@ public sealed partial class WorkbenchLoopbackGateway
         catch (OperationCanceledException)
         {
             throw;
+        }
+        catch (DispatchReadScope.CapabilityMismatch ex)
+        {
+            return JsonSerializer.Serialize(new { status = "failed", dispatchId, errorCode = "TASK_CAPABILITY_UNSUPPORTED", error = ex.Message }, WorkbenchJson.Options);
         }
         catch (DispatchBackendMismatch ex)
         {
@@ -1406,7 +1441,7 @@ public sealed partial class WorkbenchLoopbackGateway
         string requestedSeatId,
         string? role,
         FormationSeatData? formationSeat,
-        CancellationToken cancellationToken, bool freshContext = true)
+        CancellationToken cancellationToken, bool freshContext, Action<WorkbenchSeatSessionDto> checkSeat, Func<WorkbenchSeatSessionDto, string> permissionFor)
     {
         WorkbenchSeatSessionDto callerSeat;
         WorkbenchThreadGroupDto? group;
@@ -1435,8 +1470,13 @@ public sealed partial class WorkbenchLoopbackGateway
             .OrderByDescending(s => s.GroupId == callerSeat.GroupId)
             .ThenByDescending(s => trimmedRole != null && (MatchesSeatIdentity(s.FormationMemberId, trimmedRole) || s.Title == trimmedRole))
             .ThenBy(s => s.Id, StringComparer.Ordinal).ToArray();
-        WorkbenchSeatSessionDto RequireDirect(WorkbenchSeatSessionDto seat) => Backend(seat) == AgentWorkbenchService.DirectModelBackendId
-            ? seat : throw new DispatchBackendMismatch(seat.Id, Backend(seat), compatibleSeats.Select(s => s.Id).ToArray());
+        WorkbenchSeatSessionDto RequireDirect(WorkbenchSeatSessionDto seat)
+        {
+            if (Backend(seat) != AgentWorkbenchService.DirectModelBackendId)
+                throw new DispatchBackendMismatch(seat.Id, Backend(seat), compatibleSeats.Select(s => s.Id).ToArray());
+            checkSeat(seat);
+            return seat;
+        }
 
         // 1. Direct match against existing Workbench seats in the group (or workspace)
         if (!string.IsNullOrWhiteSpace(trimmedRequested))
@@ -1475,7 +1515,7 @@ public sealed partial class WorkbenchLoopbackGateway
                     || string.Equals(s.Title, trimmedRole, StringComparison.OrdinalIgnoreCase)));
             if (roleSeat is not null)
             {
-                return roleSeat;
+                return RequireDirect(roleSeat);
             }
         }
 
@@ -1548,7 +1588,8 @@ public sealed partial class WorkbenchLoopbackGateway
         var backendId = Backend(template);
         var (wireProvider, wireInstanceId) = WorkbenchWorkspaceStore.MapBackendToWire(backendId);
         var (profId, _) = ResolveModelSelection(effectiveModel, null);
-        var permission = WorkbenchWorkspaceStore.MapWireToPermission(NarrowDispatchPermission(callerSeat.PermissionMode, template.PermissionMode, null));
+        checkSeat(template);
+        var permission = WorkbenchWorkspaceStore.MapWireToPermission(permissionFor(template));
         var createdSession = _agentWorkbench.CreateSession(
             effectiveDir,
             workerTitle,

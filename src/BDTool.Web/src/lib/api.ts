@@ -194,10 +194,10 @@ export function createApi(token: string | (() => string)) {
     revealOutput: (value: string, reference: WorkbenchOutputReference) =>
       request<void>(`${seat(value)}/outputs/reveal`, 'POST', reference),
     dispatchAction: (value: string, cardId: string, body: import('../types/workbench').DispatchAction & { taskId: string; attemptId: string }) =>
-      request<{ status?: string; attemptId?: string; receipt?: WorkbenchCommandReceipt | null; constraintVersion?: string; constraintReceipt?: string }>(`${seat(value)}/subagents/${id(cardId)}/messages`, 'POST', body),
+      request<{ status?: string; taskId?: string; attemptId?: string; reviewEvidence?: import('../types/workbench').WorkbenchReviewEvidence; receipt?: WorkbenchCommandReceipt | null; constraintVersion?: string; constraintReceipt?: string }>(`${seat(value)}/subagents/${id(cardId)}/messages`, 'POST', body),
     subagents: (value: string) => request<WorkbenchSeatSubagentsResponse>(`${seat(value)}/subagents`),
-    dispatchTask: (value: string, body: { requestId: string; prompt: string; model?: string; taskCard: Record<string, string> }) =>
-      request<{ dispatchId?: string; taskId?: string; attemptId?: string; status?: string; error?: string }>(`${seat(value)}/subagents`, 'POST', body),
+    dispatchTask: (value: string, body: { requestId: string; prompt: string; model?: string; taskCard: Record<string, string | string[]> }) =>
+      request<{ dispatchId?: string; taskId?: string; attemptId?: string; status?: string; error?: string; errorCode?: string; availableSeatIds?: string[] }>(`${seat(value)}/subagents`, 'POST', body),
     subagentContext: (value: string, subagentId: string) => request<WorkbenchSubagentContextResponse>(`${seat(value)}/subagents/${id(subagentId)}`),
     ensureSubagentSession: (value: string, subagentId: string) =>
       request<{ group?: WorkbenchThreadGroup; seat: WorkbenchSeatSession; card: WorkbenchSeatSubagentsResponse['cards'][number] }>(`${seat(value)}/subagents/${id(subagentId)}/session`, 'POST'),

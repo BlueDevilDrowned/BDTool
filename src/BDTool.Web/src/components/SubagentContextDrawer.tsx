@@ -15,11 +15,12 @@ import { formationRoles } from './FormationSeats'
 import { Markdown } from './Markdown'
 import { TaskInspection } from './TaskInspection'
 import { DispatchActions } from './DispatchActions'
+import { ReviewEvidence } from './ReviewEvidence'
 import { permissionLabels } from './PermissionPicker'
 import { StyledSelect } from './StyledSelect'
 import { AgentMark, ErrorLine, IconButton } from './ui'
 
-const states = { running: '运行中', completed: '已完成', failed: '失败', attention: '待核对', idle: '空闲', cancelled: '已取消', unknown: '结果未知' }
+const states = { running: '运行中', completed: '执行结束', failed: '失败', attention: '待核对', idle: '空闲', cancelled: '已取消', unknown: '结果未知' }
 const sources = { native: '原生', relay: 'Relay', formation: '编队', dispatch: '托管派发' }
 const editableRoles: WorkbenchFormationRole[] = ['coordinator', 'executor', 'reviewer', 'outsider', 'learner']
 
@@ -283,10 +284,13 @@ export function SubagentContextDrawer({ workbench, seatId, card, formationRunId,
       <div className="subagent-drawer-content">
         <section className="subagent-stage18-meta" aria-label="任务进展与验收">
           <TaskInspection card={current} />
-          <p>证据位置：{current.evidenceRefs?.join('；') || '未上报'}</p>
-          <p>任务进度检查点：{current.checkpointRef || '未上报'}</p>
-          <p>检查结果：{current.checkResults?.join('；') || '未上报'}</p>
-          <p>未验证项：{current.unverifiedItems == null ? '未上报' : current.unverifiedItems.join('；') || '无'}</p>
+          {current.dispatchId && <ReviewEvidence key={current.id} workbench={workbench} seatId={seatId} card={current} online={online} updated={() => { setRevision(value => value + 1); onUpdated?.() }} />}
+          <details><summary>执行报告与检查明细</summary>
+            <p>执行进展：{current.progressNow || '未上报'}</p>
+            <p>证据位置：{current.evidenceRefs?.join('；') || '未上报'}</p>
+            <p>任务进度检查点：{current.checkpointRef || '未上报'}</p>
+            <p>检查结果：{current.checkResults?.join('；') || '未上报'}</p>
+          </details>
           <p>约束版本：{current.constraintVersion || '未上报'} · 接收情况：{current.constraintReceipt || '未上报'}</p>
           {current.latestConstraint && <p>当前约束：{current.latestConstraint}</p>}
           {current.dispatchId && <DispatchActions workbench={workbench} seatId={seatId} card={current} online={online} updated={() => { setRevision(value => value + 1); onUpdated?.() }} />}
@@ -378,6 +382,7 @@ export function SubagentContextDrawer({ workbench, seatId, card, formationRunId,
 
         <details className="subagent-transcript"><summary>会话与原始执行记录</summary>
           {current.taskId && <p>任务 ID：<code>{current.taskId}</code></p>}
+          {current.nextResponsibleSeatId && <p>下一责任席位：<code>{current.nextResponsibleSeatId}</code></p>}
           {current.attemptId && <p>尝试 ID：<code>{current.attemptId}</code></p>}
           {current.previousAttemptId && <p>原尝试：<code>{current.previousAttemptId}</code></p>}
           {current.childSessionId && <p>子会话 ID：<code>{current.childSessionId}</code></p>}

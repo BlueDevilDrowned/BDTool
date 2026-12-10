@@ -467,6 +467,13 @@ public sealed record WorkbenchSeatSubagentCardDto(
     public long? DurationMs { get; init; }
     public string? ExecutionStatus { get; init; }
     public string? AcceptanceStatus { get; init; }
+    public List<WorkbenchReviewEvidenceDto>? ReviewEvidence { get; init; }
+    public string? EvidenceStatus { get; init; }
+    public string? ExecutorConclusion { get; init; }
+    public string? FingerprintBasis { get; init; }
+    public string? ReviewStatus { get; init; }
+    internal string? ActiveReviewEvidenceRequestId { get; init; }
+    public string? NextResponsibleSeatId { get; init; }
     public bool? NeedsIntervention { get; init; }
     public string? BlockerReason { get; init; }
     public string? NextStep { get; init; }
@@ -481,7 +488,12 @@ public sealed record WorkbenchSeatSubagentCardDto(
 }
 
 public sealed record WorkbenchDispatchTaskCardDto(string? Objective, string? Background, List<string> ReadScope,
-    List<string> WriteScope, List<string> AcceptanceCriteria, List<string> StopConditions);
+    List<string> WriteScope, List<string> AcceptanceCriteria, List<string> StopConditions, List<string>? RequiredCapabilities = null);
+
+public sealed record WorkbenchReviewEvidenceFileDto(string Path, string Sha256, string? CurrentSha256 = null, string? FingerprintStatus = null);
+
+public sealed record WorkbenchReviewEvidenceDto(string TaskId, string AttemptId, string RequestId, string ReviewerSeatId,
+    string Method, List<WorkbenchReviewEvidenceFileDto> Files, List<string> MeasuredValues, string Decision, string? Conclusion, DateTimeOffset CreatedAt);
 
 public sealed record WorkbenchSeatSubagentsResponseDto(
     string SeatId,
@@ -494,7 +506,8 @@ public sealed record WorkbenchSeatSubagentsResponseDto(
     string? FormationStatus = null,
     List<FormationCollaborationEvent>? CollaborationTrace = null,
     List<WorkspaceLeaseEntry>? ActiveLeases = null,
-    FormationReviewBundleData? ReviewBundle = null);
+    FormationReviewBundleData? ReviewBundle = null,
+    bool CanDispatch = false);
 
 public sealed record WorkbenchSubagentContextResponseDto(
     WorkbenchSeatSubagentCardDto Card,

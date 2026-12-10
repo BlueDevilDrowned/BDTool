@@ -453,7 +453,7 @@ it('shows an idle formation member without counting it as running or completed',
   const subagentPanel = within(await screen.findByRole('region', { name: '子智能体' }))
   expect(await subagentPanel.findByText('已开启 · 1')).toBeTruthy()
   expect(subagentPanel.getByText('编队成员 · 1')).toBeTruthy()
-  expect(subagentPanel.getByText('完成 · 0')).toBeTruthy()
+  expect(subagentPanel.getByText('执行结束 · 0')).toBeTruthy()
   fireEvent.click(subagentPanel.getByRole('button', { name: 'Working teammate' }))
   const running = await screen.findByRole('dialog', { name: 'Working teammate' })
   expect(within(running).getByText('运行中').classList.contains('running')).toBe(true)

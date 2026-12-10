@@ -13,10 +13,12 @@ namespace BDTool.Tests;
 
 public sealed partial class Stage28FormationBindingAndParallelTests
 {
-    [Fact]
-    public async Task Stage33WorkbenchMcp_SignedCallsAreBoundToTheTurnProjectToolAndNonce()
+    [Theory]
+    [InlineData("subagent__status")]
+    [InlineData("subagent__review_evidence")]
+    public async Task Stage33WorkbenchMcp_SignedCallsAreBoundToTheTurnProjectToolAndNonce(string tool)
     {
-        const string parent = "ses_fixture", status = "subagent__status";
+        const string parent = "ses_fixture";
         var calls = 0;
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         using var scope = DirectLlmAgentRunner.BeginSubagentBridgeScope((request, _) =>
@@ -33,10 +35,20 @@ public sealed partial class Stage28FormationBindingAndParallelTests
         credential.ReadExactly(key);
         var signingKey = HMACSHA256.HashData(key, "bdtool-opencode-hook-v1"u8);
         var args = new JsonObject { ["dispatchId"] = "fixture-dispatch" };
-
-        JsonElement Ticket(string session = parent, string name = status, string? nonce = "fresh", bool corrupt = false)
+        if (tool == "subagent__review_evidence")
         {
-            var body = new JsonObject { ["session"] = session, ["name"] = name, ["args"] = args.DeepClone() };
+            args["taskId"] = "task";
+            args["attemptId"] = "attempt";
+            args["requestId"] = "review";
+            args["method"] = "read file";
+            args["decision"] = "check complete";
+            args["measuredValues"] = new JsonArray("value=1");
+            args["files"] = new JsonArray(new JsonObject { ["path"] = "fixture.txt", ["sha256"] = new string('0', 64) });
+        }
+
+        JsonElement Ticket(string session = parent, string? name = null, string? nonce = "fresh", bool corrupt = false)
+        {
+            var body = new JsonObject { ["session"] = session, ["name"] = name ?? tool, ["args"] = args.DeepClone() };
             if (nonce is not null) body["nonce"] = nonce;
             var bytes = JsonSerializer.SerializeToUtf8Bytes(body);
             var mac = HMACSHA256.HashData(signingKey, bytes);
@@ -48,7 +60,7 @@ public sealed partial class Stage28FormationBindingAndParallelTests
         }
 
         Task<WorkbenchSubagentChannel.Reply> Call(JsonElement arguments, string metadata = "", string? project = null) =>
-            WorkbenchSubagentChannel.InvokeAsync(channel.Port, key, project ?? _projectDir, metadata, status, arguments, timeout.Token);
+            WorkbenchSubagentChannel.InvokeAsync(channel.Port, key, project ?? _projectDir, metadata, tool, arguments, timeout.Token);
 
         async Task Rejected(string scenario, JsonElement arguments, string metadata = "", string? project = null)
         {
@@ -96,6 +108,7 @@ public sealed partial class Stage28FormationBindingAndParallelTests
         var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var handler = new StubHttpMessageHandler(async (_, ct) =>
         {
+            if (stopped.Task.IsCompleted) return InspectionCompletion("executor: measurement unverified");
             started.TrySetResult();
             try { await Task.Delay(Timeout.InfiniteTimeSpan, ct); }
             finally { stopped.TrySetResult(); }
@@ -126,7 +139,13 @@ public sealed partial class Stage28FormationBindingAndParallelTests
             }
         });
         await using var client = await McpClient.CreateAsync(transport, cancellationToken: token);
-        Assert.Equal(4, (await client.ListToolsAsync(cancellationToken: token)).Count(t => t.Name.StartsWith("subagent__", StringComparison.Ordinal)));
+        var tools = (await client.ListToolsAsync(cancellationToken: token)).Where(t => t.Name.StartsWith("subagent__", StringComparison.Ordinal)).ToList();
+        Assert.Equal(6, tools.Count);
+        var reviewSchema = tools.Single(t => t.Name == "subagent__review_evidence").JsonSchema;
+        Assert.False(reviewSchema.GetProperty("additionalProperties").GetBoolean());
+        Assert.Equal(new[] { "dispatchId", "taskId", "attemptId", "requestId", "method", "decision", "files", "measuredValues" },
+            reviewSchema.GetProperty("required").EnumerateArray().Select(e => e.GetString()));
+        Assert.False(reviewSchema.GetProperty("properties").GetProperty("files").GetProperty("items").GetProperty("additionalProperties").GetBoolean());
         var receipt = await Call("dispatch", new { prompt = "test", requestId = "stdio", @async = true });
         var id = receipt["dispatchId"]!.GetValue<string>();
         await started.Task.WaitAsync(token);
@@ -142,6 +161,46 @@ public sealed partial class Stage28FormationBindingAndParallelTests
         Assert.Equal("completed", waited["status"]!.GetValue<string>());
         Assert.Equal("cancelled", waited["results"]![0]!["status"]!.GetValue<string>());
         Assert.Single(gateway.ListSubagentAttempts(workspace));
+
+        const string path = "review-fixture.txt";
+        File.WriteAllText(Path.Combine(_projectDir, path), "4");
+        var completed = await Call("dispatch", new { prompt = "report unverified field", requestId = "reviewable", @async = true });
+        var dispatchId = completed["dispatchId"]!.GetValue<string>();
+        await Call("wait", new { dispatchId });
+        var taskId = completed["taskId"]!.GetValue<string>();
+        var attemptId = completed["attemptId"]!.GetValue<string>();
+        var identity = new { dispatchId, taskId, attemptId };
+        var submission = JsonSerializer.SerializeToNode(new { dispatchId, taskId, attemptId, requestId = "measurement", method = "read fixture",
+            files = new[] { new { path, sha256 = Convert.ToHexString(SHA256.HashData("4"u8)) } }, measuredValues = new[] { "fixture=4" },
+            decision = "confirmed field", conclusion = "partial" })!.AsObject();
+        Assert.Equal("rejected", (await Call("review_evidence", submission, "ses_native_child"))["status"]!.GetValue<string>());
+        var forged = submission.DeepClone().AsObject();
+        forged["reviewerSeatId"] = other;
+        Assert.Equal("failed", (await Call("review_evidence", forged))["status"]!.GetValue<string>());
+        var stale = submission.DeepClone().AsObject();
+        stale["attemptId"] = "stale";
+        Assert.Equal("failed", (await Call("review_evidence", stale))["status"]!.GetValue<string>());
+        Assert.Empty((await Call("inspect_review", identity))["reviewEvidence"]!.AsArray());
+        for (var retry = 0; retry < 2; retry++)
+        {
+            var recorded = await Call("review_evidence", submission);
+            Assert.Equal("recorded", recorded["status"]!.GetValue<string>());
+            Assert.Null(recorded["reviewEvidence"]);
+        }
+        var inspected = await Call("inspect_review", identity);
+        Assert.Equal("pending", inspected["acceptanceStatus"]!.GetValue<string>());
+        Assert.Equal("partial", inspected["reviewStatus"]!.GetValue<string>());
+        Assert.Equal("current", inspected["fingerprintBasis"]!.GetValue<string>());
+        Assert.Empty(inspected["checkResults"]!.AsArray());
+        Assert.Empty(inspected["unverifiedItems"]!.AsArray());
+        Assert.Equal("match", inspected["evidenceStatus"]!.GetValue<string>());
+        var entry = Assert.Single(inspected["reviewEvidence"]!.AsArray());
+        Assert.Equal(parent, entry!["reviewerSeatId"]!.GetValue<string>());
+        Assert.Equal("fixture=4", entry["measuredValues"]![0]!.GetValue<string>());
+        var worker = await Call("status", new { dispatchId });
+        Assert.Equal("executor: measurement unverified", worker["output"]!.GetValue<string>());
+        Assert.Null(worker["reviewEvidence"]);
+        Assert.Equal("failed", (await Call("inspect_review", new { dispatchId, attemptId, taskId = "other" }))["status"]!.GetValue<string>());
 
         async Task<JsonNode> Call(string name, object args, string? session = "ses_parent")
         {

@@ -829,6 +829,11 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 result = await ReadSeatSubagentsAsync(seatId, cancellationToken).ConfigureAwait(false);
                 break;
 
+            case ["seats", var seatId, "subagents"] when method == "POST":
+                var dispatchBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+                result = await DispatchWebTaskAsync(seatId, dispatchBody, cancellationToken).ConfigureAwait(false);
+                break;
+
             case ["seats", var seatId, "subagents", var subagentId] when method == "GET":
                 result = await ReadSubagentContextAsync(seatId, subagentId, cancellationToken).ConfigureAwait(false);
                 break;

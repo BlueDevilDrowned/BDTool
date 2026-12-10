@@ -38,7 +38,8 @@ public sealed partial class DirectLlmAgentRunner
         string? CallId = null,
         string? Model = null,
         bool FreshContext = true,
-        string? TaskCardJson = null);
+        string? TaskCardJson = null,
+        JsonElement? ReviewArguments = null);
 
     private static readonly AsyncLocal<Func<string, string, string?, CancellationToken, Task<string>>?> s_ambientSubagentDispatcher = new();
     private static readonly AsyncLocal<Func<SubagentToolRequest, CancellationToken, Task<string>>?> s_ambientSubagentBridge = new();
@@ -95,7 +96,7 @@ public sealed partial class DirectLlmAgentRunner
         toolName is SubagentDispatchToolName
             or SubagentStatusToolName
             or SubagentWaitToolName
-            or SubagentCancelToolName;
+            or SubagentCancelToolName or ReviewEvidenceTool or InspectReviewTool;
 
     private sealed class SubagentScope(Func<string, string, string?, CancellationToken, Task<string>>? previous) : IDisposable
     {
@@ -2718,10 +2719,11 @@ public sealed partial class DirectLlmAgentRunner
         || request.Attachments.Any(a => a.Kind is "file" or "folder");
 
     private static bool IsScopedContextTool(string toolName) =>
-        toolName is "context__list" or "context__read" or "context__search";
+        toolName is "context__list" or "context__read" or "context__search" or FbxGlobalSettings.Tool;
 
     private static IReadOnlyList<(string Name, string Description, JsonObject Schema)> GetContextToolSchemas() =>
     [
+        .. ScopedFbxToolSchema(),
         (
             "context__list",
             "List files and subdirectories inside a connected folder or working directory.",
@@ -2769,6 +2771,14 @@ public sealed partial class DirectLlmAgentRunner
             }
         )
     ];
+
+    private static IEnumerable<(string Name, string Description, JsonObject Schema)> ScopedFbxToolSchema()
+    {
+        if (DispatchReadScope.Current.Value?.AllowsTool(FbxGlobalSettings.Tool) == true)
+            yield return (FbxGlobalSettings.Tool, "Read binary FBX GlobalSettings/Properties70 UnitScaleFactor, OriginalUnitScaleFactor and whole-file SHA256.",
+                new JsonObject { ["type"] = "object", ["properties"] = new JsonObject { ["path"] = new JsonObject { ["type"] = "string" } },
+                    ["required"] = new JsonArray { "path" }, ["additionalProperties"] = false });
+    }
 
     private static void AppendContextToolsForOpenAiChat(JsonArray tools, AgentSessionRecord session, AgentTurnRequest request)
     {
@@ -2960,7 +2970,9 @@ public sealed partial class DirectLlmAgentRunner
             GetSubagentDispatchToolSchema(includeAdditionalProperties, taskCards: true),
             (SubagentStatusToolName, "Query the current status and output of a subagent dispatch by dispatchId.", BuildStatusSchema()),
             (SubagentWaitToolName, "Wait for one or more async subagent dispatches to complete.", BuildWaitSchema()),
-            (SubagentCancelToolName, "Cancel an in-flight async subagent dispatch.", BuildCancelSchema())
+            (SubagentCancelToolName, "Cancel an in-flight async subagent dispatch.", BuildCancelSchema()),
+            (ReviewEvidenceTool, "Append your independent review of this attempt. Reuse requestId for retries. Supply only evidence you actually verified.", ReviewToolSchema(true, includeAdditionalProperties)),
+            (InspectReviewTool, "Read the independent review evidence for this specific attempt when needed.", ReviewToolSchema(false, includeAdditionalProperties))
         ];
     }
 
@@ -3058,7 +3070,7 @@ public sealed partial class DirectLlmAgentRunner
             ToolName = toolName,
             ArgumentsJson = normalizedArgs,
             Status = "running",
-            IsMutating = false
+            IsMutating = toolName == ReviewEvidenceTool
         };
 
         var bridge = s_ambientSubagentBridge.Value;
@@ -3155,7 +3167,8 @@ public sealed partial class DirectLlmAgentRunner
                     effectiveCallId,
                     Model: OptionalDispatchString(root, "model"),
                     FreshContext: root.TryGetProperty("freshContext", out var freshContext) ? freshContext.GetBoolean() : string.IsNullOrWhiteSpace(seatId),
-                    TaskCardJson: card);
+                    TaskCardJson: card,
+                    ReviewArguments: toolName is ReviewEvidenceTool or InspectReviewTool ? ValidateReviewArguments(toolName, root) : null);
                 if (root.TryGetProperty("freshContext", out _) && !req.FreshContext && string.IsNullOrWhiteSpace(req.TaskId))
                     throw new ArgumentException("freshContext=false 必须明确要续办的 taskId。");
                 rawOutput = await bridge(req, cancellationToken).ConfigureAwait(false);
@@ -3179,7 +3192,7 @@ public sealed partial class DirectLlmAgentRunner
             }
 
             var receipt = CompactSubagentReceipt(rawOutput);
-            var payload = receipt.ToJsonString();
+            var payload = toolName is InspectReviewTool or ReviewEvidenceTool ? rawOutput : receipt.ToJsonString();
             var isError = receipt["status"]?.ToString().ToLowerInvariant() is "failed" or "not_found" or "rejected";
 
             record.Status = isError ? "failed" : "completed";
@@ -3240,6 +3253,13 @@ public sealed partial class DirectLlmAgentRunner
             string payload;
             switch (toolName)
             {
+                case FbxGlobalSettings.Tool:
+                    var scope = DispatchReadScope.Current.Value;
+                    if (scope is null || root.EnumerateObject().Count() != 1)
+                        throw new UnauthorizedAccessException("TASK_SCOPE_DENIED: 每次只接受一个已授权的 FBX 文件路径。");
+                    var fbx = scope.ReadFbxUnits(root.GetProperty("path").GetString() ?? "");
+                    payload = JsonSerializer.Serialize(new { status = "completed", data = fbx }, WorkbenchJson.Options);
+                    break;
                 case "context__list":
                     {
                         var requested = root.TryGetProperty("path", out var pEl) && pEl.ValueKind == JsonValueKind.String ? pEl.GetString() : null;

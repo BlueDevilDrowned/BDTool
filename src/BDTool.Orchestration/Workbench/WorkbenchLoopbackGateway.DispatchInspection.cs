@@ -12,7 +12,8 @@ public sealed partial class WorkbenchLoopbackGateway
         string? Blocker = null, DateTimeOffset? UpdatedAt = null, List<string>? MissingItems = null,
         List<string>? EvidenceRefs = null, List<string>? CheckResults = null, List<string>? UnverifiedItems = null,
         string? CheckpointRef = null, string? AcceptanceStatus = null, string? ContinuationRequest = null,
-        List<string>? NotificationKeys = null);
+        List<string>? NotificationKeys = null, List<WorkbenchReviewEvidenceDto>? ReviewEvidence = null, DateTimeOffset? ReviewedAt = null,
+        List<string>? ReviewCheckResults = null, List<string>? ReviewUnverifiedItems = null);
 
     private static string VersionText(int version) => version.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
@@ -90,7 +91,8 @@ public sealed partial class WorkbenchLoopbackGateway
         JsonElement? taskCard = record.TaskCardJson is null ? null : JsonSerializer.Deserialize<JsonElement>(record.TaskCardJson);
         var original = taskCard is { ValueKind: JsonValueKind.Object } card ? new WorkbenchDispatchTaskCardDto(
             OptionalText(card, "objective") ?? OptionalText(card, "goal"), OptionalText(card, "background"), TaskCardLines(card, "readScope"),
-            TaskCardLines(card, "writeScope"), TaskCardLines(card, "acceptanceCriteria"), TaskCardLines(card, "stopConditions")) : null;
+            TaskCardLines(card, "writeScope"), TaskCardLines(card, "acceptanceCriteria"), TaskCardLines(card, "stopConditions"),
+            TaskCardLines(card, "requiredCapabilities")) : null;
         var task = formation?.Id == record.FormationId ? formation?.Tasks.Find(t => t.Id == record.TaskId) : null;
         var submission = task?.Submissions.LastOrDefault(s => s.AttemptId == record.AttemptId);
         var review = submission is null ? null : task?.Reviews.LastOrDefault(r => r.SubmissionId == submission.Id);
@@ -99,9 +101,29 @@ public sealed partial class WorkbenchLoopbackGateway
         if (submission is not null)
             references.AddRange([.. submission.ActivityIds, .. submission.TestJobIds, .. submission.ArtifactPaths, .. submission.Artifacts.Select(a => a.Path)]);
         var checks = new List<string>(inspection.CheckResults ?? []);
+        checks.AddRange(inspection.ReviewCheckResults ?? []);
         if (verification is not null)
             checks.AddRange([.. verification.VerifiedActivityIds, .. verification.VerifiedJobIds, .. verification.VerifiedArtifactPaths, .. verification.VerifiedFingerprintPaths]);
         var unverified = new List<string>(inspection.UnverifiedItems ?? []);
+        string? executorConclusion = null;
+        // A lightweight worker can report missing values in its final receipt without posting a progress update.
+        if (snapshot.Output?.TrimStart().StartsWith('{') == true)
+        {
+            try
+            {
+                using var report = JsonDocument.Parse(snapshot.Output);
+                if (report.RootElement.TryGetProperty("conclusion", out var summary) && summary.ValueKind == JsonValueKind.String)
+                {
+                    var text = summary.GetString()!.Trim();
+                    if (text.Length > 0) executorConclusion = text.Length > 512 ? text[..511] + "…" : text;
+                }
+                if (report.RootElement.TryGetProperty("unverified", out var missing) && missing.ValueKind == JsonValueKind.Array)
+                    unverified.AddRange(missing.EnumerateArray().Where(item => item.ValueKind == JsonValueKind.String)
+                        .Select(item => item.GetString()!).Where(text => !string.IsNullOrWhiteSpace(text)));
+            }
+            catch (JsonException) { /* Free-form executor reports remain available in the transcript. */ }
+        }
+        unverified.AddRange(inspection.ReviewUnverifiedItems ?? []);
         if (submission is not null) unverified.AddRange(submission.Unverified);
         if (verification is not null)
             unverified.AddRange([.. verification.UnverifiedItems, .. verification.MissingActivityIds, .. verification.FailedActivityIds,
@@ -112,8 +134,15 @@ public sealed partial class WorkbenchLoopbackGateway
         var progress = inspection.Progress ?? submission?.Summary ?? checkpoint?.Summary ?? BuildTranscriptPreview(items.Where(i => i.Kind == "assistantMessage").ToList());
         var execution = snapshot.State == "running" && inspection.Blocker is not null ? "blocked" : snapshot.State;
         var returned = inspection.MissingItems is { Count: > 0 };
-        var attention = execution is "blocked" or "unknown" or "failed" || review?.Passed == false || returned ||
-            inspection.AcceptanceStatus is "rejected" or "partial" || (inspection.Receipt == "pending" && next is null);
+        var acceptance = returned ? "rejected" : review is null ? inspection.AcceptanceStatus ?? "pending" : review.Passed ? "passed" : "rejected";
+        var supplemental = inspection.ReviewEvidence ?? [];
+        var conclusion = supplemental.LastOrDefault(entry => entry.Conclusion is not null);
+        var priorReviewTime = new DateTimeOffset?[] { review?.CreatedAt, inspection.ReviewedAt }.Max() ?? DateTimeOffset.MinValue;
+        var activeConclusion = SelectSupplementalConclusion(record.FormationId, priorReviewTime, conclusion);
+        var reviewStatus = EffectiveReviewStatus(acceptance, activeConclusion, supplemental);
+        var evidenceStatus = ReviewFingerprintStatus(supplemental);
+        var receipt = ConstraintReceipt(constraintOwner, constraint, recipient);
+        var attention = ReviewNeedsAttention(execution, reviewStatus, evidenceStatus, receipt, next?.AttemptId) || activeConclusion?.Conclusion == "passed" && reviewStatus == "pending";
         var title = original?.Objective ?? task?.Title ?? record.Prompt ?? record.TaskId ?? record.DispatchId;
         var updatedAt = new DateTimeOffset?[] { record.StartedAtUtc, snapshot.CompletedAtUtc, inspection.UpdatedAt,
             items.LastOrDefault()?.UpdatedAt, checkpoint?.RecordedAt, submission?.CreatedAt, review?.CreatedAt }.Max()!.Value;
@@ -132,18 +161,22 @@ public sealed partial class WorkbenchLoopbackGateway
             CostUsd = evidence?.AllCallsReportedCost == true ? evidence.ReportedCostUsd : null,
             InputTokens = evidence?.ReportedInputTokens, OutputTokens = evidence?.ReportedOutputTokens,
             TotalTokens = evidence?.ReportedTotalTokens, DurationMs = WorkbenchTurnEvidence.DurationMs(record.StartedAtUtc, snapshot.CompletedAtUtc),
-            ExecutionStatus = execution, AcceptanceStatus = returned ? "rejected" : review is null ? inspection.AcceptanceStatus ?? "pending" : review.Passed ? "passed" : "rejected",
+            ExecutionStatus = execution, AcceptanceStatus = acceptance, ReviewStatus = reviewStatus,
+            ExecutorConclusion = executorConclusion,
+            ActiveReviewEvidenceRequestId = activeConclusion?.RequestId,
+            ReviewEvidence = supplemental, EvidenceStatus = evidenceStatus, FingerprintBasis = "recorded",
+            NextResponsibleSeatId = ReviewNextSeat(execution, reviewStatus, evidenceStatus, record.TargetSeatId, record.CallerSeatId),
             BlockerReason = blocker, NeedsIntervention = attention, NextStep = returned ? string.Join("\n", inspection.MissingItems!) : inspection.NextStep ?? review?.ReworkInstruction,
             CheckpointRef = inspection.CheckpointRef ?? checkpoint?.Id, EvidenceRefs = references.Distinct().ToList(),
             CheckResults = checks.Distinct().ToList(), UnverifiedItems = unverified.Distinct().ToList(),
             LatestConstraint = constraint.Constraint, ConstraintVersion = VersionText(constraint.ConstraintVersion),
-            ConstraintReceipt = ConstraintReceipt(constraintOwner, constraint, recipient),
+            ConstraintReceipt = receipt,
             PreviousAttemptId = previous?.AttemptId, NextAttemptId = next?.AttemptId,
             NotificationPreference = inspection.NotificationPreference
         };
     }
 
-    private async Task<object> UpdateDispatchInspectionAsync(string callerId, string id, string action, JsonElement body, CancellationToken cancellationToken)
+    internal async Task<object> UpdateDispatchInspectionAsync(string callerId, string id, string action, JsonElement body, CancellationToken cancellationToken)
     {
         SubagentDispatchRecord record;
         lock (_seatGate)
@@ -156,6 +189,14 @@ public sealed partial class WorkbenchLoopbackGateway
         }
         if (action == "cancel")
             return JsonSerializer.Deserialize<JsonElement>(await CancelSubagentAndWaitAsync(id, cancellationToken).ConfigureAwait(false));
+        if (action == "reviewEvidence" && record.FormationId is { } formationId)
+        {
+            var formation = await ResolveWorkspaceServices(record.WorkspaceId).Formation.GetFormationAsync(formationId, false, cancellationToken).ConfigureAwait(false);
+            var task = formation.Data?.Tasks.Find(task => task.Id == record.TaskId);
+            var caller = RequireSeat(callerId);
+            if (task is null || task.ReviewerSeatId != (caller.FormationMemberId ?? caller.Id) || task.ExecutorSeatId == task.ReviewerSeatId)
+                throw new ApiError(403, "reviewer_required", "仅原任务的审核席位可以补证");
+        }
         if (action == "return" && record.FormationId is not null)
         {
             if (record.Snapshot().State != "completed") throw Conflict("只能退回执行结束的尝试");
@@ -171,6 +212,7 @@ public sealed partial class WorkbenchLoopbackGateway
                 RequestId = "return:" + id, Feedback = string.Join("\n", gaps), MissingEvidence = gaps, ReworkInstruction = string.Join("\n", gaps) }, cancellationToken).ConfigureAwait(false);
             if (result.Status != OperationStatus.Completed) throw Conflict(result.Errors.FirstOrDefault()?.Message ?? "退回审核未被接受");
         }
+        if (action == "reviewEvidence") return AppendReviewEvidence(record, body, cancellationToken);
         if (action == "resume" && ReadInspection(id) is { ContinuationRequest: { } request } handoff)
         {
             var state = record.Snapshot().State;
@@ -213,7 +255,7 @@ public sealed partial class WorkbenchLoopbackGateway
                         if (current.MissingItems?.SequenceEqual(gaps) == true) return new { record.DispatchId, record.TaskId, record.AttemptId, status = "returned" };
                         throw Conflict("退回已登记，请使用 resume 查询续办");
                     }
-                    next = current with { MissingItems = gaps, ContinuationRequest = "rework:" + record.DispatchId };
+                    next = current with { MissingItems = gaps, ContinuationRequest = "rework:" + record.DispatchId, ReviewedAt = DateTimeOffset.UtcNow };
                     break;
                 case "constraint":
                     var version = LatestConstraint(record, current).State.ConstraintVersion;
@@ -240,8 +282,8 @@ public sealed partial class WorkbenchLoopbackGateway
                     if (status is not ("partial" or "passed" or "rejected")) throw BadRequest("未知验收结论");
                     var results = ReadOptionalStringArray(body, "checkResults");
                     if (results.Count == 0) throw BadRequest("验收需要检查结果");
-                    next = current with { AcceptanceStatus = status, MissingItems = null, CheckResults = results,
-                        UnverifiedItems = ReadOptionalStringArray(body, "unverifiedItems") };
+                    next = current with { AcceptanceStatus = status, ReviewedAt = DateTimeOffset.UtcNow, MissingItems = null, ReviewCheckResults = results,
+                        ReviewUnverifiedItems = ReadOptionalStringArray(body, "unverifiedItems") };
                     break;
                 default: throw BadRequest("未知派发任务操作");
             }

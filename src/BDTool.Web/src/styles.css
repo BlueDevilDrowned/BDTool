@@ -567,6 +567,12 @@ details:not([open]) > summary > .group-chevron { transform: rotate(-90deg); }
 .subagent-drawer footer { padding: 10px 14px; border-top: 1px solid var(--line); }
 .subagent-stage18-meta { display: grid; gap: 6px; padding: 9px 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--rail); font-size: 11px; }
 .subagent-stage18-meta p { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.task-conclusion { color: var(--text); font-weight: 600; }
+.task-input-form fieldset, .task-input-form label { display: grid; min-width: 0; gap: 5px; }
+.task-input-form fieldset { padding-block: 6px; }
+.task-input-form :is(input, textarea, select) { width: 100%; min-width: 0; }
+.task-evidence { display: grid; min-width: 0; gap: 6px; overflow-wrap: anywhere; }
+.task-evidence li { padding-block: 6px; border-bottom: 1px solid var(--line); }
 .formation-trace-list { display: grid; gap: 7px; list-style: none; }
 .formation-trace-item { display: grid; gap: 3px; padding: 7px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--rail); font-size: 11px; }
 .formation-trace-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }

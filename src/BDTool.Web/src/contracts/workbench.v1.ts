@@ -106,6 +106,7 @@ export type WorkbenchSubagentSource = "native" | "relay" | "formation" | "dispat
 export type WorkbenchSubagentCardState = "running" | "completed" | "failed" | "attention" | "idle" | "cancelled" | "unknown";
 
 export type DispatchAction = { action: 'resume'; model?: string } | { action: 'cancel' }
+  | ({ action: 'reviewEvidence' } & WorkbenchReviewEvidenceInput)
   | { action: 'notificationPreference'; notificationPreference: 'onCompletion' | 'blockedOnly' }
   | { action: 'constraint'; baseVersion: string; prompt: string }
   | { action: 'return'; missingItems: string[] };
@@ -599,7 +600,31 @@ export interface WorkbenchFormationReviewBundle {
   message: string;
 }
 
+export interface WorkbenchReviewEvidenceInput {
+  requestId: string;
+  method: string;
+  files: { path: string; sha256: string }[];
+  measuredValues: string[];
+  decision: string;
+  conclusion?: 'passed' | 'partial' | 'rejected' | null;
+}
+
+export interface WorkbenchReviewEvidence extends WorkbenchReviewEvidenceInput {
+  taskId: string;
+  attemptId: string;
+  reviewerSeatId: string;
+  createdAt: string;
+  files: { path: string; sha256: string; currentSha256?: string | null; fingerprintStatus?: string | null }[];
+}
+
 export interface WorkbenchSeatSubagentCard {
+  executorConclusion?: string | null;
+  callerSeatId?: string | null;
+  reviewEvidence?: WorkbenchReviewEvidence[] | null;
+  evidenceStatus?: string | null;
+  fingerprintBasis?: string | null;
+  reviewStatus?: string | null;
+  nextResponsibleSeatId?: string | null;
   dispatchId?: string | null;
   attemptId?: string | null;
   previousAttemptId?: string | null;

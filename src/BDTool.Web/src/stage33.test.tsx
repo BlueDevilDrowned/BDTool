@@ -17,10 +17,12 @@ it('keeps legacy model and completion separate from observed model and acceptanc
     model: 'requested', stage: '', detail: '', updatedAt: timestamp, startedAt: timestamp }
   const { rerender } = render(<TaskInspection card={card} />)
   expect(screen.getByText(/实际模型：未知/)).toBeTruthy()
-  expect(screen.getByText('执行：执行结束 · 验收：未知')).toBeTruthy()
+  expect(screen.getByText('执行：执行结束')).toBeTruthy()
+  expect(screen.getByText('审核决定：未知')).toBeTruthy()
   rerender(<TaskInspection card={{ ...card, actualModel: 'observed', acceptanceStatus: 'partial', needsIntervention: true,
     blockerReason: '缺少截图', nextStep: '运行视觉检查' }} />)
-  expect(screen.getByText('执行：执行结束 · 验收：部分通过')).toBeTruthy()
+  expect(screen.getByText('执行：执行结束')).toBeTruthy()
+  expect(screen.getByText('审核决定：部分通过')).toBeTruthy()
   expect(screen.getByText(/需要介入：是 · 缺少截图/)).toBeTruthy()
   expect(screen.getByText(/实际模型：observed/)).toBeTruthy()
 })

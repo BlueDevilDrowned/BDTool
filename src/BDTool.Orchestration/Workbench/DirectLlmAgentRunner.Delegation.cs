@@ -21,6 +21,8 @@ public sealed partial class DirectLlmAgentRunner
         foreach (var name in new[] { "risk", "reviewMethod", "suggestedModel", "suggestedReviewModel" })
             fields[name] = new JsonObject { ["type"] = "string" };
         fields["readScope"]!["description"] = "Exact workspace-relative files, one per line, or none. No directories, globs, or linked paths.";
+        fields["requiredCapabilities"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" },
+            ["description"] = $"Required scoped backend capabilities: workspace.read, workspace.fingerprint, workspace.apply, {FbxGlobalSettings.Capability} (one authorized .fbx per call, no writes). Unknown or incompatible requirements block dispatch." };
         fields["writeScope"]!["description"] = "Exact workspace-relative files, one per line, or none. Only Direct workspace.apply is supported; use readScope for reads and fingerprints. No directories, globs, hidden files, or prose.";
         var card = new JsonObject { ["type"] = "object", ["properties"] = fields, ["required"] = required };
         if (additionalPropertiesFlag) card["additionalProperties"] = false;
@@ -46,6 +48,7 @@ public sealed partial class DirectLlmAgentRunner
             card = doc.RootElement.Clone();
         }
         if (card.ValueKind != JsonValueKind.Object) throw new ArgumentException("taskCard 必须是对象。");
+        DispatchReadScope.ReadCapabilities(card);
         foreach (var key in RequiredCardFields)
             if (OptionalDispatchString(card, key) is null) throw new ArgumentException($"taskCard 缺少 {key}。");
         return card.GetRawText();
@@ -57,7 +60,7 @@ public sealed partial class DirectLlmAgentRunner
             message.ModelId = reported.Trim();
     }
 
-    private static string BuildTaskCardPrompt(string prompt, string card) =>
+    internal static string BuildTaskCardPrompt(string prompt, string card) =>
         $"{prompt}\n\nTask card:\n{card}\n\nReturn only a JSON object with conclusion (string), evidence (array of criterion and evidence location strings), unverified and decisions (string arrays). Leave raw tool logs in this session. Distinguish execution from independent acceptance.";
 
     private static void RestrictDispatchTools(JsonArray tools)
