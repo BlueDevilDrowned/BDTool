@@ -4,7 +4,7 @@ import type { Workbench } from '../store/workbenchStore'
 import { ApiError, errorText } from '../lib/api'
 import { ErrorLine } from './ui'
 import { StyledSelect } from './StyledSelect'
-import { taskStatusLabels } from './TaskInspection'
+import { isOpenGap, taskStatusLabels } from './TaskInspection'
 
 const lines = (text: string) => text.split('\n').map(line => line.trim()).filter(Boolean)
 
@@ -22,7 +22,7 @@ export function DispatchActions({ workbench, seatId, card, online, updated }: {
   const lock = useRef(false)
   const reviewRequest = useRef<Extract<DispatchAction, { action: 'review' }> | null>(null)
   const draftRevision = useRef<string | null>(null)
-  const missing = card.unverifiedHistory ? [...new Set(card.unverifiedHistory.filter(item => item.status !== 'resolved').map(item => item.text))] : card.unverifiedItems ?? []
+  const missing = card.unverifiedHistory ? [...new Set(card.unverifiedHistory.filter(isOpenGap).map(item => item.text))] : card.unverifiedItems ?? []
   const selected = missing.filter(item => gaps.includes(item))
   const returnItems = [...new Set([...selected, ...lines(newGaps)])]
   const historical = !!card.nextAttemptId

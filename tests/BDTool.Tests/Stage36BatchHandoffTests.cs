@@ -83,13 +83,22 @@ public sealed partial class Stage28FormationBindingAndParallelTests
             var ids = receipts.Select(r => r.GetProperty("dispatchId").GetString()).ToArray();
             JsonElement Register(object nextCard) => JsonSerializer.SerializeToElement(new { reviewerSeatId = caller, dispatchIds = ids,
                 nextBatch = new[] { new { requestId = "next-a", taskCard = nextCard } } });
-            Assert.ThrowsAny<Exception>(() => gateway.RegisterBatchHandoff(caller, Register(card with { readScope = "extra.txt" })));
-            Assert.ThrowsAny<Exception>(() => gateway.RegisterBatchHandoff(caller, Register(card with { writeScope = "input.txt" })));
+            var readDenial = Assert.ThrowsAny<Exception>(() => gateway.RegisterBatchHandoff(caller, Register(card with { readScope = "extra.txt\nmissing.txt" }))).Message;
+            Assert.Contains("读范围：extra.txt", readDenial);
+            Assert.Contains("读范围：missing.txt", readDenial);
+            Assert.Contains("独立授权", readDenial);
+            Assert.DoesNotContain("input.txt", readDenial);
+            var writeDenial = Assert.ThrowsAny<Exception>(() => gateway.RegisterBatchHandoff(caller, Register(card with { writeScope = "input.txt" }))).Message;
+            Assert.Contains("写范围：input.txt", writeDenial);
             Assert.ThrowsAny<Exception>(() => gateway.RegisterBatchHandoff("another", Register(card)));
             var plan = Register(card);
             var registrations = await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Task.Run(() => gateway.RegisterBatchHandoff(caller, plan))));
             handoffId = Assert.Single(registrations.Select(v => v.GetProperty("handoffId").GetString()!).Distinct());
-            Assert.Single(gateway.ListBatchHandoffs(caller));
+            var intent = Assert.Single(gateway.ListBatchHandoffs(caller)).GetProperty("nextBatch")[0];
+            Assert.Equal("unavailable", intent.GetProperty("acceptanceBasis").GetString());
+            Assert.False(intent.TryGetProperty("currentAcceptanceStatus", out _));
+            Assert.False(intent.TryGetProperty("executionStatus", out _));
+            Assert.False(intent.TryGetProperty("reviewTarget", out _));
             Assert.All(registrations, v => Assert.Equal("waiting", v.GetProperty("state").GetString()));
             var reservedParent = Assert.Single(registrations.Select(v => v.GetProperty("parentTurnId").GetString()).Distinct());
             foreach (var route in new[] { "messages", "inbox" })
@@ -122,6 +131,8 @@ public sealed partial class Stage28FormationBindingAndParallelTests
             if (pass)
             {
                 admitted = final.GetProperty("nextBatch")[0].GetProperty("dispatchId").GetString();
+                if (interruptedItemState == null)
+                    await CheckStage37HandoffReviewAsync(http, caller, handoffId, final.GetProperty("nextBatch")[0], token);
                 var dispatch = JsonNode.Parse(File.ReadAllText(Path.Combine(_storageDir, "subagent-dispatches", admitted + ".json")))!;
                 Assert.Equal(reservedParent, (string?)dispatch["record"]!["parentTurnId"]);
                 finishUnrelated.SetResult();
@@ -181,5 +192,71 @@ public sealed partial class Stage28FormationBindingAndParallelTests
         }
         Assert.Equal(pass ? 4 : 2, workerCalls);
         Assert.Equal(1, parentCalls);
+        if (pass && interruptedItemState == null)
+        {
+            using var http = new HttpClient { BaseAddress = restored.BaseUri };
+            http.DefaultRequestHeaders.Add(WorkbenchJson.TokenHeader, restored.SessionToken);
+            var inspection = Directory.GetFiles(Path.Combine(_storageDir, "subagent-dispatches"), "inspection-*.json")
+                .Single(file => JsonNode.Parse(File.ReadAllText(file))?["reviewEvidence"]?[0]?["requestId"]?.GetValue<string>() == "e1");
+            async Task AssertIsolated()
+            {
+                var route = $"/api/v1/seats/{caller}/handoffs";
+                var list = await http.GetFromJsonAsync<JsonElement>(route, token);
+                var detail = await http.GetFromJsonAsync<JsonElement>(route + "/" + handoffId, token);
+                foreach (var (view, basis) in new[] { (list.GetProperty("items")[0], "recorded"), (detail, "current") })
+                {
+                    var bad = view.GetProperty("nextBatch")[0];
+                    var original = recovered.GetProperty("nextBatch")[0];
+                    foreach (var key in new[] { "status", "executionStatus", "executorConclusion", "executionStartedAt", "executionCompletedAt",
+                        "dispatchId", "taskId", "attemptId", "seatId", "turnId", "reviewTarget" })
+                        Assert.True(JsonElement.DeepEquals(original.GetProperty(key), bad.GetProperty(key)), key);
+                    Assert.Equal("unavailable", bad.GetProperty("acceptanceBasis").GetString());
+                    Assert.Contains("审核记录", bad.GetProperty("acceptanceReason").GetString());
+                    foreach (var key in new[] { "recordedAcceptanceStatus", "currentAcceptanceStatus", "finalAcceptanceCurrent", "reviewRevision", "checkedAt" })
+                        Assert.False(bad.TryGetProperty(key, out _));
+                    var good = view.GetProperty("nextBatch")[1];
+                    Assert.Equal(basis, good.GetProperty("acceptanceBasis").GetString());
+                    Assert.Equal("pending", good.GetProperty("recordedAcceptanceStatus").GetString());
+                }
+            }
+            using (File.Open(inspection, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) await AssertIsolated();
+            File.WriteAllText(inspection, "{broken");
+            await AssertIsolated();
+            File.WriteAllText(inspection, """{"reviewEvidence":[null]}""");
+            await AssertIsolated();
+        }
+    }
+
+    private async Task CheckStage37HandoffReviewAsync(HttpClient http, string caller, string handoffId, JsonElement item, CancellationToken token)
+    {
+        Assert.Equal("completed", item.GetProperty("executionStatus").GetString());
+        Assert.Equal("pending", item.GetProperty("currentAcceptanceStatus").GetString());
+        var target = item.GetProperty("reviewTarget");
+        Assert.Equal(caller, target.GetProperty("reviewerSeatId").GetString());
+        foreach (var field in new[] { "dispatchId", "taskId", "attemptId" }) Assert.Equal(item.GetProperty(field).GetString(), target.GetProperty(field).GetString());
+        var messages = $"/api/v1/seats/{caller}/subagents/dispatch:{target.GetProperty("dispatchId").GetString()}/messages";
+        var taskId = target.GetProperty("taskId");
+        var attemptId = target.GetProperty("attemptId");
+        var path = Path.Combine(_projectDir, "input.txt");
+        var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(path))).ToLowerInvariant();
+        (await http.PostAsJsonAsync(messages, new { action = "reviewEvidence", taskId, attemptId, requestId = "e1", method = "hash",
+            files = new[] { new { path = "input.txt", sha256 = hash } }, measuredValues = new[] { hash }, decision = "verified", conclusion = "passed" }, token)).EnsureSuccessStatusCode();
+        (await http.PostAsJsonAsync(messages, new { action = "review", taskId, attemptId, acceptanceStatus = "passed", checkResults = new[] { "hash verified" } }, token)).EnsureSuccessStatusCode();
+        var listUrl = $"/api/v1/seats/{caller}/handoffs";
+        async Task<JsonElement> Detail() => (await http.GetFromJsonAsync<JsonElement>(listUrl + "/" + handoffId, token)).GetProperty("nextBatch")[0];
+        Assert.True((await Detail()).GetProperty("finalAcceptanceCurrent").GetBoolean());
+        File.AppendAllText(path, "changed");
+        var listed = (await http.GetFromJsonAsync<JsonElement>(listUrl, token)).GetProperty("items")[0].GetProperty("nextBatch")[0];
+        Assert.Equal("recorded", listed.GetProperty("acceptanceBasis").GetString());
+        Assert.Equal("passed", listed.GetProperty("recordedAcceptanceStatus").GetString());
+        Assert.False(listed.TryGetProperty("currentAcceptanceStatus", out _));
+        Assert.False(listed.TryGetProperty("finalAcceptanceCurrent", out _));
+        Assert.False(listed.TryGetProperty("checkedAt", out _));
+        var detail = await Detail();
+        Assert.Equal("current", detail.GetProperty("acceptanceBasis").GetString());
+        Assert.Equal("passed", detail.GetProperty("recordedAcceptanceStatus").GetString());
+        Assert.Equal("pending", detail.GetProperty("currentAcceptanceStatus").GetString());
+        Assert.False(detail.GetProperty("finalAcceptanceCurrent").GetBoolean());
+        Assert.True(detail.GetProperty("checkedAt").GetDateTimeOffset() >= detail.GetProperty("reviewedAt").GetDateTimeOffset());
     }
 }

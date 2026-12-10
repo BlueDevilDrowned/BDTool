@@ -245,6 +245,12 @@ public sealed partial class DirectLlmAgentRunner
         {
             throw;
         }
+        catch (ProviderOverload ex)
+        {
+            if (ex.BeforeOutput && assistantMessage.TurnEvidence is { } evidence)
+                evidence.FailureCode = OverloadedBeforeOutput;
+            throw new InvalidOperationException(ex.Message);
+        }
         catch (Exception ex)
         {
             var sanitized = RedactSecret(ex.Message, apiKey);
@@ -285,6 +291,7 @@ public sealed partial class DirectLlmAgentRunner
         RestrictDispatchTools(tools);
         var messages = BuildOpenAiMessages(session, request, systemPrompt);
         var systemPromptTokens = EstimateTokenCount(systemPrompt);
+        var progress = new ProviderProgress(profile.ProviderKind);
         var compactionState = new MidLoopCompactionState();
 
         for (var round = 0; round <= _maxToolRounds; round++)
@@ -362,10 +369,10 @@ public sealed partial class DirectLlmAgentRunner
                             return req;
                         },
                         apiKey,
-                        cancellationToken).ConfigureAwait(false);
+                        cancellationToken, progress).ConfigureAwait(false);
                     await ReadSseStreamAsync(
                         response,
-                        (_, data) =>
+                        (eventName, data) =>
                         {
                             if (string.Equals(data, "[DONE]", StringComparison.Ordinal))
                             {
@@ -375,6 +382,7 @@ public sealed partial class DirectLlmAgentRunner
 
                             using var doc = JsonDocument.Parse(data);
                             var root = doc.RootElement;
+                            progress.Observe(root, eventName);
                             ReadReportedModel(root, "model", assistantMessage);
                             if (root.TryGetProperty("error", out var errProp))
                             {
@@ -576,6 +584,7 @@ public sealed partial class DirectLlmAgentRunner
         AppendFormationProposeToolForOpenAiResponses(tools, request);
         AppendSubagentToolsForOpenAiResponses(tools);
         AppendExternalMcpToolsForOpenAiResponses(tools, mcpTools);
+        var progress = new ProviderProgress(profile.ProviderKind);
         RestrictDispatchTools(tools);
         var inputItems = BuildOpenAiResponsesInput(session, request);
         var systemPromptTokens = EstimateTokenCount(systemPrompt);
@@ -653,7 +662,7 @@ public sealed partial class DirectLlmAgentRunner
                             return req;
                         },
                         apiKey,
-                        cancellationToken).ConfigureAwait(false);
+                        cancellationToken, progress).ConfigureAwait(false);
                     await ReadSseStreamAsync(
                         response,
                         (eventName, data) =>
@@ -666,6 +675,7 @@ public sealed partial class DirectLlmAgentRunner
 
                             using var doc = JsonDocument.Parse(data);
                             var root = doc.RootElement;
+                            progress.Observe(root, eventName);
                             var type = TryGetString(root, "type", out var t) ? t : eventName;
 
                             if (root.TryGetProperty("response", out var envelope))
@@ -957,6 +967,7 @@ public sealed partial class DirectLlmAgentRunner
         AppendFormationProposeToolForAnthropic(tools, request);
         AppendSubagentToolsForAnthropic(tools);
         AppendExternalMcpToolsForAnthropic(tools, mcpTools);
+        var progress = new ProviderProgress(profile.ProviderKind);
         RestrictDispatchTools(tools);
         var messages = BuildAnthropicMessages(session, request);
         var systemPromptTokens = EstimateTokenCount(systemPrompt);
@@ -1053,13 +1064,14 @@ public sealed partial class DirectLlmAgentRunner
                             return req;
                         },
                         apiKey,
-                        cancellationToken).ConfigureAwait(false);
+                        cancellationToken, progress).ConfigureAwait(false);
                     await ReadSseStreamAsync(
                         response,
                         (eventName, data) =>
                         {
                             using var doc = JsonDocument.Parse(data);
                             var root = doc.RootElement;
+                            progress.Observe(root, eventName);
                             var type = TryGetString(root, "type", out var t) ? t : eventName;
 
                             switch (type)
@@ -1943,12 +1955,14 @@ public sealed partial class DirectLlmAgentRunner
     private async Task<HttpResponseMessage> SendAsync(
         Func<HttpRequestMessage> requestFactory,
         string? apiKey,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ProviderProgress? progress = null)
     {
         const int maxAttempts = 3;
         for (var attempt = 0; attempt < maxAttempts; attempt++)
         {
             using var httpRequest = requestFactory();
+            if (progress is not null) progress.Requests++;
             var response = await _httpClient.SendAsync(
                 httpRequest,
                 HttpCompletionOption.ResponseHeadersRead,
@@ -1960,6 +1974,23 @@ public sealed partial class DirectLlmAgentRunner
             }
 
             var statusCode = (int)response.StatusCode;
+            using var failedResponse = response;
+            string body = string.Empty;
+            try
+            {
+                body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                if (progress is not null && statusCode is 429 or >= 500 and < 600)
+                {
+                    using var doc = JsonDocument.Parse(body);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                    {
+                        progress.ObserveUsage(doc.RootElement);
+                        if (doc.RootElement.TryGetProperty("error", out var error)) progress.CheckError(error);
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is JsonException or IOException or HttpRequestException) { }
+            progress?.CheckStatus(statusCode);
             if (attempt < maxAttempts - 1 && statusCode is 429 or 502 or 503)
             {
                 var delay = ResolveRetryDelay(response, attempt);
@@ -1971,17 +2002,6 @@ public sealed partial class DirectLlmAgentRunner
 
                 continue;
             }
-
-            string body = string.Empty;
-            try
-            {
-                body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (Exception)
-            {
-            }
-
-            response.Dispose();
 
             var snippet = RedactSecret(body.Length > 600 ? body[..600] : body, apiKey);
             throw new HttpRequestException($"LLM API returned HTTP {statusCode}: {snippet}");

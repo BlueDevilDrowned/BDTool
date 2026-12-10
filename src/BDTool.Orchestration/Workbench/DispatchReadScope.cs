@@ -102,8 +102,19 @@ internal sealed class DispatchReadScope
         }
     }
 
-    internal bool IsReadSubsetOf(IEnumerable<DispatchReadScope> grants) => IsBoundedRead && _files.All(file =>
-        grants.Any(grant => grant.IsBoundedRead && grant._files.Contains(file) && (!_fbxUnits || !IsFbx(file) || grant._fbxUnits)));
+    internal string? HandoffScopeViolation(DispatchReadScope[] grants)
+    {
+        var violations = _writes.Select(path => $"写范围：{path}").ToList();
+        if (_files.Count is 0 or > 32) violations.Add("读范围需要 1 至 32 个文件");
+        foreach (var file in _files)
+        {
+            var matching = grants.Where(grant => grant.IsBoundedRead && grant._files.Contains(file));
+            if (!matching.Any()) violations.Add($"读范围：{file}");
+            else if (_fbxUnits && IsFbx(file) && !matching.Any(grant => grant._fbxUnits))
+                violations.Add($"能力：{FbxGlobalSettings.Capability} ({file})");
+        }
+        return violations.Count == 0 ? null : string.Join("；", violations);
+    }
 
     private static bool IsFbx(string relative) => string.Equals(Path.GetExtension(relative), ".fbx", StringComparison.OrdinalIgnoreCase);
 

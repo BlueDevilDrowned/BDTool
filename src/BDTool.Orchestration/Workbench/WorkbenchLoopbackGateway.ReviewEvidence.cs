@@ -120,7 +120,7 @@ public sealed partial class WorkbenchLoopbackGateway
         var entries = (card.ReviewEvidence ?? []).Select(entry => CheckReviewEvidence(root, entry, hashes, token)).ToList();
         var status = ReviewFingerprintStatus(entries);
         var conclusion = entries.Find(e => e.RequestId == card.ActiveReviewEvidenceRequestId);
-        var reviewStatus = EffectiveReviewStatus(card.AcceptanceStatus!, conclusion, entries);
+        var reviewStatus = EffectiveReviewStatus(card.AcceptanceStatus, conclusion, entries);
         var attention = ReviewNeedsAttention(card.ExecutionStatus, reviewStatus, status, card.ConstraintReceipt, card.NextAttemptId) || conclusion?.Conclusion == "passed" && reviewStatus == "pending";
         return WithReviewGuidance(card with { ReviewEvidence = entries, UnverifiedHistory = ProjectUnverifiedHistory(card.UnverifiedHistory ?? [], entries, current: true),
             EvidenceStatus = status, ReviewStatus = reviewStatus, FingerprintBasis = "current", NeedsIntervention = attention,
@@ -145,7 +145,7 @@ public sealed partial class WorkbenchLoopbackGateway
     internal static WorkbenchReviewEvidenceDto? SelectSupplementalConclusion(string? formationId, DateTimeOffset reviewedAt, WorkbenchReviewEvidenceDto? conclusion) =>
         formationId is null && conclusion?.CreatedAt >= reviewedAt ? conclusion : null;
 
-    internal static string EffectiveReviewStatus(string acceptance, WorkbenchReviewEvidenceDto? conclusion, List<WorkbenchReviewEvidenceDto> entries)
+    internal static string? EffectiveReviewStatus(string? acceptance, WorkbenchReviewEvidenceDto? conclusion, List<WorkbenchReviewEvidenceDto> entries)
     {
         if (conclusion?.Conclusion != "passed") return conclusion?.Conclusion ?? acceptance;
         // A later measurement is evidence, not a new approval of a different fingerprint.
@@ -155,7 +155,7 @@ public sealed partial class WorkbenchLoopbackGateway
     }
 
     private static bool ReviewNeedsAttention(string? execution, string? review, string status, string? receipt, string? nextAttempt) =>
-        execution is "blocked" or "unknown" or "failed" || review is "partial" or "rejected" || status is "changed" or "unknown" ||
+        execution is "blocked" or "unknown" || execution == "failed" && nextAttempt is null || review is "partial" or "rejected" || status is "changed" or "unknown" ||
         receipt == "pending" && nextAttempt is null;
 
     private static WorkbenchSeatSubagentCardDto WithReviewGuidance(WorkbenchSeatSubagentCardDto card)
@@ -190,7 +190,7 @@ public sealed partial class WorkbenchLoopbackGateway
             _ => (superseded ? "证据版本已更新，原验收不再适用。" : card.ReviewStatus == "partial" ? "独立任务目前仅部分验收。" : "独立任务尚待父席位登记最终验收。", reviewer, "核对本次尝试的检查结果，使用 finalize_review 登记最终验收。")
         };
         return card with { AcceptanceReason = reason, NextResponsibleSeatId = owner, NextAction = action,
-            CurrentAcceptanceStatus = currentStatus, FinalAcceptanceCurrent = currentStatus == "passed" };
+            CurrentAcceptanceStatus = currentStatus, FinalAcceptanceCurrent = currentStatus is null ? null : currentStatus == "passed" };
     }
 
     private static string ReviewInputVersion(IEnumerable<WorkbenchReviewEvidenceDto> entries)

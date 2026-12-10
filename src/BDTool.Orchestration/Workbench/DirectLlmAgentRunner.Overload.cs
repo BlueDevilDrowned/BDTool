@@ -1,0 +1,101 @@
+using System.Text.Json;
+using BDTool.Contracts.Workbench;
+
+namespace BDTool.Orchestration.Workbench;
+
+public sealed partial class DirectLlmAgentRunner
+{
+    internal const string OverloadedBeforeOutput = "provider_overloaded_before_output";
+
+    private sealed class ProviderOverload(bool beforeOutput) : Exception("Model provider reported overload.")
+    {
+        public bool BeforeOutput { get; } = beforeOutput;
+    }
+
+    // One instance per turn, shared across tool rounds, context recovery and HTTP retries.
+    private sealed class ProviderProgress(ModelProviderKind kind)
+    {
+        public int Requests { get; set; }
+        private bool _outputPossible;
+
+        public void CheckError(JsonElement error)
+        {
+            static bool Overload(string value) => value is "overloaded_error" or "model_overloaded" or "engine_overloaded" or "server_is_overloaded" or "overloaded";
+            if (TryGetString(error, "code", out var code) && Overload(code) || TryGetString(error, "type", out var type) && Overload(type))
+                throw new ProviderOverload(Requests == 1 && !_outputPossible);
+        }
+
+        public void CheckStatus(int statusCode)
+        {
+            // Anthropic documents 529 as overloaded_error. Generic 429/502/503 are ambiguous.
+            if (kind == ModelProviderKind.Anthropic && statusCode == 529)
+                throw new ProviderOverload(Requests == 1 && !_outputPossible);
+        }
+
+        public void Observe(JsonElement root, string eventName)
+        {
+            ObserveUsage(root);
+            var type = TryGetString(root, "type", out var t) ? t : eventName;
+            if (kind == ModelProviderKind.OpenAiCompatible)
+            {
+                if (root.TryGetProperty("choices", out var choices) && choices.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var choice in choices.EnumerateArray())
+                    {
+                        if (TryGetString(choice, "finish_reason", out _) || !choice.TryGetProperty("delta", out var delta) ||
+                            delta.ValueKind != JsonValueKind.Object || delta.EnumerateObject().Any(IsChatOutput))
+                            _outputPossible = true;
+                    }
+                }
+                if (root.TryGetProperty("error", out var error)) CheckError(error);
+            }
+            else if (kind == ModelProviderKind.OpenAiResponses)
+            {
+                if (root.TryGetProperty("response", out var response) && response.ValueKind == JsonValueKind.Object)
+                {
+                    if (response.TryGetProperty("output", out var output) &&
+                        !(output.ValueKind == JsonValueKind.Array && output.GetArrayLength() == 0)) _outputPossible = true;
+                    if (type == "response.failed" && response.TryGetProperty("error", out var failure)) CheckError(failure);
+                }
+                if (type is "error" or "response.failed")
+                {
+                    if (root.TryGetProperty("error", out var error)) CheckError(error);
+                    CheckError(root);
+                }
+                else if (type is not ("response.created" or "response.in_progress" or "response.queued")) _outputPossible = true;
+            }
+            else if (type == "error" && root.TryGetProperty("error", out var error)) CheckError(error);
+            else if (type == "message_start")
+            {
+                if (root.TryGetProperty("message", out var message) && message.TryGetProperty("content", out var content) &&
+                    !(content.ValueKind == JsonValueKind.Array && content.GetArrayLength() == 0)) _outputPossible = true;
+            }
+            else if (type != "ping") _outputPossible = true;
+        }
+
+        public void ObserveUsage(JsonElement root)
+        {
+            if (HasUsage(root) ||
+                kind == ModelProviderKind.OpenAiResponses && root.TryGetProperty("response", out var response) && HasUsage(response) ||
+                kind == ModelProviderKind.Anthropic && root.TryGetProperty("message", out var message) && HasUsage(message))
+                _outputPossible = true;
+        }
+
+        private static bool HasUsage(JsonElement envelope) => envelope.ValueKind == JsonValueKind.Object &&
+            envelope.TryGetProperty("usage", out var usage) && ContainsPositiveMeasurement(usage);
+
+        // Input/cache usage, tool counters and fractional charges can precede the first visible delta.
+        // Inspect only the provider's usage envelope, never model text or tool arguments.
+        private static bool ContainsPositiveMeasurement(JsonElement value) => value.ValueKind switch
+        {
+            JsonValueKind.Object => value.EnumerateObject().Any(p => ContainsPositiveMeasurement(p.Value)),
+            JsonValueKind.Array => value.EnumerateArray().Any(ContainsPositiveMeasurement),
+            JsonValueKind.Number => value.TryGetDouble(out var number) && number > 0,
+            _ => false
+        };
+
+        private static bool IsChatOutput(JsonProperty property) => property.Name != "role" &&
+            property.Value.ValueKind != JsonValueKind.Null &&
+            (property.Value.ValueKind != JsonValueKind.String || property.Value.GetString() != "");
+    }
+}

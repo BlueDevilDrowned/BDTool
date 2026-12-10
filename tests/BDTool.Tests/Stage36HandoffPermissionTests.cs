@@ -9,6 +9,19 @@ namespace BDTool.Tests;
 public sealed partial class Stage28FormationBindingAndParallelTests
 {
     [Fact]
+    public void Stage37_Handoff_DiagnosesFbxCapabilityForRequestedFileOnly()
+    {
+        DispatchReadScope Scope(string paths, params string[] capabilities) => new(_projectDir, AgentWorkbenchService.DirectModelBackendId,
+            JsonSerializer.Serialize(new { readScope = paths, writeScope = "none", requiredCapabilities = capabilities }), journalGrant: true);
+        var requested = Scope("target.fbx", FbxGlobalSettings.Capability);
+        var unrelated = Scope("private.fbx", FbxGlobalSettings.Capability);
+        var violation = requested.HandoffScopeViolation([Scope("target.fbx"), unrelated]);
+        Assert.Contains($"能力：{FbxGlobalSettings.Capability} (target.fbx)", violation);
+        Assert.DoesNotContain("private.fbx", violation);
+        Assert.Null(requested.HandoffScopeViolation([unrelated, requested]));
+    }
+
+    [Fact]
     public async Task Stage36_Handoff_FingerprintApprovalCannotOverrideRevocation()
     {
         File.WriteAllText(Path.Combine(_projectDir, "one.txt"), "one");

@@ -260,7 +260,8 @@ public sealed record WorkbenchCommandReceiptDto(
     string State,
     string ErrorMessage,
     long Seq,
-    DateTimeOffset UpdatedAt);
+    DateTimeOffset UpdatedAt,
+    string? FailureCode = null);
 
 public sealed record WorkbenchHistoryResponseDto(
     WorkbenchSeatSessionDto Seat,

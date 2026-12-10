@@ -93,7 +93,10 @@ public sealed partial class Stage28FormationBindingAndParallelTests
                 Assert.True(record["handoffId"] != null, record.ToJsonString());
                 var handoffId = (string)record["handoffId"]!;
                 Assert.Equal(handoffId, (string?)(await Call("register_handoff", payload))["handoffId"]);
-                Assert.Equal(handoffId, (string?)(await Call("inspect_handoff", new { handoffId }))["handoffId"]);
+                var inspected = await Call("inspect_handoff", new { handoffId });
+                Assert.Equal(handoffId, (string?)inspected["handoffId"]);
+                Assert.Equal("unavailable", (string?)inspected["nextBatch"]![0]!["acceptanceBasis"]);
+                Assert.Null(inspected["nextBatch"]![0]!["currentAcceptanceStatus"]);
                 Assert.Equal("failed", (string?)(await Call("review_handoff", new { handoffId }))["status"]);
                 registered.SetResult(handoffId);
                 await finish.Task.WaitAsync(ct);

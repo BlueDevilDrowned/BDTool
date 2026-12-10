@@ -111,6 +111,8 @@ it('distinguishes a recorded link from its current recheck and preserves an unre
     unverifiedHistory: [unit, scale], reviewEvidence: [{ ...entry, resolvedUnverifiedItemIds: [hash] }] }
   const { rerender } = render(<TaskInspection card={snapshot} />)
   expect(screen.getByText('执行报告：单位字段 · 主审已关联，打开详情重验')).toBeTruthy()
+  expect(screen.getByText('执行报告：单位字段 · 主审已关联，打开详情重验').closest('details')?.open).toBe(false)
+  expect(screen.getByText('开放未验证项：1 项')).toBeTruthy()
   expect(screen.getByText(`验收依据：${snapshot.acceptanceReason}`)).toBeTruthy()
   expect(screen.getByText(`下一步：${snapshot.nextAction}`)).toBeTruthy()
   expect(screen.getByText(/下一责任人：.*reviewer-42/)).toBeTruthy()
@@ -120,7 +122,11 @@ it('distinguishes a recorded link from its current recheck and preserves an unre
     expect(screen.getByText(`执行报告：单位字段 · ${label}`)).toBeTruthy()
     expect(screen.getByText('执行进展：角色高度 · 仍未验证')).toBeTruthy()
     expect(screen.getByText('本次主审显式关联：执行报告：单位字段')).toBeTruthy()
+    expect(screen.getByText(`开放未验证项：${status === 'stale' ? 2 : 1} 项`)).toBeTruthy()
   }
+  rerender(<TaskInspection compact card={{ ...snapshot, reviewStatus: 'passed', acceptanceStatus: 'passed', currentAcceptanceStatus: 'pending', unverifiedHistory: [unit] }} />)
+  expect(screen.getByText('结论：最终验收记录快照：通过（打开详情重验）')).toBeTruthy()
+  expect(screen.queryByText(/开放未验证项|当前最终验收待定/)).toBeNull()
 })
 
 it('keeps a prior final approval distinct from a passing remeasurement of replacement content', () => {

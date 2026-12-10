@@ -49,7 +49,7 @@ it('keeps protocol details collapsed and shows only actual dispatch and wake rec
   expect(screen.getByText('尚未派发')).toBeTruthy()
   expect(screen.getByText(/唤醒对象：parent.*wake-turn/)).toBeTruthy()
   expect(screen.queryByText(/dispatchId：(record-only|intent-|card-not-dispatch)/)).toBeNull()
-  expect(screen.getAllByRole('button')).toHaveLength(1)
+  expect(screen.queryByRole('button', { name: '打开后继审核详情' })).toBeNull()
   expect(detail).toHaveBeenCalledWith('parent', 'record-only')
 })
 
@@ -65,7 +65,7 @@ it('distinguishes registered waits, intervention and completed handoffs', async 
   expect(screen.getByText(/已暂停，需人介入/)).toBeTruthy()
   expect(screen.getByText('异常原因：父轮回执缺失')).toBeTruthy()
   expect(screen.getByText(/交接已完成/)).toBeTruthy()
-  expect(screen.getByText('下一责任人：无需接手')).toBeTruthy()
+  expect(screen.getByText(/调度已结束 · 后继验收负责人：parent/)).toBeTruthy()
 })
 
 it('distinguishes an empty journal from a failed read', async () => {

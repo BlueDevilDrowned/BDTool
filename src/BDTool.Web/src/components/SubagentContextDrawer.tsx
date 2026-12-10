@@ -24,10 +24,11 @@ const states = { running: '运行中', completed: '执行结束', failed: '失�
 const sources = { native: '原生', relay: 'Relay', formation: '编队', dispatch: '托管派发' }
 const editableRoles: WorkbenchFormationRole[] = ['coordinator', 'executor', 'reviewer', 'outsider', 'learner']
 
-export function SubagentContextDrawer({ workbench, seatId, card, formationRunId, onUpdated, findAttempt, onOpenAttempt, close }: {
+export function SubagentContextDrawer({ workbench, seatId, card, initialContext, formationRunId, onUpdated, findAttempt, onOpenAttempt, close }: {
   workbench: Workbench
   seatId: string
   card: WorkbenchSeatSubagentCard
+  initialContext?: WorkbenchSubagentContextResponse
   formationRunId?: string | null
   onUpdated?: () => void
   findAttempt?: (attemptId: string) => WorkbenchSeatSubagentCard | undefined
@@ -47,7 +48,7 @@ export function SubagentContextDrawer({ workbench, seatId, card, formationRunId,
   })))
   const online = connection === 'online' && bootstrapReady && !bootstrapError
 
-  const [context, setContext] = useState<WorkbenchSubagentContextResponse>()
+  const [context, setContext] = useState(initialContext)
   const [error, setError] = useState('')
   const [revision, setRevision] = useState(0)
   const [editing, setEditing] = useState(false)
@@ -99,10 +100,11 @@ export function SubagentContextDrawer({ workbench, seatId, card, formationRunId,
   useEffect(() => {
     let live = true
     let timer: ReturnType<typeof setTimeout>
-    async function load() {
+    async function load(first?: WorkbenchSubagentContextResponse) {
       try {
-        const next = await workbench.api.subagentContext(seatId, card.id)
+        const next = first ?? await workbench.api.subagentContext(seatId, card.id)
         if (!live) return
+        if (card.dispatchId && (next.card.dispatchId !== card.dispatchId || next.card.attemptId !== card.attemptId || next.card.taskId !== card.taskId)) throw new Error('审核记录与所选派发或尝试不一致')
         setContext(next)
         setError('')
         if (next.card.state === 'running' || (next.card.dispatchId && next.card.constraintReceipt === 'pending')) {
@@ -112,9 +114,9 @@ export function SubagentContextDrawer({ workbench, seatId, card, formationRunId,
         if (live) setError(errorText(failure))
       }
     }
-    void load()
+    void load(revision === 0 && initialContext?.card === card ? initialContext : undefined)
     return () => { live = false; clearTimeout(timer) }
-  }, [workbench, seatId, card.id, card.state, card.updatedAt, revision])
+  }, [workbench, seatId, card.id, card.state, card.updatedAt, card.dispatchId, card.attemptId, card.taskId, initialContext, revision])
 
   function openEdit() {
     setEditTitle(linkedSeat?.title ?? current.title)

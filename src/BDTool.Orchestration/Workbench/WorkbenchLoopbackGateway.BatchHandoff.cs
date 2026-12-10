@@ -6,7 +6,8 @@ public sealed partial class WorkbenchLoopbackGateway
 {
     private sealed record HandoffItem(string RequestId, string Card, bool Admitted = false, string? Blocker = null);
     private sealed record BatchHandoff(string Id, string ReviewerSeatId, string[] DispatchIds, HandoffItem[] Items,
-        string Phase, string State, string Reason, string? ConfirmedTurnId = null, string? ConfirmationRequestId = null, string? ParentTurnId = null);
+        string Phase, string State, string Reason, string? ConfirmedTurnId = null, string? ConfirmationRequestId = null, string? ParentTurnId = null,
+        FirstRetry[]? Retries = null);
     private readonly Dictionary<string, BatchHandoff> _batchHandoffs = new(StringComparer.Ordinal);
     private readonly HashSet<string> _handoffInFlight = new(StringComparer.Ordinal);
 
@@ -94,9 +95,9 @@ public sealed partial class WorkbenchLoopbackGateway
             if (batch.State == "completed" || _handoffInFlight.Contains(handoffId)) return HandoffView(batch);
             if (batch.Phase == "first" || batch.State != "paused" && (batch.ParentTurnId != parentTurnId || _store.FindReceipt(callerSeatId, batch.Id)?.TurnId != parentTurnId))
                 throw Conflict("首次确认仅限本次交接唤醒的父审回合");
-            foreach (var id in batch.DispatchIds)
-                if (!_subagentDispatches.TryGetValue(id, out var r) || r.CallerSeatId != callerSeatId || r.Snapshot().State != "completed" ||
-                    ReadInspection(id).AcceptanceStatus != "passed") throw Conflict("需要先逐项登记最终主审通过：" + id);
+            foreach (var r in EffectiveFirst(batch))
+                if (r.CallerSeatId != callerSeatId || r.Snapshot().State != "completed" || ReadInspection(r.DispatchId).AcceptanceStatus != "passed")
+                    throw Conflict("需要先逐项登记最终主审通过：" + r.DispatchId);
             SaveHandoff(batch with { ConfirmedTurnId = parentTurnId, ConfirmationRequestId = _activeTurns[callerSeatId].ClientRequestId,
                 Phase = "next", State = "waiting", Reason = "主审已显式确认，等待回合结束并复核证据" });
             return HandoffView(_batchHandoffs[handoffId]);
@@ -104,14 +105,13 @@ public sealed partial class WorkbenchLoopbackGateway
     }
 
     private string? ReservedHandoff(string caller, string key) => _batchHandoffs.Values.FirstOrDefault(b =>
-        b.ReviewerSeatId == caller && b.Items.Any(i => i.RequestId == key))?.Id;
+        b.ReviewerSeatId == caller && (b.Items.Any(i => i.RequestId == key) || b.Retries?.Any(r => RetryKey(r.DispatchId) == key) == true))?.Id;
 
     private void ValidateHandoffScope(BatchHandoff batch)
     {
         var reviewer = RequireSeat(batch.ReviewerSeatId);
         if (reviewer.Archived || _store.FindGroup(reviewer.GroupId)?.Archived != false) throw Conflict("父审席位或分组不可用");
         var root = RequireWorkspace(reviewer.WorkspaceId).RootPath;
-        DispatchReadScope Scope(string card) => new(root, AgentWorkbenchService.DirectModelBackendId, card);
         var grants = batch.DispatchIds.Select(id =>
         {
             if (!_subagentDispatches.TryGetValue(id, out var r) || r.WorkspaceId != reviewer.WorkspaceId || r.CallerSeatId != reviewer.Id || r.FormationId != null || r.TaskCardJson is null)
@@ -122,39 +122,94 @@ public sealed partial class WorkbenchLoopbackGateway
         }).ToArray();
         foreach (var item in batch.Items)
         {
-            var scope = Scope(item.Card);
-            if (!scope.IsReadSubsetOf(grants)) throw Conflict("下一批文件或能力超出第一批只读授权");
-            scope.CheckHandoffPermissions(MergePermissionRules(reviewer.Id));
+            try
+            {
+                var declared = new DispatchReadScope(root, AgentWorkbenchService.DirectModelBackendId, item.Card, journalGrant: true);
+                if (declared.HandoffScopeViolation(grants) is { } violation)
+                    throw Conflict($"下一批超出第一批只读授权：{violation}。请为该范围申请独立授权并单独派发。");
+                var scope = new DispatchReadScope(root, AgentWorkbenchService.DirectModelBackendId, item.Card);
+                scope.CheckHandoffPermissions(MergePermissionRules(reviewer.Id));
+            }
+            catch (DispatchReadScope.CapabilityMismatch ex)
+            {
+                throw Conflict($"下一批能力或权限不符：{ex.Message} 如需该能力，请申请独立授权并单独派发。");
+            }
         }
     }
 
-    internal JsonElement GetBatchHandoff(string callerSeatId, string handoffId)
+    internal JsonElement GetBatchHandoff(string callerSeatId, string handoffId, CancellationToken token = default)
     {
-        lock (_seatGate) return _batchHandoffs.TryGetValue(handoffId, out var batch) && batch.ReviewerSeatId == callerSeatId
-            ? HandoffView(batch) : throw NotFound("未找到当前席位的批次交接");
+        BatchHandoff batch;
+        lock (_seatGate) batch = _batchHandoffs.TryGetValue(handoffId, out var found) && found.ReviewerSeatId == callerSeatId
+            ? found : throw NotFound("未找到当前席位的批次交接");
+        return HandoffView(batch, recheck: true, token);
     }
 
     internal JsonElement[] ListBatchHandoffs(string callerSeatId)
     {
-        lock (_seatGate) return _batchHandoffs.Values.Where(b => b.ReviewerSeatId == callerSeatId).Select(HandoffView).ToArray();
+        lock (_seatGate) return _batchHandoffs.Values.Where(b => b.ReviewerSeatId == callerSeatId).Select(b => HandoffView(b)).ToArray();
     }
 
-    private JsonElement HandoffView(BatchHandoff batch) => JsonSerializer.SerializeToElement(new
+    private JsonElement HandoffView(BatchHandoff batch, bool recheck = false, CancellationToken token = default)
     {
-        handoffId = batch.Id, batch.ReviewerSeatId, batch.DispatchIds, batch.State, batch.Reason, phase = batch.Phase,
-        batch.ParentTurnId, parentReceipt = _store.FindReceipt(batch.ReviewerSeatId, batch.Id),
-        nextBatch = batch.Items.Select(i =>
+        HandoffItemSnapshot Snapshot(HandoffItem item, string workspaceId)
         {
-            var id = ItemDispatchId(batch, i);
+            var id = ItemDispatchId(batch, item);
             var r = _subagentDispatches.GetValueOrDefault(id);
-            var reason = i.Blocker;
-            if (_unreadableDispatchFiles.Contains(id) || i.Admitted && r == null) reason ??= "原派发日志不可读或缺失";
-            if (r != null && r.Fingerprint != ItemFingerprint(i)) { r = null; reason = "原派发回执与登记参数不符"; }
-            return new { i.RequestId, taskCard = JsonSerializer.Deserialize<JsonElement>(i.Card), dispatchId = r?.DispatchId,
-                taskId = r?.TaskId, attemptId = r?.AttemptId, seatId = r?.TargetSeatId, turnId = r?.TurnId,
-                status = r?.Snapshot().State ?? (reason != null ? "paused" : "pending"), reason = reason ?? r?.Snapshot().Error };
-        })
-    }, WorkbenchJson.Options);
+            if (_unreadableDispatchFiles.Contains(id) || item.Admitted && r == null) return new(Reason: "原派发日志不可读或缺失");
+            if (r == null) return new(Reason: item.Blocker);
+            if (r.CallerSeatId != batch.ReviewerSeatId || r.WorkspaceId != workspaceId || r.Fingerprint != ItemFingerprint(item) ||
+                string.IsNullOrWhiteSpace(r.TaskId) || string.IsNullOrWhiteSpace(r.AttemptId)) return new(Reason: "原派发回执与登记参数不符");
+            var execution = r.Snapshot();
+            var snapshot = new HandoffItemSnapshot(Record: r, State: execution.State, CompletedAt: execution.CompletedAtUtc,
+                Reason: item.Blocker ?? execution.Error);
+            try { return snapshot with { Card = BuildDispatchCard(r, null) }; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+            {
+                return snapshot with { AcceptanceError = "本项审核记录无法读取或解析，验收状态不可用。", ExecutorConclusion = ReadExecutorReport(execution.Output) };
+            }
+        }
+
+        HandoffItemSnapshot[] snapshots;
+        string root;
+        WorkbenchCommandReceiptDto? parentReceipt;
+        object[] firstBatch;
+        lock (_seatGate)
+        {
+            batch = _batchHandoffs[batch.Id];
+            var workspace = RequireWorkspace(RequireSeat(batch.ReviewerSeatId).WorkspaceId);
+            root = workspace.RootPath;
+            snapshots = batch.Items.Select(i => Snapshot(i, workspace.Id)).ToArray();
+            firstBatch = FirstRetryView(batch);
+            parentReceipt = _store.FindReceipt(batch.ReviewerSeatId, batch.Id);
+        }
+        return JsonSerializer.SerializeToElement(new
+        {
+            handoffId = batch.Id, batch.ReviewerSeatId, batch.DispatchIds, batch.State, batch.Reason, phase = batch.Phase,
+            batch.ParentTurnId, parentReceipt, firstBatch,
+            nextBatch = batch.Items.Select((item, index) =>
+            {
+                var snapshot = snapshots[index];
+                var card = snapshot.Card;
+                var record = snapshot.Record;
+                var current = recheck && card != null ? RecheckReviewCard(card, root, token) : null;
+                return new { item.RequestId, taskCard = JsonSerializer.Deserialize<JsonElement>(item.Card), dispatchId = record?.DispatchId,
+                    taskId = record?.TaskId, attemptId = record?.AttemptId, seatId = record?.TargetSeatId, turnId = record?.TurnId,
+                    status = snapshot.State ?? (snapshot.Reason != null ? "paused" : "pending"), reason = snapshot.Reason,
+                    executionStartedAt = record?.StartedAtUtc, executionCompletedAt = snapshot.CompletedAt,
+                    executionStatus = card?.ExecutionStatus ?? snapshot.State, executorConclusion = card?.ExecutorConclusion ?? snapshot.ExecutorConclusion,
+                    recordedAcceptanceStatus = card?.AcceptanceStatus,
+                    currentAcceptanceStatus = current?.CurrentAcceptanceStatus, finalAcceptanceCurrent = current?.FinalAcceptanceCurrent,
+                    acceptanceBasis = card == null ? "unavailable" : current == null ? "recorded" : "current",
+                    reviewedAt = card?.FinalReviewTime, checkedAt = current == null ? (DateTimeOffset?)null : DateTimeOffset.UtcNow,
+                    evidenceStatus = (current ?? card)?.EvidenceStatus, acceptanceReason = snapshot.AcceptanceError ?? current?.AcceptanceReason, reviewRevision = card?.ReviewRevision,
+                    reviewTarget = record == null ? null : new { reviewerSeatId = record.CallerSeatId, record.DispatchId, record.TaskId, record.AttemptId } };
+            })
+        }, WorkbenchJson.Options);
+    }
+
+    private sealed record HandoffItemSnapshot(SubagentDispatchRecord? Record = null, WorkbenchSeatSubagentCardDto? Card = null,
+        string? State = null, DateTimeOffset? CompletedAt = null, string? Reason = null, string? AcceptanceError = null, string? ExecutorConclusion = null);
 
     private void SaveHandoff(BatchHandoff batch)
     {
@@ -171,7 +226,7 @@ public sealed partial class WorkbenchLoopbackGateway
                 b.DispatchIds is { Length: > 0 and <= 8 } && b.Items is { Length: > 0 and <= 8 } && !string.IsNullOrWhiteSpace(b.ReviewerSeatId) &&
                 b.DispatchIds.All(id => !string.IsNullOrWhiteSpace(id)) && b.DispatchIds.Distinct().Count() == b.DispatchIds.Length &&
                 b.Id == HandoffId(b.ReviewerSeatId, b.DispatchIds) && b.Items.All(i => i != null && !string.IsNullOrWhiteSpace(i.RequestId) && !string.IsNullOrWhiteSpace(i.Card) && JsonSerializer.Deserialize<JsonElement>(i.Card).ValueKind == JsonValueKind.Object) &&
-                b.Items.Select(i => i.RequestId).Distinct().Count() == b.Items.Length &&
+                b.Items.Select(i => i.RequestId).Distinct().Count() == b.Items.Length && ValidRetries(b) &&
                 b.Phase is "first" or "parent" or "next" && b.State is "waiting" or "running" or "paused" or "completed");
             if (batch != null) _batchHandoffs.Add(batch.Id, batch);
         }
@@ -204,7 +259,8 @@ public sealed partial class WorkbenchLoopbackGateway
 
     private void AdvanceHandoffLocked(BatchHandoff batch)
     {
-        var first = batch.DispatchIds.Select(id => _subagentDispatches.GetValueOrDefault(id) ?? throw Conflict("第一批日志缺失：" + id)).ToArray();
+        if (batch.Phase == "first" && AdvanceFirstRetries(batch)) return;
+        var first = EffectiveFirst(batch);
         foreach (var r in first)
             if (r.Snapshot().State is not ("running" or "completed")) throw Conflict($"第一批 {r.DispatchId}: {r.Snapshot().State} {r.Snapshot().Error}");
         if (first.Any(r => r.Snapshot().State == "running")) return;

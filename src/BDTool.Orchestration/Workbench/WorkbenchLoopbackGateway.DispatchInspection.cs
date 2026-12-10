@@ -27,9 +27,36 @@ public sealed partial class WorkbenchLoopbackGateway
 
     private string InspectionPath(string id) => Path.Combine(DispatchDirectory, "inspection-" + SubagentKey(id) + ".json");
 
-    private DispatchInspection ReadInspection(string id) => File.Exists(InspectionPath(id))
-        ? JsonSerializer.Deserialize<DispatchInspection>(File.ReadAllText(InspectionPath(id)), WorkbenchJson.Options) ?? new()
-        : new();
+    private DispatchInspection ReadInspection(string id)
+    {
+        try
+        {
+            var inspection = JsonSerializer.Deserialize<DispatchInspection>(File.ReadAllText(InspectionPath(id)), WorkbenchJson.Options)
+                ?? throw new JsonException("审核记录需要 JSON 对象");
+            if (inspection.ReviewEvidence?.Any(entry => entry?.Files == null || entry.Files.Any(file =>
+                file == null || string.IsNullOrWhiteSpace(file.Path) || string.IsNullOrWhiteSpace(file.Sha256))) == true)
+                throw new JsonException("审核记录包含不完整的证据条目");
+            return inspection;
+        }
+        catch (FileNotFoundException) { return new(); }
+    }
+
+    private static string? ReadExecutorReport(string? output, Action<IEnumerable<string>>? addMissing = null)
+    {
+        if (output?.TrimStart().StartsWith('{') != true) return null;
+        try
+        {
+            using var report = JsonDocument.Parse(output);
+            if (report.RootElement.TryGetProperty("unverified", out var missing) && missing.ValueKind == JsonValueKind.Array)
+                addMissing?.Invoke(missing.EnumerateArray().Where(item => item.ValueKind == JsonValueKind.String)
+                    .Select(item => item.GetString()!).Where(text => !string.IsNullOrWhiteSpace(text)));
+            if (report.RootElement.TryGetProperty("conclusion", out var summary) && summary.ValueKind == JsonValueKind.String &&
+                summary.GetString()!.Trim() is { Length: > 0 } text)
+                return text.Length > 512 ? text[..511] + "…" : text;
+        }
+        catch (JsonException) { /* Free-form reports remain available in the transcript. */ }
+        return null;
+    }
 
     private static string ConstraintMarker(SubagentDispatchRecord record, DispatchInspection state) =>
         $"[constraint-ack:{record.DispatchId}:{VersionText(state.ConstraintVersion)}]";
@@ -81,7 +108,7 @@ public sealed partial class WorkbenchLoopbackGateway
         var snapshot = record.Snapshot();
         var inspection = ReadInspection(record.DispatchId);
         var previous = PrecedingAttempt(record);
-        var next = inspection.ContinuationRequest is null ? null : _subagentDispatches.Values.FirstOrDefault(r =>
+        var next = inspection.ContinuationRequest is null && !record.ProviderOverloadedBeforeExecution ? null : _subagentDispatches.Values.FirstOrDefault(r =>
             r.CallerSeatId == record.CallerSeatId && r.PreviousAttemptId == record.AttemptId && r.TaskId == record.TaskId);
         var (constraintOwner, constraint) = LatestConstraint(record, inspection);
         var recipient = constraintOwner == record ? next : record;
@@ -115,24 +142,7 @@ public sealed partial class WorkbenchLoopbackGateway
             }
         }
         AddItems("executorProgress", inspection.UnverifiedItems ?? []);
-        string? executorConclusion = null;
-        // A lightweight worker can report missing values in its final receipt without posting a progress update.
-        if (snapshot.Output?.TrimStart().StartsWith('{') == true)
-        {
-            try
-            {
-                using var report = JsonDocument.Parse(snapshot.Output);
-                if (report.RootElement.TryGetProperty("conclusion", out var summary) && summary.ValueKind == JsonValueKind.String)
-                {
-                    var text = summary.GetString()!.Trim();
-                    if (text.Length > 0) executorConclusion = text.Length > 512 ? text[..511] + "…" : text;
-                }
-                if (report.RootElement.TryGetProperty("unverified", out var missing) && missing.ValueKind == JsonValueKind.Array)
-                    AddItems("executorReport", missing.EnumerateArray().Where(item => item.ValueKind == JsonValueKind.String)
-                        .Select(item => item.GetString()!).Where(text => !string.IsNullOrWhiteSpace(text)));
-            }
-            catch (JsonException) { /* Free-form executor reports remain available in the transcript. */ }
-        }
+        var executorConclusion = ReadExecutorReport(snapshot.Output, missing => AddItems("executorReport", missing));
         AddItems("review", inspection.ReviewUnverifiedItems ?? []);
         if (task is not null)
         {
@@ -151,7 +161,9 @@ public sealed partial class WorkbenchLoopbackGateway
         var progress = inspection.Progress ?? submission?.Summary ?? checkpoint?.Summary ?? BuildTranscriptPreview(items.Where(i => i.Kind == "assistantMessage").ToList());
         var execution = snapshot.State == "running" && inspection.Blocker is not null ? "blocked" : snapshot.State;
         var returned = inspection.MissingItems is { Count: > 0 };
-        var acceptance = returned ? "rejected" : review is null ? inspection.AcceptanceStatus ?? "pending" : review.Passed ? "passed" : "rejected";
+        var failedWithoutDelivery = record.FormationId is null && execution == "failed" && string.IsNullOrWhiteSpace(snapshot.Output);
+        var acceptance = returned ? "rejected" : review is null ? inspection.AcceptanceStatus : review.Passed ? "passed" : "rejected";
+        if (!failedWithoutDelivery) acceptance ??= "pending";
         var supplemental = inspection.ReviewEvidence ?? [];
         var conclusion = supplemental.LastOrDefault(entry => entry.Conclusion is not null);
         var priorReviewTime = new DateTimeOffset?[] { review?.CreatedAt, inspection.ReviewedAt }.Max() ?? DateTimeOffset.MinValue;

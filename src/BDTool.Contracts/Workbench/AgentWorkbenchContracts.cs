@@ -114,6 +114,7 @@ namespace BDTool.Contracts.Workbench
     /// <summary>绑定到一次执行的上报数据。缺失字段保持 null；多轮调用只累加实际收到的计数。</summary>
     public sealed class AgentTurnEvidence
     {
+        public string? FailureCode { get; set; }
         public string? ActualModel { get; set; }
         public long? ReportedInputTokens { get; set; }
         public long? ReportedOutputTokens { get; set; }

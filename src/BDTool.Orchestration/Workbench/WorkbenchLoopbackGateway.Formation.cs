@@ -582,6 +582,7 @@ public sealed partial class WorkbenchLoopbackGateway
         ArgumentNullException.ThrowIfNull(req);
         if (DirectLlmAgentRunner.IsHandoffTool(req.ToolName))
         {
+            string inspectId;
             lock (_seatGate)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -589,14 +590,13 @@ public sealed partial class WorkbenchLoopbackGateway
                     !_activeTurns.TryGetValue(callerSeatId, out var turn) || turn.TurnId != parentTurnId || turn.Token.IsCancellationRequested)
                     throw new ApiError(403, "active_parent_required", "交接工具需要绑定当前工作区的活动父轮");
                 var body = req.HandoffArguments ?? throw BadRequest("缺少交接参数");
-                var view = req.ToolName switch
-                {
-                    DirectLlmAgentRunner.RegisterHandoffTool => RegisterBatchHandoff(callerSeatId, parentTurnId, body),
-                    DirectLlmAgentRunner.ReviewHandoffTool => ReviewBatchHandoff(callerSeatId, parentTurnId, RequiredText(body, "handoffId")),
-                    _ => GetBatchHandoff(callerSeatId, RequiredText(body, "handoffId"))
-                };
-                return view.GetRawText();
+                if (req.ToolName == DirectLlmAgentRunner.RegisterHandoffTool)
+                    return RegisterBatchHandoff(callerSeatId, parentTurnId, body).GetRawText();
+                inspectId = RequiredText(body, "handoffId");
+                if (req.ToolName == DirectLlmAgentRunner.ReviewHandoffTool)
+                    return ReviewBatchHandoff(callerSeatId, parentTurnId, inspectId).GetRawText();
             }
+            return GetBatchHandoff(callerSeatId, inspectId, cancellationToken).GetRawText();
         }
         if (req.ToolName != "subagent__dispatch")
         {
@@ -714,7 +714,8 @@ public sealed partial class WorkbenchLoopbackGateway
             SubagentDispatchRecord? predecessor = null;
             if (reworkOfDispatchId is not null && (!_subagentDispatches.TryGetValue(reworkOfDispatchId, out predecessor) ||
                 predecessor.CallerSeatId != callerSeatId || predecessor.TargetSeatId != requestedSeatId || predecessor.FormationId != trimmedFormationId ||
-                predecessor.Snapshot().State is not ("completed" or "cancelled"))) throw Conflict("原尝试尚不可续办");
+                !(predecessor.Snapshot().State is "completed" or "cancelled" || handoffId != null && predecessor.ProviderOverloadedBeforeExecution && predecessor.Snapshot().State == "failed")))
+                throw Conflict("原尝试尚不可续办");
             WorkbenchSeatSessionDto callerSeat;
             lock (_seatGate)
             {
@@ -1460,6 +1461,7 @@ public sealed partial class WorkbenchLoopbackGateway
             actualModel = snap.Model,
             output = snap.Output ?? string.Empty,
             error = snap.Error,
+            failureCode = snap.FailureCode,
             startedAtUtc = record.StartedAtUtc,
             completedAtUtc = snap.CompletedAtUtc
         }, WorkbenchJson.Options);
@@ -2182,6 +2184,8 @@ public sealed partial class WorkbenchLoopbackGateway
         private string _state = "running";
         private string? _output;
         private string? _error;
+        private string? _failureCode;
+        [JsonIgnore] public bool ProviderOverloadedBeforeExecution => Snapshot() is { State: "failed", FailureCode: DirectLlmAgentRunner.OverloadedBeforeOutput };
         private string? _model;
         private DateTimeOffset? _completedAtUtc;
 
@@ -2192,6 +2196,8 @@ public sealed partial class WorkbenchLoopbackGateway
         public string TurnId { get; } = turnId;
         public string? Role { get; } = role;
         public string? InitialModel { get; } = initialModel;
+        public string? ResolvedProfileId { get; set; }
+        public string? ResolvedModelId { get; set; }
         public string? FormationId { get; } = formationId;
         public string? TaskId { get; } = taskId;
         public string? AttemptId { get; set; } = attemptId;
@@ -2213,7 +2219,7 @@ public sealed partial class WorkbenchLoopbackGateway
         [JsonIgnore] public TaskCompletionSource CompletionTcs { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         [JsonIgnore] public Task CompletionTask => CompletionTcs.Task;
 
-        public void MarkTerminal(string state, DateTimeOffset completedAtUtc, string? output, string? error, string? model)
+        public void MarkTerminal(string state, DateTimeOffset completedAtUtc, string? output, string? error, string? model, string? failureCode = null)
         {
             lock (_gate)
             {
@@ -2226,6 +2232,7 @@ public sealed partial class WorkbenchLoopbackGateway
                 _completedAtUtc = completedAtUtc;
                 _output = output;
                 _error = error;
+                _failureCode = failureCode;
                 if (!string.IsNullOrWhiteSpace(model))
                 {
                     _model = model;
@@ -2233,11 +2240,11 @@ public sealed partial class WorkbenchLoopbackGateway
             }
         }
 
-        public (string State, string? Output, string? Error, string? Model, DateTimeOffset? CompletedAtUtc) Snapshot()
+        public (string State, string? Output, string? Error, string? Model, DateTimeOffset? CompletedAtUtc, string? FailureCode) Snapshot()
         {
             lock (_gate)
             {
-                return (_state, _output, _error, _model, _completedAtUtc);
+                return (_state, _output, _error, _model, _completedAtUtc, _failureCode);
             }
         }
     }

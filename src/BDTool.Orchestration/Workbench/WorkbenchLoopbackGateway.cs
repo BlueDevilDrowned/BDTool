@@ -832,7 +832,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
 
             case ["seats", var seatId, "handoffs", var handoffId] when method == "GET":
                 RequireSeat(seatId);
-                result = GetBatchHandoff(seatId, handoffId);
+                result = GetBatchHandoff(seatId, handoffId, cancellationToken);
                 break;
 
             case ["seats", var seatId, "subagents"] when method == "GET":
@@ -2521,6 +2521,14 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         {
             if (dispatch.TurnId != turnId || dispatch.TargetSeatId != seatId || dispatch.WorkspaceId != workspace.Id)
                 throw BadRequest("TASK_SCOPE_DENIED: 派发身份与当前回合不符。");
+            if (dispatch.PreviousAttemptId != null && dispatch.HandoffPolicySeats != null)
+            {
+                var original = PrecedingAttempt(dispatch) ?? throw Conflict("重试缺少原始尝试");
+                CheckRetryModel(original, resolvedProfileId, resolvedModelId);
+            }
+            dispatch.ResolvedProfileId = resolvedProfileId;
+            dispatch.ResolvedModelId = resolvedModelId;
+            SaveDispatch(dispatch);
             taskScope = new DispatchReadScope(workspace.RootPath, WorkbenchWorkspaceStore.MapWireToBackend(seat.Provider, seat.InstanceId), card,
                 dispatch.FormationId is null ? null : $"formation:{dispatch.FormationId}:task:{dispatch.TaskId}:{dispatch.DispatchId}-start",
                 dispatch.FormationId is null ? null : seat.FormationMemberId);
@@ -3012,7 +3020,8 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 string.Equals(m.Role, "assistant", StringComparison.OrdinalIgnoreCase));
             if (!string.IsNullOrWhiteSpace(lastAssistant?.ErrorMessage))
             {
-                CompleteTurn(seatId, turn, "failed", lastAssistant.ErrorMessage);
+                CompleteTurn(seatId, turn, "failed", lastAssistant.ErrorMessage,
+                    lastAssistant.TurnId == turn.TurnId ? lastAssistant.TurnEvidence?.FailureCode : null);
                 return;
             }
             if (assistantBuffer.Length == 0)
@@ -3159,7 +3168,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         }
     }
 
-    private void CompleteTurn(string seatId, ActiveTurn turn, string terminalState, string errorMessage)
+    private void CompleteTurn(string seatId, ActiveTurn turn, string terminalState, string errorMessage, string? failureCode = null)
     {
         lock (_seatGate)
         {
@@ -3196,7 +3205,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                     DateTimeOffset.UtcNow), "item.upsert", events);
             }
 
-            AppendReceiptLocked(seatId, turn.ClientRequestId, turn.TurnId, terminalState, errorMessage, events);
+            AppendReceiptLocked(seatId, turn.ClientRequestId, turn.TurnId, terminalState, errorMessage, events, failureCode);
             if (_subagentDispatches.TryGetValue(turn.ClientRequestId, out var dispatch))
                 ReconcileSubagentLocked(dispatch);
             var seat = _store.FindSeat(seatId);
@@ -3212,7 +3221,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 _ => "turn.failed"
             };
             events.Add(_store.AppendEvent(seatId, turn.TurnId, string.Empty, eventType, (_, _) =>
-                WorkbenchJson.ToElement(new { state = terminalState, errorMessage })));
+                WorkbenchJson.ToElement(new { state = terminalState, errorMessage, failureCode })));
             PublishEvents(events);
 
             if (string.Equals(terminalState, "completed", StringComparison.Ordinal))
@@ -3337,12 +3346,13 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         string? turnId,
         string state,
         string errorMessage,
-        List<WorkbenchEventEnvelopeDto> events)
+        List<WorkbenchEventEnvelopeDto> events,
+        string? failureCode = null)
     {
         WorkbenchCommandReceiptDto? saved = null;
         events.Add(_store.AppendEvent(seatId, turnId ?? string.Empty, string.Empty, "receipt.updated", (seq, ts) =>
         {
-            saved = _store.SaveReceipt(new WorkbenchCommandReceiptDto(clientRequestId, seatId, turnId, state, errorMessage, seq, ts));
+            saved = _store.SaveReceipt(new WorkbenchCommandReceiptDto(clientRequestId, seatId, turnId, state, errorMessage, seq, ts, failureCode));
             return WorkbenchJson.ToElement(saved);
         }));
         return saved!;

@@ -6,7 +6,7 @@ namespace BDTool.Orchestration.Workbench;
 
 public sealed partial class WorkbenchLoopbackGateway
 {
-    private sealed record DispatchEntry(SubagentDispatchRecord Record, string State, string? Output, string? Error, DateTimeOffset? CompletedAtUtc, string? ActualModel = null);
+    private sealed record DispatchEntry(SubagentDispatchRecord Record, string State, string? Output, string? Error, DateTimeOffset? CompletedAtUtc, string? ActualModel = null, string? FailureCode = null);
     private sealed record BackgroundWait(string Id, string CallerSeatId, string[] DispatchIds, string State);
     private readonly Dictionary<string, BackgroundWait> _backgroundWaits = new(StringComparer.Ordinal);
     private string DispatchDirectory => Path.Combine(_store.RootDirectory, "subagent-dispatches");
@@ -54,10 +54,10 @@ public sealed partial class WorkbenchLoopbackGateway
     private void SaveDispatch(SubagentDispatchRecord record)
     {
         var snapshot = record.Snapshot();
-        WriteDispatchFile(record.DispatchId, new DispatchEntry(record, snapshot.State, snapshot.Output, snapshot.Error, snapshot.CompletedAtUtc, snapshot.Model));
+        WriteDispatchFile(record.DispatchId, new DispatchEntry(record, snapshot.State, snapshot.Output, snapshot.Error, snapshot.CompletedAtUtc, snapshot.Model, snapshot.FailureCode));
     }
 
-    private void FinishSubagentLocked(SubagentDispatchRecord record, string state, string? output, string? error)
+    private void FinishSubagentLocked(SubagentDispatchRecord record, string state, string? output, string? error, string? failureCode = null)
     {
         if (record.Snapshot().State != "running") return;
         var now = DateTimeOffset.UtcNow;
@@ -65,8 +65,8 @@ public sealed partial class WorkbenchLoopbackGateway
         var directory = seat?.WorkingDirectory ?? _store.FindWorkspace(record.WorkspaceId)?.RootPath;
         var actual = directory is null ? null : _agentWorkbench.GetSession(directory, record.TargetSeatId)?.Messages
             .LastOrDefault(m => m.TurnId == record.TurnId && m.Role == "assistant")?.TurnEvidence?.ActualModel;
-        WriteDispatchFile(record.DispatchId, new DispatchEntry(record, state, output, error, now, actual));
-        record.MarkTerminal(state, now, output, error, actual);
+        WriteDispatchFile(record.DispatchId, new DispatchEntry(record, state, output, error, now, actual, failureCode));
+        record.MarkTerminal(state, now, output, error, actual, failureCode);
         record.CompletionTcs.TrySetResult();
         if (_listener is not null) PublishDispatchUpdatedLocked(record);
     }
@@ -77,7 +77,7 @@ public sealed partial class WorkbenchLoopbackGateway
         if (receipt?.TurnId == record.TurnId && receipt.State is "completed" or "cancelled" or "failed")
         {
             var output = _store.ListItems(record.TargetSeatId).LastOrDefault(item => item.TurnId == record.TurnId && item.Kind == "assistantMessage")?.Text;
-            FinishSubagentLocked(record, receipt.State, output, receipt.ErrorMessage);
+            FinishSubagentLocked(record, receipt.State, output, receipt.ErrorMessage, receipt.FailureCode);
         }
         else
             FinishSubagentLocked(record, "unknown", null, "缺少原尝试的终态回执；请核对执行会话、检查点和写入记录，未重新派发。");
@@ -99,7 +99,7 @@ public sealed partial class WorkbenchLoopbackGateway
                 if (entry.State is "running" or "unknown") ReconcileSubagentLocked(record);
                 else
                 {
-                    record.MarkTerminal(entry.State, entry.CompletedAtUtc!.Value, entry.Output, entry.Error, entry.ActualModel);
+                    record.MarkTerminal(entry.State, entry.CompletedAtUtc!.Value, entry.Output, entry.Error, entry.ActualModel, entry.FailureCode);
                     record.CompletionTcs.TrySetResult();
                 }
                 _subagentDispatches[record.DispatchId] = record;
