@@ -39,7 +39,8 @@ public sealed partial class DirectLlmAgentRunner
         string? Model = null,
         bool FreshContext = true,
         string? TaskCardJson = null,
-        JsonElement? ReviewArguments = null);
+        JsonElement? ReviewArguments = null,
+        JsonElement? HandoffArguments = null);
 
     private static readonly AsyncLocal<Func<string, string, string?, CancellationToken, Task<string>>?> s_ambientSubagentDispatcher = new();
     private static readonly AsyncLocal<Func<SubagentToolRequest, CancellationToken, Task<string>>?> s_ambientSubagentBridge = new();
@@ -96,7 +97,7 @@ public sealed partial class DirectLlmAgentRunner
         toolName is SubagentDispatchToolName
             or SubagentStatusToolName
             or SubagentWaitToolName
-            or SubagentCancelToolName or ReviewEvidenceTool or InspectReviewTool or FinalizeReviewTool;
+            or SubagentCancelToolName or ReviewEvidenceTool or InspectReviewTool or FinalizeReviewTool || IsHandoffTool(toolName);
 
     private sealed class SubagentScope(Func<string, string, string?, CancellationToken, Task<string>>? previous) : IDisposable
     {
@@ -1652,6 +1653,8 @@ public sealed partial class DirectLlmAgentRunner
         {
             var normalizedArgs = string.IsNullOrWhiteSpace(argumentsJson) ? "{}" : argumentsJson;
             var ruleDecision = ToolPermissionRuleEngine.Evaluate(rulesSnapshot, toolName, toolName, normalizedArgs);
+            if (DispatchReadScope.Current.Value is { } readScope)
+                ruleDecision = readScope.HandoffCallDecision(toolName, normalizedArgs, ruleDecision);
             if (ruleDecision == PermissionDecisionKind.Deny)
             {
                 var denied = new AgentToolCallRecord
@@ -1684,7 +1687,7 @@ public sealed partial class DirectLlmAgentRunner
                 };
                 var approved = approveMutatingToolAsync is not null
                     && await approveMutatingToolAsync(pending, cancellationToken).ConfigureAwait(false);
-                if (!approved)
+                if (!approved || DispatchReadScope.Current.Value?.HandoffCallDecision(toolName, normalizedArgs, null) == PermissionDecisionKind.Deny)
                 {
                     pending.Status = "rejected";
                     pending.ErrorCode = "USER_REJECTED";
@@ -2199,7 +2202,10 @@ public sealed partial class DirectLlmAgentRunner
             sb.AppendLine();
             sb.AppendLine("Workbench multi-seat subagent dispatch is active: you may call subagent__dispatch(prompt, seatId?, role?, formationId?, taskId?, async?) to delegate an isolated subtask turn to a formation/group seat or workspace worker (set async=true for parallel execution and monitor with subagent__status, subagent__wait, subagent__cancel).");
             if (s_ambientSubagentBridge.Value is not null)
+            {
                 sb.AppendLine("For a new delegation send taskCard and only necessary facts; explicitly separate read/write scope. Reserve freshContext=false for continuation of the same task. Recommend a model in the card; honor the operator's selected model override. Use deterministic checks where possible and independent review for consequential writes or conflicting evidence. Execution completion does not imply acceptance.");
+                sb.AppendLine("For an authorized multi-batch task, a batch boundary is a checkpoint. Dispatch the next independent work before reporting progress, or register a durable handoff for the next read-only batch and confirm its receipt. If only waiting for results, register subagent__wait with notifyOnCompletion=true. Do not report a plan as running. On recovery, inspect existing dispatch and handoff IDs before retrying. Stop when the objective is met, a human decision is required, or no authorized work can proceed.");
+            }
         }
 
         if (string.Equals(request.ToolExposeMode, "adaptive", StringComparison.OrdinalIgnoreCase))
@@ -2973,7 +2979,10 @@ public sealed partial class DirectLlmAgentRunner
             (SubagentCancelToolName, "Cancel an in-flight async subagent dispatch.", BuildCancelSchema()),
             (ReviewEvidenceTool, "Append your independent review of this attempt. Reuse requestId for retries. Supply only evidence you actually verified.", ReviewToolSchema(ReviewEvidenceTool, includeAdditionalProperties)),
             (InspectReviewTool, "Read the independent review evidence for this specific attempt when needed.", ReviewToolSchema(InspectReviewTool, includeAdditionalProperties)),
-            (FinalizeReviewTool, "Record final acceptance of your completed independent dispatch with specific checks. Formation tasks require formal review.", ReviewToolSchema(FinalizeReviewTool, includeAdditionalProperties))
+            (FinalizeReviewTool, "Record final acceptance of your completed independent dispatch with specific checks. Formation tasks require formal review.", ReviewToolSchema(FinalizeReviewTool, includeAdditionalProperties)),
+            (RegisterHandoffTool, "Register a durable handoff for your current turn's bounded read-only dispatches and next task cards.", HandoffSchema(RegisterHandoffTool, includeAdditionalProperties)),
+            (InspectHandoffTool, "Read a durable handoff belonging to your seat.", HandoffSchema(InspectHandoffTool, includeAdditionalProperties)),
+            (ReviewHandoffTool, "Confirm the handoff from its designated parent review turn after checking each original attempt and recording final acceptance.", HandoffSchema(ReviewHandoffTool, includeAdditionalProperties))
         ];
     }
 
@@ -3169,7 +3178,8 @@ public sealed partial class DirectLlmAgentRunner
                     Model: OptionalDispatchString(root, "model"),
                     FreshContext: root.TryGetProperty("freshContext", out var freshContext) ? freshContext.GetBoolean() : string.IsNullOrWhiteSpace(seatId),
                     TaskCardJson: card,
-                    ReviewArguments: toolName is ReviewEvidenceTool or InspectReviewTool or FinalizeReviewTool ? ValidateReviewArguments(toolName, root) : null);
+                    ReviewArguments: toolName is ReviewEvidenceTool or InspectReviewTool or FinalizeReviewTool ? ValidateReviewArguments(toolName, root) : null,
+                    HandoffArguments: IsHandoffTool(toolName) ? ValidateHandoffArguments(toolName, root) : null);
                 if (root.TryGetProperty("freshContext", out _) && !req.FreshContext && string.IsNullOrWhiteSpace(req.TaskId))
                     throw new ArgumentException("freshContext=false 必须明确要续办的 taskId。");
                 rawOutput = await bridge(req, cancellationToken).ConfigureAwait(false);
@@ -3193,7 +3203,7 @@ public sealed partial class DirectLlmAgentRunner
             }
 
             var receipt = CompactSubagentReceipt(rawOutput);
-            var payload = toolName is InspectReviewTool or ReviewEvidenceTool or FinalizeReviewTool ? rawOutput : receipt.ToJsonString();
+            var payload = IsHandoffTool(toolName) || toolName is InspectReviewTool or ReviewEvidenceTool or FinalizeReviewTool ? rawOutput : receipt.ToJsonString();
             var isError = receipt["status"]?.ToString().ToLowerInvariant() is "failed" or "not_found" or "rejected";
 
             record.Status = isError ? "failed" : "completed";

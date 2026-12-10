@@ -1,4 +1,5 @@
 import { WORKBENCH_TOKEN_HEADER } from '../types/workbench'
+import type { BatchHandoff } from '../contracts/batchHandoff'
 import type {
   WorkbenchAgentTarget, WorkbenchAnswerUserInputRequest, WorkbenchApprovalDecision, WorkbenchBootstrapResponse, WorkbenchCommandReceipt,
   WorkbenchCreateGroupRequest, WorkbenchCreateGroupResponse, WorkbenchExternalSession,
@@ -196,6 +197,8 @@ export function createApi(token: string | (() => string)) {
     dispatchAction: (value: string, cardId: string, body: import('../types/workbench').DispatchAction & { taskId: string; attemptId: string }) =>
       request<{ status?: string; taskId?: string; attemptId?: string; requestId?: string; reviewEvidence?: import('../types/workbench').WorkbenchReviewEvidence; receipt?: WorkbenchCommandReceipt | null; constraintVersion?: string; constraintReceipt?: string }>(`${seat(value)}/subagents/${id(cardId)}/messages`, 'POST', body),
     subagents: (value: string) => request<WorkbenchSeatSubagentsResponse>(`${seat(value)}/subagents`),
+    batchHandoffs: (value: string) => request<{ items: BatchHandoff[] }>(`${seat(value)}/handoffs`),
+    batchHandoff: (value: string, handoffId: string) => request<BatchHandoff>(`${seat(value)}/handoffs/${id(handoffId)}`),
     dispatchTask: (value: string, body: { requestId: string; prompt: string; model?: string; taskCard: Record<string, string | string[]> }) =>
       request<{ dispatchId?: string; taskId?: string; attemptId?: string; status?: string; error?: string; errorCode?: string; availableSeatIds?: string[] }>(`${seat(value)}/subagents`, 'POST', body),
     subagentContext: (value: string, subagentId: string) => request<WorkbenchSubagentContextResponse>(`${seat(value)}/subagents/${id(subagentId)}`),

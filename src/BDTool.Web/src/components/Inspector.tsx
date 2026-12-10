@@ -5,7 +5,9 @@ import type {
   WorkbenchAgentTarget, WorkbenchSeatSession, WorkbenchSeatSubagentCard, WorkbenchSeatSubagentsResponse, WorkbenchShadowPatch, WorkbenchWorkspace,
 } from '../types/workbench'
 import { TaskInspection } from './TaskInspection'
+import { BatchHandoffs } from './BatchHandoffs'
 import { SingleTaskDispatch } from './SingleTaskDispatch'
+import { StyledSelect } from './StyledSelect'
 import { readTaskNotificationMode, writeTaskNotificationMode } from '../lib/taskNotifications'
 import type { TaskNotificationMode } from '../lib/taskNotifications'
 import { totalBadgeCounts } from '../store/workbenchStore'
@@ -47,7 +49,7 @@ const SubagentCard = memo(function SubagentCard({ card, open }: { card: Workbenc
   return <button type="button" className={`subagent-header subagent-${card.state}`} aria-label={card.title} aria-haspopup="dialog" onClick={() => open(card)}>
     <AgentMark avatarUrl={card.avatarUrl} provider={card.provider} name={card.agentName} />
     <strong className="truncate" title={card.title}>{card.title}
-      <TaskInspection card={card} />
+      <TaskInspection card={card} compact />
       {metaBits.length > 0 && (leaseCount > 0 || changedCount > 0 || !!card.model || (card.messageCount ?? 0) > 0) &&
         <small className="subagent-action truncate">{metaBits.join(' · ')}</small>}
     </strong>
@@ -57,14 +59,13 @@ const SubagentCard = memo(function SubagentCard({ card, open }: { card: Workbenc
   </button>
 })
 
-function SubagentGroup({ label, cards, open, empty }: {
-  label: string; cards: WorkbenchSeatSubagentCard[]; open: (card: WorkbenchSeatSubagentCard) => void; empty?: string
+function SubagentGroup({ label, cards, open }: {
+  label: string; cards: WorkbenchSeatSubagentCard[]; open: (card: WorkbenchSeatSubagentCard) => void
 }) {
-  if (!cards.length && empty === undefined) return null
+  if (!cards.length) return null
   return <section className="subagent-group" aria-label={label}>
     <h4>{label} · {cards.length}</h4>
-    {cards.length ? <div className="subagent-list">{cards.map((card) => <SubagentCard key={card.id} card={card} open={open} />)}</div>
-      : empty && <p className="subagent-empty">{empty}</p>}
+    <div className="subagent-list">{cards.map((card) => <SubagentCard key={card.id} card={card} open={open} />)}</div>
   </section>
 }
 
@@ -116,7 +117,7 @@ function SeatSubagents({ workbench, seatId, active, revision, onJumpActivity }: 
   return <div className="bdtool-stack">
     <section className="inspector-card" aria-label="子智能体">
       <header className="inspector-section-header">
-        <h3>子智能体{visible?.formationObjective ? ` · ${visible.formationObjective}` : ''}</h3>
+        <h3 className="subagent-section-title" title={visible?.formationObjective || undefined}>子智能体{visible?.formationObjective ? ` · ${visible.formationObjective}` : ''}</h3>
         <div className="workspace-toolbar">
           {visible && <span className="count">{visible.totalCount}</span>}
           {visible?.formationRunId && (
@@ -127,16 +128,17 @@ function SeatSubagents({ workbench, seatId, active, revision, onJumpActivity }: 
           <IconButton label="刷新子智能体" onClick={() => setRefreshTick((value) => value + 1)}><RefreshCw size={13} /></IconButton>
         </div>
       </header>
-      <label>席位通知（此浏览器） <select value={notificationMode} onChange={e => {
-        const mode = e.target.value as TaskNotificationMode
+      <label className="task-notification">席位通知（此浏览器） <StyledSelect aria-label="席位通知（此浏览器）" value={notificationMode} onChange={value => {
+        const mode = value as TaskNotificationMode
         writeTaskNotificationMode(mode)
         setNotificationMode(mode)
-      }}><option value="completionSummary">完成时汇总</option><option value="blockedOnly">仅阻塞时提醒（待操作或异常）</option></select></label>
+      }}><option value="completionSummary">完成时汇总</option><option value="blockedOnly">仅阻塞时提醒</option></StyledSelect></label>
       {error && visible && <ErrorLine>刷新失败，正在显示上次结果：{error}</ErrorLine>}
       {visible ? <>
         {visible.canDispatch === true && <SingleTaskDispatch workbench={workbench} seatId={seatId} updated={() => setRefreshTick(value => value + 1)} />}
-        <SubagentGroup open={setSelected} label="已开启" empty="没有已开启的子代理" cards={visible.cards.filter((card) => card.state === 'running')} />
-        <SubagentGroup open={setSelected} label="执行结束" empty="" cards={visible.cards.filter((card) => card.state === 'completed')} />
+        {!visible.cards.length && <p className="panel-empty">此会话暂无子任务</p>}
+        <SubagentGroup open={setSelected} label="已开启" cards={visible.cards.filter((card) => card.state === 'running')} />
+        <SubagentGroup open={setSelected} label="执行结束" cards={visible.cards.filter((card) => card.state === 'completed')} />
         <SubagentGroup open={setSelected} label="已取消" cards={visible.cards.filter((card) => card.state === 'cancelled')} />
         <SubagentGroup open={setSelected} label="编队成员" cards={visible.cards.filter((card) => card.state === 'idle')} />
         <SubagentGroup open={setSelected} label="异常与待核对" cards={visible.cards.filter((card) => card.state === 'failed' || card.state === 'attention' || card.state === 'unknown')} />
@@ -187,8 +189,8 @@ function SeatSubagents({ workbench, seatId, active, revision, onJumpActivity }: 
         <div className="bdtool-sublist">
           {leases.map((lease) => (
             <div key={lease.leaseId} className="bdtool-mini-row">
-              <div className="truncate">
-                <strong className="mono truncate">{lease.relativePath}</strong>
+              <div className="task-lease">
+                <strong className="mono">{lease.relativePath}</strong>
                 <small>持有者：{lease.holderId}{lease.worktreePath ? ` · ${lease.worktreePath}` : ''}</small>
               </div>
             </div>
@@ -454,6 +456,7 @@ export default function Inspector({ workbench, workspace, seat, visible, online,
       )
     })}
     {showSubagentsTab && <div className="inspector-scroll" role="tabpanel" id={`${id}-subagents`} aria-labelledby={`${id}-subagents-tab`} hidden={currentTab !== 'subagents'}>
+      {active && currentTab === 'subagents' && seat && <BatchHandoffs key={`handoffs:${seat.id}`} workbench={workbench} seatId={seat.id} />}
       <SeatSubagents key={seat?.id} workbench={workbench} seatId={seat?.id ?? ''} active={active} revision={revision} onJumpActivity={(actId) => {
         setFocusedActivityId(actId)
         setTab('subagents')

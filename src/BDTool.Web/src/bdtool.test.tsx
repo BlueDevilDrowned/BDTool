@@ -863,7 +863,7 @@ describe('BDTool Studio Web Fusion', () => {
       updatedAt: '2026-12-05T10:00:00Z',
     }))
 
-    const api = { ...createApi('test'), bootstrap: async () => bootstrap, subagents, subagentContext }
+    const api = { ...createApi('test'), bootstrap: async () => bootstrap, batchHandoffs: async () => ({ items: [] }), subagents, subagentContext }
     const workbench = createWorkbench(api as unknown as ReturnType<typeof createApi>, () => 'ws://127.0.0.1')
     vi.spyOn(workbench, 'start').mockImplementation(() => {})
     workbench.store.setState({
@@ -878,7 +878,8 @@ describe('BDTool Studio Web Fusion', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Git Diff' }))
     fireEvent.click(await screen.findByRole('tab', { name: '工作视察' }))
 
-    await waitFor(() => expect(screen.getByText('已完成二段跳重力与地面检测修复')).toBeTruthy())
+    fireEvent.click(await screen.findByText('展开协作记录'))
+    expect(screen.getByText('已完成二段跳重力与地面检测修复')).toBeTruthy()
     expect(screen.getByText('Console 零报错')).toBeTruthy()
     expect(screen.getByText('act-jump-001')).toBeTruthy()
     expect(screen.getByText(/持有者：exec-1/)).toBeTruthy()

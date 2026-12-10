@@ -287,25 +287,24 @@ export function SubagentContextDrawer({ workbench, seatId, card, formationRunId,
       <div className="subagent-drawer-content">
         <section className="subagent-stage18-meta" aria-label="任务进展与验收">
           <TaskInspection card={current} />
-          {nextAttempt && onOpenAttempt && <button type="button" onClick={() => onOpenAttempt(nextAttempt)}>查看后续尝试</button>}
-          {current.dispatchId && <ReviewEvidence key={current.id} workbench={workbench} seatId={seatId} card={current} online={online} updated={() => { setRevision(value => value + 1); onUpdated?.() }} />}
+          {nextAttempt && onOpenAttempt && <button type="button" className="secondary-button" onClick={() => onOpenAttempt(nextAttempt)}>查看后续尝试</button>}
+          {current.dispatchId && <DispatchActions key={current.id} workbench={workbench} seatId={seatId} card={current} online={online} updated={() => { setRevision(value => value + 1); onUpdated?.() }} />}
+          {current.dispatchId && <ReviewEvidence card={current} />}
           <details><summary>执行报告与检查明细</summary>
-            <p>执行进展：{current.progressNow || '未上报'}</p>
+            {current.source !== 'dispatch' && <p>执行进展：{current.progressNow || '未上报'}</p>}
             <p>证据位置：{current.evidenceRefs?.join('；') || '未上报'}</p>
             <p>任务进度检查点：{current.checkpointRef || '未上报'}</p>
             <p>检查结果：{current.checkResults?.join('；') || '未上报'}</p>
           </details>
-          <p>约束版本：{current.constraintVersion || '未上报'} · 接收情况：{current.constraintReceipt || '未上报'}</p>
           {current.latestConstraint && <p>当前约束：{current.latestConstraint}</p>}
-          {current.dispatchId && <DispatchActions key={current.id} workbench={workbench} seatId={seatId} card={current} online={online} updated={() => { setRevision(value => value + 1); onUpdated?.() }} />}
-          <details><summary>原始任务卡</summary>
+          {(current.taskCard || current.taskTitle) && <details><summary>原始任务卡</summary>
             <p>目标：{current.taskCard?.objective || current.taskTitle || '未上报'}</p>
             <p>背景：{current.taskCard?.background || '未上报'}</p>
             <p>可读范围：{current.taskCard?.readScope?.join('；') || '未上报'}</p>
             <p>可写范围：{current.taskCard?.writeScope?.join('；') || '未上报'}</p>
             <p>验收标准：{current.taskCard?.acceptanceCriteria?.join('；') || '未上报'}</p>
             <p>停止条件：{current.taskCard?.stopConditions?.join('；') || '未上报'}</p>
-          </details>
+          </details>}
           {canChat && <p>可在下方发送补充约束；发送回执不代表执行者已采用。</p>}
         </section>
         <section className="subagent-info-grid" aria-label="子智能体详细信息">
@@ -409,10 +408,10 @@ export function SubagentContextDrawer({ workbench, seatId, card, formationRunId,
         {canChat && (
           <form className="subagent-composer" onSubmit={(e) => void sendMessage(e)}>
             <ErrorLine>{sendError}</ErrorLine>
-            {current.seatId && !isRunning && effectiveTarget?.capabilities.supportsModelSelection && <label>下一轮请求模型 <select value={nextModel} onChange={e => setNextModel(e.target.value)} disabled={!online || sending}>
+            {current.seatId && !isRunning && effectiveTarget?.capabilities.supportsModelSelection && <label>下一轮请求模型 <StyledSelect aria-label="下一轮请求模型" value={nextModel} onChange={setNextModel} disabled={!online || sending}>
               <option value="">沿用席位配置</option>
               {effectiveTarget.modelList.map(model => <option key={model} value={model}>{formatModelSelectionLabel(model)}</option>)}
-            </select></label>}
+             </StyledSelect></label>}
             <div className="subagent-composer-row">
               <textarea
                 rows={2}

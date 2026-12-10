@@ -26,6 +26,14 @@ description: 用于用户明确要求通过 BDTool 检查或修改 Unity 项目�
    - 长任务跨轮中断前使用 **`formation.task-progress`** 记录检查点（下一轮先调用 `formation.status` 查看 `checkpoints[]` 与 `workspaceDirtySummary` 无损续接；编队超时可用 `formation.renew` 续期）。
    - 交付时汇总 `git.diff` + `Activity` / `Proof` / `activityIds` / `testJobIds` / `artifactPaths` → `formation.task-review`。
 
+### Workbench 长任务：批次交接
+
+区分只读诊断与需要另行授权的修复。盘点、GUID 核对和源文件测量可独立推进；编辑器未连接只阻塞依赖编辑器的步骤。若同一工作区的下一批只读任务已明确且在原授权范围内，在汇报前取得实际派发或持久交接回执。单纯等待已有任务则用 `subagent__wait(..., notifyOnCompletion: true)` 登记等待；普通等待不是下一批的任务卡，不要同时为相同交接安排第二次唤醒。恢复时先按原 ID 回查，未知结果不直接重派。
+
+每次交接向操作员明确四件事：已验收什么，哪些派发实际在运行，什么条件会唤醒哪一席位，以及唤醒后先做什么。没有登记的下一步只能写“计划中”。不要求操作员通过输入内部 ID、工具名或手填派发回执才能让任务继续。
+
+父智能体用 `subagent__register_handoff` 登记第一批 `dispatchIds` 和 `nextBatch`（每项包含稳定的 `requestId` 及只读 `taskCard`），保存返回的 `handoffId`；恢复时用 `subagent__inspect_handoff` 回查。下一批只有拿到真实 `dispatchId` 才算派出。若要读取的文件不在原授权内，另行取得授权，不把它塞进自动交接。工作视察供操作员查看状态，不是执行上述工具的控制台。
+
 ### Workbench 只读二进制核验：提取与复核分工
 
 任务卡把**允许读哪些文件**和**必须能提取哪些信息**分开填写。只读 FBX 元数据任务逐个列出目标 FBX，不授权目录或写入。若执行器只提供文本视图，不从替换字符恢复数值；回报缺失字段、已取得的文件指纹和下一责任人，保留原派发 ID 供主会话等待与回查。

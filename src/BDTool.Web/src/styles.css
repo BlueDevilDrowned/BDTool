@@ -542,13 +542,18 @@ details:not([open]) > summary > .group-chevron { transform: rotate(-90deg); }
 .subagent-group + .subagent-group { margin-top: 5px; padding-top: 8px; border-top: 1px solid var(--line); }
 .subagent-group h4 { padding: 3px 3px 4px; color: var(--muted); font-size: 11px; font-weight: 650; }
 .subagent-empty { padding: 4px 3px; color: var(--dim); font-size: 11px; }
+.batch-handoffs { overflow-wrap: anywhere; }
+.batch-handoffs article { display: grid; min-width: 0; gap: 5px; padding-block: 7px; border-top: 1px solid var(--line); }
+.batch-handoffs .text-button { justify-self: start; }
+.batch-handoffs p, .batch-handoffs li { color: var(--muted); font-size: 12px; }
+.batch-handoffs ul { padding-inline-start: 18px; }
 .subagent-list, .subagent-card { display: grid; min-width: 0; }
 .subagent-header { display: flex; flex: 1; min-width: 0; align-items: center; gap: 5px; min-height: 29px; padding: 2px 3px; border-radius: 6px; text-align: left; }
 .subagent-header:is(:hover, :focus-visible) { background: var(--raised); }
 .subagent-header .agent-mark { width: 17px; height: 17px; font-size: 8px; }
 .subagent-header strong { flex: 1; min-width: 0; font-size: 11px; font-weight: 570; }
 .subagent-action { display: block; color: var(--dim); font-size: 10px; font-weight: 400; }
-.subagent-header .subagent-action { white-space: normal; overflow-wrap: anywhere; }
+.subagent-header .subagent-action { white-space: nowrap; }
 .subagent-header time, .subagent-header .elapsed { flex: none; color: var(--dim); font-size: 10px; font-variant-numeric: tabular-nums; }
 .subagent-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; color: var(--muted); font-size: 10px; }
 .subagent-state { padding: 1px 5px; border-radius: 10px; background: var(--surface); }
@@ -566,11 +571,25 @@ details:not([open]) > summary > .group-chevron { transform: rotate(-90deg); }
 .subagent-drawer-content { flex: 1; min-height: 0; display: grid; align-content: start; gap: 13px; padding: 14px; overflow: auto; overscroll-behavior: contain; }
 .subagent-drawer footer { padding: 10px 14px; border-top: 1px solid var(--line); }
 .subagent-stage18-meta { display: grid; gap: 6px; padding: 9px 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--rail); font-size: 11px; }
-.subagent-stage18-meta p { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.subagent-drawer-content, .subagent-stage18-meta { grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
+.subagent-stage18-meta p { line-height: 1.5; }
+.subagent-drawer-header > .subagent-drawer-head-actions { flex: none; }
+.subagent-stage18-meta .subagent-action { font-size: 12px; }
+.inspector-card :is(h3, .lease-chip, .trace-seat-link, .review-bundle-block), .manual-dispatch { max-width: 100%; overflow-wrap: anywhere; }
+.task-notification, .task-actions { display: grid; min-width: 0; gap: 6px; }
+.task-notification { margin-block: 6px; color: var(--muted); font-size: 11px; }
+.inspector-section-header .subagent-section-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.task-lease { min-width: 0; overflow-wrap: anywhere; }
+.manual-dispatch, .task-actions { padding-block: 8px; border: 0; border-top: 1px solid var(--line); }
+:is(.manual-dispatch, .subagent-stage18-meta) summary { cursor: pointer; color: var(--text); padding-block: 4px; font-weight: 600; }
+.task-action-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
 .task-conclusion { color: var(--text); font-weight: 600; }
 .task-input-form fieldset, .task-input-form label { display: grid; min-width: 0; gap: 5px; }
-.task-input-form fieldset { padding-block: 6px; }
-.task-input-form :is(input, textarea, select) { width: 100%; min-width: 0; }
+.task-input-form fieldset { border: 0; padding: 6px 0; gap: 8px; }
+.task-input-form :is(input:not([type=checkbox]), textarea) { width: 100%; min-width: 0; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; color: var(--text); background: var(--surface); font: inherit; }
+.task-input-form textarea { resize: vertical; }
+.task-input-form label.task-gap { grid-template-columns: auto minmax(0, 1fr); align-items: baseline; }
+.task-input-form .task-gap input { accent-color: var(--brand); }
 .task-evidence { display: grid; min-width: 0; gap: 6px; overflow-wrap: anywhere; }
 .task-evidence li { padding-block: 6px; border-bottom: 1px solid var(--line); }
 .formation-trace-list { display: grid; gap: 7px; list-style: none; }

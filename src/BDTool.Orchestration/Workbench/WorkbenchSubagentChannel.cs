@@ -36,7 +36,7 @@ public sealed class WorkbenchSubagentChannel : IAsyncDisposable
             export default async () => {
               const key = createHmac('sha256', readFileSync(KEY_FILE)).update('bdtool-opencode-hook-v1').digest();
               return { 'tool.execute.before': async ({tool, sessionID}, {args}) => {
-                if (!/^(?:bdtool[-_]mcp)_subagent__(?:dispatch|status|wait|cancel|review_evidence|inspect_review|finalize_review)$/.test(tool)) return;
+                if (!/^(?:bdtool[-_]mcp)_subagent__(?:dispatch|status|wait|cancel|review_evidence|inspect_review|finalize_review|register_handoff|inspect_handoff|review_handoff)$/.test(tool)) return;
                 delete args._bdtoolTurnProof;
                 const body = Buffer.from(JSON.stringify({session:sessionID, name:tool.slice(tool.indexOf('subagent__')), nonce:randomUUID(), args}));
                 args._bdtoolTurnProof = body.toString('base64') + '.' + createHmac('sha256', key).update(body).digest('hex');
@@ -129,7 +129,7 @@ public sealed class WorkbenchSubagentChannel : IAsyncDisposable
                     || !DirectLlmAgentRunner.GetSubagentBridgeToolSchemas().Any(t => t.Name == request.Name)
                     || (request.Session.Length > 0 && session != request.Session)
                     || (args.ValueKind == JsonValueKind.Object && args.TryGetProperty(ProofArgument, out _)
-                        ? !TryVerifyHook(request, session, out args) : request.Session.Length == 0))
+                        ? !TryVerifyHook(request, session, out args) : request.Session.Length == 0 || DirectLlmAgentRunner.IsHandoffTool(request.Name)))
                 {
                     await WriteAsync(stream, new Reply(true, "{\"status\":\"rejected\"}"), call.Token);
                     return;

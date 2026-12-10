@@ -122,6 +122,7 @@ public sealed partial class WorkbenchLoopbackGateway
         lock (_seatGate)
         {
             RequireSeat(seatId);
+            CheckHandoffRequestKeyLocked(seatId, clientRequestId);
             var item = _store.EnqueueInbox(seatId, new WorkbenchSessionInboxItem
             {
                 SeatId = seatId,

@@ -140,7 +140,7 @@ public sealed partial class Stage28FormationBindingAndParallelTests
         });
         await using var client = await McpClient.CreateAsync(transport, cancellationToken: token);
         var tools = (await client.ListToolsAsync(cancellationToken: token)).Where(t => t.Name.StartsWith("subagent__", StringComparison.Ordinal)).ToList();
-        Assert.Equal(7, tools.Count);
+        Assert.Equal(10, tools.Count);
         var finalSchema = tools.Single(t => t.Name == "subagent__finalize_review").JsonSchema;
         Assert.Equal(new[] { "dispatchId", "taskId", "attemptId", "requestId", "expectedReviewRevision", "acceptanceStatus", "checkResults" },
             finalSchema.GetProperty("required").EnumerateArray().Select(e => e.GetString()));

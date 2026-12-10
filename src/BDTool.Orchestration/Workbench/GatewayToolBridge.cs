@@ -472,6 +472,8 @@ public sealed class GatewayToolBridge
             operationId,
             normalizedToolName,
             normalizedArgs);
+        if (DispatchReadScope.Current.Value is { } readScope)
+            ruleDecision = readScope.HandoffCallDecision(normalizedToolName, normalizedArgs, ruleDecision);
 
         if (ruleDecision == PermissionDecisionKind.Deny)
         {
@@ -510,7 +512,7 @@ public sealed class GatewayToolBridge
         {
             var approved = approveMutatingToolAsync is not null
                 && await approveMutatingToolAsync(record, cancellationToken).ConfigureAwait(false);
-            if (!approved)
+            if (!approved || DispatchReadScope.Current.Value?.HandoffCallDecision(normalizedToolName, normalizedArgs, null) == PermissionDecisionKind.Deny)
             {
                 record.Status = "rejected";
                 record.ErrorCode = "USER_REJECTED";

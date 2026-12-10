@@ -14,7 +14,7 @@ export const taskStatusLabels: Record<string, string> = {
   match: '指纹匹配', changed: '指纹已变化，需复核', none: '暂无主审补证',
 }
 
-export function TaskInspection({ card }: { card: WorkbenchSeatSubagentCard }) {
+export function TaskInspection({ card, compact = false }: { card: WorkbenchSeatSubagentCard; compact?: boolean }) {
   const labels = taskStatusLabels
   const execution = card.executionStatus || card.state
   const acceptance = card.reviewStatus ?? card.acceptanceStatus
@@ -42,8 +42,17 @@ export function TaskInspection({ card }: { card: WorkbenchSeatSubagentCard }) {
   else if (card.finalAcceptanceCurrent === true || (!card.acceptanceMode && card.reviewStatus === 'passed' && !needsRecheck && !rejected)) nextOwner = '无需跟进'
   const evidence = card.evidenceStatus ? labels[card.evidenceStatus] ?? card.evidenceStatus : `${card.evidenceRefs?.length ?? 0} 条证据引用`
   const intervene = card.needsIntervention ?? (card.state === 'attention' || (card.attentionCount ?? 0) > 0 ? true : undefined)
+  if (compact) return <>
+    <small className="subagent-action task-conclusion truncate" title={conclusion}>结论：{conclusion}</small>
+    {intervene && <small className="subagent-action truncate" title={card.blockerReason || undefined}>待介入{card.blockerReason && `：${card.blockerReason}`}</small>}
+    {!intervene && card.source !== 'dispatch' && card.progressNow && <small className="subagent-action truncate" title={card.progressNow}>{card.progressNow}</small>}
+  </>
   return <>
     <small className="subagent-action task-conclusion">结论：{conclusion}</small>
+    <small className="subagent-action">下一责任人：{nextOwner}</small>
+    <small className="subagent-action">需要介入：{intervene == null ? '未知' : intervene ? '是' : '否'}{card.blockerReason && ` · ${card.blockerReason}`}</small>
+    <small className="subagent-action">下一步：{card.nextAction || card.nextStep || (nextOwner === '无需跟进' ? '无需操作' : '未上报')}</small>
+    <details><summary>执行与验收详情</summary>
     {(card.source === 'dispatch' || formation) && <small className="subagent-action">验收方式：{formation ? '编队正式审核（轻量验收不适用）' : '独立轻量任务验收（编队正式审核不适用）'}</small>}
     {card.acceptanceMode && <small className="subagent-action">历史最终验收记录：{card.acceptanceStatus === 'pending' ? '尚无最终决定' : labels[card.acceptanceStatus ?? 'unknown'] ?? card.acceptanceStatus}</small>}
     {card.acceptanceReason && <small className="subagent-action">验收依据：{card.acceptanceReason}</small>}
@@ -52,7 +61,6 @@ export function TaskInspection({ card }: { card: WorkbenchSeatSubagentCard }) {
       <small className="subagent-action">历史未验证项：{card.unverifiedHistory.length} 项</small>
       {card.unverifiedHistory.map(item => <small className="subagent-action" key={item.id}>{gapSourceLabels[item.source] ?? item.source}：{item.text} · {gapStatusLabels[item.status] ?? item.status}</small>)}
     </> : <small className="subagent-action">未验证项：{card.unverifiedItems?.join('；') || (card.unverifiedItems ? '未列出' : '未上报')}</small>}
-    <small className="subagent-action">下一责任人：{nextOwner}</small>
     {card.source !== 'dispatch' && card.progressNow && <small className="subagent-action">进展：<span>{card.progressNow}</span></small>}
     <small className="subagent-action">执行：{labels[execution] ?? execution}</small>
     <small className="subagent-action">{card.evidenceStatus ? '机器文件指纹' : '证据'}：{evidence}{recordedOnly && '（列表登记快照，打开详情重验）'}{latest && card.fingerprintBasis === 'current' && '（当前重验）'}</small>
@@ -60,7 +68,6 @@ export function TaskInspection({ card }: { card: WorkbenchSeatSubagentCard }) {
     {latest && card.acceptanceMode && <small className="subagent-action">最近主审补证：{latest.conclusion ? labels[latest.conclusion] : '未作结论'} · {latest.decision}</small>}
     {!card.acceptanceMode && <small className="subagent-action">审核决定：{rejected ? labels.rejected : acceptance ? labels[acceptance] ?? acceptance : '未知'}</small>}
     <small className="subagent-action">执行负责人：{executor} · 实际模型：{card.actualModel || '未知'}</small>
-    <small className="subagent-action">需要介入：{intervene == null ? '未知' : intervene ? '是' : '否'}{card.blockerReason && ` · ${card.blockerReason}`}</small>
-    <small className="subagent-action">下一步：{card.nextAction || card.nextStep || (nextOwner === '无需跟进' ? '无需操作' : '未上报')}</small>
+    </details>
   </>
 }

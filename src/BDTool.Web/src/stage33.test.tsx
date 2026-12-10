@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { TaskInspection } from './components/TaskInspection'
 import { FormationProposalCard } from './components/FormationProposalCard'
 import { DispatchActions } from './components/DispatchActions'
@@ -66,7 +66,8 @@ it('submits the operator model with the first dispatch and complete task card', 
   render(<SingleTaskDispatch workbench={workbench} seatId={seat.id} updated={() => {}} />)
   fireEvent.click(screen.getByText('派发单任务'))
   for (const label of ['任务目标','必要背景','可读范围','验收标准','停止条件']) fireEvent.change(screen.getByLabelText(label), {target: {value:label}})
-  fireEvent.change(screen.getByLabelText('执行模型'), { target: { value: 'model-b' } })
+  fireEvent.click(screen.getByRole('button', { name: /^执行模型/ }))
+  fireEvent.click(within(screen.getByRole('listbox', { name: '执行模型' })).getByRole('option', { name: 'model-b' }))
   fireEvent.click(screen.getByRole('button', {name:'确认派发'}))
   await waitFor(() => expect(submit).toHaveBeenCalledWith(seat.id,expect.objectContaining({model:'model-b', requestId:expect.any(String), taskCard:expect.objectContaining({writeScope:'none'})})))
 })

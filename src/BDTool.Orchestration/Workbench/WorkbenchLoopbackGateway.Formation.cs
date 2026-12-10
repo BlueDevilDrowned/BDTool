@@ -575,9 +575,29 @@ public sealed partial class WorkbenchLoopbackGateway
     internal async Task<string> HandleSubagentToolFromTurnAsync(
         string callerSeatId,
         DirectLlmAgentRunner.SubagentToolRequest req,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? workspaceId = null,
+        string? parentTurnId = null)
     {
         ArgumentNullException.ThrowIfNull(req);
+        if (DirectLlmAgentRunner.IsHandoffTool(req.ToolName))
+        {
+            lock (_seatGate)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (workspaceId is null || parentTurnId is null || RequireSeat(callerSeatId).WorkspaceId != workspaceId ||
+                    !_activeTurns.TryGetValue(callerSeatId, out var turn) || turn.TurnId != parentTurnId || turn.Token.IsCancellationRequested)
+                    throw new ApiError(403, "active_parent_required", "交接工具需要绑定当前工作区的活动父轮");
+                var body = req.HandoffArguments ?? throw BadRequest("缺少交接参数");
+                var view = req.ToolName switch
+                {
+                    DirectLlmAgentRunner.RegisterHandoffTool => RegisterBatchHandoff(callerSeatId, parentTurnId, body),
+                    DirectLlmAgentRunner.ReviewHandoffTool => ReviewBatchHandoff(callerSeatId, parentTurnId, RequiredText(body, "handoffId")),
+                    _ => GetBatchHandoff(callerSeatId, RequiredText(body, "handoffId"))
+                };
+                return view.GetRawText();
+            }
+        }
         if (req.ToolName != "subagent__dispatch")
         {
             var requested = (req.DispatchIds ?? []).Append(req.DispatchId ?? string.Empty);
@@ -635,7 +655,8 @@ public sealed partial class WorkbenchLoopbackGateway
         string? taskId,
         bool isAsync,
         CancellationToken cancellationToken, string? requestKey = null, string? callId = null,
-        string? model = null, bool freshContext = false, string? taskCardJson = null, string? reworkOfDispatchId = null)
+        string? model = null, bool freshContext = false, string? taskCardJson = null, string? reworkOfDispatchId = null, string? handoffId = null, Action? checkAdmission = null,
+        string? approvedParentTurnId = null)
     {
         if (string.IsNullOrWhiteSpace(prompt))
         {
@@ -670,7 +691,8 @@ public sealed partial class WorkbenchLoopbackGateway
         }
 
         string? parentTurnId;
-        lock (_seatGate) parentTurnId = _activeTurns.GetValueOrDefault(callerSeatId)?.TurnId;
+        lock (_seatGate) parentTurnId = handoffId == null ? _activeTurns.GetValueOrDefault(callerSeatId)?.TurnId :
+            approvedParentTurnId ?? throw Conflict("缺少已批准的交接父轮");
         var key = !string.IsNullOrWhiteSpace(requestKey) ? requestKey : $"{parentTurnId}:{callId ?? Guid.NewGuid().ToString("N")}";
         var dispatchId = "disp-" + SubagentKey(callerSeatId, key);
         var fingerprint = SubagentKey(requestedSeatId, prompt, role, trimmedFormationId, trimmedTaskId, model, freshContext.ToString(), taskCardJson);
@@ -685,6 +707,8 @@ public sealed partial class WorkbenchLoopbackGateway
 
         try
         {
+            lock (_seatGate)
+                if (ReservedHandoff(callerSeatId, key) != handoffId) throw Conflict("requestId 已由批次交接保留");
             if (_unreadableDispatchFiles.Contains(dispatchId)) return UnreadableDispatch(dispatchId);
             if (_subagentDispatches.TryGetValue(dispatchId, out var prior)) return ExistingDispatch(prior, fingerprint);
             SubagentDispatchRecord? predecessor = null;
@@ -762,7 +786,18 @@ public sealed partial class WorkbenchLoopbackGateway
                 AgentWorkbenchService.DirectModelBackendId, taskCardJson);
             string Permission(WorkbenchSeatSessionDto seat) => targetTask?.Workspace.Access == "read" ? "ask" :
                 NarrowDispatchPermission(callerSeat.PermissionMode, seat.PermissionMode, taskCardJson);
-            void CheckSeat(WorkbenchSeatSessionDto seat) => scope?.CheckPermissions(WorkbenchWorkspaceStore.MapWireToPermission(Permission(seat)), MergePermissionRules(seat.Id));
+            var handoffPolicySeats = new HashSet<string>(StringComparer.Ordinal);
+            void CheckSeat(WorkbenchSeatSessionDto seat)
+            {
+                if (scope is null) return;
+                var rules = MergePermissionRules(seat.Id);
+                if (handoffId is null) scope.CheckPermissions(WorkbenchWorkspaceStore.MapWireToPermission(Permission(seat)), rules);
+                else
+                {
+                    scope.CheckHandoffPermissions(rules);
+                    handoffPolicySeats.Add(seat.Id);
+                }
+            }
             CheckSeat(callerSeat);
             targetSeat = await ResolveOrCreateSubagentTargetSeatAsync(
                 callerSeatId,
@@ -866,6 +901,8 @@ public sealed partial class WorkbenchLoopbackGateway
             lock (_seatGate)
             {
                 if (_subagentDispatches.TryGetValue(dispatchId, out prior)) return ExistingDispatch(prior, fingerprint);
+                checkAdmission?.Invoke();
+                if (ReservedHandoff(callerSeatId, key) != handoffId) throw Conflict("requestId 已由批次交接保留");
                 if (targetTask is not null && _subagentDispatches.Values.Where(r =>
                     r.WorkspaceId == callerSeat.WorkspaceId && r.FormationId == trimmedFormationId && r.TaskId == trimmedTaskId)
                     .OrderByDescending(r => r.StartedAtUtc).FirstOrDefault() is { } bound &&
@@ -881,7 +918,8 @@ public sealed partial class WorkbenchLoopbackGateway
                 {
                     WorkspaceId = callerSeat.WorkspaceId, ParentTurnId = parentTurnId ?? predecessor?.ParentTurnId,
                     ParentTaskId = parent?.TaskId ?? predecessor?.ParentTaskId, PreviousAttemptId = predecessor?.AttemptId,
-                    RequestKey = key, Fingerprint = fingerprint, TaskCardJson = taskCardJson, Prompt = prompt
+                    RequestKey = key, Fingerprint = fingerprint, TaskCardJson = taskCardJson, Prompt = prompt,
+                    HandoffPolicySeats = handoffId is null ? null : handoffPolicySeats.Append(targetSeat.Id).Distinct().ToArray()
                 };
                 SaveDispatch(record);
                 _subagentDispatches[dispatchId] = record;
@@ -2164,6 +2202,7 @@ public sealed partial class WorkbenchLoopbackGateway
         public string RequestKey { get; init; } = string.Empty;
         public string Fingerprint { get; init; } = string.Empty;
         public string? TaskCardJson { get; init; }
+        public string[]? HandoffPolicySeats { get; init; }
         public string? Prompt { get; init; }
         public bool CancelRequested { get; set; }
         public DateTimeOffset StartedAtUtc { get; } = startedAtUtc;

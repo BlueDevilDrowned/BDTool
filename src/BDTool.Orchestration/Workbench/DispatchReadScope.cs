@@ -17,8 +17,9 @@ internal sealed class DispatchReadScope
     private readonly string _root;
     private readonly bool _fbxUnits;
     private readonly HashSet<string> _required;
+    private Func<IEnumerable<IReadOnlyList<ToolPermissionRule>>>? _handoffPolicies;
 
-    internal DispatchReadScope(string root, string backend, string cardJson, string? formationClaim = null, string? executor = null)
+    internal DispatchReadScope(string root, string backend, string cardJson, string? formationClaim = null, string? executor = null, bool journalGrant = false)
     {
         if (backend != AgentWorkbenchService.DirectModelBackendId)
             throw new InvalidOperationException("TASK_SCOPE_UNSUPPORTED: 此后端不能强制任务卡的读写范围。");
@@ -26,8 +27,8 @@ internal sealed class DispatchReadScope
         _formationClaim = formationClaim;
         _executor = executor;
         using var card = JsonDocument.Parse(cardJson);
-        LoadPaths(card.RootElement.GetProperty("readScope").GetString(), _files, false);
-        LoadPaths(card.RootElement.GetProperty("writeScope").GetString(), _writes, true);
+        LoadPaths(card.RootElement.GetProperty("readScope").GetString(), _files, false, journalGrant);
+        LoadPaths(card.RootElement.GetProperty("writeScope").GetString(), _writes, true, journalGrant);
         _required = ReadCapabilities(card.RootElement);
         _fbxUnits = _required.Contains(FbxGlobalSettings.Capability) && _writes.Count == 0 && _files.Any(IsFbx);
         foreach (var capability in _required)
@@ -44,6 +45,65 @@ internal sealed class DispatchReadScope
     }
 
     internal sealed class CapabilityMismatch(string capability) : InvalidOperationException($"任务卡范围或后端不支持所需能力：{capability}。请主智能体核对执行工具和精确授权文件，或交由主审补证。");
+
+    internal bool IsBoundedRead => _files.Count is > 0 and <= 32 && _writes.Count == 0;
+
+    internal void BindHandoffPolicies(Func<IEnumerable<IReadOnlyList<ToolPermissionRule>>> policies)
+    {
+        if (!IsBoundedRead) throw new InvalidOperationException("批次交接必须是有界只读任务。");
+        _handoffPolicies = policies;
+    }
+
+    internal void CheckHandoffPermissions(IReadOnlyList<ToolPermissionRule> rules)
+    {
+        foreach (var path in _files)
+        {
+            foreach (var tool in new[] { "context__read", "workspace__fingerprint", FbxGlobalSettings.Tool })
+            {
+                if (tool == FbxGlobalSettings.Tool && (!_fbxUnits || !IsFbx(path))) continue;
+                if (ReadDecision(rules, tool, path) == PermissionDecisionKind.Deny)
+                    throw new CapabilityMismatch($"{tool}: {path}");
+            }
+        }
+    }
+
+    private static PermissionDecisionKind? ReadDecision(IReadOnlyList<ToolPermissionRule> rules, string tool, string path) =>
+        ToolPermissionRuleEngine.Evaluate(rules, tool == "workspace__fingerprint" ? "workspace.fingerprint" : tool,
+            tool, JsonSerializer.Serialize(new { path }));
+
+    // Apply each authority independently: an Allow for another seat or file cannot cancel Ask or Deny.
+    internal PermissionDecisionKind? HandoffCallDecision(string tool, string arguments, PermissionDecisionKind? decision)
+    {
+        if (_handoffPolicies is null || decision == PermissionDecisionKind.Deny) return decision;
+        if (!AllowsTool(tool)) return PermissionDecisionKind.Deny;
+        try
+        {
+            using var doc = JsonDocument.Parse(arguments);
+            var root = doc.RootElement;
+            IEnumerable<JsonElement> paths = tool == "workspace__fingerprint"
+                ? root.GetProperty("relativePaths").EnumerateArray() : [root.GetProperty("path")];
+            var policies = _handoffPolicies().ToArray();
+            foreach (var value in paths)
+            {
+                var path = PathPolicy.NormalizeRelativePath(value.GetString() ?? "");
+                if (!_files.Contains(path) || tool == FbxGlobalSettings.Tool && !IsFbx(path)) return PermissionDecisionKind.Deny;
+                foreach (var policy in policies)
+                {
+                    var effective = ReadDecision(policy, tool, path);
+                    if (effective == PermissionDecisionKind.Deny) return effective;
+                    if (effective == PermissionDecisionKind.Ask) decision = effective;
+                }
+            }
+            return decision;
+        }
+        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException or ArgumentException or PathPolicyException)
+        {
+            return PermissionDecisionKind.Deny;
+        }
+    }
+
+    internal bool IsReadSubsetOf(IEnumerable<DispatchReadScope> grants) => IsBoundedRead && _files.All(file =>
+        grants.Any(grant => grant.IsBoundedRead && grant._files.Contains(file) && (!_fbxUnits || !IsFbx(file) || grant._fbxUnits)));
 
     private static bool IsFbx(string relative) => string.Equals(Path.GetExtension(relative), ".fbx", StringComparison.OrdinalIgnoreCase);
 
@@ -87,12 +147,16 @@ internal sealed class DispatchReadScope
         return result;
     }
 
-    private void LoadPaths(string? text, HashSet<string> paths, bool write)
+    private void LoadPaths(string? text, HashSet<string> paths, bool write, bool journalGrant)
     {
         if (text?.Trim().ToLowerInvariant() is "none" or "readonly" or "read-only" or "无" or "只读") return;
         foreach (var file in (text ?? "").Split('\n'))
         {
             var relative = PathPolicy.NormalizeRelativePath(file.Trim());
+            // Recovered grants are compared by the exact names already admitted. Reopening unrelated
+            // first-batch files here would block surviving independent items when one file disappears.
+            // Only execution scopes resolve current filesystem objects and can execute tools.
+            if (journalGrant) { paths.Add(relative); continue; }
             var path = PathPolicy.ResolveRelativePath(_root, relative);
             PathPolicy.EnsureNoReparsePoint(_root, path);
             if (relative.Split('/').Any(segment => segment.StartsWith('.') || segment.Contains('~')) ||

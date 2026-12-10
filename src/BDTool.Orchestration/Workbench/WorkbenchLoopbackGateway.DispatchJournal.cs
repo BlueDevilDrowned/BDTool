@@ -114,6 +114,7 @@ public sealed partial class WorkbenchLoopbackGateway
                     SaveWaitLocked(wait with { State = "unknown" });
                 else _backgroundWaits[wait.Id] = wait;
             }
+            RestoreBatchHandoffsLocked();
         }
     }
 
@@ -153,8 +154,14 @@ public sealed partial class WorkbenchLoopbackGateway
     private void ResumeSubagentWaitsLocked()
     {
         if (_disposed || _lifetime.IsCancellationRequested) return;
+        ResumeBatchHandoffsLocked();
         foreach (var wait in _backgroundWaits.Values.Where(w => w.State is "waiting" or "claimed").ToArray())
         {
+            if (_batchHandoffs.Values.Any(batch => batch.ReviewerSeatId == wait.CallerSeatId && batch.DispatchIds.SequenceEqual(wait.DispatchIds)))
+            {
+                SaveWaitLocked(wait with { State = "suppressed" });
+                continue;
+            }
             if (_store.FindReceipt(wait.CallerSeatId, wait.Id) is not null)
             {
                 SaveWaitLocked(wait with { State = "delivered" });

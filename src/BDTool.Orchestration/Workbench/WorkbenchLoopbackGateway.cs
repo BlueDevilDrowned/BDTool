@@ -825,6 +825,16 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 result = await RevertSeatToTurnAsync(seatId, revertBody, cancellationToken).ConfigureAwait(false);
                 break;
 
+            case ["seats", var seatId, "handoffs"] when method == "GET":
+                RequireSeat(seatId);
+                result = new { items = ListBatchHandoffs(seatId) };
+                break;
+
+            case ["seats", var seatId, "handoffs", var handoffId] when method == "GET":
+                RequireSeat(seatId);
+                result = GetBatchHandoff(seatId, handoffId);
+                break;
+
             case ["seats", var seatId, "subagents"] when method == "GET":
                 result = await ReadSeatSubagentsAsync(seatId, cancellationToken).ConfigureAwait(false);
                 break;
@@ -2382,6 +2392,13 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
     private object QueueMessage(string seatId, JsonElement body) =>
         QueueMessageWithTurn(seatId, body).Response;
 
+    private void CheckHandoffRequestKeyLocked(string seatId, string clientRequestId, string? reservedTurnId = null)
+    {
+        if (_batchHandoffs.TryGetValue(clientRequestId, out var batch) && batch.ReviewerSeatId == seatId &&
+            (reservedTurnId == null || reservedTurnId != batch.ParentTurnId))
+            throw Conflict("请求标识已由交接父轮保留");
+    }
+
     private (object Response, Task? Completion, string TurnId) QueueMessageWithTurn(string seatId, JsonElement body, string? reservedTurnId = null)
     {
         var clientRequestId = RequiredText(body, "clientRequestId");
@@ -2404,8 +2421,10 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         lock (_seatGate)
         {
             var seat = RequireSeat(seatId);
+            CheckHandoffRequestKeyLocked(seatId, clientRequestId, reservedTurnId);
             if (_store.FindReceipt(seatId, clientRequestId) is { } existingReceipt)
             {
+                if (reservedTurnId != null && existingReceipt.TurnId != reservedTurnId) throw Conflict("回执与预留回合不一致");
                 var existingTurn = _activeTurns.GetValueOrDefault(seatId);
                 return (new { receipt = existingReceipt, seat = WithActiveTurn(seat) }, existingTurn?.Completion, existingReceipt.TurnId ?? string.Empty);
             }
@@ -2460,6 +2479,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         string? rolePresetId = null, string? reservedTurnId = null)
     {
         var seatId = seat.Id;
+        CheckHandoffRequestKeyLocked(seatId, clientRequestId, reservedTurnId);
         var (resolvedProfileId, resolvedModelId) = ResolveSeatModel(seat, requestedModel, explicitProfileId);
         var workspace = RequireWorkspace(seat.WorkspaceId);
         var effectiveModel = requestedModel ?? seat.Model;
@@ -2504,6 +2524,11 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             taskScope = new DispatchReadScope(workspace.RootPath, WorkbenchWorkspaceStore.MapWireToBackend(seat.Provider, seat.InstanceId), card,
                 dispatch.FormationId is null ? null : $"formation:{dispatch.FormationId}:task:{dispatch.TaskId}:{dispatch.DispatchId}-start",
                 dispatch.FormationId is null ? null : seat.FormationMemberId);
+            if (dispatch.HandoffPolicySeats is { } policySeats)
+            {
+                foreach (var id in policySeats) taskScope.CheckHandoffPermissions(MergePermissionRules(id));
+                taskScope.BindHandoffPolicies(() => policySeats.Select(MergePermissionRules));
+            }
             if (attachmentIds.Count != 0 || contextIds.Count != 0)
                 throw BadRequest("TASK_SCOPE_DENIED: 范围受限的回合不能继承附件。");
         }
@@ -2732,31 +2757,24 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 : null;
             using var subagentBridgeScope = canDispatchDirectly
                 ? DirectLlmAgentRunner.BeginSubagentBridgeScope((req, ct) =>
-                    HandleSubagentToolFromTurnAsync(seatId, req, ct))
+                    HandleSubagentToolFromTurnAsync(seatId, req, ct, currentWorkspace?.Id, turn.TurnId))
                 : null;
             using var shadowPatchScope = currentWorkspace is { IsGeneral: false }
                 ? DirectLlmAgentRunner.BeginShadowPatchScope((patchReq, _) =>
                 {
-                    var patch = _store.SaveShadowPatch(
-                        currentWorkspace.Id,
-                        seatId,
-                        patchReq.Title,
-                        patchReq.UnifiedDiff,
-                        patchReq.TargetFiles);
-                    var patches = _store.ListShadowPatches(currentWorkspace.Id);
                     lock (_seatGate)
                     {
+                        ObjectDisposedException.ThrowIf(_disposed, this);
+                        var patch = _store.SaveShadowPatch(currentWorkspace.Id, seatId, patchReq.Title,
+                            patchReq.UnifiedDiff, patchReq.TargetFiles);
+                        var patches = _store.ListShadowPatches(currentWorkspace.Id);
                         var patchEvents = new List<WorkbenchEventEnvelopeDto>();
                         patchEvents.Add(_store.AppendEvent(seatId, turn.TurnId, string.Empty, "patch.updated", (_, _) =>
                             WorkbenchJson.ToElement(new { workspaceId = currentWorkspace.Id, patchId = patch.PatchId, patch, patches })));
                         PublishEvents(patchEvents);
+                        return Task.FromResult(new DirectLlmAgentRunner.ShadowPatchStageResult(
+                            patch.PatchId, patch.Title, patch.TargetFiles, patch.Status));
                     }
-
-                    return Task.FromResult(new DirectLlmAgentRunner.ShadowPatchStageResult(
-                        patch.PatchId,
-                        patch.Title,
-                        patch.TargetFiles,
-                        patch.Status));
                 })
                 : null;
             var isGitWorkspace = currentWorkspace is { IsGitRepository: true }
@@ -2815,6 +2833,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                         {
                             lock (_seatGate)
                             {
+                                if (_disposed) return;
                                 var cpEvents = new List<WorkbenchEventEnvelopeDto>();
                                 AppendItemLocked(new WorkbenchTranscriptItemDto(
                                     turn.TurnId + ":checkpoint",
@@ -2852,6 +2871,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                     FormationProposalRecord? autoCreateProposal = null;
                     lock (_seatGate)
                     {
+                        if (_disposed) return;
                         var events = new List<WorkbenchEventEnvelopeDto>();
                         switch (streamEvent.Kind)
                         {
@@ -3001,6 +3021,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 {
                     lock (_seatGate)
                     {
+                        ObjectDisposedException.ThrowIf(_disposed, this);
                         var events = new List<WorkbenchEventEnvelopeDto>();
                         AppendItemLocked(new WorkbenchTranscriptItemDto(
                             assistantItemId,
@@ -3044,12 +3065,13 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         var approvalId = "apr-" + Guid.NewGuid().ToString("N")[..12];
         var itemId = turnId + ":approval:" + approvalId;
         var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _pendingApprovals[approvalId] = tcs;
-        _pendingApprovalTools[approvalId] = toolCall;
 
         using var reg = cancellationToken.Register(() => tcs.TrySetCanceled(cancellationToken));
         lock (_seatGate)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _pendingApprovals[approvalId] = tcs;
+            _pendingApprovalTools[approvalId] = toolCall;
             var events = new List<WorkbenchEventEnvelopeDto>();
             var detail = new WorkbenchApprovalDetailDto(
                 approvalId,
@@ -3141,7 +3163,8 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
     {
         lock (_seatGate)
         {
-            if (_disposed && (_subagentDispatches.ContainsKey(turn.ClientRequestId) || turn.ClientRequestId.StartsWith("wait-", StringComparison.Ordinal)))
+            if (_disposed && (_batchHandoffs.ContainsKey(turn.ClientRequestId) || _batchHandoffs.Values.Any(b => b.ConfirmedTurnId == turn.TurnId) ||
+                _subagentDispatches.ContainsKey(turn.ClientRequestId) || turn.ClientRequestId.StartsWith("wait-", StringComparison.Ordinal)))
             {
                 turn.Dispose();
                 return;
@@ -3217,6 +3240,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
     {
         lock (_seatGate)
         {
+            CheckHandoffRequestKeyLocked(seatId, clientRequestId);
             var events = new List<WorkbenchEventEnvelopeDto>();
             var receipt = AppendReceiptLocked(seatId, clientRequestId, null, state, errorMessage ?? string.Empty, events);
             PublishEvents(events);
