@@ -467,6 +467,18 @@ public sealed record WorkbenchSeatSubagentCardDto(
     public long? DurationMs { get; init; }
     public string? ExecutionStatus { get; init; }
     public string? AcceptanceStatus { get; init; }
+    public string? AcceptanceMode { get; init; }
+    public string? AcceptanceReason { get; init; }
+    public string? NextAction { get; init; }
+    internal string? ReviewerSeatId { get; init; }
+    internal bool NeedsFormationSubmission { get; init; }
+    internal bool AwaitingResume { get; init; }
+    public bool CanResume => AwaitingResume && NextAttemptId is null && ExecutionStatus is "completed" or "cancelled";
+    internal DateTimeOffset? FinalReviewTime { get; init; }
+    internal string? ApprovedInputVersion { get; init; }
+    public bool? FinalAcceptanceCurrent { get; init; }
+    public string? CurrentAcceptanceStatus { get; init; }
+    public string? ReviewRevision { get; init; }
     public List<WorkbenchReviewEvidenceDto>? ReviewEvidence { get; init; }
     public string? EvidenceStatus { get; init; }
     public string? ExecutorConclusion { get; init; }
@@ -481,6 +493,7 @@ public sealed record WorkbenchSeatSubagentCardDto(
     public string? CheckpointRef { get; init; }
     public List<string>? CheckResults { get; init; }
     public List<string>? UnverifiedItems { get; init; }
+    public List<WorkbenchUnverifiedItemDto>? UnverifiedHistory { get; init; }
     public string? LatestConstraint { get; init; }
     public string? ConstraintVersion { get; init; }
     public string? ConstraintReceipt { get; init; }
@@ -492,8 +505,11 @@ public sealed record WorkbenchDispatchTaskCardDto(string? Objective, string? Bac
 
 public sealed record WorkbenchReviewEvidenceFileDto(string Path, string Sha256, string? CurrentSha256 = null, string? FingerprintStatus = null);
 
+public sealed record WorkbenchUnverifiedItemDto(string Id, string Text, string Source, string Status, List<string> ReviewRequestIds);
+
 public sealed record WorkbenchReviewEvidenceDto(string TaskId, string AttemptId, string RequestId, string ReviewerSeatId,
-    string Method, List<WorkbenchReviewEvidenceFileDto> Files, List<string> MeasuredValues, string Decision, string? Conclusion, DateTimeOffset CreatedAt);
+    string Method, List<WorkbenchReviewEvidenceFileDto> Files, List<string> MeasuredValues, string Decision, string? Conclusion, DateTimeOffset CreatedAt,
+    List<string>? ResolvedUnverifiedItemIds = null);
 
 public sealed record WorkbenchSeatSubagentsResponseDto(
     string SeatId,

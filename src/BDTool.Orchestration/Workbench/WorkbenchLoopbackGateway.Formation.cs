@@ -597,7 +597,7 @@ public sealed partial class WorkbenchLoopbackGateway
                 req.Async,
                 cancellationToken, req.RequestId, req.CallId, req.Model, req.FreshContext, req.TaskCardJson).ConfigureAwait(false),
             "subagent__status" => BuildSubagentStatusJson(req.DispatchId),
-            DirectLlmAgentRunner.ReviewEvidenceTool or DirectLlmAgentRunner.InspectReviewTool => await HandleReviewToolAsync(callerSeatId, req, cancellationToken).ConfigureAwait(false),
+            DirectLlmAgentRunner.ReviewEvidenceTool or DirectLlmAgentRunner.InspectReviewTool or DirectLlmAgentRunner.FinalizeReviewTool => await HandleReviewToolAsync(callerSeatId, req, cancellationToken).ConfigureAwait(false),
             "subagent__wait" => await WaitForSubagentsAsync(req, cancellationToken, callerSeatId).ConfigureAwait(false),
             "subagent__cancel" => await CancelSubagentAndWaitAsync(req.DispatchId, cancellationToken).ConfigureAwait(false),
             _ => JsonSerializer.Serialize(new

@@ -32,6 +32,10 @@ description: 用于用户明确要求通过 BDTool 检查或修改 Unity 项目�
 
 对单位字段，Direct 执行席位的任务卡可声明 `requiredCapabilities: ["fbx.global-settings.units"]`，同时为 `readScope` 逐行填写精确文件、将 `writeScope` 设为 `none`。执行者用 `context__fbx_units` 逐文件读取 `GlobalSettings → Properties70`。主审通过 `subagent__review_evidence` 在原 `dispatchId`、`taskId`、`attemptId` 下记录方法、输入 SHA-256、实测值和决定，原执行报告留在任务详情；不确定提交是否成功时沿用同一 `requestId`，或用 `subagent__inspect_review` 回查。即使两个文件单位字段相同，也只表示这两个字段的值无差异；身体 LOD0 原始顶点及节点变换是另一项检查。缺少相应证据时不报告尺度已恢复。
 
+**复核后读回验收交接。** `reviewStatus: passed` 和 `evidenceStatus: match` 表示主审结论与输入指纹，并不代替 `acceptanceStatus`。系统重验的是哈希；`measuredValues` 中的单位值是主审登记的测量。补证时只把确已解决的 `unverifiedHistory` 条目 ID 放入 `resolvedUnverifiedItemIds`，不要把范围外的“未验证角色尺度”顺手消项。独立任务由原派发席位按回执提示作轻量验收，正式编队任务沿用编队提交与审核；如果文件已经变化，先重测，不沿用旧测量。
+
+使用 `subagent__finalize_review` 时，从当前 `subagent__inspect_review` 取得 `reviewRevision`，作为 `expectedReviewRevision` 随 `requestId`、决定及 `checkResults` 一起提交。回执丢失时重送原请求，不把旧的检查结果套到新的版本。退回时列出具体不达标项；登记退回后在新尝试中复测，不在原尝试上改写结果。
+
 ### 高频复合模板：多脚本修改 → 编译 → NUnit 测试（MCP）
 
 ```json

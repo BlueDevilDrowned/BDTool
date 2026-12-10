@@ -106,6 +106,7 @@ export type WorkbenchSubagentSource = "native" | "relay" | "formation" | "dispat
 export type WorkbenchSubagentCardState = "running" | "completed" | "failed" | "attention" | "idle" | "cancelled" | "unknown";
 
 export type DispatchAction = { action: 'resume'; model?: string } | { action: 'cancel' }
+  | { action: 'review'; requestId: string; expectedReviewRevision: string; acceptanceStatus: 'passed' | 'partial' | 'rejected'; checkResults: string[]; unverifiedItems: string[] }
   | ({ action: 'reviewEvidence' } & WorkbenchReviewEvidenceInput)
   | { action: 'notificationPreference'; notificationPreference: 'onCompletion' | 'blockedOnly' }
   | { action: 'constraint'; baseVersion: string; prompt: string }
@@ -601,6 +602,7 @@ export interface WorkbenchFormationReviewBundle {
 }
 
 export interface WorkbenchReviewEvidenceInput {
+  resolvedUnverifiedItemIds?: string[] | null;
   requestId: string;
   method: string;
   files: { path: string; sha256: string }[];
@@ -618,6 +620,15 @@ export interface WorkbenchReviewEvidence extends WorkbenchReviewEvidenceInput {
 }
 
 export interface WorkbenchSeatSubagentCard {
+  unverifiedHistory?: { id: string; text: string; source: string; status: string; reviewRequestIds: string[] }[] | null;
+  formationId?: string | null;
+  acceptanceMode?: string | null;
+  canResume?: boolean;
+  reviewRevision?: string | null;
+  finalAcceptanceCurrent?: boolean | null;
+  currentAcceptanceStatus?: string | null;
+  acceptanceReason?: string | null;
+  nextAction?: string | null;
   executorConclusion?: string | null;
   callerSeatId?: string | null;
   reviewEvidence?: WorkbenchReviewEvidence[] | null;

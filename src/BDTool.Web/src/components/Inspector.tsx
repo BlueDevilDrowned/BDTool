@@ -142,7 +142,8 @@ function SeatSubagents({ workbench, seatId, active, revision, onJumpActivity }: 
         <SubagentGroup open={setSelected} label="异常与待核对" cards={visible.cards.filter((card) => card.state === 'failed' || card.state === 'attention' || card.state === 'unknown')} />
       </> : <p className="panel-empty" title={error}>{!seatId ? '选择会话后查看子智能体' : !active ? '等待网关连接' : error ? '暂时无法读取子智能体' : '正在读取会话活动…'}</p>}
       {selected && active && <SubagentContextDrawer key={selected.id} workbench={workbench} seatId={seatId}
-        formationRunId={visible?.formationRunId}
+         formationRunId={visible?.formationRunId}
+        findAttempt={attemptId => visible?.cards.find(card => card.attemptId === attemptId)} onOpenAttempt={setSelected}
         onUpdated={() => setRefreshTick((value) => value + 1)}
         card={visible?.cards.find(card => card.id === selected.id) ?? selected} close={() => setSelected(undefined)} />}
     </section>

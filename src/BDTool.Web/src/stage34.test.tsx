@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { ReviewEvidence } from './components/ReviewEvidence'
+import { DispatchActions } from './components/DispatchActions'
 import { SingleTaskDispatch } from './components/SingleTaskDispatch'
 import { TaskInspection } from './components/TaskInspection'
 import { createApi } from './lib/api'
@@ -58,7 +59,7 @@ it('sends optional requirements inside the task card and leaves scopes intact af
 it('requires a current recheck for a recorded match and preserves formal rejection over supplemental findings', () => {
   const snapshot = { ...card, reviewEvidence: [entry], evidenceStatus: 'match', fingerprintBasis: 'recorded', reviewStatus: 'passed', nextResponsibleSeatId: null }
   const { rerender } = render(<TaskInspection card={snapshot} />)
-  expect(screen.getByText('证据：登记时指纹匹配，打开详情重验')).toBeTruthy()
+  expect(screen.getByText('机器文件指纹：指纹匹配（列表登记快照，打开详情重验）')).toBeTruthy()
   expect(screen.getByText('下一责任人：主审（打开详情重验）')).toBeTruthy()
   expect(screen.queryByText(/无需跟进/)).toBeNull()
   rerender(<TaskInspection card={{ ...snapshot, fingerprintBasis: 'current', acceptanceStatus: 'rejected' }} />)
@@ -88,24 +89,26 @@ it('projects the reported review and fingerprint state independently and keeps h
   render(<><TaskInspection card={reviewed} /><ReviewEvidence workbench={wb} card={reviewed} seatId={seat.id} online updated={() => {}} /></>)
   expect(screen.getByText('结论：主审证据待复核')).toBeTruthy()
   expect(screen.getByText('未验证项：角色高度')).toBeTruthy()
-  expect(screen.getByText('下一责任人：原派发席位（主审）')).toBeTruthy()
+  expect(screen.getByText(`下一责任人：原派发席位（主审） · ${seat.id}`)).toBeTruthy()
   expect(screen.getByText('审核决定：通过')).toBeTruthy()
-  expect(screen.getByText('证据：指纹已变化，需复核')).toBeTruthy()
+  expect(screen.getByText('机器文件指纹：指纹已变化，需复核')).toBeTruthy()
   expect(screen.getByText('主审证据历史（1）').closest('details')?.open).toBe(false)
   expect(screen.getByText('方法：解码 double')).toBeTruthy()
-  expect(screen.getByText('实测值：UnitScaleFactor=2；OriginalUnitScaleFactor=3')).toBeTruthy()
+  expect(screen.getByText('主审记录的实测值：UnitScaleFactor=2；OriginalUnitScaleFactor=3')).toBeTruthy()
   expect(screen.getAllByText(hash)[0].closest('details')?.open).toBe(false)
 })
 
-it('posts evidence to the original attempt and reuses the same key after an interrupted receipt', async () => {
+it.each([false, true])('posts optional explicit links (%s) and reuses the same key after an interrupted receipt', async link => {
   const wb = createWorkbench(createApi('token'))
   const fetch = vi.fn<typeof globalThis.fetch>().mockRejectedValueOnce(new TypeError('连接中断')).mockImplementation(async (_, options) => {
     const { requestId } = JSON.parse(String(options?.body))
     return Response.json({ taskId: 't', attemptId: 'a', reviewEvidence: { ...entry, requestId } })
   })
   vi.stubGlobal('fetch', fetch)
-  render(<ReviewEvidence workbench={wb} card={card} seatId={seat.id} online updated={() => {}} />)
+  const history = [{ id: hash, source: 'executorReport', text: '单位字段', status: 'open', reviewRequestIds: [] }]
+  render(<ReviewEvidence workbench={wb} card={{ ...card, unverifiedHistory: history }} seatId={seat.id} online updated={() => {}} />)
   fireEvent.click(screen.getByText('追加主审证据'))
+  if (link) fireEvent.click(screen.getByRole('checkbox', { name: '执行报告：单位字段' }))
   for (const [label, value] of [['核对方法', entry.method], ['任务内相对路径', entry.files[0].path], ['登记 SHA-256', hash],
     ['实测值（每行一项）', entry.measuredValues.join('\n')], ['主审决定', entry.decision], ['审核结论', 'partial']]) {
     fireEvent.change(screen.getByLabelText(label), { target: { value } })
@@ -119,6 +122,74 @@ it('posts evidence to the original attempt and reuses the same key after an inte
   expect(url).toBe(`/api/v1/seats/${seat.id}/subagents/dispatch%3Aabc/messages`)
   expect(options?.method).toBe('POST')
   expect(JSON.parse(String(options?.body))).toEqual({ action: 'reviewEvidence', taskId: 't', attemptId: 'a', requestId: expect.any(String),
+    ...(link && { resolvedUnverifiedItemIds: [hash] }),
     method: entry.method, files: [{ path: entry.files[0].path, sha256: hash }], measuredValues: entry.measuredValues, decision: entry.decision, conclusion: 'partial' })
   expect(fetch.mock.calls[1][1]?.body).toBe(options?.body)
+})
+
+it('distinguishes a recorded link from its current recheck and preserves an unrelated scale gap', () => {
+  const wb = createWorkbench()
+  const unit = { id: hash, source: 'executorReport', text: '单位字段', status: 'linked', reviewRequestIds: [entry.requestId] }
+  const scale = { id: 'b'.repeat(64), source: 'executorProgress', text: '角色高度', status: 'open', reviewRequestIds: [] }
+  const snapshot = { ...card, acceptanceMode: 'independent', fingerprintBasis: 'recorded', evidenceStatus: 'match',
+    acceptanceReason: '独立任务仅有记录时的证据快照。', nextAction: '打开详情复核当前文件指纹。', nextResponsibleSeatId: 'reviewer-42',
+    unverifiedHistory: [unit, scale], reviewEvidence: [{ ...entry, resolvedUnverifiedItemIds: [hash] }] }
+  const { rerender } = render(<TaskInspection card={snapshot} />)
+  expect(screen.getByText('执行报告：单位字段 · 主审已关联，打开详情重验')).toBeTruthy()
+  expect(screen.getByText(`验收依据：${snapshot.acceptanceReason}`)).toBeTruthy()
+  expect(screen.getByText(`下一步：${snapshot.nextAction}`)).toBeTruthy()
+  expect(screen.getByText(/下一责任人：.*reviewer-42/)).toBeTruthy()
+  for (const [status, label] of [['resolved', '主审已解决'], ['stale', '关联证据需复核']]) {
+    const current = { ...snapshot, fingerprintBasis: 'current', evidenceStatus: status === 'stale' ? 'changed' : 'match', unverifiedHistory: [{ ...unit, status }, scale] }
+    rerender(<><TaskInspection card={current} /><ReviewEvidence workbench={wb} seatId={seat.id} online card={current} updated={() => {}} /></>)
+    expect(screen.getByText(`执行报告：单位字段 · ${label}`)).toBeTruthy()
+    expect(screen.getByText('执行进展：角色高度 · 仍未验证')).toBeTruthy()
+    expect(screen.getByText('本次主审显式关联：执行报告：单位字段')).toBeTruthy()
+  }
+})
+
+it('keeps a prior final approval distinct from a passing remeasurement of replacement content', () => {
+  render(<TaskInspection card={{ ...card, acceptanceMode: 'independent', acceptanceStatus: 'passed', reviewStatus: 'passed',
+    currentAcceptanceStatus: 'pending', finalAcceptanceCurrent: false, evidenceStatus: 'match', fingerprintBasis: 'current',
+    reviewEvidence: [{ ...entry, conclusion: 'passed', decision: '已核对版本 B 的字段' }] }} />)
+  expect(screen.getByText('历史最终验收记录：通过')).toBeTruthy()
+  expect(screen.getByText('最近主审补证：通过 · 已核对版本 B 的字段')).toBeTruthy()
+  expect(screen.getByText('结论：当前最终验收待定')).toBeTruthy()
+  expect(screen.queryByText('结论：审核通过')).toBeNull()
+})
+
+it('records an independent review and returns newly discovered gaps even without a worker-reported gap', async () => {
+  const wb = createWorkbench()
+  const act = vi.spyOn(wb.api, 'dispatchAction').mockRejectedValueOnce(new TypeError('验收回执中断')).mockImplementation(async (_seat, _id, action) => ({
+    taskId: 't', attemptId: 'a', requestId: action.action === 'review' ? action.requestId : undefined,
+  }))
+  const current = { ...card, acceptanceMode: 'independent', reviewRevision: 'revision-1', unverifiedItems: [], unverifiedHistory: [] }
+  const actions = (value: WorkbenchSeatSubagentCard) => <DispatchActions workbench={wb} seatId={seat.id} card={value} online updated={() => {}} />
+  const { rerender } = render(actions(current))
+  fireEvent.click(screen.getByText('登记轻量任务验收'))
+  fireEvent.change(screen.getByLabelText('检查结果（每行一项）'), { target: { value: ' 读取单位字段\n检查导出设置 ' } })
+  fireEvent.click(screen.getByText('提交轻量验收'))
+  await screen.findByText('验收回执中断')
+  rerender(actions({ ...current, reviewRevision: 'revision-2' }))
+  fireEvent.click(screen.getByText('以原请求重试验收'))
+  await screen.findByText('轻量任务验收已登记')
+  expect(act.mock.calls[0]).toEqual(act.mock.calls[1])
+  expect(act).toHaveBeenCalledWith(seat.id, card.id, { action: 'review', attemptId: 'a', taskId: 't', requestId: expect.any(String), expectedReviewRevision: 'revision-1', acceptanceStatus: 'partial', checkResults: ['读取单位字段', '检查导出设置'], unverifiedItems: [] })
+  rerender(actions({ ...current, acceptanceStatus: 'rejected', canResume: false }))
+  expect(screen.queryByText('按现有约束或退回缺项续办')).toBeNull()
+  fireEvent.change(screen.getByLabelText('主审发现的具体缺口（每行一项）'), { target: { value: ' 身高实测 0.18m，要求 1.8m ' } })
+  fireEvent.click(screen.getByText('退回所列缺口'))
+  await screen.findByText('已退回本次尝试，缺口已登记')
+  expect(act).toHaveBeenCalledWith(seat.id, card.id, { action: 'return', attemptId: 'a', taskId: 't', missingItems: ['身高实测 0.18m，要求 1.8m'] })
+  rerender(actions({ ...current, acceptanceStatus: 'rejected', canResume: true }))
+  expect(screen.getByText('按现有约束或退回缺项续办')).toBeTruthy()
+  expect(screen.queryByText('退回所列缺口')).toBeNull()
+  const formation = { ...current, acceptanceMode: 'formation', formationId: 'f' }
+  rerender(<><TaskInspection card={formation} />{actions(formation)}</>)
+  expect(screen.getByText('验收方式：编队正式审核（轻量验收不适用）')).toBeTruthy()
+  expect(screen.queryByText('提交轻量验收')).toBeNull()
+  const old = { ...current, nextAttemptId: 'a2' }
+  rerender(<>{actions(old)}<ReviewEvidence workbench={wb} seatId={seat.id} card={old} online updated={() => {}} /></>)
+  expect(screen.getByText('只读核对原尝试')).toBeTruthy()
+  for (const label of ['提交轻量验收', '退回所列缺口', '追加主审证据', '按现有约束或退回缺项续办']) expect(screen.queryByText(label)).toBeNull()
 })

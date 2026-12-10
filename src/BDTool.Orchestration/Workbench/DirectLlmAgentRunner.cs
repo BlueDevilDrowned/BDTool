@@ -96,7 +96,7 @@ public sealed partial class DirectLlmAgentRunner
         toolName is SubagentDispatchToolName
             or SubagentStatusToolName
             or SubagentWaitToolName
-            or SubagentCancelToolName or ReviewEvidenceTool or InspectReviewTool;
+            or SubagentCancelToolName or ReviewEvidenceTool or InspectReviewTool or FinalizeReviewTool;
 
     private sealed class SubagentScope(Func<string, string, string?, CancellationToken, Task<string>>? previous) : IDisposable
     {
@@ -2971,8 +2971,9 @@ public sealed partial class DirectLlmAgentRunner
             (SubagentStatusToolName, "Query the current status and output of a subagent dispatch by dispatchId.", BuildStatusSchema()),
             (SubagentWaitToolName, "Wait for one or more async subagent dispatches to complete.", BuildWaitSchema()),
             (SubagentCancelToolName, "Cancel an in-flight async subagent dispatch.", BuildCancelSchema()),
-            (ReviewEvidenceTool, "Append your independent review of this attempt. Reuse requestId for retries. Supply only evidence you actually verified.", ReviewToolSchema(true, includeAdditionalProperties)),
-            (InspectReviewTool, "Read the independent review evidence for this specific attempt when needed.", ReviewToolSchema(false, includeAdditionalProperties))
+            (ReviewEvidenceTool, "Append your independent review of this attempt. Reuse requestId for retries. Supply only evidence you actually verified.", ReviewToolSchema(ReviewEvidenceTool, includeAdditionalProperties)),
+            (InspectReviewTool, "Read the independent review evidence for this specific attempt when needed.", ReviewToolSchema(InspectReviewTool, includeAdditionalProperties)),
+            (FinalizeReviewTool, "Record final acceptance of your completed independent dispatch with specific checks. Formation tasks require formal review.", ReviewToolSchema(FinalizeReviewTool, includeAdditionalProperties))
         ];
     }
 
@@ -3070,7 +3071,7 @@ public sealed partial class DirectLlmAgentRunner
             ToolName = toolName,
             ArgumentsJson = normalizedArgs,
             Status = "running",
-            IsMutating = toolName == ReviewEvidenceTool
+            IsMutating = toolName is ReviewEvidenceTool or FinalizeReviewTool
         };
 
         var bridge = s_ambientSubagentBridge.Value;
@@ -3168,7 +3169,7 @@ public sealed partial class DirectLlmAgentRunner
                     Model: OptionalDispatchString(root, "model"),
                     FreshContext: root.TryGetProperty("freshContext", out var freshContext) ? freshContext.GetBoolean() : string.IsNullOrWhiteSpace(seatId),
                     TaskCardJson: card,
-                    ReviewArguments: toolName is ReviewEvidenceTool or InspectReviewTool ? ValidateReviewArguments(toolName, root) : null);
+                    ReviewArguments: toolName is ReviewEvidenceTool or InspectReviewTool or FinalizeReviewTool ? ValidateReviewArguments(toolName, root) : null);
                 if (root.TryGetProperty("freshContext", out _) && !req.FreshContext && string.IsNullOrWhiteSpace(req.TaskId))
                     throw new ArgumentException("freshContext=false 必须明确要续办的 taskId。");
                 rawOutput = await bridge(req, cancellationToken).ConfigureAwait(false);
@@ -3192,7 +3193,7 @@ public sealed partial class DirectLlmAgentRunner
             }
 
             var receipt = CompactSubagentReceipt(rawOutput);
-            var payload = toolName is InspectReviewTool or ReviewEvidenceTool ? rawOutput : receipt.ToJsonString();
+            var payload = toolName is InspectReviewTool or ReviewEvidenceTool or FinalizeReviewTool ? rawOutput : receipt.ToJsonString();
             var isError = receipt["status"]?.ToString().ToLowerInvariant() is "failed" or "not_found" or "rejected";
 
             record.Status = isError ? "failed" : "completed";

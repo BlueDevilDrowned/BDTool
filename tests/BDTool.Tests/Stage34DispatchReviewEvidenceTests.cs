@@ -64,6 +64,11 @@ public sealed partial class Stage28FormationBindingAndParallelTests
             Assert.Equal(HttpStatusCode.Forbidden, (await http.PostAsJsonAsync(url, Evidence("other.txt"), token)).StatusCode);
             Assert.Equal(HttpStatusCode.Conflict, (await http.PostAsJsonAsync(url, Evidence(attempt: "another"), token)).StatusCode);
             Assert.Equal(HttpStatusCode.NotFound, (await http.PostAsJsonAsync("/api/v1/seats/" + dispatch.GetProperty("seatId").GetString() + suffix + "/messages", payload, token)).StatusCode);
+            var original = (await http.GetFromJsonAsync<JsonElement>(detail, token)).GetProperty("card").GetProperty("unverifiedHistory");
+            var reportItem = original.EnumerateArray().Single(item => item.GetProperty("source").GetString() == "executorReport");
+            var linkedPayload = JsonSerializer.SerializeToNode(payload)!;
+            linkedPayload["resolvedUnverifiedItemIds"] = new JsonArray(reportItem.GetProperty("id").GetString());
+            payload = linkedPayload;
             var writes = await Task.WhenAll(http.PostAsJsonAsync(url, payload, token), http.PostAsJsonAsync(url, payload, token));
             foreach (var write in writes) write.EnsureSuccessStatusCode();
             receipt = (await writes[0].Content.ReadFromJsonAsync<JsonElement>(token)).GetProperty("reviewEvidence");
@@ -82,12 +87,15 @@ public sealed partial class Stage28FormationBindingAndParallelTests
         Assert.Equal("original report", snapshot.GetProperty("executorConclusion").GetString());
         Assert.Contains(snapshot.GetProperty("unverifiedItems").EnumerateArray(), item => item.GetString() == "unit values");
         Assert.Equal("match", snapshot.GetProperty("evidenceStatus").GetString());
+        Assert.Equal("linked", snapshot.GetProperty("unverifiedHistory")[1].GetProperty("status").GetString());
         var replay = await reader.PostAsJsonAsync(detail + "/messages", payload, token);
         replay.EnsureSuccessStatusCode();
         Assert.Equal(receipt.GetRawText(), (await replay.Content.ReadFromJsonAsync<JsonElement>(token)).GetProperty("reviewEvidence").GetRawText());
         var view = (await reader.GetFromJsonAsync<JsonElement>(detail, token)).GetProperty("card");
         Assert.Single(view.GetProperty("reviewEvidence").EnumerateArray());
         Assert.Equal("changed", view.GetProperty("evidenceStatus").GetString());
+        Assert.Equal("stale", view.GetProperty("unverifiedHistory")[1].GetProperty("status").GetString());
+        Assert.Equal("open", view.GetProperty("unverifiedHistory")[0].GetProperty("status").GetString());
         Assert.Equal("current", view.GetProperty("fingerprintBasis").GetString());
         Assert.Equal("pending", view.GetProperty("reviewStatus").GetString());
         Assert.Equal("passed", view.GetProperty("reviewEvidence")[0].GetProperty("conclusion").GetString());
@@ -98,6 +106,7 @@ public sealed partial class Stage28FormationBindingAndParallelTests
         Assert.Equal("executor gap", view.GetProperty("unverifiedItems")[0].GetString());
         Assert.Contains("original report", view.GetProperty("outputPreview").GetString());
         var update = JsonSerializer.SerializeToNode(payload)!;
+        update.AsObject().Remove("resolvedUnverifiedItemIds");
         update["requestId"] = "r2";
         var post = detail + "/messages";
         Assert.Equal(HttpStatusCode.Conflict, (await reader.PostAsJsonAsync(post, update, token)).StatusCode);
@@ -113,6 +122,7 @@ public sealed partial class Stage28FormationBindingAndParallelTests
         (await reader.PostAsJsonAsync(post, update, token)).EnsureSuccessStatusCode();
         var measured = (await reader.GetFromJsonAsync<JsonElement>(detail, token)).GetProperty("card");
         Assert.Equal("match", measured.GetProperty("evidenceStatus").GetString());
+        Assert.Equal("stale", measured.GetProperty("unverifiedHistory")[1].GetProperty("status").GetString());
         Assert.Equal("pending", measured.GetProperty("reviewStatus").GetString());
         update["conclusion"] = "passed";
         update["requestId"] = "r3";

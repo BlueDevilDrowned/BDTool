@@ -132,6 +132,8 @@ public sealed partial class DirectLlmAgentRunner
                 case "taskId": case "attemptId": case "seatId": case "formationId": case "waitId":
                 case "checkpointId": case "diagnosticLink": case "startedAtUtc": case "completedAtUtc":
                 case "conclusion": case "acceptanceStatus": case "risk": case "reviewMethod":
+                case "acceptanceMode": case "acceptanceReason": case "nextAction": case "nextResponsibleSeatId":
+                case "reviewStatus": case "evidenceStatus": case "fingerprintBasis": case "currentAcceptanceStatus": case "reviewRevision":
                 case "suggestedModel": case "selectedModel": case "actualModel": case "error": case "errorCode":
                 case "selectedBackend": case "requiredBackend":
                     if (value.ValueKind == JsonValueKind.String)
@@ -141,7 +143,7 @@ public sealed partial class DirectLlmAgentRunner
                         if (text.Length > 512) omitted++;
                     }
                     break;
-                case "cancelRequested" when value.ValueKind is JsonValueKind.True or JsonValueKind.False:
+                case "cancelRequested" or "finalAcceptanceCurrent" when value.ValueKind is JsonValueKind.True or JsonValueKind.False:
                     receipt[property.Name] = value.GetBoolean();
                     break;
                 case "evidence": case "unverified": case "decisions": case "availableSeatIds":

@@ -108,7 +108,7 @@ public sealed partial class Stage28FormationBindingAndParallelTests
         var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var handler = new StubHttpMessageHandler(async (_, ct) =>
         {
-            if (stopped.Task.IsCompleted) return InspectionCompletion("executor: measurement unverified");
+            if (stopped.Task.IsCompleted) return InspectionCompletion("""{"unverified":["independent measurement","character scale"]}""");
             started.TrySetResult();
             try { await Task.Delay(Timeout.InfiniteTimeSpan, ct); }
             finally { stopped.TrySetResult(); }
@@ -140,9 +140,13 @@ public sealed partial class Stage28FormationBindingAndParallelTests
         });
         await using var client = await McpClient.CreateAsync(transport, cancellationToken: token);
         var tools = (await client.ListToolsAsync(cancellationToken: token)).Where(t => t.Name.StartsWith("subagent__", StringComparison.Ordinal)).ToList();
-        Assert.Equal(6, tools.Count);
+        Assert.Equal(7, tools.Count);
+        var finalSchema = tools.Single(t => t.Name == "subagent__finalize_review").JsonSchema;
+        Assert.Equal(new[] { "dispatchId", "taskId", "attemptId", "requestId", "expectedReviewRevision", "acceptanceStatus", "checkResults" },
+            finalSchema.GetProperty("required").EnumerateArray().Select(e => e.GetString()));
         var reviewSchema = tools.Single(t => t.Name == "subagent__review_evidence").JsonSchema;
         Assert.False(reviewSchema.GetProperty("additionalProperties").GetBoolean());
+        Assert.Equal("array", reviewSchema.GetProperty("properties").GetProperty("resolvedUnverifiedItemIds").GetProperty("type").GetString());
         Assert.Equal(new[] { "dispatchId", "taskId", "attemptId", "requestId", "method", "decision", "files", "measuredValues" },
             reviewSchema.GetProperty("required").EnumerateArray().Select(e => e.GetString()));
         Assert.False(reviewSchema.GetProperty("properties").GetProperty("files").GetProperty("items").GetProperty("additionalProperties").GetBoolean());
@@ -180,11 +184,21 @@ public sealed partial class Stage28FormationBindingAndParallelTests
         var stale = submission.DeepClone().AsObject();
         stale["attemptId"] = "stale";
         Assert.Equal("failed", (await Call("review_evidence", stale))["status"]!.GetValue<string>());
-        Assert.Empty((await Call("inspect_review", identity))["reviewEvidence"]!.AsArray());
+        var before = await Call("inspect_review", identity);
+        Assert.Empty(before["reviewEvidence"]!.AsArray());
+        var unitItem = before["unverifiedHistory"]!.AsArray().Single(item => (string?)item!["text"] == "independent measurement")!;
+        Assert.Equal("executorReport", (string?)unitItem["source"]);
+        Assert.Equal("open", (string?)unitItem["status"]);
+        var unknownItem = submission.DeepClone();
+        unknownItem["resolvedUnverifiedItemIds"] = new JsonArray(new string('0', 64));
+        Assert.Equal("failed", (string?)(await Call("review_evidence", unknownItem))["status"]);
+        submission["resolvedUnverifiedItemIds"] = new JsonArray((string?)unitItem["id"]);
         for (var retry = 0; retry < 2; retry++)
         {
             var recorded = await Call("review_evidence", submission);
             Assert.Equal("recorded", recorded["status"]!.GetValue<string>());
+            Assert.Equal("independent", recorded["acceptanceMode"]!.GetValue<string>());
+            Assert.Equal(parent, recorded["nextResponsibleSeatId"]!.GetValue<string>());
             Assert.Null(recorded["reviewEvidence"]);
         }
         var inspected = await Call("inspect_review", identity);
@@ -192,15 +206,75 @@ public sealed partial class Stage28FormationBindingAndParallelTests
         Assert.Equal("partial", inspected["reviewStatus"]!.GetValue<string>());
         Assert.Equal("current", inspected["fingerprintBasis"]!.GetValue<string>());
         Assert.Empty(inspected["checkResults"]!.AsArray());
-        Assert.Empty(inspected["unverifiedItems"]!.AsArray());
+        Assert.Equal(2, inspected["unverifiedItems"]!.AsArray().Count);
+        var history = inspected["unverifiedHistory"]!.AsArray();
+        Assert.Equal("resolved", (string?)history[0]!["status"]);
+        Assert.Equal("measurement", (string?)Assert.Single(history[0]!["reviewRequestIds"]!.AsArray()));
+        Assert.Equal("open", (string?)history[1]!["status"]);
+        submission.Remove("resolvedUnverifiedItemIds");
+        Assert.Equal("failed", (string?)(await Call("review_evidence", submission))["status"]);
         Assert.Equal("match", inspected["evidenceStatus"]!.GetValue<string>());
         var entry = Assert.Single(inspected["reviewEvidence"]!.AsArray());
         Assert.Equal(parent, entry!["reviewerSeatId"]!.GetValue<string>());
         Assert.Equal("fixture=4", entry["measuredValues"]![0]!.GetValue<string>());
         var worker = await Call("status", new { dispatchId });
-        Assert.Equal("executor: measurement unverified", worker["output"]!.GetValue<string>());
+        Assert.Equal(new[] { "independent measurement", "character scale" }, worker["unverified"]!.AsArray().Select(item => (string?)item));
+        File.WriteAllText(Path.Combine(_projectDir, path), "5");
+        Assert.Equal("stale", (string?)(await Call("inspect_review", identity))["unverifiedHistory"]![0]!["status"]);
         Assert.Null(worker["reviewEvidence"]);
         Assert.Equal("failed", (await Call("inspect_review", new { dispatchId, attemptId, taskId = "other" }))["status"]!.GetValue<string>());
+
+        var final = new { dispatchId, taskId, attemptId, requestId = "final-a", expectedReviewRevision = (string?)inspected["reviewRevision"],
+            acceptanceStatus = "passed", checkResults = new[] { "confirmed fixture=4" } };
+        Assert.Equal("rejected", (await Call("finalize_review", final, "ses_native_child"))["status"]!.GetValue<string>());
+        Assert.Equal("failed", (await Call("finalize_review", final))["status"]!.GetValue<string>());
+        File.WriteAllText(Path.Combine(_projectDir, path), "4");
+        Assert.Equal("passed", (await Call("finalize_review", final))["acceptanceStatus"]!.GetValue<string>());
+        File.Delete(Path.Combine(_projectDir, path));
+        var invalidated = await Call("inspect_review", identity);
+        Assert.Equal("pending", invalidated["reviewStatus"]!.GetValue<string>());
+        Assert.Contains("重新实测", invalidated["nextAction"]!.GetValue<string>());
+        File.WriteAllText(Path.Combine(_projectDir, path), "5");
+        submission["requestId"] = "fixture-b";
+        submission["files"]![0]!["sha256"] = Convert.ToHexString(SHA256.HashData("5"u8));
+        submission["conclusion"] = "passed";
+        var measuredB = await Call("review_evidence", submission);
+        Assert.Equal("passed", (string?)measuredB["acceptanceStatus"]);
+        Assert.False((bool)measuredB["finalAcceptanceCurrent"]!);
+        Assert.Equal("passed", (string?)measuredB["reviewStatus"]);
+        Assert.Equal("pending", (string?)measuredB["currentAcceptanceStatus"]);
+        Assert.Contains("finalize_review", (string?)measuredB["nextAction"]);
+        var staleRequest = JsonSerializer.SerializeToNode(final)!;
+        staleRequest["requestId"] = "late-a";
+        Assert.Equal("failed", (string?)(await Call("finalize_review", staleRequest))["status"]);
+        var fresh = JsonSerializer.SerializeToNode(final)!;
+        fresh["expectedReviewRevision"] = (string?)measuredB["reviewRevision"];
+        fresh["requestId"] = "decision-b";
+        fresh["acceptanceStatus"] = "rejected";
+        var rejected = await Call("finalize_review", fresh);
+        Assert.Contains("return", (string?)rejected["nextAction"]);
+        Assert.Equal(parent, (string?)rejected["nextResponsibleSeatId"]);
+        var replayed = await Call("finalize_review", final);
+        Assert.Equal((string?)rejected["reviewRevision"], (string?)replayed["reviewRevision"]);
+        Assert.Equal("rejected", (string?)replayed["acceptanceStatus"]);
+        fresh["acceptanceStatus"] = "passed";
+        Assert.Equal("failed", (string?)(await Call("finalize_review", fresh))["status"]);
+        submission["requestId"] = "reject-b";
+        submission["conclusion"] = "rejected";
+        var supplementalRejection = await Call("review_evidence", submission);
+        Assert.Contains("补证", (string?)supplementalRejection["acceptanceReason"]);
+        Assert.Contains("return", (string?)supplementalRejection["nextAction"]);
+        Assert.Equal(parent, (string?)supplementalRejection["nextResponsibleSeatId"]);
+        fresh["expectedReviewRevision"] = (string?)supplementalRejection["reviewRevision"];
+        fresh["requestId"] = "final-b";
+        var concurrent = fresh.DeepClone();
+        concurrent["requestId"] = "concurrent-b";
+        var decisions = await Task.WhenAll(Call("finalize_review", fresh), Call("finalize_review", concurrent));
+        var approved = Assert.Single(decisions, reply => (string?)reply["status"] == "recorded");
+        Assert.Single(decisions, reply => (string?)reply["status"] == "failed");
+        Assert.Equal("passed", (string?)approved["currentAcceptanceStatus"]);
+        Assert.True((bool)approved["finalAcceptanceCurrent"]!);
+        Assert.Null(approved["nextResponsibleSeatId"]);
 
         async Task<JsonNode> Call(string name, object args, string? session = "ses_parent")
         {

@@ -24,12 +24,14 @@ const states = { running: '运行中', completed: '执行结束', failed: '失�
 const sources = { native: '原生', relay: 'Relay', formation: '编队', dispatch: '托管派发' }
 const editableRoles: WorkbenchFormationRole[] = ['coordinator', 'executor', 'reviewer', 'outsider', 'learner']
 
-export function SubagentContextDrawer({ workbench, seatId, card, formationRunId, onUpdated, close }: {
+export function SubagentContextDrawer({ workbench, seatId, card, formationRunId, onUpdated, findAttempt, onOpenAttempt, close }: {
   workbench: Workbench
   seatId: string
   card: WorkbenchSeatSubagentCard
   formationRunId?: string | null
   onUpdated?: () => void
+  findAttempt?: (attemptId: string) => WorkbenchSeatSubagentCard | undefined
+  onOpenAttempt?: (card: WorkbenchSeatSubagentCard) => void
   close: () => void
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
@@ -56,7 +58,8 @@ export function SubagentContextDrawer({ workbench, seatId, card, formationRunId,
   const [sendError, setSendError] = useState('')
   const [nextModel, setNextModel] = useState('')
 
-  const current = context && Date.parse(context.card.updatedAt) >= Date.parse(card.updatedAt) ? context.card : card
+  const current = context && (!card.nextAttemptId || context.card.nextAttemptId === card.nextAttemptId) && Date.parse(context.card.updatedAt) >= Date.parse(card.updatedAt) ? context.card : card
+  const nextAttempt = current.nextAttemptId ? findAttempt?.(current.nextAttemptId) : undefined
   const linkedSeat = useMemo(
     () => (current.seatId ? seats.find((entry) => entry.id === current.seatId) : undefined),
     [seats, current.seatId],
@@ -284,6 +287,7 @@ export function SubagentContextDrawer({ workbench, seatId, card, formationRunId,
       <div className="subagent-drawer-content">
         <section className="subagent-stage18-meta" aria-label="任务进展与验收">
           <TaskInspection card={current} />
+          {nextAttempt && onOpenAttempt && <button type="button" onClick={() => onOpenAttempt(nextAttempt)}>查看后续尝试</button>}
           {current.dispatchId && <ReviewEvidence key={current.id} workbench={workbench} seatId={seatId} card={current} online={online} updated={() => { setRevision(value => value + 1); onUpdated?.() }} />}
           <details><summary>执行报告与检查明细</summary>
             <p>执行进展：{current.progressNow || '未上报'}</p>
@@ -293,7 +297,7 @@ export function SubagentContextDrawer({ workbench, seatId, card, formationRunId,
           </details>
           <p>约束版本：{current.constraintVersion || '未上报'} · 接收情况：{current.constraintReceipt || '未上报'}</p>
           {current.latestConstraint && <p>当前约束：{current.latestConstraint}</p>}
-          {current.dispatchId && <DispatchActions workbench={workbench} seatId={seatId} card={current} online={online} updated={() => { setRevision(value => value + 1); onUpdated?.() }} />}
+          {current.dispatchId && <DispatchActions key={current.id} workbench={workbench} seatId={seatId} card={current} online={online} updated={() => { setRevision(value => value + 1); onUpdated?.() }} />}
           <details><summary>原始任务卡</summary>
             <p>目标：{current.taskCard?.objective || current.taskTitle || '未上报'}</p>
             <p>背景：{current.taskCard?.background || '未上报'}</p>

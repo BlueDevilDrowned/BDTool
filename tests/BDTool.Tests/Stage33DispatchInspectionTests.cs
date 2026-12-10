@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Net.WebSockets;
+using System.Security.Cryptography;
 using System.Text.Json;
 using BDTool.Composition;
 using BDTool.Contracts.Workbench;
@@ -141,8 +142,43 @@ public sealed partial class Stage28FormationBindingAndParallelTests
         Assert.Equal("actual-backend", continuedCard.GetProperty("actualModel").GetString());
         Assert.Equal("acknowledged", original.GetProperty("constraintReceipt").GetString());
         Assert.Equal(continuedId, original.GetProperty("nextAttemptId").GetString());
+        Assert.False(original.GetProperty("canResume").GetBoolean());
+        Assert.Contains(continuedId!, original.GetProperty("nextAction").GetString());
+        Assert.False(original.TryGetProperty("nextResponsibleSeatId", out _));
+        var evidenceUrl = continuedUrl + "/messages";
+        var sha = Convert.ToHexStringLower(SHA256.HashData("guid fixture"u8));
+        object Evidence(string requestId, string decision = "verified") => new
+        {
+            action = "reviewEvidence", taskId, attemptId = continuedId, requestId, method = "read fixture", decision, conclusion = "passed",
+            measuredValues = new[] { "text=guid fixture" }, files = new[] { new { path = "Assets/input.txt", sha256 = sha } }
+        };
+        var recorded = await reader.PostAsJsonAsync(evidenceUrl, Evidence("before-return"), token);
+        recorded.EnsureSuccessStatusCode();
+        var recordedEntry = (await recorded.Content.ReadFromJsonAsync<JsonElement>(token)).GetProperty("reviewEvidence");
+        async Task AssertEvidenceClosed(string newRequest)
+        {
+            Assert.Equal(HttpStatusCode.Conflict, (await reader.PostAsJsonAsync(evidenceUrl, Evidence(newRequest), token)).StatusCode);
+            Assert.Equal(HttpStatusCode.Conflict, (await reader.PostAsJsonAsync(evidenceUrl, Evidence("before-return", "different"), token)).StatusCode);
+            var replay = await reader.PostAsJsonAsync(evidenceUrl, Evidence("before-return"), token);
+            replay.EnsureSuccessStatusCode();
+            var replayReceipt = await replay.Content.ReadFromJsonAsync<JsonElement>(token);
+            Assert.Equal(recordedEntry.GetRawText(), replayReceipt.GetProperty("reviewEvidence").GetRawText());
+            var card = (await reader.GetFromJsonAsync<JsonElement>(continuedUrl, token)).GetProperty("card");
+            Assert.Equal(card.GetProperty("nextAction").GetString(), replayReceipt.GetProperty("nextAction").GetString());
+            Assert.Single(card.GetProperty("reviewEvidence").EnumerateArray());
+        }
         var gaps = new { taskId, attemptId = continuedId, action = "return", missingItems = new[] { "inspect missing guid" } };
-        for (var i = 0; i < 2; i++) (await reader.PostAsJsonAsync(continuedUrl + "/messages", gaps, token)).EnsureSuccessStatusCode();
+        for (var i = 0; i < 2; i++)
+        {
+            using var response = await reader.PostAsJsonAsync(continuedUrl + "/messages", gaps, token);
+            response.EnsureSuccessStatusCode();
+            var returned = await response.Content.ReadFromJsonAsync<JsonElement>(token);
+            Assert.Equal(caller, returned.GetProperty("nextResponsibleSeatId").GetString());
+            Assert.Contains("resume", returned.GetProperty("nextAction").GetString());
+            Assert.True(returned.GetProperty("canResume").GetBoolean());
+        }
+        await AssertEvidenceClosed("after-return");
+        Assert.True((await reader.GetFromJsonAsync<JsonElement>(continuedUrl, token)).GetProperty("card").GetProperty("canResume").GetBoolean());
         var rework = new { taskId, attemptId = continuedId, action = "resume" };
         var attempts = new List<string>();
         for (var i = 0; i < 2; i++)
@@ -155,6 +191,7 @@ public sealed partial class Stage28FormationBindingAndParallelTests
             attempts.Add(receipt.GetProperty("attemptId").GetString()!);
         }
         Assert.Single(attempts.Distinct());
+        await AssertEvidenceClosed("after-resume");
         await WaitForSeatTurnCompletionAsync(reader, continuation.GetProperty("seatId").GetString()!);
         Assert.Equal(3, calls);
         Assert.Equal(1, parentCalls);
