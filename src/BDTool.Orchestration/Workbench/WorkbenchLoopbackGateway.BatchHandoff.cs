@@ -7,7 +7,7 @@ public sealed partial class WorkbenchLoopbackGateway
     private sealed record HandoffItem(string RequestId, string Card, bool Admitted = false, string? Blocker = null);
     private sealed record BatchHandoff(string Id, string ReviewerSeatId, string[] DispatchIds, HandoffItem[] Items,
         string Phase, string State, string Reason, string? ConfirmedTurnId = null, string? ConfirmationRequestId = null, string? ParentTurnId = null,
-        FirstRetry[]? Retries = null);
+        FirstRetry[]? Retries = null, string? LogicalWorkId = null, string? LogicalWorkspaceId = null, string? RecoveryOwnerHandoffId = null);
     private readonly Dictionary<string, BatchHandoff> _batchHandoffs = new(StringComparer.Ordinal);
     private readonly HashSet<string> _handoffInFlight = new(StringComparer.Ordinal);
 
@@ -31,7 +31,11 @@ public sealed partial class WorkbenchLoopbackGateway
 
     internal JsonElement RegisterBatchHandoff(string callerSeatId, JsonElement body)
     {
-        CheckHandoffFields(body, "reviewerSeatId", "dispatchIds", "nextBatch");
+        CheckHandoffFields(body, "reviewerSeatId", "dispatchIds", "nextBatch", "logicalWorkId");
+        var logicalWorkId = body.TryGetProperty("logicalWorkId", out var keyField) && keyField.ValueKind != JsonValueKind.Null
+            ? keyField.ValueKind == JsonValueKind.String ? keyField.GetString() : throw BadRequest("logicalWorkId 需要字符串") : null;
+        if (logicalWorkId != null && (logicalWorkId.Length is 0 or > 128 || logicalWorkId.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('_' or '-' or '.'))))
+            throw BadRequest("logicalWorkId 需要 1 至 128 位字母、数字、点、下划线或连字符");
         if (body.TryGetProperty("reviewerSeatId", out _) && RequiredText(body, "reviewerSeatId") != callerSeatId) throw Conflict("只有原父审责任席位可登记交接");
         var ids = HandoffArray(body, "dispatchIds").Select(e => e.ValueKind == JsonValueKind.String ? e.GetString()! : throw BadRequest("dispatchIds 需要字符串")).Order(StringComparer.Ordinal).ToArray();
         if (ids.Distinct().Count() != ids.Length) throw BadRequest("第一批派发标识重复");
@@ -51,7 +55,7 @@ public sealed partial class WorkbenchLoopbackGateway
             if (_unreadableDispatchFiles.Contains(id)) throw Conflict("批次交接日志损坏，需要人工核对");
             if (_batchHandoffs.TryGetValue(id, out var existing))
             {
-                if (!existing.Items.Select(i => i with { Admitted = false, Blocker = null }).SequenceEqual(items)) throw Conflict("相同第一批已登记不同交接");
+                if (existing.LogicalWorkId != logicalWorkId || !existing.Items.Select(i => i with { Admitted = false, Blocker = null }).SequenceEqual(items)) throw Conflict("相同第一批已登记不同交接");
                 return HandoffView(existing);
             }
             if (_store.FindReceipt(callerSeatId, id) != null || _store.ListInbox(callerSeatId).Any(i => i.ClientRequestId == id))
@@ -61,6 +65,14 @@ public sealed partial class WorkbenchLoopbackGateway
             if (_unreadableDispatchFiles.Contains(waitId) || _backgroundWaits.GetValueOrDefault(waitId)?.State is "claimed" or "unknown" or "delivered" ||
                 _store.FindReceipt(callerSeatId, waitId) is not null) throw Conflict("同一批普通等待的父轮已认领或无法确认，不能再次自动唤醒");
             ValidateHandoffScope(batch);
+            if (logicalWorkId != null)
+            {
+                var workspace = RequireSeat(callerSeatId).WorkspaceId;
+                var owner = _batchHandoffs.Values.SingleOrDefault(b => b.LogicalWorkId == logicalWorkId && b.LogicalWorkspaceId == workspace &&
+                    b.ReviewerSeatId == callerSeatId && b.RecoveryOwnerHandoffId == null);
+                batch = batch with { LogicalWorkId = logicalWorkId, LogicalWorkspaceId = workspace };
+                if (owner != null) batch = batch with { RecoveryOwnerHandoffId = owner.Id, State = "paused", Reason = "同一逻辑操作已登记，请核对原交接：" + owner.Id };
+            }
             foreach (var item in items)
             {
                 var nextId = ItemDispatchId(batch, item);
@@ -185,7 +197,7 @@ public sealed partial class WorkbenchLoopbackGateway
         }
         return JsonSerializer.SerializeToElement(new
         {
-            handoffId = batch.Id, batch.ReviewerSeatId, batch.DispatchIds, batch.State, batch.Reason, phase = batch.Phase,
+            handoffId = batch.Id, batch.ReviewerSeatId, batch.DispatchIds, batch.State, batch.Reason, phase = batch.Phase, batch.LogicalWorkId, batch.RecoveryOwnerHandoffId,
             batch.ParentTurnId, parentReceipt, firstBatch,
             nextBatch = batch.Items.Select((item, index) =>
             {

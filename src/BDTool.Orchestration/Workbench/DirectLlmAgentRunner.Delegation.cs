@@ -135,7 +135,7 @@ public sealed partial class DirectLlmAgentRunner
                 case "acceptanceMode": case "acceptanceReason": case "nextAction": case "nextResponsibleSeatId":
                 case "reviewStatus": case "evidenceStatus": case "fingerprintBasis": case "currentAcceptanceStatus": case "reviewRevision":
                 case "suggestedModel": case "selectedModel": case "actualModel": case "error": case "errorCode":
-                case "selectedBackend": case "requiredBackend":
+                case "selectedBackend": case "requiredBackend": case "missingCapability": case "reason":
                     if (value.ValueKind == JsonValueKind.String)
                     {
                         var text = value.GetString()!;

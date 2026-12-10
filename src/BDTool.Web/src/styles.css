@@ -1493,6 +1493,13 @@ button.agent-identity:hover, button.agent-identity[aria-expanded="true"] { backg
   box-shadow: var(--elev-2);
 }
 .context-popover .context-meter { margin: 0; }
+.conversation-workers { position: relative; align-self: stretch; display: flex; justify-content: flex-end; padding: 4px 10px; }
+.conversation-workers .worker-popover { right: 8px; top: 100%; width: min(360px, calc(100% - 16px)); max-height: min(64vh, 560px); }
+.worker-popover h3, .worker-popover h4, .worker-popover p { margin: 0; }
+.worker-popover article { display: grid; gap: 4px; padding: 8px 0; border-top: 1px solid var(--line); }
+.worker-popover { font-size: 12px; overflow-wrap: anywhere; }
+.worker-popover article p { color: var(--muted); }
+.worker-popover .text-button { justify-self: start; }
 .context-summary-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .context-summary-meta > small { color: var(--dim); font: 11px var(--mono); font-variant-numeric: tabular-nums; }
 .context-meta-badge {

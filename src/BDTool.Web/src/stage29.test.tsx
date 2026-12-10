@@ -242,7 +242,7 @@ describe('Stage 29 Workbench Enhancements', () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(250)
     })
-    expect(searchMessages).toHaveBeenCalledExactlyOnceWith('Shader', 12)
+    expect(searchMessages).toHaveBeenCalledExactlyOnceWith('Shader', 12, seat.id)
 
     const matchSection = screen.getByLabelText('对话内容匹配')
     expect(within(matchSection).getByText(otherSeat.title)).toBeTruthy()
@@ -420,10 +420,12 @@ describe('Stage 29 Workbench Enhancements', () => {
     const api = createApi('test')
 
     await api.searchMessages('hello world', 12)
+    await api.searchMessages('hello world', 12, 'parent one')
     await api.compactSeat('seat one')
 
     expect(fetchMock.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
       ['/api/v1/search?q=hello+world&limit=12', 'GET'],
+      ['/api/v1/search?q=hello+world&limit=12&activeSeatId=parent+one', 'GET'],
       ['/api/v1/seats/seat%20one/compact', 'POST'],
     ])
   })

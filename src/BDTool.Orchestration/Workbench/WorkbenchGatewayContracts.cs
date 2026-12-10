@@ -124,7 +124,9 @@ public sealed record WorkbenchSeatSessionDto(
     DateTimeOffset CreatedAt,
     DateTimeOffset UpdatedAt,
     List<WorkbenchContextAttachmentDto>? LinkedContexts = null,
-    string? RolePresetId = null);
+    string? RolePresetId = null,
+    string? OwnerSeatId = null,
+    bool Collapsed = false);
 
 public sealed record WorkbenchProviderCapabilitiesDto(
     string StreamMode,
@@ -261,7 +263,9 @@ public sealed record WorkbenchCommandReceiptDto(
     string ErrorMessage,
     long Seq,
     DateTimeOffset UpdatedAt,
-    string? FailureCode = null);
+    string? FailureCode = null,
+    int? UpstreamHttpStatus = null,
+    string? UpstreamStage = null);
 
 public sealed record WorkbenchHistoryResponseDto(
     WorkbenchSeatSessionDto Seat,
@@ -512,6 +516,8 @@ public sealed record WorkbenchReviewEvidenceDto(string TaskId, string AttemptId,
     string Method, List<WorkbenchReviewEvidenceFileDto> Files, List<string> MeasuredValues, string Decision, string? Conclusion, DateTimeOffset CreatedAt,
     List<string>? ResolvedUnverifiedItemIds = null);
 
+public sealed record WorkbenchBackgroundWaitDto(string WaitId, string CallerSeatId, string[] DispatchIds, string State, string? ParentReceiptState);
+
 public sealed record WorkbenchSeatSubagentsResponseDto(
     string SeatId,
     int RunningCount,
@@ -524,7 +530,8 @@ public sealed record WorkbenchSeatSubagentsResponseDto(
     List<FormationCollaborationEvent>? CollaborationTrace = null,
     List<WorkspaceLeaseEntry>? ActiveLeases = null,
     FormationReviewBundleData? ReviewBundle = null,
-    bool CanDispatch = false);
+    bool CanDispatch = false,
+    WorkbenchBackgroundWaitDto[]? BackgroundWaits = null);
 
 public sealed record WorkbenchSubagentContextResponseDto(
     WorkbenchSeatSubagentCardDto Card,

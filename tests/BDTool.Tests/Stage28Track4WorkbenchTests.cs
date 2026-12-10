@@ -291,6 +291,7 @@ public sealed class Stage28Track4WorkbenchTests : IDisposable
         File.WriteAllText(Path.Combine(assetDir, "B.cs"), "SIBLING_CONTENT");
         File.WriteAllText(outside, "EXTERNAL_CONTENT");
         string? revSeatId = null;
+        string? workerSeatId = null;
         var stubHandler = new StubHttpMessageHandler(req =>
         {
             var bodyText = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
@@ -348,7 +349,9 @@ public sealed class Stage28Track4WorkbenchTests : IDisposable
                 .GetProperty("content").GetString()!;
             using var toolResultDoc = JsonDocument.Parse(toolMsgContent);
             Assert.Equal("completed", toolResultDoc.RootElement.GetProperty("status").GetString());
-            Assert.Equal(revSeatId, toolResultDoc.RootElement.GetProperty("seatId").GetString());
+            workerSeatId = toolResultDoc.RootElement.GetProperty("seatId").GetString();
+            Assert.False(string.IsNullOrEmpty(workerSeatId));
+            Assert.NotEqual(revSeatId, workerSeatId);
             Assert.Contains("审核通过：Player.cs 无风险。", toolResultDoc.RootElement.GetProperty("output").GetString(), StringComparison.Ordinal);
             return SseResponse("data: {\"choices\":[{\"delta\":{\"content\":\"统筹结论：已由审核席位确认无风险。\"}}]}\n\ndata: [DONE]\n\n");
         });
@@ -465,7 +468,9 @@ public sealed class Stage28Track4WorkbenchTests : IDisposable
         Assert.Equal("EXTERNAL_CONTENT", File.ReadAllText(outside));
         Assert.Equal(2, coordRound);
 
-        using var revHistoryDoc = JsonDocument.Parse(await http.GetStringAsync($"/api/v1/seats/{Uri.EscapeDataString(revSeatId)}/history"));
+        using var templateHistory = JsonDocument.Parse(await http.GetStringAsync($"/api/v1/seats/{Uri.EscapeDataString(revSeatId)}/history"));
+        Assert.DoesNotContain(templateHistory.RootElement.GetProperty("items").EnumerateArray(), item => item.GetProperty("kind").GetString() == "userMessage");
+        using var revHistoryDoc = JsonDocument.Parse(await http.GetStringAsync($"/api/v1/seats/{Uri.EscapeDataString(workerSeatId!)}/history"));
         var revItems = revHistoryDoc.RootElement.GetProperty("items").EnumerateArray().ToList();
         Assert.Contains(revItems, i => i.GetProperty("kind").GetString() == "userMessage" && i.GetProperty("text").GetString()!.StartsWith("请审核 Player.cs 是否存在问题", StringComparison.Ordinal));
         Assert.Contains(revItems, i => i.GetProperty("kind").GetString() == "assistantMessage" && i.GetProperty("text").GetString() == "审核通过：Player.cs 无风险。");

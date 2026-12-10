@@ -323,6 +323,10 @@ public sealed partial class Stage28FormationBindingAndParallelTests : IDisposabl
             WorkbenchLoopbackGateway.BuildAggregatedModelKey(coordProfile.Id, "model-coord-bind"));
 
         // Materialize exec-1 seat with execProfile model so child turn uses model-exec-bind
+        var workbenchStore = ((BDTool.Orchestration.Plugins.IPluginHostContext)gateway).WorkspaceStore;
+        var coordinator = workbenchStore.FindSeat(coordSeatId)!;
+        workbenchStore.SaveGroup(workbenchStore.FindGroup(coordinator.GroupId)! with { Kind = "formation", FormationRunId = formationId });
+        workbenchStore.SaveSeat(coordinator with { FormationMemberId = "coord-1" });
         var ensureRes = await http.PostAsync(
             $"/api/v1/seats/{Uri.EscapeDataString(coordSeatId)}/subagents/formation:exec-1/session",
             JsonBody(new { }));
@@ -375,7 +379,14 @@ public sealed partial class Stage28FormationBindingAndParallelTests : IDisposabl
         Assert.Equal("completed", receiptDoc.RootElement.GetProperty("status").GetString());
         var dispatchId = receiptDoc.RootElement.GetProperty("dispatchId").GetString()!;
         Assert.StartsWith("disp-", dispatchId, StringComparison.Ordinal);
-        Assert.Equal(execWorkbenchSeatId, receiptDoc.RootElement.GetProperty("seatId").GetString());
+        var executionSeatId = receiptDoc.RootElement.GetProperty("seatId").GetString()!;
+        Assert.NotEqual(execWorkbenchSeatId, executionSeatId);
+        var executionSeat = Assert.IsType<WorkbenchSeatSessionDto>(workbenchStore.FindSeat(executionSeatId));
+        Assert.Equal(coordSeatId, executionSeat.OwnerSeatId);
+        Assert.Equal("exec-1", executionSeat.FormationMemberId);
+        Assert.Null(workbenchStore.FindSeat(execWorkbenchSeatId)!.OwnerSeatId);
+        Assert.Equal(taskId, receiptDoc.RootElement.GetProperty("taskId").GetString());
+        Assert.Equal(formationId, receiptDoc.RootElement.GetProperty("formationId").GetString());
         var attemptId = receiptDoc.RootElement.GetProperty("attemptId").GetString()!;
         Assert.False(string.IsNullOrWhiteSpace(attemptId));
 
@@ -384,7 +395,7 @@ public sealed partial class Stage28FormationBindingAndParallelTests : IDisposabl
         var afterTask = afterDispatchFm.Tasks.Single(t => t.Id == taskId);
         var attempt = afterTask.Attempts.Single(a => a.Id == attemptId);
         Assert.Equal("exec-1", attempt.AgentId);
-        Assert.Equal(execWorkbenchSeatId, attempt.SessionId);
+        Assert.Equal(executionSeatId, attempt.SessionId);
         Assert.Equal(dispatchId, attempt.DispatchId);
         Assert.Equal(FormationTaskStates.Running, attempt.InitialState);
 

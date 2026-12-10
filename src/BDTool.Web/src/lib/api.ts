@@ -176,8 +176,8 @@ export function createApi(token: string | (() => string)) {
     history: (value: string) => request<WorkbenchHistoryResponse>(`${seat(value)}/history`),
     contextUsage: (value: string) => request<{ usage?: WorkbenchContextUsage | null }>(`${seat(value)}/context-usage`),
     compactSeat: (value: string) => request<WorkbenchCompactSeatResponse>(`${seat(value)}/compact`, 'POST'),
-    searchMessages: (q: string, limit?: number) =>
-      request<WorkbenchSearchMessagesResponse>(`/search?${query({ q, ...(limit !== undefined ? { limit: String(limit) } : {}) })}`),
+    searchMessages: (q: string, limit?: number, activeSeatId?: string) =>
+      request<WorkbenchSearchMessagesResponse>(`/search?${query({ q, ...(limit !== undefined ? { limit: String(limit) } : {}), ...(activeSeatId ? { activeSeatId } : {}) })}`),
     uploadAttachment: (value: string, body: WorkbenchUploadAttachmentRequest) =>
       request<WorkbenchImageAttachment>(`${seat(value)}/attachments`, 'POST', body),
     uploadContextFile: (value: string, body: WorkbenchUploadContextFileRequest) =>

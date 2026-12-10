@@ -16,6 +16,8 @@ public sealed partial class Stage28FormationBindingAndParallelTests
     [Theory]
     [InlineData("subagent__status")]
     [InlineData("subagent__review_evidence")]
+    [InlineData("subagent__list_seats")]
+    [InlineData("subagent__collapse_seat")]
     public async Task Stage33WorkbenchMcp_SignedCallsAreBoundToTheTurnProjectToolAndNonce(string tool)
     {
         const string parent = "ses_fixture";
@@ -24,7 +26,8 @@ public sealed partial class Stage28FormationBindingAndParallelTests
         using var scope = DirectLlmAgentRunner.BeginSubagentBridgeScope((request, _) =>
         {
             Interlocked.Increment(ref calls);
-            Assert.Equal("fixture-dispatch", request.DispatchId);
+            if (tool == "subagent__collapse_seat") Assert.Equal("fixture-seat", request.SeatId);
+            else if (tool != "subagent__list_seats") Assert.Equal("fixture-dispatch", request.DispatchId);
             return Task.FromResult("{\"status\":\"running\"}");
         });
         await using var channel = new WorkbenchSubagentChannel(_projectDir, timeout.Token);
@@ -34,7 +37,11 @@ public sealed partial class Stage28FormationBindingAndParallelTests
         var key = new byte[32];
         credential.ReadExactly(key);
         var signingKey = HMACSHA256.HashData(key, "bdtool-opencode-hook-v1"u8);
-        var args = new JsonObject { ["dispatchId"] = "fixture-dispatch" };
+        var args = tool switch {
+            "subagent__list_seats" => new JsonObject(),
+            "subagent__collapse_seat" => new JsonObject { ["seatId"] = "fixture-seat" },
+            _ => new JsonObject { ["dispatchId"] = "fixture-dispatch" }
+        };
         if (tool == "subagent__review_evidence")
         {
             args["taskId"] = "task";
@@ -85,8 +92,12 @@ public sealed partial class Stage28FormationBindingAndParallelTests
         Assert.False((await Call(valid)).IsError);
         Assert.Equal(1, Volatile.Read(ref calls));
         await Rejected("reused nonce", valid);
-        Assert.False((await Call(unsigned, parent)).IsError);
-        Assert.Equal(2, Volatile.Read(ref calls));
+        if (DirectLlmAgentRunner.IsSeatTool(tool)) await Rejected("seat management requires signed parent", unsigned, parent);
+        else
+        {
+            Assert.False((await Call(unsigned, parent)).IsError);
+            Assert.Equal(2, Volatile.Read(ref calls));
+        }
     }
 
     [Fact]
@@ -140,7 +151,7 @@ public sealed partial class Stage28FormationBindingAndParallelTests
         });
         await using var client = await McpClient.CreateAsync(transport, cancellationToken: token);
         var tools = (await client.ListToolsAsync(cancellationToken: token)).Where(t => t.Name.StartsWith("subagent__", StringComparison.Ordinal)).ToList();
-        Assert.Equal(10, tools.Count);
+        Assert.Equal(12, tools.Count);
         var finalSchema = tools.Single(t => t.Name == "subagent__finalize_review").JsonSchema;
         Assert.Equal(new[] { "dispatchId", "taskId", "attemptId", "requestId", "expectedReviewRevision", "acceptanceStatus", "checkResults" },
             finalSchema.GetProperty("required").EnumerateArray().Select(e => e.GetString()));
@@ -168,7 +179,8 @@ public sealed partial class Stage28FormationBindingAndParallelTests
 
         const string path = "review-fixture.txt";
         File.WriteAllText(Path.Combine(_projectDir, path), "4");
-        var completed = await Call("dispatch", new { prompt = "report unverified field", requestId = "reviewable", @async = true });
+        var completed = await Call("dispatch", new { seatId = other, prompt = "report unverified field", requestId = "reviewable", @async = true });
+        Assert.NotEqual(other, completed["seatId"]!.GetValue<string>());
         var dispatchId = completed["dispatchId"]!.GetValue<string>();
         await Call("wait", new { dispatchId });
         var taskId = completed["taskId"]!.GetValue<string>();

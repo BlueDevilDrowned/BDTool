@@ -13,6 +13,7 @@ public sealed partial class Stage28FormationBindingAndParallelTests
 {
     [Theory]
     [InlineData(ModelProviderKind.OpenAiCompatible, "http503", true)]
+    [InlineData(ModelProviderKind.OpenAiCompatible, "http500Text", false)]
     [InlineData(ModelProviderKind.OpenAiCompatible, "afterTransient", false)]
     [InlineData(ModelProviderKind.OpenAiCompatible, "chat", true)]
     [InlineData(ModelProviderKind.OpenAiCompatible, "chatCompletionUsage", false)]
@@ -50,6 +51,7 @@ public sealed partial class Stage28FormationBindingAndParallelTests
                 var response = channel switch
                 {
                     "http503" => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = JsonContent.Create(new { error = new { code = "model_overloaded" } }) },
+                    "http500Text" => new HttpResponseMessage(HttpStatusCode.InternalServerError) { Content = new StringContent("model_overloaded") },
                     "http529" => new HttpResponseMessage((HttpStatusCode)529),
                     "http529Usage" => new HttpResponseMessage((HttpStatusCode)529) { Content = JsonContent.Create(new { usage = new { input_tokens = 2 } }) },
                     "afterTransient" when requests == 1 => new HttpResponseMessage(HttpStatusCode.BadGateway),
@@ -96,6 +98,18 @@ public sealed partial class Stage28FormationBindingAndParallelTests
             if (channel == "otherError") Assert.Equal(code, result.GetProperty("error").GetString());
             var history = await http.GetFromJsonAsync<JsonElement>($"/api/v1/seats/{result.GetProperty("seatId").GetString()}/history", token);
             AssertCode(Assert.Single(history.GetProperty("receipts").EnumerateArray(), r => r.GetProperty("turnId").GetString() == result.GetProperty("turnId").GetString()));
+            if (!eligible && channel != "text")
+            {
+                var args = JsonSerializer.SerializeToElement(new { dispatchIds = new[] { result.GetProperty("dispatchId").GetString() },
+                    nextBatch = new[] { new { requestId = "follow", taskCard = JsonSerializer.Deserialize<JsonElement>(request.TaskCardJson!) } } });
+                var first = gateway.RegisterBatchHandoff(caller, args).GetProperty("firstBatch")[0];
+                Assert.Equal(channel switch { "http503" => 503, "http500Text" => 500, "http529" or "http529Usage" => 529, _ => 200 }, first.GetProperty("upstreamHttpStatus").GetInt32());
+                Assert.Equal(channel switch { "http500Text" => "http_error", "otherError" => "stream_error", "afterTransient" => "overload_after_prior_request",
+                    _ => "overload_output_possible" }, first.GetProperty("upstreamStage").GetString());
+                Assert.False(first.GetProperty("retryable").GetBoolean());
+                Assert.False(string.IsNullOrWhiteSpace(first.GetProperty("recoveryAction").GetString()));
+                Assert.False(string.IsNullOrWhiteSpace(first.GetProperty("noRetryReason").GetString()));
+            }
         }
         using var restored = CreateTestGateway(runtime, profiles, service);
         await restored.StartAsync();

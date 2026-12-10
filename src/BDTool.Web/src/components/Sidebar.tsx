@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent, MouseEvent, ReactNode } from 'react'
 import { useStore } from 'zustand'
 import { useShallow } from 'zustand/react/shallow'
@@ -10,9 +10,10 @@ import type {
   WorkbenchAgentTarget, WorkbenchExternalSession, WorkbenchSearchMessageHit, WorkbenchSeatSession, WorkbenchThreadGroup, WorkbenchWorkspace,
 } from '../types/workbench'
 import {
-  formationMemberForSeat, seatAttentionCount, seatUnreadCompletedCount, totalBadgeCounts,
+  formationMemberForSeat, seatAttentionCount, seatUnreadCompletedCount,
 } from '../store/workbenchStore'
 import type { Workbench } from '../store/workbenchStore'
+import { conversationIndex } from '../store/conversations'
 import { errorText } from '../lib/api'
 import { copyText } from '../lib/clipboard'
 import type { WorkbenchTheme } from '../lib/theme'
@@ -55,13 +56,13 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
     bootstrapReady, transcripts, formations, archivingGroupIds, backgroundAttentionSeats, unreadCompletedSeats, recentCompletedSeats,
   })))
   const { workspaces, workspaceId, seatId, seats, groups, targets, bootstrapReady, formations, archivingGroupIds } = state
-  const { attentionTotal } = totalBadgeCounts(state)
+  const conversations = useMemo(() => conversationIndex(seats, groups), [seats, groups])
   const preferenceChecking = useStore(workbench.store, (state) => !!state.preferencesCheck)
   const [launching, setLaunching] = useState<string[]>([])
   const [refreshing, setRefreshing] = useState(false)
   const [agentTrayOpen, setAgentTrayOpen] = useState(false)
   const [query, setQuery] = useState('')
-  const [searchResults, setSearchResults] = useState<WorkbenchSearchMessageHit[]>([])
+  const [searchResults, setSearchResults] = useState<{ query: string; seatId: string; hits: WorkbenchSearchMessageHit[] } | null>(null)
   const [searchingMessages, setSearchingMessages] = useState(false)
   const [filter, setFilter] = useState<Filter>('all')
   const [pendingAction, setPendingAction] = useState('')
@@ -81,7 +82,20 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
   const search = query.trim().toLocaleLowerCase()
   const matches = (value: string) => value.toLocaleLowerCase().includes(search)
   const membersByGroup = new Map<string, WorkbenchSeatSession[]>()
-  for (const seat of seats) {
+  let attentionTotal = 0
+  const activity = new Map(conversations.roots.map(seat => {
+    const family = conversations.members.get(seat.id)!
+    const attention = family.reduce((sum, entry) => sum + seatAttentionCount(state, entry.id), 0)
+    attentionTotal += attention
+    return [seat.id, {
+      attention, unread: family.reduce((sum, entry) => sum + seatUnreadCompletedCount(state, entry.id), 0),
+      running: family.some(entry => entry.running || formationMemberForSeat(state, entry)?.running),
+      completed: family.some(entry => state.recentCompletedSeats[entry.id]),
+      matchesTitle: matches(seat.title) || (seat.id === seatId && family.some(entry => matches(entry.title))),
+      updatedAt: family.reduce((latest, entry) => Date.parse(entry.updatedAt) > Date.parse(latest) ? entry.updatedAt : latest, seat.updatedAt),
+    }]
+  }))
+  for (const seat of conversations.roots) {
     const members = membersByGroup.get(seat.groupId)
     if (members) members.push(seat)
     else membersByGroup.set(seat.groupId, [seat])
@@ -108,23 +122,23 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
   useEffect(() => {
     const trimmed = query.trim()
     if (trimmed.length < 2 || typeof workbench.api.searchMessages !== 'function') {
-      setSearchResults([])
+      setSearchResults(null)
       setSearchingMessages(false)
       return
     }
     let live = true
     setSearchingMessages(true)
     const timer = setTimeout(() => {
-      void workbench.api.searchMessages(trimmed, 12).then(
+      void workbench.api.searchMessages(trimmed, 12, seatId || undefined).then(
         (res) => {
           if (live) {
-            setSearchResults(Array.isArray(res?.results) ? res.results : [])
+            setSearchResults({ query: trimmed, seatId, hits: Array.isArray(res?.results) ? res.results : [] })
             setSearchingMessages(false)
           }
         },
         () => {
           if (live) {
-            setSearchResults([])
+            setSearchResults(null)
             setSearchingMessages(false)
           }
         },
@@ -134,16 +148,14 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
       live = false
       clearTimeout(timer)
     }
-  }, [query, workbench])
-
-  function seatAttention(seat: WorkbenchSeatSession) {
-    return seatAttentionCount(state, seat.id) > 0
-  }
+  }, [query, seatId, workbench])
 
   function visibleMembers(group: WorkbenchThreadGroup, projectName: string) {
     const matchesParent = matches(projectName) || matches(group.title)
-    return (membersByGroup.get(group.id) ?? []).filter((seat) => !seat.archived && (matchesParent || matches(seat.title)) &&
-      (filter === 'all' || (filter === 'running' ? seat.running || formationMemberForSeat(state, seat)?.running : seatAttention(seat))))
+    return (membersByGroup.get(group.id) ?? []).filter(seat => {
+      const info = activity.get(seat.id)!
+      return (matchesParent || info.matchesTitle) && (filter === 'all' || (filter === 'running' ? info.running : info.attention > 0))
+    })
   }
 
   async function mutate(key: string, operation: () => Promise<unknown>) {
@@ -165,10 +177,8 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
 
   function seatRow(seat: WorkbenchSeatSession, group: WorkbenchThreadGroup, subtitle?: string) {
     const member = formationMemberForSeat(state, seat)
-    const running = seat.running || member?.running
-    const attentionCount = seatAttentionCount(state, seat.id)
-    const unreadCompleted = seatUnreadCompletedCount(state, seat.id)
-    const justCompleted = !!state.recentCompletedSeats[seat.id]
+    const { running, attention: attentionCount, unread: unreadCompleted, completed: justCompleted, updatedAt } = activity.get(seat.id)!
+    const archiveWholeGroup = group.kind === 'single' && !seats.some(entry => entry.groupId === group.id && entry.id !== seat.id)
     return <div className={`tree-row seat-row ${seat.id === seatId ? 'selected' : ''} ${justCompleted ? 'seat-just-completed' : ''} ${attentionCount > 0 ? 'seat-needs-action' : ''}`} key={seat.id}
       onContextMenu={(event) => openContextMenu(event, [
         { id: 'open', label: '切换到此会话', icon: <MessagesSquare size={13} />, onSelect: () => workbench.selectSeat(seat.id) },
@@ -180,7 +190,7 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
           {
             id: 'archive', label: '归档会话', icon: <Archive size={13} />,
             disabled: running || !!pendingAction || archivingGroupIds.includes(group.id),
-            onSelect: () => group.kind === 'single' && membersByGroup.get(group.id)?.length === 1
+            onSelect: () => archiveWholeGroup
               ? groupArchive(group, true) : void mutate(seat.id, () => workbench.archiveSeat(seat.id, true)),
           },
           { id: 'delete', label: '删除会话', icon: <Trash2 size={13} />, danger: true, onSelect: () => setModal({ type: 'delete', entry: { kind: 'seat', id: seat.id, title: seat.title } }) },
@@ -201,12 +211,12 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
           <RedDotBadge count={unreadCompleted} tone="completed" title={`${unreadCompleted} 条已完成未读`} />
         ) : running && <span className="activity-dot" title="运行中" />}
       </button>
-      <time className="row-time" dateTime={seat.updatedAt} aria-hidden="true">{relativeTime(seat.updatedAt)}</time>
+      <time className="row-time" dateTime={updatedAt} aria-hidden="true">{relativeTime(updatedAt)}</time>
       <div className="tree-actions">
         <IconButton label={`重命名 ${seat.title}`} onClick={() => setModal({ type: 'rename', entry: { kind: 'seat', id: seat.id, title: seat.title } })}><Pencil size={13} /></IconButton>
         {!seat.nativeFormationSeat && member?.dispatchMode !== 'native' && <IconButton label={`归档 ${seat.title}`}
           disabled={running || !!pendingAction || archivingGroupIds.includes(group.id)}
-          onClick={() => group.kind === 'single' && membersByGroup.get(group.id)?.length === 1
+          onClick={() => archiveWholeGroup
             ? groupArchive(group, true) : void mutate(seat.id, () => workbench.archiveSeat(seat.id, true))}><Archive size={14} /></IconButton>}
       </div>
     </div>
@@ -215,8 +225,8 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
   function groupRow(group: WorkbenchThreadGroup, members: WorkbenchSeatSession[]) {
     if (group.kind === 'single' && members.length === 1) return seatRow(members[0], group)
     const run = formations?.runs.find((entry) => entry.runId === group.formationRunId)
-    const groupAttention = members.reduce((sum, m) => sum + seatAttentionCount(state, m.id), 0)
-    const groupUnread = members.reduce((sum, m) => sum + seatUnreadCompletedCount(state, m.id), 0)
+    const groupAttention = members.reduce((sum, m) => sum + activity.get(m.id)!.attention, 0)
+    const groupUnread = members.reduce((sum, m) => sum + activity.get(m.id)!.unread, 0)
     const groupBadge = groupAttention + groupUnread
     return <div className="tree-branch" key={group.id}>
       <details className="tree-group" open>
@@ -284,13 +294,21 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
   const projects = [...workspaces].sort((left, right) => Number(!!right.pinned) - Number(!!left.pinned)).map((project) => ({
     project, rows: groups.filter((group) => !group.archived && group.workspaceId === project.id)
       .map((group) => ({ group, members: visibleMembers(group, project.name) }))
-      .filter(({ group, members }) => members.length || (filter === 'all' && !membersByGroup.has(group.id) && matches(group.title))),
+      .filter(({ group, members }) => members.length || (group.kind !== 'single' && filter === 'all' && !seats.some(seat => seat.groupId === group.id) && matches(group.title))),
   })).filter(({ project, rows }) => rows.length || (filter === 'all' && matches(project.name)))
-  const recent = filter !== 'recent' ? [] : seats.flatMap((seat) => {
+  const recent = filter !== 'recent' ? [] : conversations.roots.flatMap((seat) => {
     const group = groups.find((entry) => entry.id === seat.groupId && !entry.archived)
     const project = workspaces.find((entry) => entry.id === seat.workspaceId)
-    return group && project && !seat.archived && (matches(seat.title) || matches(group.title) || matches(project.name)) ? [{ seat, group, project: project.name }] : []
-  }).sort((left, right) => Date.parse(right.seat.updatedAt) - Date.parse(left.seat.updatedAt)).slice(0, recentLimit)
+    const info = activity.get(seat.id)!
+    return group && project && (info.matchesTitle || matches(group.title) || matches(project.name)) ? [{ seat, group, project: project.name, updatedAt: info.updatedAt }] : []
+  }).sort((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt)).slice(0, recentLimit)
+  const currentHits = searchResults?.query === query.trim() && searchResults.seatId === seatId ? searchResults.hits : []
+  const contextualHits = currentHits.flatMap(hit => {
+    const root = conversations.rootBySeat.get(hit.seatId) ?? conversations.rootBySeat.get(hit.ownerSeatId ?? '')
+    if (!root || root.workspaceId !== hit.workspaceId) return []
+    if ((hit.ownerSeatId || root.id !== hit.seatId) && root.id !== seatId) return []
+    return [{ hit, root }]
+  })
   return <>
     <aside id="workbench-sidebar" className="sidebar" style={paneStyle('sidebarWidth', width)} aria-label="工作区与会话" hidden={!visible}>
       <div className="brand" onMouseDown={startWindowDrag}>
@@ -333,22 +351,22 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
             { id: 'ws-add', label: '添加工作区', icon: <FolderPlus size={13} />, disabled: !bootstrapReady || pickingFolder, onSelect: addWorkspace },
             { id: 'ws-refresh-agents', label: '刷新本机 Agent', icon: <RefreshCw size={13} />, disabled: !bootstrapReady || refreshing, onSelect: () => void refreshTargets() },
           ])}>
-          {query.trim().length >= 2 && (searchingMessages || searchResults.length > 0) && (
+          {query.trim().length >= 2 && (searchingMessages || contextualHits.length > 0) && (
             <div className="sidebar-search-matches" aria-label="对话内容匹配">
               <div className="sidebar-search-heading">
                 <span>对话内容匹配</span>
-                <span className="count">{searchingMessages ? '…' : searchResults.length}</span>
+                <span className="count">{searchingMessages ? '…' : contextualHits.length}</span>
               </div>
-              {searchResults.map((hit) => (
+              {contextualHits.map(({ hit, root }) => (
                 <button
                   type="button"
                   key={`${hit.seatId}:${hit.itemId}`}
-                  className={`sidebar-search-hit ${hit.seatId === seatId ? 'selected' : ''}`}
-                  onClick={() => workbench.selectSeat(hit.seatId)}
+                  className={`sidebar-search-hit ${root.id === seatId ? 'selected' : ''}`}
+                  onClick={() => workbench.selectSeat(root.id)}
                 >
                   <div className="sidebar-search-hit-head">
-                    <strong className="truncate">{hit.seatTitle}</strong>
-                    <span className="truncate">{hit.workspaceName}</span>
+                    <strong className="truncate">{root.title}</strong>
+                    <span className="truncate">{workspaces.find(project => project.id === root.workspaceId)?.name}</span>
                   </div>
                   <p className="sidebar-search-snippet">{hit.snippet}</p>
                 </button>

@@ -18,6 +18,7 @@ internal sealed class DispatchReadScope
     private readonly bool _fbxUnits;
     private readonly HashSet<string> _required;
     private Func<IEnumerable<IReadOnlyList<ToolPermissionRule>>>? _handoffPolicies;
+    private Func<IEnumerable<IReadOnlyList<ToolPermissionRule>>>? _writePolicies;
 
     internal DispatchReadScope(string root, string backend, string cardJson, string? formationClaim = null, string? executor = null, bool journalGrant = false)
     {
@@ -27,9 +28,11 @@ internal sealed class DispatchReadScope
         _formationClaim = formationClaim;
         _executor = executor;
         using var card = JsonDocument.Parse(cardJson);
-        LoadPaths(card.RootElement.GetProperty("readScope").GetString(), _files, false, journalGrant);
-        LoadPaths(card.RootElement.GetProperty("writeScope").GetString(), _writes, true, journalGrant);
+        LoadPaths(card.RootElement.GetProperty("readScope").GetString(), _files);
+        LoadPaths(card.RootElement.GetProperty("writeScope").GetString(), _writes);
+        if (!journalGrant) ValidatePaths();
         _required = ReadCapabilities(card.RootElement);
+        if (_writes.Count != 0) _required.Add("workspace.apply");
         _fbxUnits = _required.Contains(FbxGlobalSettings.Capability) && _writes.Count == 0 && _files.Any(IsFbx);
         foreach (var capability in _required)
         {
@@ -44,9 +47,15 @@ internal sealed class DispatchReadScope
         }
     }
 
-    internal sealed class CapabilityMismatch(string capability) : InvalidOperationException($"任务卡范围或后端不支持所需能力：{capability}。请主智能体核对执行工具和精确授权文件，或交由主审补证。");
+    internal sealed class CapabilityMismatch(string capability, string reason = "任务卡范围或后端不支持所需能力") : InvalidOperationException($"{capability}：{reason}。")
+    {
+        internal string Capability => capability;
+        internal string Reason => reason;
+    }
 
     internal bool IsBoundedRead => _files.Count is > 0 and <= 32 && _writes.Count == 0;
+
+    internal void BindWritePolicies(Func<IEnumerable<IReadOnlyList<ToolPermissionRule>>> policies) => _writePolicies = policies;
 
     internal void BindHandoffPolicies(Func<IEnumerable<IReadOnlyList<ToolPermissionRule>>> policies)
     {
@@ -74,6 +83,15 @@ internal sealed class DispatchReadScope
     // Apply each authority independently: an Allow for another seat or file cannot cancel Ask or Deny.
     internal PermissionDecisionKind? HandoffCallDecision(string tool, string arguments, PermissionDecisionKind? decision)
     {
+        if (tool == "workspace__apply" && _writePolicies is not null && _handoffPolicies is null)
+        {
+            foreach (var rules in _writePolicies())
+            {
+                var policy = ToolPermissionRuleEngine.Evaluate(rules, "workspace.apply", tool, arguments);
+                if (policy == PermissionDecisionKind.Deny || decision == PermissionDecisionKind.Deny) return PermissionDecisionKind.Deny;
+                if (policy == PermissionDecisionKind.Ask) decision = policy;
+            }
+        }
         if (_handoffPolicies is null || decision == PermissionDecisionKind.Deny) return decision;
         if (!AllowsTool(tool)) return PermissionDecisionKind.Deny;
         try
@@ -128,11 +146,12 @@ internal sealed class DispatchReadScope
                 "workspace.read" => ("context__read", "context__read", _files),
                 "workspace.fingerprint" => (capability, "workspace__fingerprint", _files),
                 "workspace.apply" when permission != AgentPermissionMode.ReadOnly => (capability, "workspace__apply", _writes),
+                "workspace.apply" => throw new CapabilityMismatch(capability, "调用方、任务或执行席位的有效权限为只读"),
                 _ => throw new CapabilityMismatch(capability)
             };
             foreach (var path in paths)
                 if (ToolPermissionRuleEngine.Evaluate(rules, operation, tool, JsonSerializer.Serialize(new { path })) == PermissionDecisionKind.Deny)
-                    throw new CapabilityMismatch(capability);
+                    throw new CapabilityMismatch(capability, $"权限规则拒绝 {path}");
         }
     }
 
@@ -158,23 +177,37 @@ internal sealed class DispatchReadScope
         return result;
     }
 
-    private void LoadPaths(string? text, HashSet<string> paths, bool write, bool journalGrant)
+    private static void LoadPaths(string? text, HashSet<string> paths)
     {
         if (text?.Trim().ToLowerInvariant() is "none" or "readonly" or "read-only" or "无" or "只读") return;
         foreach (var file in (text ?? "").Split('\n'))
+            paths.Add(PathPolicy.NormalizeRelativePath(file.Trim()));
+    }
+
+    private void ValidatePaths()
+    {
+        var diagnostics = new List<string>();
+        bool invalid = false;
+        foreach (var relative in _files.Union(_writes, StringComparer.Ordinal))
         {
-            var relative = PathPolicy.NormalizeRelativePath(file.Trim());
-            // Recovered grants are compared by the exact names already admitted. Reopening unrelated
-            // first-batch files here would block surviving independent items when one file disappears.
-            // Only execution scopes resolve current filesystem objects and can execute tools.
-            if (journalGrant) { paths.Add(relative); continue; }
             var path = PathPolicy.ResolveRelativePath(_root, relative);
             PathPolicy.EnsureNoReparsePoint(_root, path);
-            if (relative.Split('/').Any(segment => segment.StartsWith('.') || segment.Contains('~')) ||
-                Directory.Exists(path) || (!write && !File.Exists(path)) || !Directory.Exists(Path.GetDirectoryName(path)))
-                throw new InvalidOperationException("TASK_SCOPE_UNSUPPORTED: 范围只接受精确工作区文件，每行一个相对路径；不接受目录、隐藏路径或短路径别名。");
-            paths.Add(relative);
+            if (relative.Split('/').Any(segment => segment.StartsWith('.') || segment.Contains('~')) || Directory.Exists(path))
+                throw new InvalidOperationException($"TASK_SCOPE_UNSUPPORTED: {relative}：不接受目录、隐藏路径或短路径别名。");
+            if (File.Exists(path)) continue;
+            if (_files.Contains(relative))
+            {
+                invalid = true;
+                diagnostics.Add($"readScope {relative}：读取输入缺失；若要新建文件，只在 writeScope 声明该目标，不要将其列为读取输入。");
+            }
+            if (_writes.Contains(relative))
+            {
+                bool parentExists = Directory.Exists(Path.GetDirectoryName(path));
+                invalid |= !parentExists;
+                diagnostics.Add($"writeScope {relative}：" + (parentExists ? "可创建写目标；这不授予读取权限。" : "父目录不存在，无法创建写目标。"));
+            }
         }
+        if (invalid) throw new InvalidOperationException("TASK_SCOPE_UNSUPPORTED: " + string.Join("；", diagnostics));
     }
 
     internal bool AllowsTool(string? name) => name switch

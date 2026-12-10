@@ -194,6 +194,8 @@ export interface WorkbenchSeatSession {
   thinking: string;
   rolePresetId?: string | null;
   owner: WorkbenchSeatOwner;
+  ownerSeatId?: string | null;
+  collapsed?: boolean;
   formationMemberId?: string | null;
   permissionMode?: WorkbenchPermissionMode;
   running: boolean;
@@ -692,6 +694,7 @@ export interface WorkbenchSeatSubagentCard {
 }
 
 export interface WorkbenchSeatSubagentsResponse {
+  backgroundWaits?: { waitId: string; callerSeatId: string; dispatchIds: string[]; state: string; parentReceiptState?: string | null }[] | null;
   canDispatch?: boolean;
   seatId: string;
   runningCount: number;
@@ -930,6 +933,7 @@ export interface WorkbenchContextUsage {
 }
 
 export interface WorkbenchSearchMessageHit {
+  ownerSeatId?: string | null;
   workspaceId: string;
   workspaceName: string;
   seatId: string;

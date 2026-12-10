@@ -603,7 +603,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
 
             case ["search"] when method == "GET":
                 var searchLimit = int.TryParse(query["limit"], out var parsedSearchLimit) ? parsedSearchLimit : 50;
-                result = SearchWorkbench(query["q"], searchLimit);
+                result = SearchWorkbench(query["q"], searchLimit, query["activeSeatId"]);
                 break;
 
             case ["workspaces"] when method == "GET":
@@ -835,6 +835,9 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 result = GetBatchHandoff(seatId, handoffId, cancellationToken);
                 break;
 
+            case ["seats", var seatId, "owned-seats"] when method == "GET":
+                result = OwnedSeatRoster(seatId);
+                break;
             case ["seats", var seatId, "subagents"] when method == "GET":
                 result = await ReadSeatSubagentsAsync(seatId, cancellationToken).ConfigureAwait(false);
                 break;
@@ -1573,7 +1576,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         }
     }
 
-    private object SearchWorkbench(string? queryText, int limit)
+    private object SearchWorkbench(string? queryText, int limit, string? activeSeatId)
     {
         var trimmedQuery = queryText?.Trim() ?? string.Empty;
         if (string.IsNullOrEmpty(trimmedQuery))
@@ -1587,8 +1590,22 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         lock (_seatGate)
         {
             var workspaces = _store.ListWorkspaces().ToDictionary(w => w.Id, StringComparer.Ordinal);
-            foreach (var seat in _store.ListSeats())
+            var seats = _store.ListSeats();
+            var active = seats.FirstOrDefault(s => s.Id == activeSeatId && s.OwnerSeatId is null && !s.Archived);
+            var owned = new HashSet<string>(StringComparer.Ordinal);
+            if (active is not null)
             {
+                var children = seats.Where(s => s.OwnerSeatId is not null && s.WorkspaceId == active.WorkspaceId)
+                    .ToLookup(s => s.OwnerSeatId!, StringComparer.Ordinal);
+                var pending = new Queue<string>();
+                pending.Enqueue(active.Id);
+                while (pending.TryDequeue(out var parent))
+                    foreach (var child in children[parent])
+                        if (owned.Add(child.Id)) pending.Enqueue(child.Id);
+            }
+            foreach (var seat in seats)
+            {
+                if (seat.OwnerSeatId is not null && !owned.Contains(seat.Id)) continue;
                 var wsName = workspaces.TryGetValue(seat.WorkspaceId, out var ws) ? ws.Name : string.Empty;
                 if (!string.IsNullOrWhiteSpace(seat.Title)
                     && seat.Title.Contains(trimmedQuery, StringComparison.OrdinalIgnoreCase))
@@ -1601,7 +1618,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                         null,
                         "seat",
                         seat.Title,
-                        seat.UpdatedAt));
+                        seat.UpdatedAt, seat.OwnerSeatId));
                 }
 
                 foreach (var item in _store.ListItems(seat.Id))
@@ -1627,7 +1644,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                         item.ItemId,
                         item.Kind,
                         snippet,
-                        item.UpdatedAt));
+                        item.UpdatedAt, seat.OwnerSeatId));
                 }
             }
         }
@@ -1641,6 +1658,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 workspaceName = m.WorkspaceName,
                 seatId = m.SeatId,
                 seatTitle = m.SeatTitle,
+                ownerSeatId = m.OwnerSeatId,
                 itemId = m.ItemId,
                 kind = m.Kind,
                 snippet = m.Snippet,
@@ -1669,7 +1687,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         string? ItemId,
         string Kind,
         string Snippet,
-        DateTimeOffset UpdatedAt);
+        DateTimeOffset UpdatedAt, string? OwnerSeatId);
 
     private WorkbenchContextUsageDto GetOrComputeSeatContextUsage(string seatId)
     {
@@ -2537,6 +2555,10 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 foreach (var id in policySeats) taskScope.CheckHandoffPermissions(MergePermissionRules(id));
                 taskScope.BindHandoffPolicies(() => policySeats.Select(MergePermissionRules));
             }
+            else if (dispatch.WritePolicySeat is { } writePolicySeat)
+            {
+                taskScope.BindWritePolicies(() => new[] { dispatch.CallerSeatId, writePolicySeat }.Distinct().Select(MergePermissionRules));
+            }
             if (attachmentIds.Count != 0 || contextIds.Count != 0)
                 throw BadRequest("TASK_SCOPE_DENIED: 范围受限的回合不能继承附件。");
         }
@@ -3020,8 +3042,9 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 string.Equals(m.Role, "assistant", StringComparison.OrdinalIgnoreCase));
             if (!string.IsNullOrWhiteSpace(lastAssistant?.ErrorMessage))
             {
-                CompleteTurn(seatId, turn, "failed", lastAssistant.ErrorMessage,
-                    lastAssistant.TurnId == turn.TurnId ? lastAssistant.TurnEvidence?.FailureCode : null);
+                var evidence = lastAssistant.TurnId == turn.TurnId ? lastAssistant.TurnEvidence : null;
+                CompleteTurn(seatId, turn, "failed", lastAssistant.ErrorMessage, evidence?.FailureCode,
+                    evidence?.UpstreamHttpStatus, evidence?.UpstreamStage);
                 return;
             }
             if (assistantBuffer.Length == 0)
@@ -3168,7 +3191,8 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         }
     }
 
-    private void CompleteTurn(string seatId, ActiveTurn turn, string terminalState, string errorMessage, string? failureCode = null)
+    private void CompleteTurn(string seatId, ActiveTurn turn, string terminalState, string errorMessage, string? failureCode = null,
+        int? upstreamHttpStatus = null, string? upstreamStage = null)
     {
         lock (_seatGate)
         {
@@ -3205,7 +3229,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                     DateTimeOffset.UtcNow), "item.upsert", events);
             }
 
-            AppendReceiptLocked(seatId, turn.ClientRequestId, turn.TurnId, terminalState, errorMessage, events, failureCode);
+            AppendReceiptLocked(seatId, turn.ClientRequestId, turn.TurnId, terminalState, errorMessage, events, failureCode, upstreamHttpStatus, upstreamStage);
             if (_subagentDispatches.TryGetValue(turn.ClientRequestId, out var dispatch))
                 ReconcileSubagentLocked(dispatch);
             var seat = _store.FindSeat(seatId);
@@ -3347,12 +3371,12 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         string state,
         string errorMessage,
         List<WorkbenchEventEnvelopeDto> events,
-        string? failureCode = null)
+        string? failureCode = null, int? upstreamHttpStatus = null, string? upstreamStage = null)
     {
         WorkbenchCommandReceiptDto? saved = null;
         events.Add(_store.AppendEvent(seatId, turnId ?? string.Empty, string.Empty, "receipt.updated", (seq, ts) =>
         {
-            saved = _store.SaveReceipt(new WorkbenchCommandReceiptDto(clientRequestId, seatId, turnId, state, errorMessage, seq, ts, failureCode));
+            saved = _store.SaveReceipt(new WorkbenchCommandReceiptDto(clientRequestId, seatId, turnId, state, errorMessage, seq, ts, failureCode, upstreamHttpStatus, upstreamStage));
             return WorkbenchJson.ToElement(saved);
         }));
         return saved!;

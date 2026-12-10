@@ -105,7 +105,7 @@ function SeatSubagents({ workbench, seatId, active, revision, onJumpActivity }: 
 
   function jumpToSeat(targetId?: string) {
     if (!targetId) return
-    const matchedCard = visible?.cards.find((c) => c.seatId === targetId || c.id === `formation:${targetId}` || c.role === targetId)
+    const matchedCard = visible?.cards.find((c) => c.seatId === targetId || c.id === `formation:${targetId}`)
     const destId = matchedCard?.seatId ?? targetId
     if (workbench.store.getState().seats.some((s) => s.id === destId)) {
       workbench.selectSeat(destId)
@@ -395,7 +395,7 @@ export default function Inspector({ workbench, workspace, seat, visible, online,
   const attentionTotal = useStore(workbench.store, (state) => totalBadgeCounts(state).attentionTotal)
   const gitRevision = useStore(workbench.store, (state) => state.gitRevision ?? 0)
   const unityRevision = useStore(workbench.store, (state) => state.unityRevision ?? 0)
-  const showSubagentsTab = formationEnabled || attentionTotal > 0
+  const showSubagentsTab = formationEnabled || attentionTotal > 0 || tabRequest?.tab === 'subagents'
 
   const visibleTabs: Array<{ id: InspectorTab; label: string }> = [
     ...(gitEnabled ? [{ id: 'changes' as const, label: '变更' }] : []),
@@ -456,8 +456,9 @@ export default function Inspector({ workbench, workspace, seat, visible, online,
       )
     })}
     {showSubagentsTab && <div className="inspector-scroll" role="tabpanel" id={`${id}-subagents`} aria-labelledby={`${id}-subagents-tab`} hidden={currentTab !== 'subagents'}>
+      <header className="inspector-section-header"><h3>历史审核与导航</h3></header>
       {active && currentTab === 'subagents' && seat && <BatchHandoffs key={`handoffs:${seat.id}`} workbench={workbench} seatId={seat.id} />}
-      <SeatSubagents key={seat?.id} workbench={workbench} seatId={seat?.id ?? ''} active={active} revision={revision} onJumpActivity={(actId) => {
+      <SeatSubagents key={seat?.id} workbench={workbench} seatId={seat?.id ?? ''} active={active && currentTab === 'subagents'} revision={revision} onJumpActivity={(actId) => {
         setFocusedActivityId(actId)
         setTab('subagents')
       }} />

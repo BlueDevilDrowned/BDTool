@@ -104,6 +104,7 @@ export function SubagentContextDrawer({ workbench, seatId, card, initialContext,
       try {
         const next = first ?? await workbench.api.subagentContext(seatId, card.id)
         if (!live) return
+        if (next.card.id !== card.id || next.card.source !== card.source || (next.card.callerSeatId && next.card.callerSeatId !== seatId)) throw new Error('详情与当前对话的子任务不一致')
         if (card.dispatchId && (next.card.dispatchId !== card.dispatchId || next.card.attemptId !== card.attemptId || next.card.taskId !== card.taskId)) throw new Error('审核记录与所选派发或尝试不一致')
         setContext(next)
         setError('')

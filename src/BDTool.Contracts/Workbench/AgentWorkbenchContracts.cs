@@ -115,6 +115,8 @@ namespace BDTool.Contracts.Workbench
     public sealed class AgentTurnEvidence
     {
         public string? FailureCode { get; set; }
+        public int? UpstreamHttpStatus { get; set; }
+        public string? UpstreamStage { get; set; }
         public string? ActualModel { get; set; }
         public long? ReportedInputTokens { get; set; }
         public long? ReportedOutputTokens { get; set; }

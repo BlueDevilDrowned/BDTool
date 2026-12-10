@@ -15,6 +15,9 @@ namespace BDTool.Orchestration.Workbench;
 public sealed partial class DirectLlmAgentRunner
 {
     private const int DefaultMaxToolRounds = 24;
+    internal const string ListSeatsTool = "subagent__list_seats";
+    internal const string CollapseSeatTool = "subagent__collapse_seat";
+    internal static bool IsSeatTool(string name) => name is ListSeatsTool or CollapseSeatTool;
     private const string SubagentDispatchToolName = "subagent__dispatch";
     private const string SubagentStatusToolName = "subagent__status";
     private const string SubagentWaitToolName = "subagent__wait";
@@ -97,7 +100,7 @@ public sealed partial class DirectLlmAgentRunner
         toolName is SubagentDispatchToolName
             or SubagentStatusToolName
             or SubagentWaitToolName
-            or SubagentCancelToolName or ReviewEvidenceTool or InspectReviewTool or FinalizeReviewTool || IsHandoffTool(toolName);
+            or SubagentCancelToolName or ReviewEvidenceTool or InspectReviewTool or FinalizeReviewTool || IsHandoffTool(toolName) || IsSeatTool(toolName);
 
     private sealed class SubagentScope(Func<string, string, string?, CancellationToken, Task<string>>? previous) : IDisposable
     {
@@ -247,12 +250,26 @@ public sealed partial class DirectLlmAgentRunner
         }
         catch (ProviderOverload ex)
         {
-            if (ex.BeforeOutput && assistantMessage.TurnEvidence is { } evidence)
-                evidence.FailureCode = OverloadedBeforeOutput;
+            if (assistantMessage.TurnEvidence is { } evidence)
+            {
+                evidence.UpstreamStage = ex.Stage;
+                evidence.UpstreamHttpStatus = ex.Status;
+                if (ex.Stage == "overload_before_output") evidence.FailureCode = OverloadedBeforeOutput;
+            }
             throw new InvalidOperationException(ex.Message);
         }
         catch (Exception ex)
         {
+            if (ex is ProviderHttpFailure { StatusCode: { } status } && assistantMessage.TurnEvidence is { } evidence)
+            {
+                evidence.UpstreamStage = "http_error";
+                evidence.UpstreamHttpStatus = (int)status;
+            }
+            if (ex is ProviderStreamFailure stream && assistantMessage.TurnEvidence is { } streamEvidence)
+            {
+                streamEvidence.UpstreamStage = "stream_error";
+                streamEvidence.UpstreamHttpStatus = stream.Status;
+            }
             var sanitized = RedactSecret(ex.Message, apiKey);
             throw new InvalidOperationException(sanitized);
         }
@@ -386,7 +403,7 @@ public sealed partial class DirectLlmAgentRunner
                             ReadReportedModel(root, "model", assistantMessage);
                             if (root.TryGetProperty("error", out var errProp))
                             {
-                                throw new InvalidOperationException(ExtractErrorMessage(errProp));
+                                throw new ProviderStreamFailure(ExtractErrorMessage(errProp), progress.Status);
                             }
 
                             if (root.TryGetProperty("usage", out var usageProp) && usageProp.ValueKind == JsonValueKind.Object)
@@ -868,17 +885,17 @@ public sealed partial class DirectLlmAgentRunner
                                 case "error":
                                     if (root.TryGetProperty("error", out var err))
                                     {
-                                        throw new InvalidOperationException(ExtractErrorMessage(err));
+                                        throw new ProviderStreamFailure(ExtractErrorMessage(err), progress.Status);
                                     }
 
                                     if (root.TryGetProperty("response", out var resp)
                                         && resp.TryGetProperty("error", out var respErr)
                                         && respErr.ValueKind != JsonValueKind.Null)
                                     {
-                                        throw new InvalidOperationException(ExtractErrorMessage(respErr));
+                                        throw new ProviderStreamFailure(ExtractErrorMessage(respErr), progress.Status);
                                     }
 
-                                    throw new InvalidOperationException("OpenAI Responses streaming error.");
+                                    throw new ProviderStreamFailure("OpenAI Responses streaming error.", progress.Status);
                             }
                         },
                         cancellationToken).ConfigureAwait(false);
@@ -1200,7 +1217,7 @@ public sealed partial class DirectLlmAgentRunner
                                 case "error":
                                     if (root.TryGetProperty("error", out var err))
                                     {
-                                        throw new InvalidOperationException(ExtractErrorMessage(err));
+                                        throw new ProviderStreamFailure(ExtractErrorMessage(err), progress.Status);
                                     }
 
                                     throw new InvalidOperationException("Anthropic streaming error.");
@@ -1968,6 +1985,7 @@ public sealed partial class DirectLlmAgentRunner
                 HttpCompletionOption.ResponseHeadersRead,
                 cancellationToken).ConfigureAwait(false);
 
+            if (progress != null) progress.Status = (int)response.StatusCode;
             if (response.IsSuccessStatusCode)
             {
                 return response;
@@ -2004,7 +2022,7 @@ public sealed partial class DirectLlmAgentRunner
             }
 
             var snippet = RedactSecret(body.Length > 600 ? body[..600] : body, apiKey);
-            throw new HttpRequestException($"LLM API returned HTTP {statusCode}: {snippet}");
+            throw new ProviderHttpFailure($"LLM API returned HTTP {statusCode}: {snippet}", response.StatusCode);
         }
 
         throw new InvalidOperationException("Unreachable retry loop exit.");
@@ -2942,6 +2960,19 @@ public sealed partial class DirectLlmAgentRunner
             return s;
         }
 
+        JsonObject SeatSchema(bool collapse)
+        {
+            var properties = new JsonObject();
+            var schema = new JsonObject { ["type"] = "object", ["properties"] = properties };
+            if (collapse)
+            {
+                properties["seatId"] = new JsonObject { ["type"] = "string" };
+                schema["required"] = new JsonArray("seatId");
+            }
+            if (includeAdditionalProperties) schema["additionalProperties"] = false;
+            return schema;
+        }
+
         JsonObject BuildWaitSchema()
         {
             var s = new JsonObject
@@ -2994,6 +3025,8 @@ public sealed partial class DirectLlmAgentRunner
         return
         [
             GetSubagentDispatchToolSchema(includeAdditionalProperties, taskCards: true),
+            (ListSeatsTool, "List execution seats owned by this conversation and their dispatch IDs. Create a new seat using subagent__dispatch with no seatId.", SeatSchema(false)),
+            (CollapseSeatTool, "Hide your terminal execution seat from current work without deleting tasks, review or history. Cancel by dispatchId and confirm terminal status first.", SeatSchema(true)),
             (SubagentStatusToolName, "Query the current status and output of a subagent dispatch by dispatchId.", BuildStatusSchema()),
             (SubagentWaitToolName, "Wait for one or more async subagent dispatches to complete.", BuildWaitSchema()),
             (SubagentCancelToolName, "Cancel an in-flight async subagent dispatch.", BuildCancelSchema()),
@@ -3196,7 +3229,7 @@ public sealed partial class DirectLlmAgentRunner
                     root.TryGetProperty("notifyOnCompletion", out var notify) && notify.ValueKind == JsonValueKind.True,
                     effectiveCallId,
                     Model: OptionalDispatchString(root, "model"),
-                    FreshContext: root.TryGetProperty("freshContext", out var freshContext) ? freshContext.GetBoolean() : string.IsNullOrWhiteSpace(seatId),
+                    FreshContext: !root.TryGetProperty("freshContext", out var freshContext) || freshContext.GetBoolean(),
                     TaskCardJson: card,
                     ReviewArguments: toolName is ReviewEvidenceTool or InspectReviewTool or FinalizeReviewTool ? ValidateReviewArguments(toolName, root) : null,
                     HandoffArguments: IsHandoffTool(toolName) ? ValidateHandoffArguments(toolName, root) : null);
@@ -3223,7 +3256,7 @@ public sealed partial class DirectLlmAgentRunner
             }
 
             var receipt = CompactSubagentReceipt(rawOutput);
-            var payload = IsHandoffTool(toolName) || toolName is InspectReviewTool or ReviewEvidenceTool or FinalizeReviewTool ? rawOutput : receipt.ToJsonString();
+            var payload = IsSeatTool(toolName) || IsHandoffTool(toolName) || toolName is InspectReviewTool or ReviewEvidenceTool or FinalizeReviewTool ? rawOutput : receipt.ToJsonString();
             var isError = receipt["status"]?.ToString().ToLowerInvariant() is "failed" or "not_found" or "rejected";
 
             record.Status = isError ? "failed" : "completed";

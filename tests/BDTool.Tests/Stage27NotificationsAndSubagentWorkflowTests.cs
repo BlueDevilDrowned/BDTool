@@ -24,6 +24,7 @@ using BDTool.Operations.Projects;
 using BDTool.Operations.Unity;
 using BDTool.Operations.Workspace;
 using BDTool.Orchestration;
+using BDTool.Orchestration.Plugins;
 using BDTool.Orchestration.Workbench;
 using BDTool.Provider.Local;
 using BDTool.Tests.Support;
@@ -276,7 +277,30 @@ public sealed class Stage27NotificationsAndSubagentWorkflowTests : IDisposable
         Assert.Equal("high", patchedSeat.GetProperty("thinking").GetString());
         Assert.Equal("full", patchedSeat.GetProperty("permissionMode").GetString());
 
-        // Materialize a Workbench seat for the unlinked MCP formation seat
+        // An ordinary conversation cannot inspect another seat or adopt an unrelated MCP formation.
+        var store = ((IPluginHostContext)gateway).WorkspaceStore;
+        var host = store.FindSeat(hostSeatId)!;
+        var foreign = store.SaveSeat(host with { Id = "foreign-peer", ExternalSessionId = "foreign-session", Title = "private peer" });
+        var ordinary = $"/api/v1/seats/{hostSeatId}/subagents";
+        var ordinaryList = JsonDocument.Parse(await http.GetStringAsync(ordinary)).RootElement;
+        Assert.Empty(ordinaryList.GetProperty("cards").EnumerateArray());
+        Assert.Empty(ordinaryList.GetProperty("activeLeases").EnumerateArray());
+        var inboxBefore = await http.GetStringAsync($"/api/v1/seats/{foreign.Id}/inbox");
+        foreach (var id in new[] { foreign.Id, "formation:" + foreign.Id, "formation:exec-mcp" })
+        {
+            Assert.Equal(HttpStatusCode.NotFound, (await http.GetAsync($"{ordinary}/{id}")).StatusCode);
+            Assert.Equal(HttpStatusCode.NotFound, (await http.PostAsync($"{ordinary}/{id}/session", null)).StatusCode);
+            Assert.Equal(HttpStatusCode.NotFound, (await http.PostAsync($"{ordinary}/{id}/messages", new StringContent(
+                "{\"prompt\":\"private\",\"clientRequestId\":\"should-not-queue\"}", Encoding.UTF8, "application/json"))).StatusCode);
+        }
+        Assert.Equal(inboxBefore, await http.GetStringAsync($"/api/v1/seats/{foreign.Id}/inbox"));
+
+        // Explicitly bind the host before materializing a seat in the MCP formation.
+        var bound = await formationSvc.AddSeatAsync(new AddSeatRequest { FormationId = formationId, SeatId = "coord", Role = SeatRoles.Coordinator,
+            DisplayName = "协调员", DispatchMode = DispatchModes.Manual, Access = WorkspaceAccesses.Read,
+            SessionId = hostSeatId, RequestId = "req-coord" }, CancellationToken.None);
+        Assert.True(bound.Status == OperationStatus.Completed, string.Join("; ", bound.Errors.Select(e => e.Message)));
+        store.SaveGroup(store.FindGroup(host.GroupId)! with { Kind = "formation", FormationRunId = formationId });
         var subDoc = JsonDocument.Parse(await http.GetStringAsync($"/api/v1/seats/{hostSeatId}/subagents"));
         var mcpCard = subDoc.RootElement.GetProperty("cards").EnumerateArray()
             .First(c => c.GetProperty("id").GetString() == "formation:exec-mcp");
@@ -287,6 +311,11 @@ public sealed class Stage27NotificationsAndSubagentWorkflowTests : IDisposable
         var matDoc = JsonDocument.Parse(await matRes.Content.ReadAsStringAsync()).RootElement;
         var materializedSeatId = matDoc.RootElementSeatIdOrNested();
         Assert.False(string.IsNullOrWhiteSpace(materializedSeatId));
+        var memberRoute = $"{ordinary}/formation:exec-mcp";
+        Assert.Equal(HttpStatusCode.OK, (await http.GetAsync(memberRoute)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await http.PostAsync(memberRoute + "/session", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await http.GetAsync($"{ordinary}/formation:{foreign.Id}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await http.GetAsync($"/api/v1/seats/{foreign.Id}/subagents/formation:exec-mcp")).StatusCode);
     }
 
     [Fact]

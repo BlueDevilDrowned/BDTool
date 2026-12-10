@@ -1,4 +1,5 @@
 import { createStore } from 'zustand/vanilla'
+import { conversationIndex } from './conversations'
 import { WORKBENCH_PROTOCOL_VERSION } from '../types/workbench'
 import type {
   WorkbenchApprovalDecision, WorkbenchBootstrapResponse, WorkbenchCommandReceipt, WorkbenchEventEnvelope, WorkbenchFormationsResponse, WorkbenchHistoryResponse,
@@ -137,13 +138,12 @@ export function seatUnreadCompletedCount(
 export function totalBadgeCounts(
   state: Pick<WorkbenchState, 'seats' | 'groups' | 'transcripts' | 'backgroundAttentionSeats' | 'unreadCompletedSeats'>,
 ) {
-  const archivedGroupIds = new Set(state.groups.filter((group) => group.archived).map((group) => group.id))
+  const { rootBySeat } = conversationIndex(state.seats, state.groups)
   let attentionTotal = 0
   let completedUnreadTotal = 0
-  for (const seat of state.seats) {
-    if (seat.archived || archivedGroupIds.has(seat.groupId)) continue
-    attentionTotal += seatAttentionCount(state, seat.id)
-    completedUnreadTotal += seatUnreadCompletedCount(state, seat.id)
+  for (const id of rootBySeat.keys()) {
+    attentionTotal += seatAttentionCount(state, id)
+    completedUnreadTotal += seatUnreadCompletedCount(state, id)
   }
   return { attentionTotal, completedUnreadTotal, total: attentionTotal + completedUnreadTotal }
 }
@@ -327,7 +327,8 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
     const state = store.getState()
     const seat = state.seats.find((entry) => entry.id === seatId)
     const seatTitle = seat?.title || seatId
-    const isActiveFocused = state.seatId === seatId && !isWindowUnfocused()
+    const root = conversationIndex(state.seats, state.groups).rootBySeat.get(seatId)
+    const isActiveFocused = state.seatId === root?.id && !isWindowUnfocused()
     const title = kind === 'completed'
       ? `${seatTitle} · 任务完成`
       : kind === 'attention'
@@ -397,15 +398,17 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
   function markSeatRead(seatId: string) {
     if (!seatId) return
     store.setState((current) => {
-      const hasUnread = (current.unreadCompletedSeats[seatId] ?? 0) > 0
-      const hasUnreadNotes = current.notifications.some((item) => item.seatId === seatId && item.kind === 'completed' && !item.read)
+      const family = conversationIndex(current.seats, current.groups).members.get(seatId)
+      const ids = new Set(family?.map(seat => seat.id) ?? [seatId])
+      const hasUnread = [...ids].some(id => current.unreadCompletedSeats[id] > 0)
+      const hasUnreadNotes = current.notifications.some((item) => ids.has(item.seatId) && item.kind === 'completed' && !item.read)
       if (!hasUnread && !hasUnreadNotes) return current
       const nextUnread = { ...current.unreadCompletedSeats }
-      delete nextUnread[seatId]
+      for (const id of ids) delete nextUnread[id]
       return {
         unreadCompletedSeats: nextUnread,
         notifications: current.notifications.map((item) =>
-          item.seatId === seatId && item.kind === 'completed' ? { ...item, read: true } : item),
+          ids.has(item.seatId) && item.kind === 'completed' ? { ...item, read: true } : item),
       }
     })
   }
@@ -534,12 +537,14 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
     ws.send({ type: 'subscribe', seatId, afterSeq })
   }
 
-  function selectSeat(seatId: string) {
+  function selectSeat(requestedId: string) {
     const state = store.getState()
-    if (seatId) markSeatRead(seatId)
+    const { rootBySeat } = conversationIndex(state.seats, state.groups)
+    const seat = rootBySeat.get(requestedId)
+    if (requestedId && !seat) return
+    const seatId = seat?.id ?? ''
+    markSeatRead(seatId)
     if (state.seatId === seatId) return
-    const seat = state.seats.find((entry) => entry.id === seatId)
-    if (seatId && (!seat || seat.archived || state.groups.some((group) => group.id === seat.groupId && group.archived))) return
     observedFormationSeat = ''
     store.setState({ seatId, workspaceId: seat?.workspaceId ?? state.workspaceId })
     syncSubscription(state.seatId, seatId)
@@ -557,10 +562,9 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
     const workspaces = patch.workspaces ?? state.workspaces
     const groups = patch.groups ?? state.groups
     const seats = patch.seats ?? state.seats
-    const activeGroups = new Set(groups.filter((group) => !group.archived).map((group) => group.id))
-    const active = seats.filter((seat) => !seat.archived && activeGroups.has(seat.groupId))
+    const { roots: active, rootBySeat } = conversationIndex(seats, groups)
     const workspaceId = project ?? (workspaces.some((workspace) => workspace.id === state.workspaceId) ? state.workspaceId : workspaces[0]?.id ?? '')
-    const selected = active.find((seat) => seat.id === preferredSeat) ?? active.find((seat) => seat.id === state.seatId && seat.workspaceId === workspaceId)
+    const selected = rootBySeat.get(preferredSeat ?? '') ?? active.find((seat) => seat.id === rootBySeat.get(state.seatId)?.id && seat.workspaceId === workspaceId)
       ?? active.find((seat) => seat.workspaceId === workspaceId) ?? (state.seatId && !project ? active[0] : undefined)
     const seatId = selected?.id ?? ''
     const seatIds = new Set(seats.map((seat) => seat.id))
@@ -794,8 +798,7 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
     const state = store.getState()
     if (state.workspaceId === workspaceId) return
     store.setState({ workspaceId })
-    selectSeat(state.seats.find((seat) => seat.workspaceId === workspaceId &&
-      !seat.archived && state.groups.some((group) => group.id === seat.groupId && !group.archived))?.id ?? '')
+    selectSeat(conversationIndex(state.seats, state.groups).roots.find(seat => seat.workspaceId === workspaceId)?.id ?? '')
   }
 
   async function refresh(preferredWorkspace?: string, preferredSeat?: string, includeFormations = false) {
@@ -811,12 +814,11 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
         ?? data.workspaces[0]?.id ?? ''
       const seats = data.seats.map((seat) => {
         const existing = state.seats.find((entry) => entry.id === seat.id)
-        return existing && existing.lastSeq > seat.lastSeq ? existing : seat
+        return existing && existing.lastSeq > seat.lastSeq ? { ...existing, ownerSeatId: seat.ownerSeatId } : seat
       })
-      const activeGroupIds = new Set(groups.filter((group) => !group.archived).map((group) => group.id))
-      const active = seats.filter((seat) => !seat.archived && activeGroupIds.has(seat.groupId))
+      const { roots: active, rootBySeat } = conversationIndex(seats, groups)
       const available = active.filter((seat) => seat.workspaceId === workspaceId)
-      const selected = active.find((seat) => seat.id === preferredSeat) ?? available.find((seat) => seat.id === state.seatId)
+      const selected = rootBySeat.get(preferredSeat ?? '') ?? available.find((seat) => seat.id === rootBySeat.get(state.seatId)?.id)
         ?? available[0] ?? (state.seatId && !preferredWorkspace ? active[0] : undefined)
       if (selected) workspaceId = selected.workspaceId
       const transcripts = Object.fromEntries(Object.entries(state.transcripts).filter(([id]) => seats.some((seat) => seat.id === id)))
@@ -857,7 +859,10 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
     onOpen() {
       void checkPreferences()
       flushPreferences()
-      subscribe(store.getState().seatId)
+      const state = store.getState()
+      const root = conversationIndex(state.seats, state.groups).rootBySeat.get(state.seatId)
+      if (root?.id === state.seatId) subscribe(root.id)
+      else if (state.seatId) selectSeat(root?.id ?? '')
       for (const [terminalId, channel] of terminalChannels) {
         ws.send({ type: 'terminal.attach', terminalId })
         channel.onAttach()

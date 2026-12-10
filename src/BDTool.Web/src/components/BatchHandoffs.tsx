@@ -60,13 +60,16 @@ const retryStages: Record<string, string> = { none: '未登记重试', backoff: 
 const phases: Record<string, string> = { first: '第一批执行', parent: '父席位审核', next: '后继派发与执行' }
 
 function FailureInfo({ batch }: { batch: BatchHandoff }) {
-  const failures = batch.firstBatch?.filter(item => item.failedAttemptId || item.retryStage !== 'none') ?? []
+  const failures = batch.firstBatch?.filter(item => item.failedAttemptId || item.retryStage !== 'none' || item.noRetryReason || item.recoveryAction) ?? []
   return <>
     {batch.state === 'paused' && <p>交接暂停阶段：{phases[batch.phase] ?? batch.phase}</p>}
     {failures.map(item => <div key={item.dispatchId}>
       {item.failedAttemptId && <p>故障阶段：{item.failedAttemptId === item.attemptId ? '首批原尝试执行' : item.failedAttemptId === item.effectiveAttemptId ? '首批替代尝试执行' : '首批执行（尝试待核对）'}</p>}
       <p>第一批故障尝试：{item.failedAttemptId || '未取得'} · 重试阶段：{retryStages[item.retryStage] ?? item.retryStage}</p>
       <p>可自动重试：{item.retryable ? '是' : '否'} · 重试责任人：{item.responsibleSeatId}</p>
+      {(item.upstreamHttpStatus || item.upstreamStage) && <p>上游回执：{[item.upstreamHttpStatus && `HTTP ${item.upstreamHttpStatus}`, item.upstreamStage].filter(Boolean).join(' · ')}</p>}
+      {item.noRetryReason && <p>当前不自动重试的依据：{item.noRetryReason}</p>}
+      {item.recoveryAction && <p>恢复动作：{item.recoveryAction}</p>}
       {item.retryStage === 'backoff' && item.retryRequestId && item.nextRetryAt && <p>已登记的重试时间：<time dateTime={item.nextRetryAt}>{item.nextRetryAt}</time></p>}
     </div>)}
   </>
@@ -81,7 +84,7 @@ function SuccessorResult({ item }: { item: BatchHandoff['nextBatch'][number] }) 
   else if (current && (current !== 'passed' || item.finalAcceptanceCurrent === true)) conclusion = taskStatusLabels[current] ?? '状态待核对'
   return <>
     <p>后继执行：{execution ? taskStatusLabels[execution] ?? '状态待核对' : '未取得执行回执'}</p>
-    <p>后继当前最终验收：{conclusion}</p>
+    <p>后继当前最终验收：{execution === 'failed' ? '执行失败，未完成交付' : conclusion}</p>
     {recorded && <p>后继最终验收记录快照：{recorded === 'pending' ? '尚无最终决定' : taskStatusLabels[recorded] ?? '状态待核对'}</p>}
   </>
 }
@@ -187,6 +190,7 @@ export function BatchHandoffs({ workbench, seatId }: { workbench: Workbench; sea
       const detailId = `${id}-detail-${index}`
       return <article key={batch.handoffId}>
         <h4>批次 {index + 1} · 交接：{progress(batch)}</h4>
+        {batch.recoveryOwnerHandoffId && <p>同一逻辑工作的恢复交接：{batch.recoveryOwnerHandoffId}</p>}
         {!open && batch.nextBatch.map(item => <div key={item.requestId}><strong>{item.taskCard.goal}</strong><SuccessorResult item={item} /></div>)}
         {batch.state === 'completed' ? <p>调度已结束 · 后继验收负责人：{batch.reviewerSeatId}（详情核对当前验收）</p> : <p>下一责任人：{owner(batch)}</p>}
         {batch.reason && <p>{batch.state === 'paused' ? '异常原因' : '进展'}：{batch.reason}</p>}

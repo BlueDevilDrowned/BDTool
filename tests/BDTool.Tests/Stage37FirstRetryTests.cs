@@ -21,6 +21,8 @@ public sealed partial class Stage28FormationBindingAndParallelTests
     [InlineData("unknown")]
     [InlineData("output")]
     [InlineData("modelChanged")]
+    [InlineData("logicalDuplicate")]
+    [InlineData("independent")]
     public async Task Stage37_FirstRetry_UsesOneDurableAttempt(string scenario)
     {
         var runtime = BDToolComposition.Create(new BDToolCompositionOptions { ProjectPath = _projectDir, DataRoot = _dataDir,
@@ -41,7 +43,7 @@ public sealed partial class Stage28FormationBindingAndParallelTests
                     Interlocked.Increment(ref parents);
                     await finishParent.Task.WaitAsync(ct);
                 }
-                else if (!body.Contains("sibling-task", StringComparison.Ordinal) && (Interlocked.Increment(ref workers) == 1 || scenario == "exhaust"))
+                else if (!body.Contains("sibling-task", StringComparison.Ordinal) && (Interlocked.Increment(ref workers) == 1 || scenario is "exhaust" or "logicalDuplicate" or "independent"))
                     return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = JsonContent.Create(new { error = new { type = "overloaded_error" } }) };
                 return InspectionCompletion("done");
             }));
@@ -67,10 +69,21 @@ public sealed partial class Stage28FormationBindingAndParallelTests
                     req with { RequestId = "other", Prompt = "sibling-task" }, token));
                 sibling = completed.GetProperty("dispatchId").GetString();
             }
-            var view = gateway.RegisterBatchHandoff(caller, JsonSerializer.SerializeToElement(new { dispatchIds = new[] { original }, nextBatch = new[] { new { requestId = "follow", taskCard = card } } }));
+            var key = scenario == "logicalDuplicate" ? "operation-1" : null;
+            var view = gateway.RegisterBatchHandoff(caller, JsonSerializer.SerializeToElement(new { logicalWorkId = key, dispatchIds = new[] { original }, nextBatch = new[] { new { requestId = "follow", taskCard = card } } }));
             handoff = view.GetProperty("handoffId").GetString()!;
             Assert.True(view.GetProperty("firstBatch")[0].GetProperty("retryStage").GetString() == "backoff", view.GetRawText());
             Assert.True(view.GetProperty("firstBatch")[0].GetProperty("nextRetryAt").GetDateTimeOffset() > DateTimeOffset.UtcNow);
+            if (scenario is "logicalDuplicate" or "independent")
+            {
+                var second = JsonSerializer.Deserialize<JsonElement>(await gateway.HandleSubagentToolFromTurnAsync(caller, req with { RequestId = "distinct" }, token));
+                var args = JsonSerializer.SerializeToElement(new { logicalWorkId = key, dispatchIds = new[] { second.GetProperty("dispatchId").GetString() }, nextBatch = new[] { new { requestId = "distinct-follow", taskCard = card } } });
+                var other = gateway.RegisterBatchHandoff(caller, args);
+                overlapping = other.GetProperty("handoffId").GetString();
+                Assert.Equal(scenario == "logicalDuplicate" ? "none" : "backoff", other.GetProperty("firstBatch")[0].GetProperty("retryStage").GetString());
+                if (key != null) Assert.Equal(handoff, other.GetProperty("recoveryOwnerHandoffId").GetString());
+                Assert.Equal(overlapping, gateway.RegisterBatchHandoff(caller, args).GetProperty("handoffId").GetString());
+            }
             if (sibling != null)
             {
                 var second = gateway.RegisterBatchHandoff(caller, JsonSerializer.SerializeToElement(new { dispatchIds = new[] { original, sibling }, nextBatch = new[] { new { requestId = "follow-other", taskCard = card } } }));
@@ -134,6 +147,8 @@ public sealed partial class Stage28FormationBindingAndParallelTests
                 finishParent.SetResult();
             }
             while (View().GetProperty("state").GetString() is not ("paused" or "completed")) await Task.Delay(20, token);
+            if (scenario == "independent")
+                while (gateway.GetBatchHandoff(caller, overlapping!).GetProperty("state").GetString() != "paused") await Task.Delay(20, token);
             Assert.Equal(scenario == "recover" ? "completed" : "paused", View().GetProperty("state").GetString());
             if (scenario == "modelChanged") Assert.Contains("模型", View().GetProperty("reason").GetString());
             if (scenario == "revoked") Assert.Contains("context__read", View().GetProperty("reason").GetString());
@@ -141,11 +156,20 @@ public sealed partial class Stage28FormationBindingAndParallelTests
         }
         using var restored = CreateTestGateway(runtime, profiles, service);
         await restored.StartAsync();
-        Assert.Equal(scenario switch { "recover" => 3, "exhaust" => 2, _ => 1 }, workers);
+        Assert.Equal(scenario switch { "recover" or "logicalDuplicate" => 3, "independent" => 4, "exhaust" => 2, _ => 1 }, workers);
         Assert.Equal(scenario == "recover" ? 1 : 0, parents);
-        if (overlapping != null)
+        if (scenario == "logicalDuplicate")
         {
-            var other = restored.GetBatchHandoff(caller, overlapping);
+            var other = restored.GetBatchHandoff(caller, overlapping!);
+            Assert.Equal("paused", other.GetProperty("state").GetString());
+            var first = other.GetProperty("firstBatch")[0];
+            Assert.Equal("logical_work_already_registered", first.GetProperty("noRetryReason").GetString());
+            Assert.Contains(handoff, first.GetProperty("recoveryAction").GetString());
+        }
+        if (scenario == "exhaust")
+        {
+            Assert.Equal("budget_exhausted", restored.GetBatchHandoff(caller, handoff).GetProperty("firstBatch")[0].GetProperty("noRetryReason").GetString());
+            var other = restored.GetBatchHandoff(caller, overlapping!);
             Assert.Equal("paused", other.GetProperty("state").GetString());
             var shared = other.GetProperty("firstBatch").EnumerateArray().Single(item => item.GetProperty("dispatchId").GetString() == original);
             Assert.Equal(restored.GetBatchHandoff(caller, handoff).GetProperty("firstBatch")[0].GetProperty("effectiveAttemptId").GetString(), shared.GetProperty("effectiveAttemptId").GetString());

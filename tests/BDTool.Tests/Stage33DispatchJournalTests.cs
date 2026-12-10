@@ -1,3 +1,4 @@
+using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using BDTool.Composition;
@@ -66,6 +67,12 @@ public sealed partial class Stage28FormationBindingAndParallelTests
             target = attempt.GetProperty("seatId").GetString()!;
             var wait = dispatch with { ToolName = "subagent__wait", DispatchId = id, NotifyOnCompletion = true };
             await Task.WhenAll(Enumerable.Range(0, 5).Select(_ => Task.Run(() => gateway.HandleSubagentToolFromTurnAsync(caller, wait, default))));
+            async Task<WorkbenchBackgroundWaitDto[]> ReadWaits(string seatId) =>
+                (await http.GetFromJsonAsync<WorkbenchSeatSubagentsResponseDto>($"/api/v1/seats/{seatId}/subagents", WorkbenchJson.Options, CancellationToken.None))!.BackgroundWaits!;
+            var pendingWake = Assert.Single(await ReadWaits(caller));
+            Assert.Equal("waiting", pendingWake.State);
+            Assert.Equal(id, Assert.Single(pendingWake.DispatchIds));
+            Assert.Empty(await ReadWaits(target));
             if (longRunning)
             {
                 var timeout = await gateway.HandleSubagentToolFromTurnAsync(caller, wait with { NotifyOnCompletion = false, TimeoutSeconds = 1 }, default);
@@ -79,6 +86,9 @@ public sealed partial class Stage28FormationBindingAndParallelTests
             release.TrySetResult();
             await notified.Task.WaitAsync(TimeSpan.FromSeconds(30));
             await WaitForSeatTurnCompletionAsync(http, caller);
+            var delivered = Assert.Single(await ReadWaits(caller));
+            Assert.Equal(pendingWake.WaitId, delivered.WaitId);
+            Assert.Equal("completed", delivered.ParentReceiptState);
         }
 
         // Crash window: worker side effect and terminal receipt exist, but its journal update did not land.

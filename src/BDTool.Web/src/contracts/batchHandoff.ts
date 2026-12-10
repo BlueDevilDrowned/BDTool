@@ -2,6 +2,8 @@ import type { WorkbenchCommandReceipt } from './workbench.v1'
 
 export interface BatchHandoff {
   handoffId: string
+  recoveryOwnerHandoffId?: string | null
+  logicalWorkId?: string | null
   reviewerSeatId: string
   dispatchIds: string[]
   state: string
@@ -18,6 +20,10 @@ export interface BatchHandoff {
     retryRequestId?: string | null
     retryStage: string
     retryable: boolean
+    upstreamHttpStatus?: number | null
+    upstreamStage?: string | null
+    noRetryReason?: string | null
+    recoveryAction?: string | null
     responsibleSeatId: string
     nextRetryAt?: string | null
   }[]
@@ -47,11 +53,12 @@ function optionalText(value: unknown) { return value == null || typeof value ===
 
 export function validBatch(batch: BatchHandoff | null | undefined): boolean {
   return !!batch && typeof batch.handoffId === 'string' && typeof batch.reviewerSeatId === 'string' &&
-    typeof batch.state === 'string' && typeof batch.phase === 'string' && typeof batch.reason === 'string' && optionalText(batch.parentTurnId) &&
+    typeof batch.state === 'string' && typeof batch.phase === 'string' && typeof batch.reason === 'string' && [batch.parentTurnId, batch.logicalWorkId, batch.recoveryOwnerHandoffId].every(optionalText) &&
     Array.isArray(batch.dispatchIds) && batch.dispatchIds.every(id => typeof id === 'string') &&
     (batch.firstBatch == null || Array.isArray(batch.firstBatch) && batch.firstBatch.every(item => item && typeof item.dispatchId === 'string' &&
       typeof item.retryStage === 'string' && typeof item.retryable === 'boolean' && typeof item.responsibleSeatId === 'string' &&
-      [item.attemptId, item.effectiveDispatchId, item.effectiveAttemptId, item.failedAttemptId, item.retryRequestId, item.nextRetryAt].every(optionalText))) &&
+      (item.upstreamHttpStatus == null || Number.isInteger(item.upstreamHttpStatus) && item.upstreamHttpStatus >= 100 && item.upstreamHttpStatus <= 599) &&
+      [item.attemptId, item.effectiveDispatchId, item.effectiveAttemptId, item.failedAttemptId, item.retryRequestId, item.nextRetryAt, item.upstreamStage, item.noRetryReason, item.recoveryAction].every(optionalText))) &&
     (!batch.parentReceipt || (typeof batch.parentReceipt.seatId === 'string' && typeof batch.parentReceipt.state === 'string' && optionalText(batch.parentReceipt.turnId))) &&
     Array.isArray(batch.nextBatch) && batch.nextBatch.every(item => item && typeof item.requestId === 'string' &&
       typeof item.taskCard?.goal === 'string' && typeof item.status === 'string' && [item.dispatchId, item.seatId, item.reason, item.taskId, item.attemptId,

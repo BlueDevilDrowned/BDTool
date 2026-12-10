@@ -7,29 +7,40 @@ public sealed partial class DirectLlmAgentRunner
 {
     internal const string OverloadedBeforeOutput = "provider_overloaded_before_output";
 
-    private sealed class ProviderOverload(bool beforeOutput) : Exception("Model provider reported overload.")
+    private sealed class ProviderHttpFailure(string message, System.Net.HttpStatusCode status) : HttpRequestException(message, null, status);
+
+    private sealed class ProviderStreamFailure(string message, int? status) : InvalidOperationException(message)
     {
-        public bool BeforeOutput { get; } = beforeOutput;
+        public int? Status { get; } = status;
+    }
+
+    private sealed class ProviderOverload(string stage, int? status) : Exception("Model provider reported overload.")
+    {
+        public string Stage { get; } = stage;
+        public int? Status { get; } = status;
     }
 
     // One instance per turn, shared across tool rounds, context recovery and HTTP retries.
     private sealed class ProviderProgress(ModelProviderKind kind)
     {
         public int Requests { get; set; }
+        public int? Status { get; set; }
         private bool _outputPossible;
+        private ProviderOverload OverloadFailure() => new(_outputPossible ? "overload_output_possible" :
+            Requests == 1 ? "overload_before_output" : "overload_after_prior_request", Status);
 
         public void CheckError(JsonElement error)
         {
             static bool Overload(string value) => value is "overloaded_error" or "model_overloaded" or "engine_overloaded" or "server_is_overloaded" or "overloaded";
             if (TryGetString(error, "code", out var code) && Overload(code) || TryGetString(error, "type", out var type) && Overload(type))
-                throw new ProviderOverload(Requests == 1 && !_outputPossible);
+                throw OverloadFailure();
         }
 
         public void CheckStatus(int statusCode)
         {
             // Anthropic documents 529 as overloaded_error. Generic 429/502/503 are ambiguous.
             if (kind == ModelProviderKind.Anthropic && statusCode == 529)
-                throw new ProviderOverload(Requests == 1 && !_outputPossible);
+                throw OverloadFailure();
         }
 
         public void Observe(JsonElement root, string eventName)

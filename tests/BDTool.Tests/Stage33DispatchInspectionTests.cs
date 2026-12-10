@@ -70,6 +70,21 @@ public sealed partial class Stage28FormationBindingAndParallelTests
             var listUrl = $"/api/v1/seats/{caller}/subagents";
             var list = await http.GetFromJsonAsync<JsonElement>(listUrl, token);
             var card = Assert.Single(list.GetProperty("cards").EnumerateArray(), c => c.GetProperty("source").GetString() == "dispatch");
+            var store = ((BDTool.Orchestration.Plugins.IPluginHostContext)gateway).WorkspaceStore;
+            var otherParent = store.SaveSeat(store.FindSeat(caller)! with { Id = "another-parent", ExternalSessionId = "another-session" });
+            var foreignList = $"/api/v1/seats/{otherParent.Id}/subagents";
+            Assert.Empty((await http.GetFromJsonAsync<JsonElement>(foreignList, token)).GetProperty("cards").EnumerateArray());
+            var worker = card.GetProperty("seatId").GetString()!;
+            var inbox = $"/api/v1/seats/{worker}/inbox";
+            var before = await http.GetStringAsync(inbox, token);
+            foreach (var key in new[] { card.GetProperty("id").GetString(), worker, "formation:" + worker })
+            {
+                Assert.Equal(HttpStatusCode.NotFound, (await http.GetAsync($"{foreignList}/{key}", token)).StatusCode);
+                var refused = await http.PostAsJsonAsync($"{foreignList}/{key}/messages", new {
+                    clientRequestId = "foreign-queue", prompt = "unauthorized follow-up", enqueueWhenBusy = true }, token);
+                Assert.Equal(HttpStatusCode.NotFound, refused.StatusCode);
+            }
+            Assert.Equal(before, await http.GetStringAsync(inbox, token));
             detail = listUrl + "/" + card.GetProperty("id").GetString();
             taskId = dispatch.GetProperty("taskId").GetString()!;
             attemptId = dispatch.GetProperty("attemptId").GetString()!;

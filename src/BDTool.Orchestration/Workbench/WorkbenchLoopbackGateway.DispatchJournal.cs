@@ -104,6 +104,7 @@ public sealed partial class WorkbenchLoopbackGateway
                 }
                 _subagentDispatches[record.DispatchId] = record;
             }
+            RestoreLegacySeatOwnersLocked();
             foreach (var path in Directory.GetFiles(DispatchDirectory, "wait-*.json"))
             {
                 var wait = ReadJournalEntry<BackgroundWait>(path, w => w.Id == Path.GetFileNameWithoutExtension(path) && !string.IsNullOrWhiteSpace(w.CallerSeatId) &&
@@ -149,6 +150,20 @@ public sealed partial class WorkbenchLoopbackGateway
     {
         WriteDispatchFile(wait.Id, wait);
         _backgroundWaits[wait.Id] = wait;
+    }
+
+    private WorkbenchBackgroundWaitDto[] ReadBackgroundWaits(string callerSeatId)
+    {
+        lock (_seatGate)
+        {
+            return _backgroundWaits.Values.Where(wait => wait.CallerSeatId == callerSeatId && wait.State != "suppressed")
+                .Select(wait =>
+                {
+                    var receipt = _store.FindReceipt(callerSeatId, wait.Id);
+                    var state = receipt?.SeatId == callerSeatId && receipt.ClientRequestId == wait.Id ? receipt.State : null;
+                    return new WorkbenchBackgroundWaitDto(wait.Id, callerSeatId, wait.DispatchIds, wait.State, state);
+                }).ToArray();
+        }
     }
 
     private void ResumeSubagentWaitsLocked()

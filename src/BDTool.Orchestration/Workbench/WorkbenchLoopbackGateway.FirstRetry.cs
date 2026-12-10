@@ -60,11 +60,38 @@ public sealed partial class WorkbenchLoopbackGateway
             catch (Exception) { stage = "paused"; }
         }
         var effective = retry == null ? original : replacement;
+        var failed = replacement?.Snapshot().State == "failed" ? replacement : original?.Snapshot().State == "failed" ? original : null;
+        var receipt = failed == null ? null : _store.FindReceipt(failed.TargetSeatId, failed.DispatchId);
+        if (failed == null || receipt?.State != "failed" || receipt.TurnId != failed.TurnId || receipt.SeatId != failed.TargetSeatId || receipt.ClientRequestId != failed.DispatchId) receipt = null;
+        var upstreamStage = receipt?.UpstreamStage switch
+        {
+            "overload_before_output" or "overload_output_possible" or "overload_after_prior_request" or "http_error" or "stream_error" => receipt.UpstreamStage,
+            _ => null
+        };
+        var (noRetryReason, recoveryAction) = RetryGuidance(batch, original, replacement, stage, upstreamStage);
         return (object)new { dispatchId = id, attemptId = original?.AttemptId, effectiveDispatchId = effective?.DispatchId, effectiveAttemptId = effective?.AttemptId,
-            failedAttemptId = replacement?.Snapshot().State == "failed" ? replacement.AttemptId : original?.Snapshot().State == "failed" ? original.AttemptId : null,
+            failedAttemptId = failed?.AttemptId, upstreamStage, upstreamHttpStatus = receipt?.UpstreamHttpStatus is >= 100 and <= 599 ? receipt.UpstreamHttpStatus : null,
+            noRetryReason, recoveryAction,
             retryRequestId = retry == null ? null : RetryKey(id), retryStage = stage, retryable = stage == "backoff", responsibleSeatId = batch.ReviewerSeatId,
             nextRetryAt = stage == "backoff" ? retry?.Due : null };
     }).ToArray();
+
+    private static (string? Reason, string? Action) RetryGuidance(BatchHandoff batch, SubagentDispatchRecord? original,
+        SubagentDispatchRecord? replacement, string stage, string? upstreamStage)
+    {
+        const string inspect = "由父席位核对失败尝试、回执和已有产出；确认没有运行中或已登记的恢复任务后，才考虑另行派发已授权的只读任务。";
+        if (batch.RecoveryOwnerHandoffId != null) return ("logical_work_already_registered", "查看负责恢复的交接：" + batch.RecoveryOwnerHandoffId);
+        if (replacement?.Snapshot().State == "failed") return ("budget_exhausted", inspect);
+        if (stage is "claimed" or "running" or "backoff") return (null, "等待已登记的替代尝试，按 retryRequestId 核对进度。");
+        if (stage == "completed" || original?.Snapshot().State is "running" or "completed") return (null, null);
+        if (stage == "paused") return ("retry_paused", "核对交接 reason、登记的重试请求及实际派发回执。" + inspect);
+        if (original?.Snapshot().State != "failed") return ("attempt_unconfirmed", inspect);
+        if (upstreamStage == "overload_output_possible") return ("output_or_usage_possible", inspect);
+        if (upstreamStage == "overload_after_prior_request") return ("prior_provider_request", inspect);
+        if (!original.ProviderOverloadedBeforeExecution) return ("no_verified_pre_output_overload", inspect);
+        return batch.State == "paused" ? ("handoff_paused", "核对交接 reason、模型与只读授权。" + inspect) :
+            ("awaiting_registration", "等待网关核对第一批前序尝试和只读授权。");
+    }
 
     private static void CheckRetryModel(SubagentDispatchRecord original, string? profile, string? model)
     {
@@ -108,7 +135,7 @@ public sealed partial class WorkbenchLoopbackGateway
                 return true;
             }
             if (retry?.Claimed == true) throw Conflict("重试已认领但派发回执缺失，不重放：" + id);
-            if (original.Snapshot().State != "failed" || !original.ProviderOverloadedBeforeExecution) throw Conflict($"第一批 {id}: {original.Snapshot().State} {original.Snapshot().Error}");
+            if (original.Snapshot().State != "failed" || !original.ProviderOverloadedBeforeExecution) throw Conflict($"第一批 {id}: {original.Snapshot().State}，未确认首次请求在无输出时发生结构化过载。");
             CheckRetryAuthority(batch, original);
             var replacementId = RetryDispatchId(original);
             if (_unreadableDispatchFiles.Contains(replacementId) || _subagentDispatches.ContainsKey(replacementId) ||

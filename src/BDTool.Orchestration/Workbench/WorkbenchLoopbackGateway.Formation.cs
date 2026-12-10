@@ -40,46 +40,28 @@ public sealed partial class WorkbenchLoopbackGateway
             seat = RequireSeat(seatId);
             group = _store.FindGroup(seat.GroupId);
             workspace = _store.FindWorkspace(seat.WorkspaceId);
-            groupSeats = group is not null ? _store.ListSeats(group.Id) : [];
+            groupSeats = group is not null && string.Equals(group.Kind, "formation", StringComparison.OrdinalIgnoreCase) && group.WorkspaceId == seat.WorkspaceId && seat.OwnerSeatId is null
+                ? _store.ListSeats(group.Id).Where(s => s.WorkspaceId == seat.WorkspaceId && s.OwnerSeatId is null).ToList() : [];
             activeTurnsSnapshot = new Dictionary<string, ActiveTurn>(_activeTurns, StringComparer.Ordinal);
         }
 
         var services = workspace is not null ? ResolveWorkspaceServices(workspace.Id) : null;
-        var formationRunId = group?.FormationRunId;
+        var formationRunId = groupSeats.Count > 0 ? group?.FormationRunId : null;
         FormationData? formation = null;
 
-        if (services is not null)
+        if (services is not null && !string.IsNullOrWhiteSpace(formationRunId))
         {
-            if (!string.IsNullOrWhiteSpace(formationRunId))
+            var res = await services.Formation.GetFormationAsync(formationRunId, includeReceipts: false, cancellationToken).ConfigureAwait(false);
+            if (res.Status == OperationStatus.Completed && FindMatchingFormationSeat(res.Data, seat.FormationMemberId, seat.Id) is not null)
             {
-                var res = await services.Formation.GetFormationAsync(formationRunId, includeReceipts: false, cancellationToken).ConfigureAwait(false);
-                if (res.Status == OperationStatus.Completed)
-                {
-                    formation = res.Data;
-                }
-            }
-            else
-            {
-                var listRes = await services.Formation.ListFormationsAsync(cancellationToken).ConfigureAwait(false);
-                var activeSummary = listRes.Data.Formations
-                    .FirstOrDefault(f => string.Equals(f.Status, FormationStatuses.InProgress, StringComparison.OrdinalIgnoreCase))
-                    ?? listRes.Data.Formations.FirstOrDefault();
-                if (activeSummary is not null)
-                {
-                    var res = await services.Formation.GetFormationAsync(activeSummary.Id, includeReceipts: false, cancellationToken).ConfigureAwait(false);
-                    if (res.Status == OperationStatus.Completed)
-                    {
-                        formation = res.Data;
-                        formationRunId = formation.Id;
-                    }
-                }
+                formation = res.Data;
             }
         }
 
         var activeLeases = new List<WorkspaceLeaseEntry>();
         ActivityReviewEvidence activityEvidence = new();
         var gitChangedFiles = new List<string>();
-        if (workspace is not null && Directory.Exists(workspace.RootPath))
+        if (formation is not null && workspace is not null && Directory.Exists(workspace.RootPath))
         {
             var leaseRes = await _leaseService.ExecuteAsync(new WorkspaceLeaseRequest
             {
@@ -89,23 +71,17 @@ public sealed partial class WorkbenchLoopbackGateway
             }, cancellationToken).ConfigureAwait(false);
             activeLeases = leaseRes.Leases;
 
-            if (formation is not null || string.Equals(group?.Kind, "formation", StringComparison.OrdinalIgnoreCase))
+            activityEvidence = await FormationCollaborationTraceBuilder.ReadRecentActivityEvidenceAsync(workspace.RootPath, 15, cancellationToken).ConfigureAwait(false);
+            if (workspace.IsGitRepository)
             {
-                activityEvidence = await FormationCollaborationTraceBuilder.ReadRecentActivityEvidenceAsync(
-                    workspace.RootPath,
-                    15,
-                    cancellationToken).ConfigureAwait(false);
-                if (workspace.IsGitRepository)
+                try
                 {
-                    try
-                    {
-                        var gitSnapshot = await _git.GetStatusAsync(workspace, cancellationToken).ConfigureAwait(false);
-                        gitChangedFiles = gitSnapshot.Files.Select(f => f.Path).ToList();
-                    }
-                    catch
-                    {
-                        // 忽略 Git 读取异常，避免影响编队视图轮询。
-                    }
+                    var gitSnapshot = await _git.GetStatusAsync(workspace, cancellationToken).ConfigureAwait(false);
+                    gitChangedFiles = gitSnapshot.Files.Select(f => f.Path).ToList();
+                }
+                catch
+                {
+                    // 忽略 Git 读取异常，避免影响编队视图轮询。
                 }
             }
         }
@@ -117,10 +93,8 @@ public sealed partial class WorkbenchLoopbackGateway
         {
             var isRunning = activeTurnsSnapshot.ContainsKey(peer.Id) || peer.Running;
             var matchedFormationSeat = FindMatchingFormationSeat(formation, peer.FormationMemberId, peer.Id);
-            if (matchedFormationSeat is not null)
-            {
-                coveredFormationSeatIds.Add(matchedFormationSeat.Id);
-            }
+            if (matchedFormationSeat is null) continue;
+            coveredFormationSeatIds.Add(matchedFormationSeat.Id);
 
             var role = matchedFormationSeat?.Role.ToLowerInvariant()
                 ?? peer.FormationMemberId?.Split(':', '-')[0].ToLowerInvariant()
@@ -194,7 +168,8 @@ public sealed partial class WorkbenchLoopbackGateway
 
                 var role = fSeat.Role.ToLowerInvariant();
                 var matchedTask = FindMatchingTask(formation, fSeat.Id, null, null, fSeat.ActiveTaskId);
-                var linkedSeat = FindLinkedWorkbenchSeat(groupSeats, fSeat);
+                var linkedSeat = groupSeats.FirstOrDefault(s => FindMatchingFormationSeat(formation, s.FormationMemberId, s.Id)?.Id == fSeat.Id);
+                if (linkedSeat is null && !string.IsNullOrWhiteSpace(fSeat.SessionId)) continue;
                 if (linkedSeat is not null && cards.Any(c => string.Equals(c.SeatId, linkedSeat.Id, StringComparison.Ordinal)))
                 {
                     continue;
@@ -258,7 +233,7 @@ public sealed partial class WorkbenchLoopbackGateway
             : new List<FormationCollaborationEvent>();
 
         FormationReviewBundleData? reviewBundle = null;
-        if (formation is not null || string.Equals(group?.Kind, "formation", StringComparison.OrdinalIgnoreCase))
+        if (formation is not null)
         {
             reviewBundle = BuildLightweightReviewBundle(formation, trace, activeLeases, activityEvidence, gitChangedFiles);
         }
@@ -270,17 +245,23 @@ public sealed partial class WorkbenchLoopbackGateway
             TotalCount: cards.Count,
             Cards: cards,
             UpdatedAt: DateTimeOffset.UtcNow,
-            FormationRunId: formationRunId,
-            FormationObjective: formation?.Objective ?? group?.Title,
+            FormationRunId: formation?.Id,
+            FormationObjective: formation?.Objective,
             FormationStatus: formation?.Status ?? (group?.Archived == true ? FormationStatuses.Archived : null),
             CollaborationTrace: trace,
             ActiveLeases: activeLeases,
             ReviewBundle: reviewBundle,
-            CanDispatch: CanDispatchWebTask(seat, group));
+            CanDispatch: CanDispatchWebTask(seat, group),
+            BackgroundWaits: ReadBackgroundWaits(seat.Id));
     }
 
     private static bool CanDispatchWebTask(WorkbenchSeatSessionDto seat, WorkbenchThreadGroupDto? group) =>
         !seat.Archived && group is { Archived: false };
+
+    private WorkbenchSeatSubagentCardDto? FindInspectionCard(WorkbenchSeatSubagentsResponseDto snapshot, string id) =>
+        snapshot.Cards.FirstOrDefault(c => c.Id == id || c.SeatId == id) ??
+        snapshot.Cards.FirstOrDefault(c => c.Source == "formation" && c.SeatId is not null &&
+            _store.FindSeat(c.SeatId)?.FormationMemberId is { } member && id == "formation:" + member);
 
     private async Task<JsonElement> DispatchWebTaskAsync(string seatId, JsonElement body, CancellationToken token)
     {
@@ -305,9 +286,7 @@ public sealed partial class WorkbenchLoopbackGateway
         CancellationToken cancellationToken)
     {
         var snapshot = await ReadSeatSubagentsAsync(seatId, cancellationToken).ConfigureAwait(false);
-        var card = snapshot.Cards.FirstOrDefault(c =>
-            string.Equals(c.Id, subagentId, StringComparison.Ordinal) ||
-            string.Equals(c.SeatId, subagentId, StringComparison.Ordinal));
+        var card = FindInspectionCard(snapshot, subagentId);
         if (card is null)
         {
             throw NotFound("子智能体或编队成员不存在");
@@ -318,6 +297,7 @@ public sealed partial class WorkbenchLoopbackGateway
             card = RecheckReviewCard(card, RequireWorkspace(RequireSeat(seatId).WorkspaceId).RootPath, cancellationToken);
         if (!string.IsNullOrWhiteSpace(card.SeatId))
         {
+            EnsureSubagentSeatTarget(seatId, card, snapshot.FormationRunId);
             items = _store.ListItems(card.SeatId);
             if (card.DispatchId is not null) items.RemoveAll(item => item.TurnId != card.TurnId);
         }
@@ -393,9 +373,7 @@ public sealed partial class WorkbenchLoopbackGateway
         CancellationToken cancellationToken)
     {
         var snapshot = await ReadSeatSubagentsAsync(seatId, cancellationToken).ConfigureAwait(false);
-        var card = snapshot.Cards.FirstOrDefault(c =>
-            string.Equals(c.Id, subagentId, StringComparison.Ordinal) ||
-            string.Equals(c.SeatId, subagentId, StringComparison.Ordinal));
+        var card = FindInspectionCard(snapshot, subagentId);
         if (card is null)
         {
             throw NotFound("子智能体或编队成员不存在");
@@ -406,6 +384,9 @@ public sealed partial class WorkbenchLoopbackGateway
             var existing = _store.FindSeat(card.SeatId);
             if (existing is not null)
             {
+                EnsureSubagentSeatTarget(seatId, card, snapshot.FormationRunId);
+                if (card.DispatchId is not null && existing.OwnerSeatId != seatId)
+                    throw Conflict("旧派发仅可查看本次尝试的上下文");
                 return new
                 {
                     group = _store.FindGroup(existing.GroupId),
@@ -423,21 +404,9 @@ public sealed partial class WorkbenchLoopbackGateway
             hostSeat = RequireSeat(seatId);
             group = _store.FindGroup(hostSeat.GroupId);
             workspace = RequireWorkspace(hostSeat.WorkspaceId);
-            if (group is null || !string.Equals(group.Kind, "formation", StringComparison.OrdinalIgnoreCase))
-            {
-                var runId = snapshot.FormationRunId ?? ("fmt-" + Guid.NewGuid().ToString("N")[..8]);
-                var now = DateTimeOffset.UtcNow;
-                group = new WorkbenchThreadGroupDto(
-                    "grp-" + runId,
-                    workspace.Id,
-                    "formation",
-                    snapshot.FormationObjective ?? card.Title,
-                    runId,
-                    false,
-                    now,
-                    now);
-                _store.SaveGroup(group);
-            }
+            if (group is null || group.WorkspaceId != workspace.Id ||
+                card.Source != "native" && (card.Source != "formation" || snapshot.FormationRunId is null || group.FormationRunId != snapshot.FormationRunId))
+                throw NotFound("子智能体或编队成员不存在");
         }
 
         var backendId = !string.IsNullOrWhiteSpace(card.InstanceId)
@@ -471,7 +440,7 @@ public sealed partial class WorkbenchLoopbackGateway
             false,
             0,
             tsNow,
-            tsNow);
+            tsNow, OwnerSeatId: card.Source == "native" ? seatId : null);
 
         lock (_seatGate)
         {
@@ -528,9 +497,7 @@ public sealed partial class WorkbenchLoopbackGateway
         CancellationToken cancellationToken)
     {
         var snapshot = await ReadSeatSubagentsAsync(seatId, cancellationToken).ConfigureAwait(false);
-        var card = snapshot.Cards.FirstOrDefault(c =>
-            string.Equals(c.Id, subagentId, StringComparison.Ordinal) ||
-            string.Equals(c.SeatId, subagentId, StringComparison.Ordinal));
+        var card = FindInspectionCard(snapshot, subagentId);
         if (card is null)
         {
             throw NotFound("子智能体或编队成员不存在");
@@ -544,13 +511,43 @@ public sealed partial class WorkbenchLoopbackGateway
         {
             await EnsureSubagentSeatSessionAsync(seatId, subagentId, cancellationToken).ConfigureAwait(false);
             var after = await ReadSeatSubagentsAsync(seatId, cancellationToken).ConfigureAwait(false);
-            targetSeatId = after.Cards.FirstOrDefault(c =>
-                string.Equals(c.Id, subagentId, StringComparison.Ordinal) ||
-                string.Equals(c.SeatId, subagentId, StringComparison.Ordinal))?.SeatId
+            targetSeatId = FindInspectionCard(after, subagentId)?.SeatId
                 ?? throw Conflict("无法为该子智能体创建对话席位");
         }
 
-        return QueueMessage(targetSeatId, body);
+        lock (_seatGate)
+        {
+            EnsureSubagentSeatTarget(seatId, card with { SeatId = targetSeatId }, snapshot.FormationRunId);
+            return QueueMessage(targetSeatId, body);
+        }
+    }
+
+    private void EnsureSubagentSeatTarget(string callerSeatId, WorkbenchSeatSubagentCardDto card, string? formationRunId)
+    {
+        if (string.IsNullOrWhiteSpace(card.SeatId))
+            throw Conflict("子智能体尚未绑定可写入的执行席位");
+
+        lock (_seatGate)
+        {
+            var caller = RequireSeat(callerSeatId);
+            var target = _store.FindSeat(card.SeatId);
+            if (target is null || target.WorkspaceId != caller.WorkspaceId)
+                throw NotFound("子智能体不属于当前对话");
+
+            if (card.Source == "dispatch")
+            {
+                if (card.CallerSeatId != callerSeatId || !_subagentDispatches.TryGetValue(card.DispatchId ?? string.Empty, out var dispatch) ||
+                    dispatch.WorkspaceId != caller.WorkspaceId || dispatch.CallerSeatId != callerSeatId || dispatch.TargetSeatId != target.Id || dispatch.TurnId != card.TurnId)
+                    throw NotFound("派发记录不属于当前对话");
+                return;
+            }
+
+            if (card.Source == "native" && target.OwnerSeatId == caller.Id && target.FormationMemberId == card.Id) return;
+            if (card.Source != "formation" || string.IsNullOrWhiteSpace(formationRunId) ||
+                caller.OwnerSeatId is not null || target.OwnerSeatId is not null || target.GroupId != caller.GroupId ||
+                _store.FindGroup(caller.GroupId)?.FormationRunId != formationRunId)
+                throw NotFound("编队成员不属于当前对话");
+        }
     }
 
     private Task AwaitTurnStartBarrierAsync(string seatId, CancellationToken cancellationToken)
@@ -580,6 +577,18 @@ public sealed partial class WorkbenchLoopbackGateway
         string? parentTurnId = null)
     {
         ArgumentNullException.ThrowIfNull(req);
+        if (workspaceId is not null || parentTurnId is not null || DirectLlmAgentRunner.IsSeatTool(req.ToolName))
+        {
+            lock (_seatGate)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (workspaceId != RequireSeat(callerSeatId).WorkspaceId || parentTurnId is null ||
+                    !_activeTurns.TryGetValue(callerSeatId, out var active) || active.TurnId != parentTurnId || active.Token.IsCancellationRequested)
+                    throw new ApiError(403, "active_parent_required", "需要当前对话的活动父轮");
+                if (req.ToolName == DirectLlmAgentRunner.ListSeatsTool) return OwnedSeatRoster(callerSeatId).GetRawText();
+                if (req.ToolName == DirectLlmAgentRunner.CollapseSeatTool) return CollapseOwnedSeatLocked(callerSeatId, req.SeatId);
+            }
+        }
         if (DirectLlmAgentRunner.IsHandoffTool(req.ToolName))
         {
             string inspectId;
@@ -600,8 +609,9 @@ public sealed partial class WorkbenchLoopbackGateway
         }
         if (req.ToolName != "subagent__dispatch")
         {
-            var requested = (req.DispatchIds ?? []).Append(req.DispatchId ?? string.Empty);
-            if (requested.Any(id => _subagentDispatches.TryGetValue(id.Trim(), out var r) && r.CallerSeatId != callerSeatId))
+            var requested = (req.DispatchIds ?? []).Append(req.DispatchId ?? string.Empty).Where(id => !string.IsNullOrWhiteSpace(id));
+            if (requested.Any(id => !_subagentDispatches.TryGetValue(id.Trim(), out var r)
+                    ? !_unreadableDispatchFiles.Contains(id.Trim()) : r.CallerSeatId != callerSeatId))
                 return JsonSerializer.Serialize(new { status = "not_found", error = "派发记录不属于当前席位" });
         }
 
@@ -655,7 +665,7 @@ public sealed partial class WorkbenchLoopbackGateway
         string? taskId,
         bool isAsync,
         CancellationToken cancellationToken, string? requestKey = null, string? callId = null,
-        string? model = null, bool freshContext = false, string? taskCardJson = null, string? reworkOfDispatchId = null, string? handoffId = null, Action? checkAdmission = null,
+        string? model = null, bool freshContext = true, string? taskCardJson = null, string? reworkOfDispatchId = null, string? handoffId = null, Action? checkAdmission = null,
         string? approvedParentTurnId = null)
     {
         if (string.IsNullOrWhiteSpace(prompt))
@@ -676,11 +686,21 @@ public sealed partial class WorkbenchLoopbackGateway
         var trimmedTaskId = string.IsNullOrWhiteSpace(taskId) ? null : taskId.Trim();
         if (!freshContext && trimmedFormationId is null && trimmedTaskId is not null)
         {
-            var existing = _subagentDispatches.Values.FirstOrDefault(r => r.CallerSeatId == callerSeatId &&
-                r.FormationId is null && r.TaskId == trimmedTaskId);
-            if (existing is null) return JsonSerializer.Serialize(new { status = "not_found", taskId = trimmedTaskId });
+            var existing = _subagentDispatches.Values.Where(r => r.CallerSeatId == callerSeatId &&
+                r.FormationId is null && r.TaskId == trimmedTaskId && (string.IsNullOrWhiteSpace(requestedSeatId) || requestedSeatId == r.TargetSeatId))
+                .OrderByDescending(r => r.StartedAtUtc).FirstOrDefault();
+            if (existing is null || !CanResumeOwnedTask(existing)) return JsonSerializer.Serialize(new { status = "not_found", taskId = trimmedTaskId });
             return SerializeDispatchSnapshot(existing, true);
         }
+        if (!freshContext && reworkOfDispatchId is null && trimmedFormationId is not null && trimmedTaskId is not null)
+        {
+            var original = _subagentDispatches.Values.Where(r => r.CallerSeatId == callerSeatId && r.FormationId == trimmedFormationId &&
+                r.TaskId == trimmedTaskId && (string.IsNullOrWhiteSpace(requestedSeatId) || r.TargetSeatId == requestedSeatId))
+                .OrderByDescending(r => r.StartedAtUtc).FirstOrDefault();
+            if (original is not null && CanResumeOwnedTask(original)) return SerializeDispatchSnapshot(original, true);
+        }
+        if (!freshContext && reworkOfDispatchId is null)
+            return JsonSerializer.Serialize(new { status = "failed", error = "复用执行会话需要本对话原任务的派发记录" });
         if ((trimmedFormationId is null) != (trimmedTaskId is null))
         {
             return JsonSerializer.Serialize(new
@@ -716,6 +736,8 @@ public sealed partial class WorkbenchLoopbackGateway
                 predecessor.CallerSeatId != callerSeatId || predecessor.TargetSeatId != requestedSeatId || predecessor.FormationId != trimmedFormationId ||
                 !(predecessor.Snapshot().State is "completed" or "cancelled" || handoffId != null && predecessor.ProviderOverloadedBeforeExecution && predecessor.Snapshot().State == "failed")))
                 throw Conflict("原尝试尚不可续办");
+            if (!freshContext && predecessor is not null && !CanResumeOwnedTask(predecessor))
+                throw Conflict("执行会话不专属于当前对话及原任务，不能复用");
             WorkbenchSeatSessionDto callerSeat;
             lock (_seatGate)
             {
@@ -788,11 +810,16 @@ public sealed partial class WorkbenchLoopbackGateway
             string Permission(WorkbenchSeatSessionDto seat) => targetTask?.Workspace.Access == "read" ? "ask" :
                 NarrowDispatchPermission(callerSeat.PermissionMode, seat.PermissionMode, taskCardJson);
             var handoffPolicySeats = new HashSet<string>(StringComparer.Ordinal);
+            string? writePolicySeat = null;
             void CheckSeat(WorkbenchSeatSessionDto seat)
             {
                 if (scope is null) return;
                 var rules = MergePermissionRules(seat.Id);
-                if (handoffId is null) scope.CheckPermissions(WorkbenchWorkspaceStore.MapWireToPermission(Permission(seat)), rules);
+                if (handoffId is null)
+                {
+                    scope.CheckPermissions(WorkbenchWorkspaceStore.MapWireToPermission(Permission(seat)), rules);
+                    if (scope.AllowsTool("workspace__apply")) writePolicySeat = seat.Id;
+                }
                 else
                 {
                     scope.CheckHandoffPermissions(rules);
@@ -800,15 +827,17 @@ public sealed partial class WorkbenchLoopbackGateway
                 }
             }
             CheckSeat(callerSeat);
+            var selectedExisting = false;
             targetSeat = await ResolveOrCreateSubagentTargetSeatAsync(
                 callerSeatId,
                 effectiveRequestedSeatId,
                 effectiveRole,
                 targetExecutorSeat,
-                cancellationToken, freshContext || (callId is null && string.IsNullOrWhiteSpace(requestedSeatId)), CheckSeat, Permission).ConfigureAwait(false);
+                cancellationToken, freshContext || (callId is null && string.IsNullOrWhiteSpace(requestedSeatId)), CheckSeat, Permission,
+                scope?.AllowsTool("workspace__apply") == true, () => selectedExisting = true).ConfigureAwait(false);
 
 
-            if (freshContext && !string.IsNullOrWhiteSpace(requestedSeatId) && targetSeat.Id != callerSeatId)
+            if (freshContext && selectedExisting && targetSeat.Id != callerSeatId)
             {
                 // The selected seat supplies its backend/model policy, never its transcript or linked contexts.
                 var backend = WorkbenchWorkspaceStore.MapWireToBackend(targetSeat.Provider, targetSeat.InstanceId);
@@ -819,9 +848,9 @@ public sealed partial class WorkbenchLoopbackGateway
                 lock (_seatGate)
                 {
                     var events = new List<WorkbenchEventEnvelopeDto>();
-                    targetSeat = AppendSeatLocked(targetSeat with { Id = session.SessionId, ExternalSessionId = session.SessionId,
+                    targetSeat = AppendSeatLocked(targetSeat with { Id = session.SessionId, ExternalSessionId = session.SessionId, GroupId = callerSeat.GroupId,
                         Model = model ?? targetSeat.Model, PermissionMode = Permission(targetSeat), Running = false, ActiveTurnId = null, LinkedContexts = null, LastSeq = 0,
-                        CreatedAt = now, UpdatedAt = now, Archived = false }, events);
+                        CreatedAt = now, UpdatedAt = now, Archived = false, OwnerSeatId = callerSeatId, Collapsed = false }, events);
                     PublishEvents(events);
                 }
             }
@@ -913,6 +942,12 @@ public sealed partial class WorkbenchLoopbackGateway
                     return bound.CallerSeatId == callerSeatId ? SerializeDispatchSnapshot(bound, true) :
                         JsonSerializer.Serialize(new { status = "failed", error = "编队任务已由其他席位派发" });
                 if (_activeTurns.ContainsKey(targetSeat.Id)) throw Conflict("当前席位正在执行上一轮对话");
+                if (RequireSeat(targetSeat.Id) is { Collapsed: true } reopened)
+                {
+                    var events = new List<WorkbenchEventEnvelopeDto>();
+                    AppendSeatLocked(reopened with { Collapsed = false }, events);
+                    PublishEvents(events);
+                }
                 var parent = _subagentDispatches.Values.FirstOrDefault(r => r.TargetSeatId == callerSeatId && r.TurnId == parentTurnId);
                 record = new(dispatchId, callerSeatId, targetSeat.Id, targetSessionId, turnId, effectiveRole, model ?? targetSeat.Model,
                     trimmedFormationId, predecessor?.TaskId ?? trimmedTaskId ?? "task-" + dispatchId[5..], "attempt-" + dispatchId[5..], startedAtUtc)
@@ -920,7 +955,8 @@ public sealed partial class WorkbenchLoopbackGateway
                     WorkspaceId = callerSeat.WorkspaceId, ParentTurnId = parentTurnId ?? predecessor?.ParentTurnId,
                     ParentTaskId = parent?.TaskId ?? predecessor?.ParentTaskId, PreviousAttemptId = predecessor?.AttemptId,
                     RequestKey = key, Fingerprint = fingerprint, TaskCardJson = taskCardJson, Prompt = prompt,
-                    HandoffPolicySeats = handoffId is null ? null : handoffPolicySeats.Append(targetSeat.Id).Distinct().ToArray()
+                    HandoffPolicySeats = handoffId is null ? null : handoffPolicySeats.Append(targetSeat.Id).Distinct().ToArray(),
+                    WritePolicySeat = writePolicySeat
                 };
                 SaveDispatch(record);
                 _subagentDispatches[dispatchId] = record;
@@ -1002,13 +1038,15 @@ public sealed partial class WorkbenchLoopbackGateway
         }
         catch (DispatchReadScope.CapabilityMismatch ex)
         {
-            return JsonSerializer.Serialize(new { status = "failed", dispatchId, errorCode = "TASK_CAPABILITY_UNSUPPORTED", error = ex.Message }, WorkbenchJson.Options);
+            return JsonSerializer.Serialize(new { status = "failed", dispatchId, errorCode = "TASK_CAPABILITY_UNSUPPORTED",
+                selectedBackend = AgentWorkbenchService.DirectModelBackendId, missingCapability = ex.Capability, reason = ex.Reason, error = ex.Message }, WorkbenchJson.Options);
         }
         catch (DispatchBackendMismatch ex)
         {
             return JsonSerializer.Serialize(new { status = "failed", dispatchId, seatId = ex.SeatId,
                 formationId = trimmedFormationId, taskId = trimmedTaskId, errorCode = "TASK_SCOPE_UNSUPPORTED",
                 selectedBackend = ex.Backend, requiredBackend = AgentWorkbenchService.DirectModelBackendId,
+                missingCapability = ex.MissingCapability, reason = ex.Message,
                 availableSeatIds = ex.Options, error = ex.Message }, WorkbenchJson.Options);
         }
         catch (Exception ex)
@@ -1467,13 +1505,14 @@ public sealed partial class WorkbenchLoopbackGateway
         }, WorkbenchJson.Options);
     }
 
-    private sealed class DispatchBackendMismatch(string seatId, string backend, string[] options) : Exception(
+    private sealed class DispatchBackendMismatch(string seatId, string backend, string[] options, string missingCapability) : Exception(
         $"TASK_SCOPE_UNSUPPORTED: 席位 {seatId} 的后端为 {backend}；subagent__dispatch 要求 direct-model。" +
         (options.Length == 0 ? "当前工作区没有空闲的兼容席位，请创建 Direct 模型席位。" : "可选 Direct 席位：" + string.Join("、", options)))
     {
         public string SeatId => seatId;
         public string Backend => backend;
         public string[] Options => options;
+        public string MissingCapability => missingCapability;
     }
 
     private async Task<WorkbenchSeatSessionDto> ResolveOrCreateSubagentTargetSeatAsync(
@@ -1481,12 +1520,12 @@ public sealed partial class WorkbenchLoopbackGateway
         string requestedSeatId,
         string? role,
         FormationSeatData? formationSeat,
-        CancellationToken cancellationToken, bool freshContext, Action<WorkbenchSeatSessionDto> checkSeat, Func<WorkbenchSeatSessionDto, string> permissionFor)
+        CancellationToken cancellationToken, bool freshContext, Action<WorkbenchSeatSessionDto> checkSeat, Func<WorkbenchSeatSessionDto, string> permissionFor,
+        bool needsWrite, Action selectedExisting)
     {
         WorkbenchSeatSessionDto callerSeat;
         WorkbenchThreadGroupDto? group;
         WorkbenchWorkspaceDto workspace;
-        List<WorkbenchSeatSessionDto> groupSeats;
         List<WorkbenchSeatSessionDto> workspaceSeats;
         HashSet<string> runningSeatIds;
 
@@ -1495,7 +1534,6 @@ public sealed partial class WorkbenchLoopbackGateway
             callerSeat = RequireSeat(callerSeatId);
             group = _store.FindGroup(callerSeat.GroupId);
             workspace = RequireWorkspace(callerSeat.WorkspaceId);
-            groupSeats = group is not null ? _store.ListSeats(group.Id) : [];
             workspaceSeats = _store.ListSeats()
                 .Where(s => string.Equals(s.WorkspaceId, workspace.Id, StringComparison.Ordinal))
                 .ToList();
@@ -1505,54 +1543,48 @@ public sealed partial class WorkbenchLoopbackGateway
         var trimmedRequested = requestedSeatId?.Trim() ?? string.Empty;
         var trimmedRole = string.IsNullOrWhiteSpace(role) ? null : role.Trim();
         static string Backend(WorkbenchSeatSessionDto seat) => WorkbenchWorkspaceStore.MapWireToBackend(seat.Provider, seat.InstanceId);
-        var compatibleSeats = workspaceSeats.Where(s => s.Id != callerSeatId && !s.Archived && !s.Running &&
+        var compatibleSeats = workspaceSeats.Where(s => (s.OwnerSeatId is null || s.OwnerSeatId == callerSeatId) && s.Id != callerSeatId && !s.Archived && !s.Running &&
             !runningSeatIds.Contains(s.Id) && Backend(s) == AgentWorkbenchService.DirectModelBackendId)
             .OrderByDescending(s => s.GroupId == callerSeat.GroupId)
             .ThenByDescending(s => trimmedRole != null && (MatchesSeatIdentity(s.FormationMemberId, trimmedRole) || s.Title == trimmedRole))
             .ThenBy(s => s.Id, StringComparer.Ordinal).ToArray();
         WorkbenchSeatSessionDto RequireDirect(WorkbenchSeatSessionDto seat)
         {
+            if (seat.WorkspaceId != callerSeat.WorkspaceId || seat.OwnerSeatId is not null && seat.OwnerSeatId != callerSeatId)
+                throw Conflict("执行席位不属于当前对话");
             if (Backend(seat) != AgentWorkbenchService.DirectModelBackendId)
-                throw new DispatchBackendMismatch(seat.Id, Backend(seat), compatibleSeats.Select(s => s.Id).ToArray());
+                throw new DispatchBackendMismatch(seat.Id, Backend(seat), compatibleSeats.Where(s => !needsWrite || CanSelect(s)).Select(s => s.Id).ToArray(),
+                    needsWrite ? "workspace.apply" : "subagent__dispatch");
             checkSeat(seat);
+            selectedExisting();
             return seat;
+        }
+
+        DispatchReadScope.CapabilityMismatch? rejected = null;
+        bool CanSelect(WorkbenchSeatSessionDto seat)
+        {
+            try { checkSeat(seat); return true; }
+            catch (DispatchReadScope.CapabilityMismatch ex) { rejected ??= ex; return false; }
         }
 
         // 1. Direct match against existing Workbench seats in the group (or workspace)
         if (!string.IsNullOrWhiteSpace(trimmedRequested))
         {
-            var directMatch = groupSeats.FirstOrDefault(s =>
-                !string.Equals(s.Id, callerSeatId, StringComparison.Ordinal)
-                && (string.Equals(s.Id, trimmedRequested, StringComparison.Ordinal)
-                    || MatchesSeatIdentity(s.FormationMemberId, trimmedRequested)));
-            if (directMatch is not null)
-            {
-                return RequireDirect(directMatch);
-            }
-
-            if (string.Equals(trimmedRequested, callerSeatId, StringComparison.Ordinal))
-            {
-                return RequireDirect(callerSeat);
-            }
-
-            var workspaceSeat = _store.FindSeat(trimmedRequested)
-                ?? workspaceSeats.FirstOrDefault(s =>
-                    !string.Equals(s.Id, callerSeatId, StringComparison.Ordinal)
-                    && (string.Equals(s.Id, trimmedRequested, StringComparison.Ordinal)
-                        || MatchesSeatIdentity(s.FormationMemberId, trimmedRequested)));
-            if (workspaceSeat is not null && string.Equals(workspaceSeat.WorkspaceId, workspace.Id, StringComparison.Ordinal))
+            if (_store.FindSeat(trimmedRequested) is { } explicitSeat) return RequireDirect(explicitSeat);
+            if (trimmedRequested.StartsWith("ses-", StringComparison.OrdinalIgnoreCase) || trimmedRequested.StartsWith("ses_", StringComparison.OrdinalIgnoreCase))
+                throw NotFound("指定的执行会话不存在");
+            var workspaceSeat = workspaceSeats.FirstOrDefault(s => s.Id != callerSeatId &&
+                (s.OwnerSeatId == callerSeatId || formationSeat is not null && s.OwnerSeatId is null && s.GroupId == callerSeat.GroupId) &&
+                MatchesSeatIdentity(s.FormationMemberId, trimmedRequested));
+            if (workspaceSeat is not null)
             {
                 return RequireDirect(workspaceSeat);
             }
         }
         else if (!freshContext && !string.IsNullOrWhiteSpace(trimmedRole))
         {
-            var roleSeat = groupSeats.FirstOrDefault(s =>
-                !string.Equals(s.Id, callerSeatId, StringComparison.Ordinal)
-                && !s.Archived && Backend(s) == AgentWorkbenchService.DirectModelBackendId
-                && !runningSeatIds.Contains(s.Id)
-                && (MatchesSeatIdentity(s.FormationMemberId, trimmedRole)
-                    || string.Equals(s.Title, trimmedRole, StringComparison.OrdinalIgnoreCase)));
+            var roleSeat = compatibleSeats.FirstOrDefault(s => s.GroupId == callerSeat.GroupId &&
+                (MatchesSeatIdentity(s.FormationMemberId, trimmedRole) || string.Equals(s.Title, trimmedRole, StringComparison.OrdinalIgnoreCase)) && CanSelect(s));
             if (roleSeat is not null)
             {
                 return RequireDirect(roleSeat);
@@ -1560,7 +1592,7 @@ public sealed partial class WorkbenchLoopbackGateway
         }
 
         // 2. Match against Formation / group subagent cards (materializing a seat if needed)
-        var snapshot = string.IsNullOrWhiteSpace(trimmedRequested) && freshContext ? null :
+        var snapshot = formationSeat is null && freshContext ? null :
             await ReadSeatSubagentsAsync(callerSeatId, cancellationToken).ConfigureAwait(false);
         WorkbenchSeatSubagentCardDto? matchedCard = null;
         if (!string.IsNullOrWhiteSpace(trimmedRequested))
@@ -1595,7 +1627,7 @@ public sealed partial class WorkbenchLoopbackGateway
                 var materialized = _store.FindSeat(resolvedSeatId);
                 if (materialized is not null)
                 {
-                    if (trimmedRequested.Length != 0 || Backend(materialized) == AgentWorkbenchService.DirectModelBackendId)
+                    if (trimmedRequested.Length != 0 || Backend(materialized) == AgentWorkbenchService.DirectModelBackendId && CanSelect(materialized))
                         return RequireDirect(materialized);
                 }
             }
@@ -1605,7 +1637,8 @@ public sealed partial class WorkbenchLoopbackGateway
         // Borrow a compatible model configuration, never the template's transcript or broader permissions.
         var template = callerSeat;
         if (Backend(callerSeat) != AgentWorkbenchService.DirectModelBackendId)
-            template = trimmedRequested.Length == 0 && compatibleSeats.Length > 0 ? compatibleSeats[0] : RequireDirect(callerSeat);
+            template = compatibleSeats.FirstOrDefault(CanSelect)
+                ?? (rejected is not null ? throw rejected : RequireDirect(callerSeat));
         var effectiveDir = !string.IsNullOrWhiteSpace(callerSeat.WorkingDirectory) && Directory.Exists(callerSeat.WorkingDirectory)
             ? callerSeat.WorkingDirectory
             : workspace.RootPath;
@@ -1659,7 +1692,7 @@ public sealed partial class WorkbenchLoopbackGateway
             false,
             0,
             now,
-            now);
+            now, OwnerSeatId: callerSeatId);
 
         lock (_seatGate)
         {
@@ -1692,22 +1725,6 @@ public sealed partial class WorkbenchLoopbackGateway
         }
 
         return (activeFormations, attentionCount, runningSubagents);
-    }
-
-    private WorkbenchSeatSessionDto? FindLinkedWorkbenchSeat(List<WorkbenchSeatSessionDto> groupSeats, FormationSeatData fSeat)
-    {
-        if (!string.IsNullOrWhiteSpace(fSeat.SessionId))
-        {
-            var direct = _store.FindSeat(fSeat.SessionId);
-            if (direct is not null)
-            {
-                return direct;
-            }
-        }
-
-        return groupSeats.FirstOrDefault(s =>
-            MatchesSeatIdentity(s.FormationMemberId, fSeat.Id, fSeat.SessionId) ||
-            MatchesSeatIdentity(s.Id, fSeat.SessionId, fSeat.Id));
     }
 
     private static int CountSeatAttention(List<WorkbenchTranscriptItemDto> items, List<WorkbenchCommandReceiptDto> receipts)
@@ -1791,7 +1808,7 @@ public sealed partial class WorkbenchLoopbackGateway
                 OutputPreview: outputPreview,
                 ChildSessionId: item.Tool.CallId,
                 ProgressNow: state == "running" ? (prompt ?? title) : null,
-                SeatId: null,
+                SeatId: _store.ListSeats(RequireSeat(seatId).GroupId).FirstOrDefault(s => s.OwnerSeatId == seatId && s.FormationMemberId == cardId)?.Id,
                 StartedAt: item.UpdatedAt,
                 UpdatedAt: item.UpdatedAt,
                 Role: role,
@@ -1901,8 +1918,9 @@ public sealed partial class WorkbenchLoopbackGateway
             return null;
         }
 
-        return formation.Seats.FirstOrDefault(s =>
-            MatchesSeatIdentity(s.Id, formationMemberId, workbenchSeatId, s.SessionId));
+        return formation.Seats.FirstOrDefault(s => !string.IsNullOrWhiteSpace(s.SessionId)
+            ? s.SessionId == workbenchSeatId
+            : MatchesSeatIdentity(s.Id, formationMemberId));
     }
 
     private static FormationTaskData? FindMatchingTask(
@@ -2209,6 +2227,7 @@ public sealed partial class WorkbenchLoopbackGateway
         public string Fingerprint { get; init; } = string.Empty;
         public string? TaskCardJson { get; init; }
         public string[]? HandoffPolicySeats { get; init; }
+        public string? WritePolicySeat { get; init; }
         public string? Prompt { get; init; }
         public bool CancelRequested { get; set; }
         public DateTimeOffset StartedAtUtc { get; } = startedAtUtc;

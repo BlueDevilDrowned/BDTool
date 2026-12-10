@@ -2,7 +2,7 @@
 
 **BDTool** 是面向 Unity 工程与 AI 编程协作的本地工具链与桌面工作台（**BDTool Studio**）。项目将受控的本地 Workspace、Git、Unity Editor 双向桥接、多智能体编队（Formation）、CLI / stdio MCP 服务以及基于 WebView2 + React 的 AI 对话工作台整合在同一套契约驱动架构中。
 
-> **当前版本**：`v1.8.1`（里程碑 `M8.1` · 公共契约 `1.0.0` · 内置 Unity 插件 `0.3.3`）
+> **当前版本**：`v1.9.0`（里程碑 `M8.1` · 公共契约 `1.0.0` · 内置 Unity 插件 `0.3.3`）
 
 ---
 
@@ -122,6 +122,6 @@ dotnet run --project src/BDTool.Mcp/BDTool.Mcp.csproj -- serve --project <UnityP
 
 ## 文档索引
 
-- 阶段计划与最新演进：[`docs/plans/`](docs/plans/)（最新：[`Stage 37：后继验收与过载恢复`](docs/plans/2026-12-10-bdtool-stage37-handoff-results-and-retries.md) · 上一阶段：[`Stage 36：只读批次自动交接与工作视察`](docs/plans/2026-12-10-bdtool-stage36-durable-batch-handoff.md)）
+- 阶段计划与最新演进：[`docs/plans/`](docs/plans/)（最新：[`Stage 38：对话内子智能体与定向写作`](docs/plans/2026-12-10-bdtool-stage38-conversation-workers.md) · 上一阶段：[`Stage 37：后继验收与过载恢复`](docs/plans/2026-12-10-bdtool-stage37-handoff-results-and-retries.md)）
 - 架构决策记录（ADR）：[`docs/support/decisions/`](docs/support/decisions/)
 - 交接与历史支持资料：[`docs/handoffs/`](docs/handoffs/)、[`docs/support/README.md`](docs/support/README.md)
