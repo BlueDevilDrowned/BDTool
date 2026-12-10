@@ -130,6 +130,7 @@ public sealed partial class DirectLlmAgentRunner
                 case "checkpointId": case "diagnosticLink": case "startedAtUtc": case "completedAtUtc":
                 case "conclusion": case "acceptanceStatus": case "risk": case "reviewMethod":
                 case "suggestedModel": case "selectedModel": case "actualModel": case "error": case "errorCode":
+                case "selectedBackend": case "requiredBackend":
                     if (value.ValueKind == JsonValueKind.String)
                     {
                         var text = value.GetString()!;
@@ -140,7 +141,7 @@ public sealed partial class DirectLlmAgentRunner
                 case "cancelRequested" when value.ValueKind is JsonValueKind.True or JsonValueKind.False:
                     receipt[property.Name] = value.GetBoolean();
                     break;
-                case "evidence": case "unverified": case "decisions":
+                case "evidence": case "unverified": case "decisions": case "availableSeatIds":
                     if (value.ValueKind == JsonValueKind.Array)
                     {
                         receipt[property.Name] = CompactStrings(value, ref omitted);

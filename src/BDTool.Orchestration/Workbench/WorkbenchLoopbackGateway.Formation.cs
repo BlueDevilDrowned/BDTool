@@ -740,10 +740,6 @@ public sealed partial class WorkbenchLoopbackGateway
                 targetExecutorSeat,
                 cancellationToken, freshContext || (callId is null && string.IsNullOrWhiteSpace(requestedSeatId))).ConfigureAwait(false);
 
-            var targetBackend = WorkbenchWorkspaceStore.MapWireToBackend(targetSeat.Provider, targetSeat.InstanceId);
-            // CLI adapters do not establish a per-turn filesystem sandbox, even for the wire "ask" mode.
-            if (targetBackend != AgentWorkbenchService.DirectModelBackendId)
-                throw BadRequest("TASK_SCOPE_UNSUPPORTED: 外部 CLI 委托无法强制限制逐路径读写或写租约。");
 
             if (freshContext && !string.IsNullOrWhiteSpace(requestedSeatId) && targetSeat.Id != callerSeatId)
             {
@@ -933,6 +929,13 @@ public sealed partial class WorkbenchLoopbackGateway
         catch (OperationCanceledException)
         {
             throw;
+        }
+        catch (DispatchBackendMismatch ex)
+        {
+            return JsonSerializer.Serialize(new { status = "failed", dispatchId, seatId = ex.SeatId,
+                formationId = trimmedFormationId, taskId = trimmedTaskId, errorCode = "TASK_SCOPE_UNSUPPORTED",
+                selectedBackend = ex.Backend, requiredBackend = AgentWorkbenchService.DirectModelBackendId,
+                availableSeatIds = ex.Options, error = ex.Message }, WorkbenchJson.Options);
         }
         catch (Exception ex)
         {
@@ -1389,6 +1392,15 @@ public sealed partial class WorkbenchLoopbackGateway
         }, WorkbenchJson.Options);
     }
 
+    private sealed class DispatchBackendMismatch(string seatId, string backend, string[] options) : Exception(
+        $"TASK_SCOPE_UNSUPPORTED: 席位 {seatId} 的后端为 {backend}；subagent__dispatch 要求 direct-model。" +
+        (options.Length == 0 ? "当前工作区没有空闲的兼容席位，请创建 Direct 模型席位。" : "可选 Direct 席位：" + string.Join("、", options)))
+    {
+        public string SeatId => seatId;
+        public string Backend => backend;
+        public string[] Options => options;
+    }
+
     private async Task<WorkbenchSeatSessionDto> ResolveOrCreateSubagentTargetSeatAsync(
         string callerSeatId,
         string requestedSeatId,
@@ -1417,6 +1429,14 @@ public sealed partial class WorkbenchLoopbackGateway
 
         var trimmedRequested = requestedSeatId?.Trim() ?? string.Empty;
         var trimmedRole = string.IsNullOrWhiteSpace(role) ? null : role.Trim();
+        static string Backend(WorkbenchSeatSessionDto seat) => WorkbenchWorkspaceStore.MapWireToBackend(seat.Provider, seat.InstanceId);
+        var compatibleSeats = workspaceSeats.Where(s => s.Id != callerSeatId && !s.Archived && !s.Running &&
+            !runningSeatIds.Contains(s.Id) && Backend(s) == AgentWorkbenchService.DirectModelBackendId)
+            .OrderByDescending(s => s.GroupId == callerSeat.GroupId)
+            .ThenByDescending(s => trimmedRole != null && (MatchesSeatIdentity(s.FormationMemberId, trimmedRole) || s.Title == trimmedRole))
+            .ThenBy(s => s.Id, StringComparer.Ordinal).ToArray();
+        WorkbenchSeatSessionDto RequireDirect(WorkbenchSeatSessionDto seat) => Backend(seat) == AgentWorkbenchService.DirectModelBackendId
+            ? seat : throw new DispatchBackendMismatch(seat.Id, Backend(seat), compatibleSeats.Select(s => s.Id).ToArray());
 
         // 1. Direct match against existing Workbench seats in the group (or workspace)
         if (!string.IsNullOrWhiteSpace(trimmedRequested))
@@ -1427,12 +1447,12 @@ public sealed partial class WorkbenchLoopbackGateway
                     || MatchesSeatIdentity(s.FormationMemberId, trimmedRequested)));
             if (directMatch is not null)
             {
-                return directMatch;
+                return RequireDirect(directMatch);
             }
 
             if (string.Equals(trimmedRequested, callerSeatId, StringComparison.Ordinal))
             {
-                return callerSeat;
+                return RequireDirect(callerSeat);
             }
 
             var workspaceSeat = _store.FindSeat(trimmedRequested)
@@ -1442,13 +1462,14 @@ public sealed partial class WorkbenchLoopbackGateway
                         || MatchesSeatIdentity(s.FormationMemberId, trimmedRequested)));
             if (workspaceSeat is not null && string.Equals(workspaceSeat.WorkspaceId, workspace.Id, StringComparison.Ordinal))
             {
-                return workspaceSeat;
+                return RequireDirect(workspaceSeat);
             }
         }
         else if (!freshContext && !string.IsNullOrWhiteSpace(trimmedRole))
         {
             var roleSeat = groupSeats.FirstOrDefault(s =>
                 !string.Equals(s.Id, callerSeatId, StringComparison.Ordinal)
+                && !s.Archived && Backend(s) == AgentWorkbenchService.DirectModelBackendId
                 && !runningSeatIds.Contains(s.Id)
                 && (MatchesSeatIdentity(s.FormationMemberId, trimmedRole)
                     || string.Equals(s.Title, trimmedRole, StringComparison.OrdinalIgnoreCase)));
@@ -1494,12 +1515,17 @@ public sealed partial class WorkbenchLoopbackGateway
                 var materialized = _store.FindSeat(resolvedSeatId);
                 if (materialized is not null)
                 {
-                    return materialized;
+                    if (trimmedRequested.Length != 0 || Backend(materialized) == AgentWorkbenchService.DirectModelBackendId)
+                        return RequireDirect(materialized);
                 }
             }
         }
 
         // 3. Spawn an isolated worker seat in the caller's workspace & group
+        // Borrow a compatible model configuration, never the template's transcript or broader permissions.
+        var template = callerSeat;
+        if (Backend(callerSeat) != AgentWorkbenchService.DirectModelBackendId)
+            template = trimmedRequested.Length == 0 && compatibleSeats.Length > 0 ? compatibleSeats[0] : RequireDirect(callerSeat);
         var effectiveDir = !string.IsNullOrWhiteSpace(callerSeat.WorkingDirectory) && Directory.Exists(callerSeat.WorkingDirectory)
             ? callerSeat.WorkingDirectory
             : workspace.RootPath;
@@ -1514,15 +1540,15 @@ public sealed partial class WorkbenchLoopbackGateway
 
         var effectiveModel = !string.IsNullOrWhiteSpace(formationSeat?.Model)
             ? formationSeat.Model
-            : callerSeat.Model;
+            : template.Model;
         var effectiveThinking = !string.IsNullOrWhiteSpace(formationSeat?.Effort)
             ? formationSeat.Effort
-            : callerSeat.Thinking;
+            : template.Thinking;
 
-        var backendId = WorkbenchWorkspaceStore.MapWireToBackend(callerSeat.Provider, callerSeat.InstanceId);
+        var backendId = Backend(template);
         var (wireProvider, wireInstanceId) = WorkbenchWorkspaceStore.MapBackendToWire(backendId);
         var (profId, _) = ResolveModelSelection(effectiveModel, null);
-        var permission = WorkbenchWorkspaceStore.MapWireToPermission(callerSeat.PermissionMode);
+        var permission = WorkbenchWorkspaceStore.MapWireToPermission(NarrowDispatchPermission(callerSeat.PermissionMode, template.PermissionMode, null));
         var createdSession = _agentWorkbench.CreateSession(
             effectiveDir,
             workerTitle,
