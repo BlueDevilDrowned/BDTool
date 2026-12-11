@@ -1,14 +1,23 @@
-import { lazy, Suspense, useEffect, useId, useState } from 'react'
-import { ChevronDown, ChevronUp, Network } from 'lucide-react'
+import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from 'react'
+import {
+  AlertCircle, CheckCircle2, ChevronDown, ChevronRight, Clock, FileCode2, FileText,
+  Folder, Loader2, Network, Paperclip, PauseCircle, XCircle,
+} from 'lucide-react'
 import { useStore } from 'zustand'
+import { useShallow } from 'zustand/react/shallow'
 import { validBatch } from '../contracts/batchHandoff'
 import type { BatchHandoff } from '../contracts/batchHandoff'
 import { errorText } from '../lib/api'
 import type { Workbench } from '../store/workbenchStore'
 import type { WorkbenchSeatSubagentCard as Card, WorkbenchSeatSubagentsResponse } from '../types/workbench'
+import type { OpenOutputTarget } from './ChatOutput'
+import { isContentLayerEmpty } from './HandoffDiagnostics'
 import { taskStatusLabels } from './TaskInspection'
+import { AgentMark } from './ui'
 
 const ContextDrawer = lazy(() => import('./SubagentContextDrawer').then(module => ({ default: module.SubagentContextDrawer })))
+
+const SUBAGENT_DEFAULT_LIMIT = 5
 
 function scopedCards(result: WorkbenchSeatSubagentsResponse) {
   return result.cards.filter(card => {
@@ -20,6 +29,8 @@ function scopedCards(result: WorkbenchSeatSubagentsResponse) {
 
 function terminalFollowUp(card: Card) {
   const state = card.executionStatus || card.state
+  const contentEmpty = isContentLayerEmpty(card.contentLayer) || card.contentEmpty === true
+  if (contentEmpty) return '内容层无产出 · 待核对或人工恢复'
   if (!['failed', 'completed', 'cancelled'].includes(state)) return null
   const assigned = !!card.nextResponsibleSeatId && !!(card.nextAction || card.nextStep)
   if (state === 'failed') return assigned || card.needsIntervention ? '执行失败，未完成交付 · 待处置' : null
@@ -72,14 +83,51 @@ function batchTodos(batches: BatchHandoff[]) {
   return todos
 }
 
-type Props = { workbench: Workbench; seatId: string; online: boolean; openHistory: () => void }
+function fileInfo(rawPath: string) {
+  const normalized = rawPath.replaceAll('\\', '/').replace(/\/+$/, '')
+  const slash = normalized.lastIndexOf('/')
+  const fileName = slash >= 0 ? normalized.slice(slash + 1) : normalized
+  const dot = fileName.lastIndexOf('.')
+  const ext = dot > 0 ? fileName.slice(dot).toLowerCase() : ''
+  return { path: rawPath, fileName: fileName || rawPath, ext: ext || '文件' }
+}
+
+function looksLikePath(value: string) {
+  const trimmed = value.trim()
+  return !!trimmed && !/\s/.test(trimmed) && (/[\\/]/.test(trimmed) || /\.[a-z0-9]{1,8}$/i.test(trimmed))
+}
+
+function subagentBadge(card: Card) {
+  if (isContentLayerEmpty(card.contentLayer) || card.contentEmpty === true) {
+    return { key: 'failed', label: '无产出' }
+  }
+  const exec = card.executionStatus || card.state
+  if (exec === 'running') return { key: 'running', label: '运行中' }
+  if (exec === 'completed') return { key: 'completed', label: '已完成' }
+  if (exec === 'failed') return { key: 'failed', label: '失败' }
+  if (exec === 'cancelled') return { key: 'cancelled', label: '已取消' }
+  if (card.state === 'attention' || card.needsIntervention) return { key: 'attention', label: '待介入' }
+  if (exec === 'idle') return { key: 'idle', label: '空闲' }
+  return { key: card.state, label: taskStatusLabels[exec] || card.stage || '未知' }
+}
+
+type Props = {
+  workbench: Workbench
+  seatId: string
+  online: boolean
+  openHistory: () => void
+  onPreviewOutput?: (target: OpenOutputTarget) => void
+  onOpenChanges?: () => void
+}
+
+type SectionKey = 'progress' | 'outputs' | 'subagents' | 'sources'
 
 export function ConversationWorkers(props: Props) {
   return <WorkerPanel key={props.seatId} {...props} />
 }
 
-function WorkerPanel({ workbench, seatId, online, openHistory }: Props) {
-  const [expanded, setExpanded] = useState<boolean>()
+function WorkerPanel({ workbench, seatId, online, openHistory, onPreviewOutput, onOpenChanges }: Props) {
+  const [expanded, setExpanded] = useState(false)
   const [cards, setCards] = useState<Card[]>([])
   const [batches, setBatches] = useState<BatchHandoff[]>([])
   const [waits, setWaits] = useState<Wait[]>([])
@@ -87,11 +135,44 @@ function WorkerPanel({ workbench, seatId, online, openHistory }: Props) {
   const [error, setError] = useState('')
   const [selected, setSelected] = useState<Card>()
   const [revision, setRevision] = useState(0)
+  const [showAllSubagents, setShowAllSubagents] = useState(false)
+  const [collapsedSections, setCollapsedSections] = useState<Record<SectionKey, boolean>>({
+    progress: false,
+    outputs: false,
+    subagents: false,
+    sources: false,
+  })
+  const rootRef = useRef<HTMLDivElement>(null)
   const id = useId()
-  const items = useStore(workbench.store, state => state.transcripts[seatId]?.items)
+
+  const { items, seats, workspaces } = useStore(workbench.store, useShallow(state => ({
+    items: state.transcripts[seatId]?.items,
+    seats: state.seats,
+    workspaces: state.workspaces,
+  })))
+  const currentSeat = seats.find(s => s.id === seatId)
+  const workspace = workspaces.find(w => w.id === currentSeat?.workspaceId)
   const goal = items?.filter(item => item.seatId === seatId && item.kind === 'userMessage').at(-1)?.text
-  const parentResult = items?.filter(item => item.seatId === seatId && item.kind === 'assistantMessage' && item.phase === 'final' && item.status === 'completed').at(-1)
-  const seats = useStore(workbench.store, state => state.seats)
+  const parentResult = items?.filter(item => item.seatId === seatId && item.kind === 'assistantMessage' && item.status === 'completed' && item.phase !== 'commentary' && !!item.text?.trim()).at(-1)
+
+  useEffect(() => {
+    if (!expanded) return
+    function onPointerDown(event: PointerEvent) {
+      if (event.target instanceof Node && !rootRef.current?.contains(event.target)) setExpanded(false)
+    }
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape' && !event.defaultPrevented && !document.querySelector('dialog[open]')) {
+        event.preventDefault()
+        setExpanded(false)
+      }
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [expanded])
 
   useEffect(() => {
     if (!online) return
@@ -122,44 +203,368 @@ function WorkerPanel({ workbench, seatId, online, openHistory }: Props) {
 
   const replaced = new Set(cards.map(card => card.previousAttemptId).filter(Boolean))
   const latest = cards.filter(card => !card.nextAttemptId && !replaced.has(card.attemptId))
-  const collapsed = new Set(seats.filter(seat => seat.ownerSeatId === seatId && seat.collapsed).map(seat => seat.id))
-  const active = latest.filter(card => !(card.seatId && collapsed.has(card.seatId)) && !['completed', 'cancelled', 'failed', 'idle'].includes(card.executionStatus || card.state))
+  const collapsedSeats = new Set(seats.filter(seat => seat.ownerSeatId === seatId && seat.collapsed).map(seat => seat.id))
+  const active = latest.filter(card => !(card.seatId && collapsedSeats.has(card.seatId)) && !['completed', 'cancelled', 'failed', 'idle'].includes(card.executionStatus || card.state))
   const pending = latest.flatMap(card => {
     const action = terminalFollowUp(card)
     return action ? [{ card, action }] : []
   })
-  const historical = latest.filter(card => !active.includes(card) && !pending.some(todo => todo.card === card) && (card.executionStatus || card.state) !== 'idle')
   const followUps = batchTodos(batches)
   for (const wait of waits) {
     const action = wakeAction(wait)
     if (action) followUps.set(wait.waitId, `${action} · 下一责任：${wait.callerSeatId}`)
   }
   const count = active.length + pending.length + followUps.size
-  const open = expanded ?? (online && count > 0 && window.innerWidth >= 1100)
-  function row(card: Card, label: string) {
-    return <article key={card.id}><strong>{card.taskCard?.objective || card.taskTitle || card.title}</strong>
-      <p>{label}{card.blockerReason && ` · ${card.blockerReason}`}</p>
-      {card.progressNow && active.includes(card) && <p>进展：{card.progressNow}</p>}
-      <p>下一责任：{card.nextResponsibleSeatId || '未上报'} · 下一步：{card.nextAction || card.nextStep || '未上报'}</p>
-      <button className="text-button" type="button" onClick={() => setSelected(card)}>任务详情</button></article>
+
+  const preRegisteredSuccessors = useMemo(() => {
+    const existingDispatchIds = new Set(latest.map(c => c.dispatchId).filter(Boolean))
+    return batches.flatMap(batch =>
+      batch.recoveryOwnerHandoffId ? [] : batch.nextBatch
+        .filter(item => (!item.dispatchId || !existingDispatchIds.has(item.dispatchId)) && (!item.dispatchId || item.status === 'pending'))
+        .map(item => ({ batch, item })),
+    )
+  }, [batches, latest])
+
+  const progressEntries = latest.filter(card => (card.executionStatus || card.state) !== 'idle')
+  const completedCount = progressEntries.filter(card => {
+    const exec = card.executionStatus || card.state
+    return exec === 'completed' && !isContentLayerEmpty(card.contentLayer) && card.contentEmpty !== true
+  }).length
+  const totalProgressCount = progressEntries.length + preRegisteredSuccessors.length
+
+  const fileOutputs = useMemo(() => {
+    const seen = new Map<string, { path: string; fileName: string; ext: string; card: Card }>()
+    for (const card of latest) {
+      const paths = [
+        ...(card.changedPaths ?? []),
+        ...(card.evidenceRefs ?? []).filter(looksLikePath),
+      ]
+      for (const rawPath of paths) {
+        const key = rawPath.replaceAll('\\', '/')
+        if (!seen.has(key)) {
+          seen.set(key, { ...fileInfo(rawPath), card })
+        }
+      }
+    }
+    return [...seen.values()]
+  }, [latest])
+
+  const draftOutputs = useMemo(
+    () => latest.filter(card => card.outputPreview?.trim() && !(card.changedPaths?.length)),
+    [latest],
+  )
+  const subagentOutputCount = fileOutputs.length + draftOutputs.length
+
+  const orderedSubagents = useMemo(() => {
+    const priority = (card: Card) => {
+      const exec = card.executionStatus || card.state
+      if (exec === 'running') return 0
+      if (card.state === 'attention' || card.needsIntervention || exec === 'failed') return 1
+      if (exec === 'completed') return 2
+      return 3
+    }
+    return [...latest].sort((a, b) => priority(a) - priority(b))
+  }, [latest])
+  const visibleSubagents = showAllSubagents ? orderedSubagents : orderedSubagents.slice(0, SUBAGENT_DEFAULT_LIMIT)
+  const hiddenSubagentCount = Math.max(0, orderedSubagents.length - visibleSubagents.length)
+
+  const hasProblem = latest.some(c => {
+    const exec = c.executionStatus || c.state
+    return exec === 'failed' || c.state === 'attention' || isContentLayerEmpty(c.contentLayer) || c.contentEmpty === true
+  }) || batches.some(b => b.state === 'paused')
+  const triggerTone = !online ? 'offline' : hasProblem ? 'attention' : active.length > 0 || batches.some(b => b.state === 'running' || b.state === 'waiting') ? 'running' : completedCount > 0 ? 'ready' : 'idle'
+
+  const toggleSection = (key: SectionKey) => {
+    setCollapsedSections(prev => ({ ...prev, [key]: !prev[key] }))
   }
-  return <div className="conversation-workers"><button className="bdtool-header-pill" type="button" aria-controls={id} aria-expanded={open}
-    onClick={() => setExpanded(!open)}><Network size={14} />子智能体栏{online && count > 0 && ` · ${count}`}{open ? <ChevronUp size={14} /> : <ChevronDown size={14} />}</button>
-    {open && <section className="context-popover worker-popover" aria-label="当前对话工作" id={id}>
-      <h3>当前对话工作</h3><p>当前目标：{goal || '未取得当前对话目标'}</p>
-      {!online ? <p>等待网关连接</p> : <>{error && <p>{error}</p>}
-        {active.map(card => row(card, taskStatusLabels[card.executionStatus || card.state] || card.stage))}
-        {pending.length + followUps.size > 0 && <h4>待跟进</h4>}
-        {pending.map(({ card, action }) => row(card, action))}
-        {Array.from(followUps, ([id, text]) => <article key={id}>{text}</article>)}
-        {!count && !error && <p>{loaded ? '暂无进行中的子任务或待办' : '正在读取子任务…'}</p>}</>}
-      {online && historical.length > 0 && <details><summary>已结束的子任务 · {historical.length}</summary>{historical.map(card => row(card,
-        (card.executionStatus || card.state) === 'failed' ? '执行失败，未完成交付' : taskStatusLabels[card.executionStatus || card.state] || card.stage))}</details>}
-      {parentResult && <details><summary>父对话最近成果</summary><p>{parentResult.text}</p></details>}
-      <button className="text-button" type="button" onClick={() => { setExpanded(false); openHistory() }}>历史审核与导航 →</button>
-    </section>}
-    {selected && online && <Suspense fallback={null}><ContextDrawer key={selected.id} workbench={workbench} seatId={seatId}
-      card={cards.find(card => card.id === selected.id) ?? selected} close={() => setSelected(undefined)}
-      onUpdated={() => setRevision(value => value + 1)} findAttempt={attemptId => cards.find(card => card.attemptId === attemptId)} onOpenAttempt={setSelected} /></Suspense>}
-  </div>
+
+  function triggerFilePreview(path: string, fileName: string) {
+    if (onPreviewOutput) {
+      onPreviewOutput({ path, label: fileName })
+      return
+    }
+    window.dispatchEvent(new CustomEvent('bdtool:preview-output', { detail: { path, label: fileName } }))
+  }
+
+  function renderProgressIcon(card: Card) {
+    const exec = card.executionStatus || card.state
+    const contentEmpty = isContentLayerEmpty(card.contentLayer) || card.contentEmpty === true
+    if (contentEmpty || exec === 'failed') return <XCircle size={14} className="worker-status-icon is-failed" aria-hidden="true" />
+    if (card.state === 'attention' || card.needsIntervention) return <AlertCircle size={14} className="worker-status-icon is-attention" aria-hidden="true" />
+    if (exec === 'cancelled') return <PauseCircle size={14} className="worker-status-icon is-paused" aria-hidden="true" />
+    if (exec === 'completed') return <CheckCircle2 size={14} className="worker-status-icon is-completed" aria-hidden="true" />
+    return <Loader2 size={14} className="worker-status-icon is-running spin" aria-hidden="true" />
+  }
+
+  function renderProgressRow(card: Card) {
+    const exec = card.executionStatus || card.state
+    const contentEmpty = isContentLayerEmpty(card.contentLayer) || card.contentEmpty === true
+    const isCompleted = exec === 'completed' && !contentEmpty
+    const followUp = terminalFollowUp(card)
+    const statusLabel = contentEmpty
+      ? '内容层无产出（未完成）'
+      : followUp ?? (exec === 'failed' ? '执行失败，未完成交付' : (taskStatusLabels[exec] || card.stage || '进行中'))
+    const title = card.taskCard?.objective || card.taskTitle || card.title
+    const isActiveRow = !(card.seatId && collapsedSeats.has(card.seatId)) && !['completed', 'cancelled', 'failed', 'idle'].includes(exec)
+
+    return (
+      <article key={card.id} className={`worker-progress-item ${isCompleted ? 'is-completed' : ''}`}>
+        <div className="worker-progress-main">
+          {renderProgressIcon(card)}
+          <div className="worker-progress-copy">
+            <strong className={`worker-task-title ${isCompleted ? 'is-completed' : ''}`}>{title}</strong>
+            <p className="worker-progress-meta">
+              {statusLabel}
+              {card.blockerReason && ` · ${card.blockerReason}`}
+            </p>
+            {card.progressNow && isActiveRow && <p className="worker-progress-meta">进展：{card.progressNow}</p>}
+            {(card.nextResponsibleSeatId || card.nextAction || card.nextStep) && (
+              <p className="worker-progress-meta">
+                下一责任：{card.nextResponsibleSeatId || '未上报'} · 下一步：{card.nextAction || card.nextStep || '未上报'}
+              </p>
+            )}
+          </div>
+          <button type="button" className="text-button worker-detail-link" onClick={() => setSelected(card)}>详情</button>
+        </div>
+      </article>
+    )
+  }
+
+  const workspacePath = workspace?.rootPath || currentSeat?.workingDirectory || latest.find(c => c.workingDirectory)?.workingDirectory || ''
+  const mountedContexts = useMemo(() => {
+    const byId = new Map<string, NonNullable<typeof currentSeat>['linkedContexts'] extends (infer T)[] | null | undefined ? T : never>()
+    for (const ctx of currentSeat?.linkedContexts ?? []) {
+      if (ctx?.contextId) byId.set(ctx.contextId, ctx)
+    }
+    for (const entry of items ?? []) {
+      for (const ctx of entry.contextAttachments ?? []) {
+        if (ctx?.contextId && !byId.has(ctx.contextId)) byId.set(ctx.contextId, ctx)
+      }
+    }
+    return [...byId.values()]
+  }, [currentSeat?.linkedContexts, items])
+
+  return (
+    <div className="conversation-workers context-popover-anchor" ref={rootRef}>
+      <button
+        type="button"
+        className={`worker-trigger tone-${triggerTone}`}
+        aria-label={online && count > 0 ? `当前对话工作 · ${count}` : '当前对话工作'}
+        aria-expanded={expanded}
+        aria-controls={expanded ? id : undefined}
+        aria-haspopup="dialog"
+        title={online && count > 0 ? `当前对话工作 · ${count} 项待跟进或进行中` : '当前对话工作'}
+        onClick={() => setExpanded(open => !open)}
+      >
+        <Network size={15} />
+        <span className={`worker-trigger-dot tone-${triggerTone}`} aria-hidden="true" />
+        {online && count > 0 && <span className="worker-trigger-count">{count}</span>}
+      </button>
+
+      {expanded && (
+        <section className="context-popover worker-popover" role="region" aria-label="当前对话工作" id={id}>
+          <header className="worker-popover-header">
+            <div className="worker-popover-title">
+              <h3>当前对话工作</h3>
+              {totalProgressCount > 0 && <span className="worker-progress-ratio">{completedCount} of {totalProgressCount}</span>}
+            </div>
+            <p className="worker-popover-goal truncate" title={goal || undefined}>当前目标：{goal || '未取得当前对话目标'}</p>
+          </header>
+
+          {!online ? (
+            <p className="worker-popover-notice">等待网关连接</p>
+          ) : error ? (
+            <p className="worker-popover-notice is-error">{error}</p>
+          ) : null}
+
+          <section className="worker-section" aria-label="Progress 任务进度">
+            <button type="button" className="worker-section-toggle" aria-expanded={!collapsedSections.progress} onClick={() => toggleSection('progress')}>
+              {collapsedSections.progress ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+              <span>Progress · 任务进度</span>
+              <span className="worker-section-count">{totalProgressCount > 0 ? `${completedCount} of ${totalProgressCount}` : '0'}</span>
+            </button>
+            <div className="worker-section-body" hidden={collapsedSections.progress}>
+              {online && (
+                <>
+                  {progressEntries.map(renderProgressRow)}
+                  {preRegisteredSuccessors.map(({ batch, item }) => (
+                    <article key={`${batch.handoffId}:${item.requestId}`} className="worker-progress-item is-preregistered">
+                      <div className="worker-progress-main">
+                        <Clock size={14} className="worker-status-icon is-waiting" aria-hidden="true" />
+                        <div className="worker-progress-copy">
+                          <strong className="worker-task-title">{item.taskCard.goal}</strong>
+                          <div className="worker-successor-tags">
+                            <span className="worker-status-pill">后继已登记</span>
+                            <span className="worker-status-pill is-muted">后继未启动（等待首批验收通过）</span>
+                          </div>
+                        </div>
+                      </div>
+                    </article>
+                  ))}
+                  {Array.from(followUps, ([followId, text]) => (
+                    <article key={followId} className="worker-progress-item is-followup">
+                      <div className="worker-progress-main">
+                        <PauseCircle size={14} className="worker-status-icon is-paused" aria-hidden="true" />
+                        <p className="worker-progress-meta">{text}</p>
+                      </div>
+                    </article>
+                  ))}
+                  {!totalProgressCount && !followUps.size && !error && (
+                    <p className="worker-section-empty">{loaded ? '暂无进行中的子任务或待办' : '正在读取子任务…'}</p>
+                  )}
+                </>
+              )}
+            </div>
+          </section>
+
+          <section className="worker-section" aria-label="Outputs 输出内容">
+            <button type="button" className="worker-section-toggle" aria-expanded={!collapsedSections.outputs} onClick={() => toggleSection('outputs')}>
+              {collapsedSections.outputs ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+              <span>Outputs · 输出内容</span>
+              <span className="worker-section-count">{subagentOutputCount}</span>
+            </button>
+            <div className="worker-section-body" hidden={collapsedSections.outputs}>
+              {fileOutputs.map(entry => (
+                <div key={entry.path} className="worker-output-item">
+                  <button
+                    type="button"
+                    className="worker-output-row"
+                    title={entry.path}
+                    onClick={() => triggerFilePreview(entry.path, entry.fileName)}
+                  >
+                    <FileCode2 size={14} aria-hidden="true" />
+                    <span className="worker-output-name truncate">{entry.fileName}</span>
+                    <span className="worker-ext-tag">{entry.ext}</span>
+                  </button>
+                  {onOpenChanges && (
+                    <button type="button" className="text-button worker-diff-btn" onClick={() => { setExpanded(false); onOpenChanges() }}>
+                      Diff
+                    </button>
+                  )}
+                </div>
+              ))}
+              {draftOutputs.map(card => (
+                <button
+                  key={`draft:${card.id}`}
+                  type="button"
+                  className="worker-output-row"
+                  onClick={() => setSelected(card)}
+                >
+                  <FileText size={14} aria-hidden="true" />
+                  <span className="worker-output-name truncate">{card.taskTitle || card.title}</span>
+                  <span className="worker-ext-tag">草稿</span>
+                </button>
+              ))}
+              {subagentOutputCount === 0 && parentResult && (
+                <div className="worker-parent-only" aria-label="父席位独立成果">
+                  <span className="worker-parent-badge">父席位独立成果</span>
+                  <p className="worker-parent-note">当前无子智能体产出文件，以下仅为父席位独立回复，不混充子产出。</p>
+                  <details open>
+                    <summary>查看父席位独立回复</summary>
+                    <p className="worker-parent-text">{parentResult.text}</p>
+                  </details>
+                </div>
+              )}
+              {subagentOutputCount > 0 && parentResult && (
+                <details className="worker-parent-only">
+                  <summary>父席位独立成果（非子产出）</summary>
+                  <p className="worker-parent-text">{parentResult.text}</p>
+                </details>
+              )}
+              {subagentOutputCount === 0 && !parentResult && (
+                <p className="worker-section-empty">暂无子智能体产出文件或草稿</p>
+              )}
+            </div>
+          </section>
+
+          <section className="worker-section" aria-label="Subagents 子智能体">
+            <button type="button" className="worker-section-toggle" aria-expanded={!collapsedSections.subagents} onClick={() => toggleSection('subagents')}>
+              {collapsedSections.subagents ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+              <span>Subagents · 子智能体</span>
+              <span className="worker-section-count">{orderedSubagents.length}</span>
+            </button>
+            <div className="worker-section-body" hidden={collapsedSections.subagents}>
+              {online && visibleSubagents.map(card => {
+                const badge = subagentBadge(card)
+                const name = card.taskCard?.objective || card.taskTitle || card.title
+                return (
+                  <button
+                    key={card.id}
+                    type="button"
+                    className="worker-subagent-row"
+                    onClick={() => setSelected(card)}
+                  >
+                    <AgentMark provider={card.provider} avatarUrl={card.avatarUrl} name={card.agentName} />
+                    <span className="worker-subagent-name truncate" title={name}>{name}</span>
+                    <span className={`worker-subagent-badge state-${badge.key}`}>{badge.label}</span>
+                  </button>
+                )
+              })}
+              {online && hiddenSubagentCount > 0 && (
+                <button type="button" className="text-button worker-show-more" onClick={() => setShowAllSubagents(true)}>
+                  再显示 {hiddenSubagentCount} 个
+                </button>
+              )}
+              {online && showAllSubagents && orderedSubagents.length > SUBAGENT_DEFAULT_LIMIT && (
+                <button type="button" className="text-button worker-show-more" onClick={() => setShowAllSubagents(false)}>
+                  收起至前 {SUBAGENT_DEFAULT_LIMIT} 个
+                </button>
+              )}
+              {(!online || orderedSubagents.length === 0) && (
+                <p className="worker-section-empty">{online ? '暂无关联子智能体' : '等待网关连接'}</p>
+              )}
+            </div>
+          </section>
+
+          <section className="worker-section" aria-label="Sources & Context 来源与上下文">
+            <button type="button" className="worker-section-toggle" aria-expanded={!collapsedSections.sources} onClick={() => toggleSection('sources')}>
+              {collapsedSections.sources ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+              <span>Sources & Context · 来源与上下文</span>
+            </button>
+            <div className="worker-section-body" hidden={collapsedSections.sources}>
+              <div className="worker-source-row" title={workspacePath || '自由对话（无绑定工作区目录）'}>
+                <Folder size={13} aria-hidden="true" />
+                <span className="truncate">{workspacePath || '自由对话（无绑定工作区目录）'}</span>
+              </div>
+              {mountedContexts.length > 0 ? (
+                <ul className="worker-context-list" aria-label="挂载上下文">
+                  {mountedContexts.map(ctx => (
+                    <li key={ctx.contextId} className="worker-source-row" title={ctx.path}>
+                      <Paperclip size={12} aria-hidden="true" />
+                      <span className="truncate">{ctx.name}</span>
+                      <span className="worker-ext-tag">{ctx.kind === 'folder' ? `${ctx.fileCount} 文件` : '文件'}</span>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="worker-section-empty">未挂载额外上下文</p>
+              )}
+              <button
+                type="button"
+                className="text-button worker-history-link"
+                onClick={() => { setExpanded(false); openHistory() }}
+              >
+                历史审核与追溯（工作视察）→
+              </button>
+            </div>
+          </section>
+        </section>
+      )}
+
+      {selected && online && (
+        <Suspense fallback={null}>
+          <ContextDrawer
+            key={selected.id}
+            workbench={workbench}
+            seatId={seatId}
+            card={cards.find(card => card.id === selected.id) ?? selected}
+            close={() => setSelected(undefined)}
+            onUpdated={() => setRevision(value => value + 1)}
+            findAttempt={attemptId => cards.find(card => card.attemptId === attemptId)}
+            onOpenAttempt={setSelected}
+          />
+        </Suspense>
+      )}
+    </div>
+  )
 }

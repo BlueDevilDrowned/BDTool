@@ -503,7 +503,17 @@ public sealed record WorkbenchSeatSubagentCardDto(
     public string? ConstraintVersion { get; init; }
     public string? ConstraintReceipt { get; init; }
     public string? NotificationPreference { get; init; }
+    public WorkbenchHttpLayerDto? HttpLayer { get; init; }
+    public WorkbenchStreamLayerDto? StreamLayer { get; init; }
+    public WorkbenchContentLayerDto? ContentLayer { get; init; }
+    public bool? ContentEmpty { get; init; }
 }
+
+public sealed record WorkbenchHttpLayerDto(int? Status, string StatusLabel);
+
+public sealed record WorkbenchStreamLayerDto(string? Stage, string StageLabel);
+
+public sealed record WorkbenchContentLayerDto(bool HasPreOutput, bool HasDraft, bool Empty, string StatusLabel);
 
 public sealed record WorkbenchDispatchTaskCardDto(string? Objective, string? Background, List<string> ReadScope,
     List<string> WriteScope, List<string> AcceptanceCriteria, List<string> StopConditions, List<string>? RequiredCapabilities = null);

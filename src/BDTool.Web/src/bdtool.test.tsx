@@ -679,7 +679,7 @@ describe('BDTool Studio Web Fusion', () => {
     })
 
     render(<App workbench={workbench} />)
-    fireEvent.click(screen.getByRole('button', { name: 'Git Diff' }))
+    fireEvent.click(screen.getByRole('button', { name: '工作视察与变更' }))
     fireEvent.click(await screen.findByRole('tab', { name: '分支图' }))
 
     await waitFor(() => expect(screen.getByText('merge: feat/ui into main')).toBeTruthy())
@@ -875,7 +875,7 @@ describe('BDTool Studio Web Fusion', () => {
     })
 
     render(<App workbench={workbench} />)
-    fireEvent.click(screen.getByRole('button', { name: 'Git Diff' }))
+    fireEvent.click(screen.getByRole('button', { name: '工作视察与变更' }))
     fireEvent.click(await screen.findByRole('tab', { name: '工作视察' }))
 
     fireEvent.click(await screen.findByText('展开协作记录'))

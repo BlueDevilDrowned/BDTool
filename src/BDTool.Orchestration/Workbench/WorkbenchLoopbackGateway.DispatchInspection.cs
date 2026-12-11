@@ -108,8 +108,12 @@ public sealed partial class WorkbenchLoopbackGateway
         var snapshot = record.Snapshot();
         var inspection = ReadInspection(record.DispatchId);
         var previous = PrecedingAttempt(record);
-        var next = inspection.ContinuationRequest is null && !record.ProviderOverloadedBeforeExecution ? null : _subagentDispatches.Values.FirstOrDefault(r =>
-            r.CallerSeatId == record.CallerSeatId && r.PreviousAttemptId == record.AttemptId && r.TaskId == record.TaskId);
+        var next = inspection.ContinuationRequest is null && !record.ProviderOverloadedBeforeExecution && RetryOwner(record.DispatchId) is null &&
+            !_batchHandoffs.Values.Any(b => b.Retries?.Any(rt => rt.ReplacementDispatchId == record.DispatchId) == true)
+            ? null
+            : _subagentDispatches.Values
+                .OrderByDescending(r => r.StartedAtUtc)
+                .FirstOrDefault(r => r.CallerSeatId == record.CallerSeatId && r.PreviousAttemptId == record.AttemptId && r.TaskId == record.TaskId);
         var (constraintOwner, constraint) = LatestConstraint(record, inspection);
         var recipient = constraintOwner == record ? next : record;
         var target = _store.FindSeat(record.TargetSeatId);
@@ -175,6 +179,14 @@ public sealed partial class WorkbenchLoopbackGateway
         var title = original?.Objective ?? task?.Title ?? record.Prompt ?? record.TaskId ?? record.DispatchId;
         var updatedAt = new DateTimeOffset?[] { record.StartedAtUtc, snapshot.CompletedAtUtc, inspection.UpdatedAt,
             items.LastOrDefault()?.UpdatedAt, checkpoint?.RecordedAt, submission?.CreatedAt, review?.CreatedAt }.Max()!.Value;
+        var cardReceipt = snapshot.State == "failed" ? _store.FindReceipt(record.TargetSeatId, record.DispatchId) : null;
+        if (cardReceipt?.State != "failed" || cardReceipt.TurnId != record.TurnId ||
+            cardReceipt.SeatId != record.TargetSeatId || cardReceipt.ClientRequestId != record.DispatchId)
+            cardReceipt = null;
+        int? cardHttpStatus = cardReceipt?.UpstreamHttpStatus is >= 100 and <= 599 ? cardReceipt.UpstreamHttpStatus : null;
+        var layers = snapshot.State is "failed" or "completed"
+            ? BuildAttemptLayerDiagnostics(record, snapshot.State == "failed", cardReceipt?.UpstreamStage, cardHttpStatus, snapshot.State)
+            : ((WorkbenchHttpLayerDto, WorkbenchStreamLayerDto, WorkbenchContentLayerDto, bool)?)null;
         var result = new WorkbenchSeatSubagentCardDto("dispatch:" + record.DispatchId, "dispatch", attention ? "attention" : snapshot.State,
             title, target?.Title ?? record.TargetSeatId, target?.Provider, null, execution, record.Prompt ?? title,
             BuildTranscriptPreview(items.Where(i => i.Kind == "assistantMessage").ToList()), record.SessionId, progress, record.TargetSeatId,
@@ -208,7 +220,11 @@ public sealed partial class WorkbenchLoopbackGateway
             LatestConstraint = constraint.Constraint, ConstraintVersion = VersionText(constraint.ConstraintVersion),
             ConstraintReceipt = receipt,
             PreviousAttemptId = previous?.AttemptId, NextAttemptId = next?.AttemptId,
-            NotificationPreference = inspection.NotificationPreference
+            NotificationPreference = inspection.NotificationPreference,
+            HttpLayer = layers?.Item1,
+            StreamLayer = layers?.Item2,
+            ContentLayer = layers?.Item3,
+            ContentEmpty = layers?.Item4
         };
         return WithReviewGuidance(result);
     }

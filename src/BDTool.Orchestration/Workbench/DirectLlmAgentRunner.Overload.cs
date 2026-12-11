@@ -9,9 +9,11 @@ public sealed partial class DirectLlmAgentRunner
 
     private sealed class ProviderHttpFailure(string message, System.Net.HttpStatusCode status) : HttpRequestException(message, null, status);
 
-    private sealed class ProviderStreamFailure(string message, int? status) : InvalidOperationException(message)
+    private sealed class ProviderStreamFailure(string message, int? status, string stage = "stream_error", Exception? innerException = null)
+        : InvalidOperationException(message, innerException)
     {
         public int? Status { get; } = status;
+        public string Stage { get; } = stage;
     }
 
     private sealed class ProviderOverload(string stage, int? status) : Exception("Model provider reported overload.")
@@ -26,8 +28,15 @@ public sealed partial class DirectLlmAgentRunner
         public int Requests { get; set; }
         public int? Status { get; set; }
         private bool _outputPossible;
+        public bool OutputPossible => _outputPossible;
         private ProviderOverload OverloadFailure() => new(_outputPossible ? "overload_output_possible" :
             Requests == 1 ? "overload_before_output" : "overload_after_prior_request", Status);
+        public ProviderStreamFailure StreamFailure(string message, Exception? innerException = null) => new(
+            message,
+            Status,
+            _outputPossible ? "stream_error_after_output" :
+            Requests <= 1 ? "stream_error_before_output" : "stream_error_after_prior_request",
+            innerException);
 
         public void CheckError(JsonElement error)
         {
@@ -75,7 +84,26 @@ public sealed partial class DirectLlmAgentRunner
                 }
                 else if (type is not ("response.created" or "response.in_progress" or "response.queued")) _outputPossible = true;
             }
-            else if (type == "error" && root.TryGetProperty("error", out var error)) CheckError(error);
+            else if (kind == ModelProviderKind.Gemini)
+            {
+                if (root.TryGetProperty("error", out var error)) CheckError(error);
+                if (root.TryGetProperty("candidates", out var candidates) && candidates.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var candidate in candidates.EnumerateArray())
+                    {
+                        if (TryGetString(candidate, "finishReason", out _) ||
+                            candidate.TryGetProperty("content", out var content) &&
+                            content.TryGetProperty("parts", out var parts) &&
+                            parts.ValueKind == JsonValueKind.Array && parts.GetArrayLength() > 0)
+                            _outputPossible = true;
+                    }
+                }
+            }
+            else if (type == "error")
+            {
+                if (root.TryGetProperty("error", out var error)) CheckError(error);
+                CheckError(root);
+            }
             else if (type == "message_start")
             {
                 if (root.TryGetProperty("message", out var message) && message.TryGetProperty("content", out var content) &&
@@ -88,7 +116,8 @@ public sealed partial class DirectLlmAgentRunner
         {
             if (HasUsage(root) ||
                 kind == ModelProviderKind.OpenAiResponses && root.TryGetProperty("response", out var response) && HasUsage(response) ||
-                kind == ModelProviderKind.Anthropic && root.TryGetProperty("message", out var message) && HasUsage(message))
+                kind == ModelProviderKind.Anthropic && root.TryGetProperty("message", out var message) && HasUsage(message) ||
+                kind == ModelProviderKind.Gemini && root.TryGetProperty("usageMetadata", out var meta) && ContainsPositiveMeasurement(meta))
                 _outputPossible = true;
         }
 

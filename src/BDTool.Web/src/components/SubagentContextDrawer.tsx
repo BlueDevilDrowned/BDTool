@@ -14,6 +14,7 @@ import { TranscriptRow } from './Chat'
 import { formationRoles } from './FormationSeats'
 import { Markdown } from './Markdown'
 import { TaskInspection } from './TaskInspection'
+import { ShortIdBadge } from './HandoffDiagnostics'
 import { DispatchActions } from './DispatchActions'
 import { ReviewEvidence } from './ReviewEvidence'
 import { permissionLabels } from './PermissionPicker'
@@ -387,11 +388,11 @@ export function SubagentContextDrawer({ workbench, seatId, card, initialContext,
         </>}
 
         <details className="subagent-transcript"><summary>会话与原始执行记录</summary>
-          {current.taskId && <p>任务 ID：<code>{current.taskId}</code></p>}
-          {current.nextResponsibleSeatId && <p>下一责任席位：<code>{current.nextResponsibleSeatId}</code></p>}
-          {current.attemptId && <p>尝试 ID：<code>{current.attemptId}</code></p>}
-          {current.previousAttemptId && <p>原尝试：<code>{current.previousAttemptId}</code></p>}
-          {current.childSessionId && <p>子会话 ID：<code>{current.childSessionId}</code></p>}
+          {current.taskId && <p>任务 ID：<ShortIdBadge value={current.taskId} asCode label="任务 ID" /></p>}
+          {current.nextResponsibleSeatId && <p>下一责任席位：<ShortIdBadge value={current.nextResponsibleSeatId} asCode label="下一责任席位" /></p>}
+          {current.attemptId && <p>尝试 ID：<ShortIdBadge value={current.attemptId} asCode label="尝试 ID" /></p>}
+          {current.previousAttemptId && <p>原尝试：<ShortIdBadge value={current.previousAttemptId} asCode label="原尝试" /></p>}
+          {current.childSessionId && <p>子会话 ID：<ShortIdBadge value={current.childSessionId} asCode label="子会话 ID" /></p>}
           {items.length ? items.map((item) => (
             <TranscriptRow
               key={item.itemId}

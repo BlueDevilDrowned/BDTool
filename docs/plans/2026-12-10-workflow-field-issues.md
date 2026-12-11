@@ -13,5 +13,8 @@
 | 两次只读撰稿均失败，同一逻辑后继可能重复 | `replan-draft-roster-01`、`resume-binding-draft-v3` 均无草稿，两条交接暂停且未登记重试 | 仅展示可核实的上游状态/不重试原因；同一父对话显式登记逻辑工作标识时只由一条链负责恢复。旧现场不自动重放。 |
 | 静态控制器证据容易被解释过度 | 父席位静态枚举一个控制器的 68 个状态，未发现预期的四个同名状态 | 标注父席位来源；不据此统一改指向 `a_Idle`，不宣称已完成 Clip 身份、运行时导入或播放验证。 |
 | 临时子席位像独立聊天，历史检查承担实时管理 | 左侧会话列表混入执行者，任务结束后难以区分栏位、待办和历史 | 左侧保留用户对话；右侧实时栏按父对话展示任务，父席位自行创建、停止和收起执行者；收起后可查原回执与尚未完成的责任。 |
+| 上游 HTTP 200 但流中断无输出，无法自动重试且呈现过于终局 | 新批次 `recovery-long-v4-draft`（`disp-ac698d4f...` / `handoff-92a7eb08...`）：`upstreamHttpStatus=200`、`upstreamStage=stream_error`、`noRetryReason=no_verified_pre_output_overload`、`retryable=false`；无前置输出与草稿 | UI/API 分开展示 HTTP 层、流层、内容层；无输出不得显示“执行完成”；标明“本次尝试不可自动重试，任务仍可人工恢复”，核对无运行态后允许人工确认的一次幂等重试。 |
+| 预登记后继被首批拦截时易误判状态 | `recovery-long-v4-idle` 在首批失败后保持 `pending`，未启动 | 保留严格门禁；UI 同时显示“后继已登记”与“后继未启动（等待首批验收通过）”。 |
+| 子智能体写入能力仍未在现场独立闭环 | 写入曾受 `TASK_SCOPE_UNSUPPORTED` / `TASK_CAPABILITY_UNSUPPORTED: workspace.apply` 阻塞；`RECOVERY_BINDING_NOTE.md` 属父席位静态对照稿 | 先行能力预检；草稿返回与主审落盘保持独立路径；定向写复验必须使用专用新空文件、精确单文件 `writeScope` 并回读 diff，绝不以父席位对照稿代签。 |
 
-对应计划与实测：[Stage 37](2026-12-10-bdtool-stage37-handoff-results-and-retries.md)、[Stage 38](2026-12-10-bdtool-stage38-conversation-workers.md)。
+对应计划与实测：[Stage 37](2026-12-10-bdtool-stage37-handoff-results-and-retries.md)、[Stage 38](2026-12-10-bdtool-stage38-conversation-workers.md)、[Stage 39（规划中）](2026-12-11-bdtool-stage39-ui-redesign-and-stream-recovery.md)。

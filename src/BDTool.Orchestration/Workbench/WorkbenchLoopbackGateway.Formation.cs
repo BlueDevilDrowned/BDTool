@@ -280,6 +280,181 @@ public sealed partial class WorkbenchLoopbackGateway
         return JsonSerializer.Deserialize<JsonElement>(receipt);
     }
 
+    private Task<JsonElement> PreflightSubagentAsync(string callerSeatId, JsonElement body, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (body.ValueKind != JsonValueKind.Object || body.EnumerateObject().Any(p => p.Name is not ("seatId" or "model" or "taskCard" or "taskCardJson")))
+            throw BadRequest("预检只接受 seatId、model 和 taskCard");
+        var requestedSeatId = OptionalText(body, "seatId") ?? string.Empty;
+        var requestedModel = OptionalText(body, "model");
+        var cardJson = DirectLlmAgentRunner.ReadTaskCardJson(body) ?? throw BadRequest("缺少任务卡");
+
+        WorkbenchSeatSessionDto callerSeat;
+        WorkbenchThreadGroupDto? group;
+        WorkbenchWorkspaceDto workspace;
+        List<WorkbenchSeatSessionDto> workspaceSeats;
+        HashSet<string> runningSeatIds;
+        lock (_seatGate)
+        {
+            callerSeat = RequireSeat(callerSeatId);
+            group = _store.FindGroup(callerSeat.GroupId);
+            workspace = RequireWorkspace(callerSeat.WorkspaceId);
+            workspaceSeats = _store.ListSeats()
+                .Where(s => string.Equals(s.WorkspaceId, workspace.Id, StringComparison.Ordinal))
+                .ToList();
+            runningSeatIds = _activeTurns.Keys.ToHashSet(StringComparer.Ordinal);
+        }
+
+        static string Backend(WorkbenchSeatSessionDto seat) => WorkbenchWorkspaceStore.MapWireToBackend(seat.Provider, seat.InstanceId);
+
+        static JsonElement BuildResult(bool supported, string? selectedBackend, string? targetSeatId, string? missingCapability, string? reason,
+            IReadOnlyList<DispatchReadScope.PreflightPathDiagnostic> pathDiagnostics) =>
+            JsonSerializer.SerializeToElement(new
+            {
+                supported,
+                selectedBackend,
+                targetSeatId,
+                missingCapability,
+                reason,
+                pathDiagnostics = pathDiagnostics.Select(d => new { path = d.Path, mode = d.Mode, status = d.Status, message = d.Message }).ToArray()
+            }, WorkbenchJson.Options);
+
+        var callerRules = MergePermissionRules(callerSeat.Id);
+        var trimmedRequested = requestedSeatId.Trim();
+        var explicitSeat = string.IsNullOrWhiteSpace(trimmedRequested)
+            ? null
+            : _store.FindSeat(trimmedRequested) ?? workspaceSeats.FirstOrDefault(s =>
+                MatchesSeatIdentity(s.FormationMemberId, trimmedRequested) || string.Equals(s.Title, trimmedRequested, StringComparison.OrdinalIgnoreCase));
+        var initialDiagnostics = explicitSeat is not null && explicitSeat.Id != callerSeat.Id
+            ? DispatchReadScope.DiagnosePaths(workspace.RootPath, cardJson, [callerRules, MergePermissionRules(explicitSeat.Id)])
+            : DispatchReadScope.DiagnosePaths(workspace.RootPath, cardJson, [callerRules]);
+
+        if (!CanDispatchWebTask(callerSeat, group))
+            return Task.FromResult(BuildResult(false, Backend(callerSeat), explicitSeat?.Id, "subagent__dispatch", "当前席位或分组已归档，不可派发任务", initialDiagnostics));
+
+        DispatchReadScope scope;
+        try
+        {
+            scope = new DispatchReadScope(workspace.RootPath, AgentWorkbenchService.DirectModelBackendId, cardJson, journalGrant: true);
+        }
+        catch (DispatchReadScope.CapabilityMismatch ex)
+        {
+            return Task.FromResult(BuildResult(false, AgentWorkbenchService.DirectModelBackendId, explicitSeat?.Id, ex.Capability, ex.Reason, initialDiagnostics));
+        }
+        catch (Exception ex) when (ex is PathPolicyException or InvalidOperationException or ArgumentException)
+        {
+            var failing = initialDiagnostics.Where(d => d.Status is not ("ok" or "creatable_write_target")).ToArray();
+            var hasWriteFailure = failing.Any(d => d.Mode is "write" or "read_write");
+            var reason = failing.Length > 0 ? string.Join("；", failing.Select(d => d.Message)) : ex.Message;
+            return Task.FromResult(BuildResult(false, AgentWorkbenchService.DirectModelBackendId, explicitSeat?.Id,
+                hasWriteFailure ? "workspace.apply" : "workspace.read", reason, initialDiagnostics));
+        }
+
+        var needsWrite = scope.AllowsTool("workspace__apply");
+        string Permission(WorkbenchSeatSessionDto seat) => NarrowDispatchPermission(callerSeat.PermissionMode, seat.PermissionMode, cardJson);
+        string? deniedCapability = null;
+        string? deniedReason = null;
+        bool CanSelect(WorkbenchSeatSessionDto seat)
+        {
+            try
+            {
+                scope.CheckPermissions(WorkbenchWorkspaceStore.MapWireToPermission(Permission(seat)), MergePermissionRules(seat.Id));
+                return true;
+            }
+            catch (DispatchReadScope.CapabilityMismatch ex)
+            {
+                deniedCapability ??= ex.Capability;
+                deniedReason ??= ex.Reason;
+                return false;
+            }
+        }
+
+        var compatibleSeats = workspaceSeats.Where(s => (s.OwnerSeatId is null || s.OwnerSeatId == callerSeatId) && s.Id != callerSeatId && !s.Archived && !s.Running &&
+            !runningSeatIds.Contains(s.Id) && Backend(s) == AgentWorkbenchService.DirectModelBackendId)
+            .OrderByDescending(s => s.GroupId == callerSeat.GroupId)
+            .ThenBy(s => s.Id, StringComparer.Ordinal).ToArray();
+
+        if (!CanSelect(callerSeat))
+        {
+            var selectedBackend = explicitSeat is not null ? Backend(explicitSeat) : AgentWorkbenchService.DirectModelBackendId;
+            return Task.FromResult(BuildResult(false, selectedBackend, explicitSeat?.Id, deniedCapability, deniedReason, initialDiagnostics));
+        }
+
+        WorkbenchSeatSessionDto? resolvedTarget = null;
+        if (!string.IsNullOrWhiteSpace(trimmedRequested))
+        {
+            if (explicitSeat is not null)
+            {
+                if (explicitSeat.WorkspaceId != callerSeat.WorkspaceId || (explicitSeat.OwnerSeatId is not null && explicitSeat.OwnerSeatId != callerSeatId))
+                    return Task.FromResult(BuildResult(false, Backend(explicitSeat), explicitSeat.Id, "subagent__dispatch", "执行席位不属于当前对话", initialDiagnostics));
+                if (Backend(explicitSeat) != AgentWorkbenchService.DirectModelBackendId)
+                {
+                    var availableIds = compatibleSeats.Where(s => !needsWrite || CanSelect(s)).Select(s => s.Id).ToArray();
+                    var cap = needsWrite ? "workspace.apply" : "subagent__dispatch";
+                    var msg = $"TASK_SCOPE_UNSUPPORTED: 席位 {explicitSeat.Id} 的后端为 {Backend(explicitSeat)}；subagent__dispatch 要求 direct-model。" +
+                        (availableIds.Length == 0 ? "当前工作区没有空闲的兼容席位，请创建 Direct 模型席位。" : "可选 Direct 席位：" + string.Join("、", availableIds));
+                    return Task.FromResult(BuildResult(false, Backend(explicitSeat), explicitSeat.Id, cap, msg, initialDiagnostics));
+                }
+                if (string.Equals(explicitSeat.Id, callerSeatId, StringComparison.Ordinal))
+                    return Task.FromResult(BuildResult(false, AgentWorkbenchService.DirectModelBackendId, explicitSeat.Id, "subagent__dispatch", "不能将子任务派发给当前正在执行的席位自身", initialDiagnostics));
+                if (!CanSelect(explicitSeat))
+                    return Task.FromResult(BuildResult(false, AgentWorkbenchService.DirectModelBackendId, explicitSeat.Id, deniedCapability, deniedReason, initialDiagnostics));
+                resolvedTarget = explicitSeat;
+            }
+            else if (trimmedRequested.StartsWith("ses-", StringComparison.OrdinalIgnoreCase) || trimmedRequested.StartsWith("ses_", StringComparison.OrdinalIgnoreCase))
+            {
+                return Task.FromResult(BuildResult(false, AgentWorkbenchService.DirectModelBackendId, trimmedRequested, "subagent__dispatch", "指定的执行会话不存在", initialDiagnostics));
+            }
+            else
+            {
+                var template = Backend(callerSeat) == AgentWorkbenchService.DirectModelBackendId
+                    ? callerSeat
+                    : compatibleSeats.FirstOrDefault(CanSelect);
+                if (template is null)
+                    return Task.FromResult(BuildResult(false, deniedCapability is not null ? AgentWorkbenchService.DirectModelBackendId : Backend(callerSeat),
+                        null, deniedCapability ?? (needsWrite ? "workspace.apply" : "subagent__dispatch"),
+                        deniedReason ?? "当前工作区没有空闲的兼容 Direct 模型席位", initialDiagnostics));
+                resolvedTarget = template == callerSeat ? null : template;
+            }
+        }
+        else if (Backend(callerSeat) != AgentWorkbenchService.DirectModelBackendId)
+        {
+            var template = compatibleSeats.FirstOrDefault(CanSelect);
+            if (template is null)
+                return Task.FromResult(BuildResult(false, deniedCapability is not null ? AgentWorkbenchService.DirectModelBackendId : Backend(callerSeat),
+                    null, deniedCapability ?? (needsWrite ? "workspace.apply" : "subagent__dispatch"),
+                    deniedReason ?? "当前工作区没有空闲的兼容 Direct 模型席位", initialDiagnostics));
+            resolvedTarget = template;
+        }
+
+        var effectiveSeat = resolvedTarget ?? callerSeat;
+        var effectiveDiagnostics = effectiveSeat.Id == callerSeat.Id
+            ? initialDiagnostics
+            : DispatchReadScope.DiagnosePaths(workspace.RootPath, cardJson, [callerRules, MergePermissionRules(effectiveSeat.Id)]);
+
+        if (requestedModel is not null)
+        {
+            var selected = ResolveSeatModel(effectiveSeat, requestedModel, null);
+            if (string.IsNullOrWhiteSpace(selected.ModelId) || (selected.ProfileId is not null &&
+                !_modelProfiles.ListProfiles().Any(p => p.Id == selected.ProfileId && GetEffectiveEnabledModels(p).Contains(selected.ModelId))))
+            {
+                return Task.FromResult(BuildResult(false, AgentWorkbenchService.DirectModelBackendId, resolvedTarget?.Id,
+                    "model", "指定的执行模型不可用：" + requestedModel, effectiveDiagnostics));
+            }
+        }
+
+        var failingPaths = effectiveDiagnostics.Where(d => d.Status is not ("ok" or "creatable_write_target")).ToArray();
+        if (failingPaths.Length > 0)
+        {
+            var hasWriteFailure = failingPaths.Any(d => d.Mode is "write" or "read_write");
+            return Task.FromResult(BuildResult(false, AgentWorkbenchService.DirectModelBackendId, resolvedTarget?.Id,
+                hasWriteFailure ? "workspace.apply" : "workspace.read",
+                string.Join("；", failingPaths.Select(d => d.Message)), effectiveDiagnostics));
+        }
+
+        return Task.FromResult(BuildResult(true, AgentWorkbenchService.DirectModelBackendId, resolvedTarget?.Id, null, null, effectiveDiagnostics));
+    }
+
     internal async Task<WorkbenchSubagentContextResponseDto> ReadSubagentContextAsync(
         string seatId,
         string subagentId,
@@ -666,7 +841,7 @@ public sealed partial class WorkbenchLoopbackGateway
         bool isAsync,
         CancellationToken cancellationToken, string? requestKey = null, string? callId = null,
         string? model = null, bool freshContext = true, string? taskCardJson = null, string? reworkOfDispatchId = null, string? handoffId = null, Action? checkAdmission = null,
-        string? approvedParentTurnId = null)
+        string? approvedParentTurnId = null, bool manualRetry = false)
     {
         if (string.IsNullOrWhiteSpace(prompt))
         {
@@ -734,7 +909,7 @@ public sealed partial class WorkbenchLoopbackGateway
             SubagentDispatchRecord? predecessor = null;
             if (reworkOfDispatchId is not null && (!_subagentDispatches.TryGetValue(reworkOfDispatchId, out predecessor) ||
                 predecessor.CallerSeatId != callerSeatId || predecessor.TargetSeatId != requestedSeatId || predecessor.FormationId != trimmedFormationId ||
-                !(predecessor.Snapshot().State is "completed" or "cancelled" || handoffId != null && predecessor.ProviderOverloadedBeforeExecution && predecessor.Snapshot().State == "failed")))
+                !(predecessor.Snapshot().State is "completed" or "cancelled" || handoffId != null && predecessor.Snapshot().State == "failed" && (manualRetry || predecessor.ProviderOverloadedBeforeExecution))))
                 throw Conflict("原尝试尚不可续办");
             if (!freshContext && predecessor is not null && !CanResumeOwnedTask(predecessor))
                 throw Conflict("执行会话不专属于当前对话及原任务，不能复用");

@@ -85,10 +85,13 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
   let attentionTotal = 0
   const activity = new Map(conversations.roots.map(seat => {
     const family = conversations.members.get(seat.id)!
+    const children = family.filter(entry => entry.id !== seat.id)
     const attention = family.reduce((sum, entry) => sum + seatAttentionCount(state, entry.id), 0)
     attentionTotal += attention
     return [seat.id, {
       attention, unread: family.reduce((sum, entry) => sum + seatUnreadCompletedCount(state, entry.id), 0),
+      childCount: children.length,
+      runningChildCount: children.filter(entry => entry.running || formationMemberForSeat(state, entry)?.running).length,
       running: family.some(entry => entry.running || formationMemberForSeat(state, entry)?.running),
       completed: family.some(entry => state.recentCompletedSeats[entry.id]),
       matchesTitle: matches(seat.title) || (seat.id === seatId && family.some(entry => matches(entry.title))),
@@ -177,7 +180,7 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
 
   function seatRow(seat: WorkbenchSeatSession, group: WorkbenchThreadGroup, subtitle?: string) {
     const member = formationMemberForSeat(state, seat)
-    const { running, attention: attentionCount, unread: unreadCompleted, completed: justCompleted, updatedAt } = activity.get(seat.id)!
+    const { running, attention: attentionCount, unread: unreadCompleted, childCount, runningChildCount, completed: justCompleted, updatedAt } = activity.get(seat.id)!
     const archiveWholeGroup = group.kind === 'single' && !seats.some(entry => entry.groupId === group.id && entry.id !== seat.id)
     return <div className={`tree-row seat-row ${seat.id === seatId ? 'selected' : ''} ${justCompleted ? 'seat-just-completed' : ''} ${attentionCount > 0 ? 'seat-needs-action' : ''}`} key={seat.id}
       onContextMenu={(event) => openContextMenu(event, [
@@ -203,6 +206,14 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
           <span className="truncate" title={seat.title}>{seat.title}</span>
           {member && <span className="member-role">{formationRoles[member.role]}</span>}
           {subtitle && <span className="member-role truncate">{subtitle}</span>}
+          {childCount > 0 && (
+            <span
+              className="seat-subtask-pill"
+              title={`${childCount} 个关联子任务${attentionCount > 0 ? `，${attentionCount} 项待办` : ''}`}
+            >
+              {runningChildCount > 0 ? `${runningChildCount}/${childCount} 子任务` : `${childCount} 子任务`}
+            </span>
+          )}
         </span>
         {attentionCount > 0 ? <>
           <span className="state-dot attention" title="待处理" />
@@ -318,11 +329,15 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
       </div>
       <div className="workspace-controls">
         <nav className="sidebar-nav" aria-label="快捷入口">
-          <button type="button" className="nav-row" title={shortcutTitle('新建会话', shortcuts.newSession)} disabled={!bootstrapReady || !targets.length} onClick={() => setModal({ type: 'session' })}><Plus size={16} /><span>新建会话</span>{shortcuts.newSession && <kbd aria-hidden="true">{shortcuts.newSession}</kbd>}</button>
-          {formationEnabled && <button type="button" className="nav-row" disabled={!bootstrapReady} onClick={() => setModal({ type: 'formation' })}><Network size={15} /><span>拉编队</span></button>}
-          {ecosystemEnabled && <button type="button" className="nav-row" onClick={() => openSettings('skills')}><Sparkles size={15} /><span>Skill 与规则</span></button>}
-          <button type="button" className="nav-row" onClick={() => openSettings('plugins')}><Blocks size={15} /><span>插件专区</span></button>
-          <button type="button" className="nav-row" onClick={() => openSettings('archive')}><Archive size={15} /><span>已归档的聊天</span></button>
+          <div className="sidebar-primary-actions">
+            <button type="button" className="nav-row nav-row-primary" title={shortcutTitle('新建会话', shortcuts.newSession)} disabled={!bootstrapReady || !targets.length} onClick={() => setModal({ type: 'session' })}><Plus size={15} /><span>新建会话</span>{shortcuts.newSession && <kbd aria-hidden="true">{shortcuts.newSession}</kbd>}</button>
+            {formationEnabled && <button type="button" className="nav-row nav-row-primary" disabled={!bootstrapReady} onClick={() => setModal({ type: 'formation' })}><Network size={14} /><span>拉编队</span></button>}
+          </div>
+          <div className="sidebar-utility-strip" role="group" aria-label="工作台工具">
+            {ecosystemEnabled && <button type="button" className="utility-chip" aria-label="Skill 与规则" title="Skill 与规则" onClick={() => openSettings('skills')}><Sparkles size={13} /><span>Skill</span></button>}
+            <button type="button" className="utility-chip" aria-label="插件专区" title="插件专区" onClick={() => openSettings('plugins')}><Blocks size={13} /><span>插件</span></button>
+            <button type="button" className="utility-chip" aria-label="已归档的聊天" title="已归档的聊天" onClick={() => openSettings('archive')}><Archive size={13} /><span>归档</span></button>
+          </div>
         </nav>
         <label className="sidebar-search"><Search size={14} /><input id="workbench-search" type="search" aria-label="搜索项目与会话" title={shortcutTitle('搜索项目与会话', shortcuts.focusSearch)} value={query} placeholder="搜索项目与会话" onChange={(event) => setQuery(event.target.value)} /></label>
         <div className="sidebar-filters" aria-label="会话筛选">

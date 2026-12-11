@@ -135,7 +135,12 @@ function SeatSubagents({ workbench, seatId, active, revision, onJumpActivity }: 
       }}><option value="completionSummary">完成时汇总</option><option value="blockedOnly">仅阻塞时提醒</option></StyledSelect></label>
       {error && visible && <ErrorLine>刷新失败，正在显示上次结果：{error}</ErrorLine>}
       {visible ? <>
-        {visible.canDispatch === true && <SingleTaskDispatch workbench={workbench} seatId={seatId} updated={() => setRefreshTick(value => value + 1)} />}
+        {visible.canDispatch === true && (
+          <details className="manual-fallback-section">
+            <summary>高级 / 手动兜底派发</summary>
+            <SingleTaskDispatch workbench={workbench} seatId={seatId} defaultOpen updated={() => setRefreshTick(value => value + 1)} />
+          </details>
+        )}
         {!visible.cards.length && <p className="panel-empty">此会话暂无子任务</p>}
         <SubagentGroup open={setSelected} label="已开启" cards={visible.cards.filter((card) => card.state === 'running')} />
         <SubagentGroup open={setSelected} label="执行结束" cards={visible.cards.filter((card) => card.state === 'completed')} />
@@ -456,7 +461,7 @@ export default function Inspector({ workbench, workspace, seat, visible, online,
       )
     })}
     {showSubagentsTab && <div className="inspector-scroll" role="tabpanel" id={`${id}-subagents`} aria-labelledby={`${id}-subagents-tab`} hidden={currentTab !== 'subagents'}>
-      <header className="inspector-section-header"><h3>历史审核与导航</h3></header>
+      <header className="inspector-section-header"><h3>历史审核与操作员兜底</h3></header>
       {active && currentTab === 'subagents' && seat && <BatchHandoffs key={`handoffs:${seat.id}`} workbench={workbench} seatId={seat.id} />}
       <SeatSubagents key={seat?.id} workbench={workbench} seatId={seat?.id ?? ''} active={active && currentTab === 'subagents'} revision={revision} onJumpActivity={(actId) => {
         setFocusedActivityId(actId)

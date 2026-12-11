@@ -835,6 +835,12 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 result = GetBatchHandoff(seatId, handoffId, cancellationToken);
                 break;
 
+            case ["seats", var seatId, "handoffs", var handoffId, "manual-retry"] when method == "POST":
+                RequireSeat(seatId);
+                var manualRetryBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+                result = await HandleManualRetryAsync(seatId, handoffId, manualRetryBody, cancellationToken).ConfigureAwait(false);
+                break;
+
             case ["seats", var seatId, "owned-seats"] when method == "GET":
                 result = OwnedSeatRoster(seatId);
                 break;
@@ -845,6 +851,12 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             case ["seats", var seatId, "subagents"] when method == "POST":
                 var dispatchBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
                 result = await DispatchWebTaskAsync(seatId, dispatchBody, cancellationToken).ConfigureAwait(false);
+                break;
+
+            case ["seats", var seatId, "subagents", "preflight"] when method == "POST":
+                RequireSeat(seatId);
+                var preflightBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
+                result = await PreflightSubagentAsync(seatId, preflightBody, cancellationToken).ConfigureAwait(false);
                 break;
 
             case ["seats", var seatId, "subagents", var subagentId] when method == "GET":
@@ -2542,7 +2554,8 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             if (dispatch.PreviousAttemptId != null && dispatch.HandoffPolicySeats != null)
             {
                 var original = PrecedingAttempt(dispatch) ?? throw Conflict("重试缺少原始尝试");
-                CheckRetryModel(original, resolvedProfileId, resolvedModelId);
+                if (dispatch.InitialModel == original.InitialModel)
+                    CheckRetryModel(original, resolvedProfileId, resolvedModelId);
             }
             dispatch.ResolvedProfileId = resolvedProfileId;
             dispatch.ResolvedModelId = resolvedModelId;

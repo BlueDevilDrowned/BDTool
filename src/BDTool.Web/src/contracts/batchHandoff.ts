@@ -1,4 +1,6 @@
-import type { WorkbenchCommandReceipt } from './workbench.v1'
+import type { WorkbenchCommandReceipt, WorkbenchLayerDiagnostic } from './workbench.v1'
+
+export type HandoffLayerDiagnostic = WorkbenchLayerDiagnostic
 
 export interface BatchHandoff {
   handoffId: string
@@ -26,6 +28,13 @@ export interface BatchHandoff {
     recoveryAction?: string | null
     responsibleSeatId: string
     nextRetryAt?: string | null
+    httpLayer?: HandoffLayerDiagnostic | null
+    streamLayer?: HandoffLayerDiagnostic | null
+    contentLayer?: HandoffLayerDiagnostic | null
+    manualRetryEligible?: boolean | null
+    manualRetryReason?: string | null
+    manualRetryBlockedReason?: string | null
+    manualRetryRequestId?: string | null
   }[]
   nextBatch: {
     requestId: string
@@ -50,6 +59,7 @@ export interface BatchHandoff {
 }
 
 function optionalText(value: unknown) { return value == null || typeof value === 'string' }
+function optionalLayer(value: unknown) { return value == null || typeof value === 'string' || (typeof value === 'object' && !Array.isArray(value)) }
 
 export function validBatch(batch: BatchHandoff | null | undefined): boolean {
   return !!batch && typeof batch.handoffId === 'string' && typeof batch.reviewerSeatId === 'string' &&
@@ -58,7 +68,9 @@ export function validBatch(batch: BatchHandoff | null | undefined): boolean {
     (batch.firstBatch == null || Array.isArray(batch.firstBatch) && batch.firstBatch.every(item => item && typeof item.dispatchId === 'string' &&
       typeof item.retryStage === 'string' && typeof item.retryable === 'boolean' && typeof item.responsibleSeatId === 'string' &&
       (item.upstreamHttpStatus == null || Number.isInteger(item.upstreamHttpStatus) && item.upstreamHttpStatus >= 100 && item.upstreamHttpStatus <= 599) &&
-      [item.attemptId, item.effectiveDispatchId, item.effectiveAttemptId, item.failedAttemptId, item.retryRequestId, item.nextRetryAt, item.upstreamStage, item.noRetryReason, item.recoveryAction].every(optionalText))) &&
+      (item.manualRetryEligible == null || typeof item.manualRetryEligible === 'boolean') &&
+      [item.httpLayer, item.streamLayer, item.contentLayer].every(optionalLayer) &&
+      [item.attemptId, item.effectiveDispatchId, item.effectiveAttemptId, item.failedAttemptId, item.retryRequestId, item.nextRetryAt, item.upstreamStage, item.noRetryReason, item.recoveryAction, item.manualRetryReason, item.manualRetryBlockedReason, item.manualRetryRequestId].every(optionalText))) &&
     (!batch.parentReceipt || (typeof batch.parentReceipt.seatId === 'string' && typeof batch.parentReceipt.state === 'string' && optionalText(batch.parentReceipt.turnId))) &&
     Array.isArray(batch.nextBatch) && batch.nextBatch.every(item => item && typeof item.requestId === 'string' &&
       typeof item.taskCard?.goal === 'string' && typeof item.status === 'string' && [item.dispatchId, item.seatId, item.reason, item.taskId, item.attemptId,

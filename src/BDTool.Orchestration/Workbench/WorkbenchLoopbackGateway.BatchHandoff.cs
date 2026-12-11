@@ -117,7 +117,8 @@ public sealed partial class WorkbenchLoopbackGateway
     }
 
     private string? ReservedHandoff(string caller, string key) => _batchHandoffs.Values.FirstOrDefault(b =>
-        b.ReviewerSeatId == caller && (b.Items.Any(i => i.RequestId == key) || b.Retries?.Any(r => RetryKey(r.DispatchId) == key) == true))?.Id;
+        b.ReviewerSeatId == caller && (b.Items.Any(i => i.RequestId == key) ||
+            b.Retries?.Any(r => RetryKey(r.DispatchId) == key || (r.Manual && (r.RequestId == key || ManualRetryKey(b.Id, r.DispatchId, r.RequestId!) == key))) == true))?.Id;
 
     private void ValidateHandoffScope(BatchHandoff batch)
     {

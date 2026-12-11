@@ -32,6 +32,7 @@ it('projects child activity and search onto the owner while retaining explicit s
   expect(screen.queryByText(single.title)).toBeNull()
   expect(screen.getByText(group.title)).toBeTruthy()
   expect(screen.getByRole('button', { name: explicit.title })).toBeTruthy()
+  expect(within(screen.getByRole('button', { name: seat.title })).getByText('1/1 子任务')).toBeTruthy()
   for (const filter of ['最近', '运行中', '待处理']) {
     fireEvent.click(screen.getByRole('button', { name: filter }))
     expect(screen.queryByRole('button', { name: worker.title })).toBeNull()

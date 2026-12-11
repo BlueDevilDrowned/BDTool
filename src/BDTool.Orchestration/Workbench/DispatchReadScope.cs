@@ -177,6 +177,155 @@ internal sealed class DispatchReadScope
         return result;
     }
 
+    internal sealed record PreflightPathDiagnostic(string Path, string Mode, string Status, string Message);
+
+    internal static IReadOnlyList<PreflightPathDiagnostic> DiagnosePaths(
+        string root,
+        string cardJson,
+        IEnumerable<IReadOnlyList<ToolPermissionRule>>? ruleSets = null)
+    {
+        var normalizedRoot = PathPolicy.NormalizeProjectRoot(root);
+        using var card = JsonDocument.Parse(cardJson);
+        var required = ReadCapabilities(card.RootElement);
+        var fbxRequested = required.Contains(FbxGlobalSettings.Capability);
+        var rulesList = ruleSets?.ToArray() ?? [];
+
+        static IEnumerable<(string Key, string? Error)> ParseScopeLines(string? text)
+        {
+            if (text?.Trim().ToLowerInvariant() is "none" or "readonly" or "read-only" or "无" or "只读") yield break;
+            foreach (var raw in (text ?? "").Split('\n'))
+            {
+                var trimmed = raw.Trim();
+                string? error = null;
+                string normalized;
+                try { normalized = PathPolicy.NormalizeRelativePath(trimmed); }
+                catch (Exception ex) when (ex is PathPolicyException or ArgumentException)
+                {
+                    normalized = trimmed;
+                    error = ex.Message;
+                }
+                yield return (normalized, error);
+            }
+        }
+
+        var readSet = new HashSet<string>(StringComparer.Ordinal);
+        var writeSet = new HashSet<string>(StringComparer.Ordinal);
+        var orderedKeys = new List<string>();
+        var policyErrors = new Dictionary<string, string>(StringComparer.Ordinal);
+        void Collect(string? scopeText, HashSet<string> target)
+        {
+            foreach (var (key, error) in ParseScopeLines(scopeText))
+            {
+                if (target.Add(key) && !readSet.Contains(key) && !writeSet.Contains(key) || !orderedKeys.Contains(key, StringComparer.Ordinal))
+                    orderedKeys.Add(key);
+                if (error is not null && !policyErrors.ContainsKey(key)) policyErrors[key] = error;
+            }
+        }
+
+        Collect(card.RootElement.GetProperty("readScope").GetString(), readSet);
+        Collect(card.RootElement.GetProperty("writeScope").GetString(), writeSet);
+
+        var diagnostics = new List<PreflightPathDiagnostic>(orderedKeys.Count);
+        foreach (var relative in orderedKeys)
+        {
+            var inRead = readSet.Contains(relative);
+            var inWrite = writeSet.Contains(relative);
+            var mode = inRead && inWrite ? "read_write" : inRead ? "read" : "write";
+
+            if (policyErrors.TryGetValue(relative, out var normError))
+            {
+                diagnostics.Add(new(relative, mode, "denied_by_rule", $"规则拒绝：{normError}"));
+                continue;
+            }
+
+            string fullPath;
+            try
+            {
+                fullPath = PathPolicy.ResolveRelativePath(normalizedRoot, relative);
+                PathPolicy.EnsureNoReparsePoint(normalizedRoot, fullPath);
+                if (relative.Split('/').Any(segment => segment.StartsWith('.') || segment.Contains('~')) || Directory.Exists(fullPath))
+                {
+                    diagnostics.Add(new(relative, mode, "denied_by_rule", $"规则拒绝：{relative} 不接受目录、隐藏路径或短路径别名。"));
+                    continue;
+                }
+            }
+            catch (Exception ex) when (ex is PathPolicyException or InvalidOperationException or ArgumentException)
+            {
+                diagnostics.Add(new(relative, mode, "denied_by_rule", $"规则拒绝：{ex.Message}"));
+                continue;
+            }
+
+            string? deniedTool = null;
+            if (rulesList.Length > 0)
+            {
+                var argsJson = JsonSerializer.Serialize(new { path = relative });
+                foreach (var rules in rulesList)
+                {
+                    if (inRead)
+                    {
+                        if (ToolPermissionRuleEngine.Evaluate(rules, "context__read", "context__read", argsJson) == PermissionDecisionKind.Deny)
+                        {
+                            deniedTool = "context__read";
+                            break;
+                        }
+                        if (ToolPermissionRuleEngine.Evaluate(rules, "workspace.fingerprint", "workspace__fingerprint", argsJson) == PermissionDecisionKind.Deny)
+                        {
+                            deniedTool = "workspace__fingerprint";
+                            break;
+                        }
+                        if (fbxRequested && IsFbx(relative) &&
+                            ToolPermissionRuleEngine.Evaluate(rules, FbxGlobalSettings.Tool, FbxGlobalSettings.Tool, argsJson) == PermissionDecisionKind.Deny)
+                        {
+                            deniedTool = FbxGlobalSettings.Tool;
+                            break;
+                        }
+                    }
+                    if (inWrite && ToolPermissionRuleEngine.Evaluate(rules, "workspace.apply", "workspace__apply", argsJson) == PermissionDecisionKind.Deny)
+                    {
+                        deniedTool = "workspace__apply";
+                        break;
+                    }
+                }
+            }
+            if (deniedTool is not null)
+            {
+                diagnostics.Add(new(relative, mode, "denied_by_rule", $"规则拒绝：权限规则拒绝访问 {relative}（{deniedTool}）。"));
+                continue;
+            }
+
+            if (File.Exists(fullPath))
+            {
+                var okMessage = mode switch
+                {
+                    "read" => "读取输入已就绪",
+                    "write" => "写目标已存在，可覆写",
+                    _ => "文件已存在，允许读写"
+                };
+                diagnostics.Add(new(relative, mode, "ok", okMessage));
+                continue;
+            }
+
+            var parentExists = Directory.Exists(Path.GetDirectoryName(fullPath));
+            if (inRead && inWrite)
+            {
+                diagnostics.Add(new(relative, mode, "read_write_conflict", parentExists
+                    ? $"同路径读写冲突：{relative} 读取输入缺失，同时在 writeScope 声明为可创建写目标；新建文件请仅在 writeScope 声明。"
+                    : $"同路径读写冲突且父目录缺失：{relative} 读取输入缺失，且父目录不存在。"));
+            }
+            else if (inRead)
+            {
+                diagnostics.Add(new(relative, mode, "missing_input", $"读取输入缺失：{relative} 不存在；若要新建文件，请仅在 writeScope 声明。"));
+            }
+            else
+            {
+                diagnostics.Add(new(relative, mode, parentExists ? "creatable_write_target" : "missing_parent_directory", parentExists
+                    ? $"可创建写目标：{relative} 尚不存在但父目录存在（不授予读取权限）。"
+                    : $"父目录缺失：{relative} 的父目录不存在，无法创建写目标。"));
+            }
+        }
+        return diagnostics;
+    }
+
     private static void LoadPaths(string? text, HashSet<string> paths)
     {
         if (text?.Trim().ToLowerInvariant() is "none" or "readonly" or "read-only" or "无" or "只读") return;

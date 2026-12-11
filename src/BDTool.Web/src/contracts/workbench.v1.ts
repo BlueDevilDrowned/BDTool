@@ -691,6 +691,64 @@ export interface WorkbenchSeatSubagentCard {
   attentionCount?: number;
   taskDescription?: string | null;
   lastError?: string | null;
+  httpLayer?: WorkbenchLayerDiagnostic | null;
+  streamLayer?: WorkbenchLayerDiagnostic | null;
+  contentLayer?: WorkbenchLayerDiagnostic | null;
+  contentEmpty?: boolean | null;
+}
+
+export type WorkbenchLayerDiagnostic = string | {
+  status?: string | number | null;
+  statusLabel?: string | null;
+  ok?: boolean | null;
+  httpStatus?: number | null;
+  stage?: string | null;
+  stageLabel?: string | null;
+  code?: string | null;
+  detail?: string | null;
+  message?: string | null;
+  summary?: string | null;
+  hasOutput?: boolean | null;
+  outputPresent?: boolean | null;
+  hasPreOutput?: boolean | null;
+  hasDraft?: boolean | null;
+  empty?: boolean | null;
+  eventCount?: number | null;
+  chunkCount?: number | null;
+};
+
+export interface WorkbenchPreflightPathDiagnostic {
+  path: string;
+  scope?: 'read' | 'write' | string;
+  mode?: 'read' | 'write' | 'read_write' | string;
+  status?: string;
+  allowed?: boolean;
+  reason?: string | null;
+  message?: string | null;
+}
+
+export interface WorkbenchSubagentPreflightResult {
+  supported?: boolean;
+  selectedBackend?: string | null;
+  targetSeatId?: string | null;
+  missingCapability?: string | null;
+  reason?: string | null;
+  pathDiagnostics?: WorkbenchPreflightPathDiagnostic[];
+  ok?: boolean;
+  canDispatch?: boolean;
+  capabilityOk?: boolean;
+  capabilityReason?: string | null;
+  missingCapabilities?: string[];
+  availableSeatIds?: string[];
+  model?: string | null;
+  modelOk?: boolean;
+  modelReason?: string | null;
+  paths?: WorkbenchPreflightPathDiagnostic[];
+  readPaths?: WorkbenchPreflightPathDiagnostic[];
+  writePaths?: WorkbenchPreflightPathDiagnostic[];
+  warnings?: string[];
+  errors?: string[];
+  summary?: string | null;
 }
 
 export interface WorkbenchSeatSubagentsResponse {

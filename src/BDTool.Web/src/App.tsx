@@ -423,13 +423,17 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
             <span>{connection === 'online' && !online ? bootstrapError ? '数据同步失败' : '正在同步' : connectionLabels[connection]}</span>
           </span>
           <span className="header-divider" />
+          {seat && <ConversationWorkers workbench={workbench} seatId={seat.id} online={online}
+            openHistory={() => openInspectorTab('subagents')}
+            onPreviewOutput={openOutputPreview}
+            onOpenChanges={() => openInspectorTab('changes')} />}
           <NotificationBell workbench={workbench} />
           {seat && group && <SeatActions key={seat.id} formation={group.kind === 'formation'} renameShortcut={shortcuts.renameSeat}
             rename={renameSeat}
             archive={() => void workbench.archiveGroup(group.id, true)}
             remove={() => setModal({ type: 'delete', entry: { kind: 'seat', id: seat.id, title: seat.title } })} />}
           {terminalEnabled && <IconButton label="终端" title={shortcutTitle('终端', shortcuts.toggleTerminal)} aria-pressed={terminalOpen} onClick={toggleTerminal}><TerminalSquare size={19} /></IconButton>}
-          <IconButton id="workbench-inspector-toggle" label="Git Diff" title={shortcutTitle('检视面板', shortcuts.toggleInspector)} aria-pressed={gitOpen} onClick={() => openInspectorTab('changes')}><PanelRight size={18} /></IconButton>
+          <IconButton id="workbench-inspector-toggle" label="工作视察与变更" title={shortcutTitle('工作视察与变更', shortcuts.toggleInspector)} aria-pressed={gitOpen} onClick={() => openInspectorTab('changes')}><PanelRight size={18} /></IconButton>
           {seat && (
             <div className="context-popover-anchor" ref={contextPopoverRef}>
               <button
@@ -465,8 +469,6 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
       <PreferencesCheck workbench={workbench} />
       <div className="workspace-body">
         <div className="conversation-column">
-          {seat && <ConversationWorkers workbench={workbench} seatId={seat.id} online={online}
-            openHistory={() => openInspectorTab('subagents')} />}
           {seat ? <Chat key={seat.id} workbench={workbench} seat={seat} title={seatTitle || seat.title} target={target} transcript={transcript} online={online}
             collapseSteps={preferences.collapseStepsByDefault} typewriter={preferences.typewriterStreaming} defaultPermissionMode={preferences.defaultPermissionMode} onOpenOutput={openOutputPreview} /> :
             bootstrapReady && targets.length ? <HomeComposer key={workspace?.id ?? 'general'} workbench={workbench} workspace={workspace} workspaces={workspaces} targets={targets}

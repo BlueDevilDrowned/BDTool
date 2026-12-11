@@ -267,7 +267,7 @@ public sealed partial class DirectLlmAgentRunner
             }
             if (ex is ProviderStreamFailure stream && assistantMessage.TurnEvidence is { } streamEvidence)
             {
-                streamEvidence.UpstreamStage = "stream_error";
+                streamEvidence.UpstreamStage = stream.Stage;
                 streamEvidence.UpstreamHttpStatus = stream.Status;
             }
             var sanitized = RedactSecret(ex.Message, apiKey);
@@ -403,7 +403,7 @@ public sealed partial class DirectLlmAgentRunner
                             ReadReportedModel(root, "model", assistantMessage);
                             if (root.TryGetProperty("error", out var errProp))
                             {
-                                throw new ProviderStreamFailure(ExtractErrorMessage(errProp), progress.Status);
+                                throw progress.StreamFailure(ExtractErrorMessage(errProp));
                             }
 
                             if (root.TryGetProperty("usage", out var usageProp) && usageProp.ValueKind == JsonValueKind.Object)
@@ -491,7 +491,8 @@ public sealed partial class DirectLlmAgentRunner
                                 }
                             }
                         },
-                        cancellationToken).ConfigureAwait(false);
+                        cancellationToken,
+                        progress).ConfigureAwait(false);
                 },
                 cancellationToken).ConfigureAwait(false);
 
@@ -511,7 +512,8 @@ public sealed partial class DirectLlmAgentRunner
                     hasToolCalls: false,
                     sawStreamEnd: sawDone,
                     stopReason: finishReason,
-                    providerLabel: "OpenAI");
+                    providerLabel: "OpenAI",
+                    progress: progress);
                 break;
             }
 
@@ -885,20 +887,21 @@ public sealed partial class DirectLlmAgentRunner
                                 case "error":
                                     if (root.TryGetProperty("error", out var err))
                                     {
-                                        throw new ProviderStreamFailure(ExtractErrorMessage(err), progress.Status);
+                                        throw progress.StreamFailure(ExtractErrorMessage(err));
                                     }
 
                                     if (root.TryGetProperty("response", out var resp)
                                         && resp.TryGetProperty("error", out var respErr)
                                         && respErr.ValueKind != JsonValueKind.Null)
                                     {
-                                        throw new ProviderStreamFailure(ExtractErrorMessage(respErr), progress.Status);
+                                        throw progress.StreamFailure(ExtractErrorMessage(respErr));
                                     }
 
-                                    throw new ProviderStreamFailure("OpenAI Responses streaming error.", progress.Status);
+                                    throw progress.StreamFailure("OpenAI Responses streaming error.");
                             }
                         },
-                        cancellationToken).ConfigureAwait(false);
+                        cancellationToken,
+                        progress).ConfigureAwait(false);
                 },
                 cancellationToken).ConfigureAwait(false);
 
@@ -918,7 +921,8 @@ public sealed partial class DirectLlmAgentRunner
                     hasToolCalls: false,
                     sawStreamEnd: sawCompleted,
                     stopReason: stopReason,
-                    providerLabel: "OpenAI Responses");
+                    providerLabel: "OpenAI Responses",
+                    progress: progress);
                 break;
             }
 
@@ -1217,13 +1221,14 @@ public sealed partial class DirectLlmAgentRunner
                                 case "error":
                                     if (root.TryGetProperty("error", out var err))
                                     {
-                                        throw new ProviderStreamFailure(ExtractErrorMessage(err), progress.Status);
+                                        throw progress.StreamFailure(ExtractErrorMessage(err));
                                     }
 
-                                    throw new InvalidOperationException("Anthropic streaming error.");
+                                    throw progress.StreamFailure("Anthropic streaming error.");
                             }
                         },
-                        cancellationToken).ConfigureAwait(false);
+                        cancellationToken,
+                        progress).ConfigureAwait(false);
                 },
                 cancellationToken).ConfigureAwait(false);
 
@@ -1243,7 +1248,8 @@ public sealed partial class DirectLlmAgentRunner
                     hasToolCalls: false,
                     sawStreamEnd: sawMessageStop,
                     stopReason: stopReason,
-                    providerLabel: "Anthropic");
+                    providerLabel: "Anthropic",
+                    progress: progress);
                 break;
             }
 
@@ -1336,6 +1342,7 @@ public sealed partial class DirectLlmAgentRunner
         RestrictDispatchTools(declarations);
         var contents = BuildGeminiContents(session, request);
         var systemPromptTokens = EstimateTokenCount(systemPrompt);
+        var progress = new ProviderProgress(profile.ProviderKind);
         var compactionState = new MidLoopCompactionState();
 
         for (var round = 0; round <= _maxToolRounds; round++)
@@ -1424,10 +1431,11 @@ public sealed partial class DirectLlmAgentRunner
                             return req;
                         },
                         apiKey,
-                        cancellationToken).ConfigureAwait(false);
+                        cancellationToken,
+                        progress).ConfigureAwait(false);
                     await ReadSseStreamAsync(
                         response,
-                        (_, data) =>
+                        (eventName, data) =>
                         {
                             if (string.Equals(data, "[DONE]", StringComparison.Ordinal))
                             {
@@ -1437,9 +1445,10 @@ public sealed partial class DirectLlmAgentRunner
 
                             using var doc = JsonDocument.Parse(data);
                             var root = doc.RootElement;
+                            progress.Observe(root, eventName);
                             if (root.TryGetProperty("error", out var err))
                             {
-                                throw new InvalidOperationException(ExtractErrorMessage(err));
+                                throw progress.StreamFailure(ExtractErrorMessage(err));
                             }
 
                             ReadReportedModel(root, "modelVersion", assistantMessage);
@@ -1525,7 +1534,8 @@ public sealed partial class DirectLlmAgentRunner
                                 }
                             }
                         },
-                        cancellationToken).ConfigureAwait(false);
+                        cancellationToken,
+                        progress).ConfigureAwait(false);
                 },
                 cancellationToken).ConfigureAwait(false);
 
@@ -1545,7 +1555,8 @@ public sealed partial class DirectLlmAgentRunner
                     hasToolCalls: false,
                     sawStreamEnd: sawDone || string.Equals(finishReason, "STOP", StringComparison.OrdinalIgnoreCase),
                     stopReason: finishReason,
-                    providerLabel: "Gemini");
+                    providerLabel: "Gemini",
+                    progress: progress);
                 break;
             }
 
@@ -2058,51 +2069,59 @@ public sealed partial class DirectLlmAgentRunner
     private static async Task ReadSseStreamAsync(
         HttpResponseMessage response,
         Action<string, string> onEventData,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ProviderProgress? progress = null)
     {
-        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        using var reader = new StreamReader(stream, Encoding.UTF8);
-
-        var currentEvent = string.Empty;
-        var dataLines = new List<string>();
-
-        while (true)
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false);
-            if (line is null)
-            {
-                FlushEvent(currentEvent, dataLines, onEventData);
-                break;
-            }
+            await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+            using var reader = new StreamReader(stream, Encoding.UTF8);
 
-            if (line.Length == 0)
-            {
-                FlushEvent(currentEvent, dataLines, onEventData);
-                currentEvent = string.Empty;
-                dataLines.Clear();
-                continue;
-            }
+            var currentEvent = string.Empty;
+            var dataLines = new List<string>();
 
-            if (line.StartsWith(":", StringComparison.Ordinal))
+            while (true)
             {
-                continue;
-            }
-
-            if (line.StartsWith("event:", StringComparison.OrdinalIgnoreCase))
-            {
-                currentEvent = line[6..].Trim();
-            }
-            else if (line.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
-            {
-                var payload = line[5..];
-                if (payload.StartsWith(" ", StringComparison.Ordinal))
+                cancellationToken.ThrowIfCancellationRequested();
+                var line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+                if (line is null)
                 {
-                    payload = payload[1..];
+                    FlushEvent(currentEvent, dataLines, onEventData);
+                    break;
                 }
 
-                dataLines.Add(payload);
+                if (line.Length == 0)
+                {
+                    FlushEvent(currentEvent, dataLines, onEventData);
+                    currentEvent = string.Empty;
+                    dataLines.Clear();
+                    continue;
+                }
+
+                if (line.StartsWith(":", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (line.StartsWith("event:", StringComparison.OrdinalIgnoreCase))
+                {
+                    currentEvent = line[6..].Trim();
+                }
+                else if (line.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+                {
+                    var payload = line[5..];
+                    if (payload.StartsWith(" ", StringComparison.Ordinal))
+                    {
+                        payload = payload[1..];
+                    }
+
+                    dataLines.Add(payload);
+                }
             }
+        }
+        catch (Exception ex) when (ex is IOException or HttpRequestException && progress?.Status is not null && !cancellationToken.IsCancellationRequested)
+        {
+            throw progress.StreamFailure(ex.Message, ex);
         }
     }
 
@@ -3652,7 +3671,8 @@ public sealed partial class DirectLlmAgentRunner
         bool hasToolCalls,
         bool sawStreamEnd,
         string? stopReason,
-        string providerLabel)
+        string providerLabel,
+        ProviderProgress? progress = null)
     {
         if (hasText || hasToolCalls)
         {
@@ -3667,8 +3687,8 @@ public sealed partial class DirectLlmAgentRunner
 
         if (!sawStreamEnd)
         {
-            throw new InvalidOperationException(
-                $"{providerLabel} 流式响应提前中断（未收到结束标记且未返回内容）。");
+            var message = $"{providerLabel} 流式响应提前中断（未收到结束标记且未返回内容）。";
+            throw progress?.StreamFailure(message) ?? new InvalidOperationException(message);
         }
 
         throw new InvalidOperationException(

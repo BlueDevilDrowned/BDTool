@@ -473,7 +473,7 @@ describe('Stage 32 UI/UX Upgrades', () => {
     expect(screen.queryByRole('complementary', { name: '文件预览抽屉' })).toBeNull()
 
     // Open Inspector and verify strictly 3 core tabs
-    fireEvent.click(screen.getByRole('button', { name: 'Git Diff' }))
+    fireEvent.click(screen.getByRole('button', { name: '工作视察与变更' }))
     const inspector = within(await screen.findByRole('complementary', { name: '会话检视' }))
     const tablist = within(inspector.getByRole('tablist', { name: '检视分类' }))
     const tabs = tablist.getAllByRole('tab').map((el) => el.textContent?.replace(/\d+$/, '').trim())
