@@ -424,7 +424,9 @@ describe('Stage 32 UI/UX Upgrades', () => {
     render(<App workbench={workbench} />)
 
     const pill = screen.getByRole('button', { name: '会话与上下文' })
-    expect(pill.closest('.workspace-tools')?.lastElementChild).toBe(pill.parentElement)
+    const toolsBar = pill.closest('.workspace-tools')
+    expect(toolsBar).toBeTruthy()
+    expect(toolsBar?.lastElementChild?.classList.contains('conversation-workers')).toBe(true)
     expect(pill.textContent).toContain('32%')
     expect(pill.textContent).toContain('$0.04')
     expect(pill.textContent).toContain('claude-sonnet-4-5')

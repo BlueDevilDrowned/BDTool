@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+import { App } from './App'
 import { ConversationWorkers } from './components/ConversationWorkers'
 import { ContextMenuProvider } from './components/ContextMenu'
 import { FormationDialog } from './components/FormationDialog'
@@ -382,5 +383,74 @@ describe('Stage 40 workflow & two-level ServerInstructions', () => {
     fireEvent.change(teamBox, { target: { value: '# Updated Team Instructions' } })
     fireEvent.click(screen.getByRole('button', { name: '保存团队指令' }))
     await waitFor(() => expect(saveServerInstructions).toHaveBeenCalledWith(workspace.id, '# Updated Team Instructions'))
+  })
+
+  it('anchors ConversationWorkers at the far right of workspace-tools and keeps it mutually exclusive with context popover', async () => {
+    vi.stubGlobal('WebSocket', TestSocket)
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ plugins: [], profiles: [] })))
+    const wb = createWorkbench({
+      ...createApi('tok'),
+      bootstrap: async () => bootstrap,
+      subagents: vi.fn(async () => ({ seatId: seat.id, runningCount: 0, totalCount: 0, updatedAt: timestamp, cards: [] })),
+      batchHandoffs: vi.fn(async () => ({ items: [] })),
+      listWorkflows: vi.fn(async () => ({ items: [] })),
+    }, () => 'ws://127.0.0.1')
+    vi.spyOn(wb, 'start').mockImplementation(() => {})
+    wb.store.setState({ ...bootstrap, workspaceId: workspace.id, seatId: seat.id, bootstrapReady: true, connection: 'online' })
+
+    const { container } = render(<App workbench={wb} />)
+    const tools = container.querySelector('.workspace-tools')!
+    expect(tools.lastElementChild?.classList.contains('conversation-workers')).toBe(true)
+
+    fireEvent.click(screen.getByRole('button', { name: '会话与上下文' }))
+    expect(screen.getByRole('region', { name: '会话上下文浮层' })).toBeTruthy()
+    expect(screen.queryByRole('region', { name: '当前对话工作' })).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: /当前对话工作/ }))
+    expect(await screen.findByRole('region', { name: '当前对话工作' })).toBeTruthy()
+    expect(screen.queryByRole('region', { name: '会话上下文浮层' })).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: '会话与上下文' }))
+    expect(screen.getByRole('region', { name: '会话上下文浮层' })).toBeTruthy()
+    expect(screen.queryByRole('region', { name: '当前对话工作' })).toBeNull()
+  })
+
+  it('trims ConversationWorkers popover history to recent tasks and latest work outputs', async () => {
+    const olderTs = '2026-12-13T01:00:00Z'
+    const midTs = '2026-12-13T01:20:00Z'
+    const latestTs = '2026-12-13T02:00:00Z'
+    const cards = [
+      { id: 'c1', attemptId: 'a1', callerSeatId: seat.id, source: 'dispatch' as const, title: '旧任务一', agentName: 'Worker', state: 'completed' as const, executionStatus: 'completed', stage: 'done', detail: '', changedPaths: ['src/Old1.cs'], startedAt: olderTs, updatedAt: olderTs },
+      { id: 'c2', attemptId: 'a2', callerSeatId: seat.id, source: 'dispatch' as const, title: '旧任务二', agentName: 'Worker', state: 'completed' as const, executionStatus: 'completed', stage: 'done', detail: '', changedPaths: ['src/Old2.cs'], startedAt: olderTs, updatedAt: olderTs },
+      { id: 'c3', attemptId: 'a3', callerSeatId: seat.id, source: 'dispatch' as const, title: '中段任务三', agentName: 'Worker', state: 'completed' as const, executionStatus: 'completed', stage: 'done', detail: '', changedPaths: ['src/Mid3.cs'], startedAt: midTs, updatedAt: midTs },
+      { id: 'c4', attemptId: 'a4', callerSeatId: seat.id, source: 'dispatch' as const, title: '较近任务四', agentName: 'Worker', state: 'completed' as const, executionStatus: 'completed', stage: 'done', detail: '', startedAt: midTs, updatedAt: midTs },
+      { id: 'c5', attemptId: 'a5', callerSeatId: seat.id, source: 'dispatch' as const, title: '最近任务五', agentName: 'Worker', state: 'completed' as const, executionStatus: 'completed', stage: 'done', detail: '', changedPaths: ['src/Latest5.cs'], startedAt: latestTs, updatedAt: latestTs },
+      { id: 'c6', attemptId: 'a6', callerSeatId: seat.id, source: 'dispatch' as const, title: '进行中任务六', agentName: 'Worker', state: 'running' as const, executionStatus: 'running', stage: 'run', detail: '', startedAt: latestTs, updatedAt: latestTs },
+    ]
+
+    const openHistory = vi.fn()
+    const wb = createWorkbench({
+      ...createApi('tok'),
+      subagents: vi.fn(async () => ({ seatId: seat.id, runningCount: 1, totalCount: cards.length, updatedAt: latestTs, cards })),
+      batchHandoffs: vi.fn(async () => ({ items: [] })),
+      listWorkflows: vi.fn(async () => ({ items: [] })),
+    })
+
+    render(<ConversationWorkers workbench={wb} seatId={seat.id} online openHistory={openHistory} />)
+    fireEvent.click(await screen.findByRole('button', { name: /当前对话工作/ }))
+
+    const progress = await screen.findByRole('region', { name: 'Progress 任务进度' })
+    expect(within(progress).getByText('进行中任务六')).toBeTruthy()
+    expect(within(progress).getByText('最近任务五')).toBeTruthy()
+    expect(within(progress).getByText('较近任务四')).toBeTruthy()
+    expect(within(progress).getByText('中段任务三')).toBeTruthy()
+    expect(within(progress).queryByText('旧任务一')).toBeNull()
+    expect(within(progress).queryByText('旧任务二')).toBeNull()
+    expect(within(progress).getByText(/仅保留最近 3 条已结束任务/)).toBeTruthy()
+
+    const outputs = screen.getByRole('region', { name: 'Outputs 输出内容' })
+    expect(within(outputs).getByText('Latest5.cs')).toBeTruthy()
+    expect(within(outputs).queryByText('Old1.cs')).toBeNull()
+    expect(within(outputs).queryByText('Mid3.cs')).toBeNull()
   })
 })

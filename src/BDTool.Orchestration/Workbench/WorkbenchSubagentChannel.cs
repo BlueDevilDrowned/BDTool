@@ -13,11 +13,13 @@ public sealed class WorkbenchSubagentChannel : IAsyncDisposable
 {
     public const string PortVariable = "BDTOOL_TURN_PORT";
     public const string KeyFileVariable = "BDTOOL_TURN_KEY_FILE";
+    public const string WorkflowToolsVariable = "BDTOOL_WORKFLOW_TOOLS";
     private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
     private readonly byte[] _key = RandomNumberGenerator.GetBytes(32);
     private readonly CancellationTokenSource _stop;
     private readonly Task _accept;
     private readonly string _project;
+    private readonly bool _workflowToolsEnabled;
     private string? _session;
     private readonly HashSet<string> _usedProofs = new(StringComparer.Ordinal);
     private readonly string _pluginPath = Path.Combine(Path.GetTempPath(), "bdtool-hook-" + Guid.NewGuid().ToString("N") + ".mjs");
@@ -25,6 +27,7 @@ public sealed class WorkbenchSubagentChannel : IAsyncDisposable
     internal string KeyFile { get; } = Path.Combine(Path.GetTempPath(), "bdtool-turn-" + Guid.NewGuid().ToString("N"));
     private readonly FileStream _credential;
     internal int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
+    internal bool WorkflowToolsEnabled => _workflowToolsEnabled;
     internal void BindSession(string session) => Volatile.Write(ref _session, session);
 
     internal void ConfigureOpenCode(ProcessStartInfo start)
@@ -36,9 +39,10 @@ public sealed class WorkbenchSubagentChannel : IAsyncDisposable
             export default async () => {
               const key = createHmac('sha256', readFileSync(KEY_FILE)).update('bdtool-opencode-hook-v1').digest();
               return { 'tool.execute.before': async ({tool, sessionID}, {args}) => {
-                if (!/^(?:bdtool[-_]mcp)_subagent__(?:dispatch|status|wait|cancel|list_seats|collapse_seat|review_evidence|inspect_review|finalize_review|register_handoff|inspect_handoff|review_handoff)$/.test(tool)) return;
+                const match = /^(?:bdtool[-_]mcp)_((?:subagent__(?:dispatch|status|wait|cancel|list_seats|collapse_seat|review_evidence|inspect_review|finalize_review|register_handoff|inspect_handoff|review_handoff)|workflow__(?:catalog|list|status|start|retry|cancel)))$/.exec(tool);
+                if (!match) return;
                 delete args._bdtoolTurnProof;
-                const body = Buffer.from(JSON.stringify({session:sessionID, name:tool.slice(tool.indexOf('subagent__')), nonce:randomUUID(), args}));
+                const body = Buffer.from(JSON.stringify({session:sessionID, name:match[1], nonce:randomUUID(), args}));
                 args._bdtoolTurnProof = body.toString('base64') + '.' + createHmac('sha256', key).update(body).digest('hex');
               }};
             };
@@ -76,9 +80,10 @@ public sealed class WorkbenchSubagentChannel : IAsyncDisposable
         catch (Exception e) when (e is FormatException or JsonException or KeyNotFoundException or InvalidOperationException) { return false; }
     }
 
-    internal WorkbenchSubagentChannel(string project, CancellationToken token)
+    internal WorkbenchSubagentChannel(string project, CancellationToken token, bool workflowToolsEnabled = false)
     {
         _project = Path.TrimEndingDirectorySeparator(Path.GetFullPath(project));
+        _workflowToolsEnabled = workflowToolsEnabled;
         _stop = CancellationTokenSource.CreateLinkedTokenSource(token);
         var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write,
             Share = FileShare.Read | FileShare.Delete, Options = FileOptions.DeleteOnClose };
@@ -124,12 +129,16 @@ public sealed class WorkbenchSubagentChannel : IAsyncDisposable
                 var request = await ReadAsync<Call>(stream, handshake.Token);
                 var session = Volatile.Read(ref _session);
                 var args = request.Arguments;
+                var isSubagent = DirectLlmAgentRunner.GetSubagentBridgeToolSchemas().Any(t => t.Name == request.Name);
+                var isWorkflow = _workflowToolsEnabled
+                    && DirectLlmAgentRunner.HasScopedWorkflowSupport
+                    && DirectLlmAgentRunner.IsWorkflowTool(request.Name);
                 if (session is null || !string.Equals(_project, request.Project,
                     OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)
-                    || !DirectLlmAgentRunner.GetSubagentBridgeToolSchemas().Any(t => t.Name == request.Name)
+                    || (!isSubagent && !isWorkflow)
                     || (request.Session.Length > 0 && session != request.Session)
                     || (args.ValueKind == JsonValueKind.Object && args.TryGetProperty(ProofArgument, out _)
-                        ? !TryVerifyHook(request, session, out args) : request.Session.Length == 0 || DirectLlmAgentRunner.IsHandoffTool(request.Name) || DirectLlmAgentRunner.IsSeatTool(request.Name)))
+                        ? !TryVerifyHook(request, session, out args) : request.Session.Length == 0 || DirectLlmAgentRunner.IsHandoffTool(request.Name) || DirectLlmAgentRunner.IsSeatTool(request.Name) || isWorkflow))
                 {
                     await WriteAsync(stream, new Reply(true, "{\"status\":\"rejected\"}"), call.Token);
                     return;
@@ -137,8 +146,9 @@ public sealed class WorkbenchSubagentChannel : IAsyncDisposable
 
                 // MCP cancellation or process exit closes the client connection, including during a wait.
                 var disconnected = stream.ReadAsync(new byte[1], call.Token).AsTask();
-                var result = DirectLlmAgentRunner.ExecuteScopedSubagentToolAsync(request.Name,
-                    args.GetRawText(), Guid.NewGuid().ToString("N"), call.Token);
+                var result = isWorkflow
+                    ? DirectLlmAgentRunner.ExecuteScopedWorkflowToolAsync(request.Name, args.GetRawText(), Guid.NewGuid().ToString("N"), call.Token)
+                    : DirectLlmAgentRunner.ExecuteScopedSubagentToolAsync(request.Name, args.GetRawText(), Guid.NewGuid().ToString("N"), call.Token);
                 if (await Task.WhenAny(result, disconnected) == disconnected) await call.CancelAsync();
                 try
                 {

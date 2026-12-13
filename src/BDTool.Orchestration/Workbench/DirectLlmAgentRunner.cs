@@ -304,6 +304,7 @@ public sealed partial class DirectLlmAgentRunner
         AppendSkillToolsForOpenAiChat(tools, request);
         AppendStagePatchToolForOpenAiChat(tools, request);
         AppendFormationProposeToolForOpenAiChat(tools, request);
+        AppendWorkflowToolsForOpenAiChat(tools, request);
         AppendSubagentToolsForOpenAiChat(tools);
         AppendExternalMcpToolsForOpenAiChat(tools, mcpTools);
         RestrictDispatchTools(tools);
@@ -602,6 +603,7 @@ public sealed partial class DirectLlmAgentRunner
         AppendSkillToolsForOpenAiResponses(tools, request);
         AppendStagePatchToolForOpenAiResponses(tools, request);
         AppendFormationProposeToolForOpenAiResponses(tools, request);
+        AppendWorkflowToolsForOpenAiResponses(tools, request);
         AppendSubagentToolsForOpenAiResponses(tools);
         AppendExternalMcpToolsForOpenAiResponses(tools, mcpTools);
         var progress = new ProviderProgress(profile.ProviderKind);
@@ -987,6 +989,7 @@ public sealed partial class DirectLlmAgentRunner
         AppendSkillToolsForAnthropic(tools, request);
         AppendStagePatchToolForAnthropic(tools, request);
         AppendFormationProposeToolForAnthropic(tools, request);
+        AppendWorkflowToolsForAnthropic(tools, request);
         AppendSubagentToolsForAnthropic(tools);
         AppendExternalMcpToolsForAnthropic(tools, mcpTools);
         var progress = new ProviderProgress(profile.ProviderKind);
@@ -1338,6 +1341,7 @@ public sealed partial class DirectLlmAgentRunner
         AppendSkillToolsForGemini(declarations, request);
         AppendStagePatchToolForGemini(declarations, request);
         AppendFormationProposeToolForGemini(declarations, request);
+        AppendWorkflowToolsForGemini(declarations, request);
         AppendSubagentToolsForGemini(declarations);
         AppendExternalMcpToolsForGemini(declarations, mcpTools);
         RestrictDispatchTools(declarations);
@@ -1761,6 +1765,12 @@ public sealed partial class DirectLlmAgentRunner
         {
             return await ExecuteFormationProposeToolAsync(
                 session, request, argumentsJson, callId, rulesSnapshot, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (IsWorkflowTool(toolName))
+        {
+            return await ExecuteWorkflowToolAsync(
+                request, toolName, argumentsJson, callId, rulesSnapshot, approveMutatingToolAsync, cancellationToken).ConfigureAwait(false);
         }
 
         if (IsSubagentTool(toolName))
@@ -2265,6 +2275,12 @@ public sealed partial class DirectLlmAgentRunner
                 sb.AppendLine("For a new delegation send taskCard and only necessary facts; explicitly separate read/write scope. Reserve freshContext=false for continuation of the same task. Recommend a model in the card; honor the operator's selected model override. Use deterministic checks where possible and independent review for consequential writes or conflicting evidence. Execution completion does not imply acceptance.");
                 sb.AppendLine("For an authorized multi-batch task, a batch boundary is a checkpoint. Dispatch the next independent work before reporting progress, or register a durable handoff for the next read-only batch and confirm its receipt. If only waiting for results, register subagent__wait with notifyOnCompletion=true. Do not report a plan as running. On recovery, inspect existing dispatch and handoff IDs before retrying. Stop when the objective is met, a human decision is required, or no authorized work can proceed.");
             }
+        }
+
+        if (request.WorkflowPluginEnabled && HasScopedWorkflowSupport)
+        {
+            sb.AppendLine();
+            sb.AppendLine("Deterministic workflows (bdtool.workflow) are enabled: call workflow__catalog to inspect available templates (plan-execute-gate-review, unity-safe-change, readonly-explore-approve, parallel-code-worktree), workflow__start(workflowId, objective) to launch a run, and workflow__status / workflow__list / workflow__retry / workflow__cancel to monitor or manage runs. Human approval and merge gates are confirmed by the user in the UI.");
         }
 
         if (string.Equals(request.ToolExposeMode, "adaptive", StringComparison.OrdinalIgnoreCase))

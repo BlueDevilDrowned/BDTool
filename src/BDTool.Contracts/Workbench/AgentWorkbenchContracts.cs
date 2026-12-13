@@ -194,6 +194,7 @@ namespace BDTool.Contracts.Workbench
         public string ActiveProviderId { get; set; } = "akio";
         public bool UnityPluginEnabled { get; set; } = true;
         public bool FormationPluginEnabled { get; set; } = true;
+        public bool WorkflowPluginEnabled { get; set; } = true;
         public string ToolExposeMode { get; set; } = "adaptive";
         public bool IncludeProjectRules { get; set; } = true;
         public bool EnableSkillTool { get; set; } = true;

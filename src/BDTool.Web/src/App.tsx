@@ -84,7 +84,10 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
   const [settingsPage, setSettingsPage] = useState<SettingsPage>('general')
   const [inspectorTabRequest, setInspectorTabRequest] = useState<{ tab: InspectorTab; activityId?: string; nonce: number }>()
   const [previewRequest, setPreviewRequest] = useState<PreviewTarget>()
-  const [contextPopoverOpen, setContextPopoverOpen] = useState(false)
+  const [activePopover, setActivePopover] = useState<'none' | 'workers' | 'context' | 'notifications'>('none')
+  const contextPopoverOpen = activePopover === 'context'
+  const workersPopoverOpen = activePopover === 'workers'
+  const notificationsPopoverOpen = activePopover === 'notifications'
   const contextPopoverRef = useRef<HTMLDivElement>(null)
   const [unityStatus, setUnityStatus] = useState<BdtoolUnityStatus | null>(null)
   const [activeModelLabel, setActiveModelLabel] = useState('')
@@ -171,20 +174,20 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
   }, [overlayInspector, closeInspector])
 
   useEffect(() => {
-    if (!seat) setContextPopoverOpen(false)
+    if (!seat) setActivePopover((cur) => (cur === 'notifications' ? cur : 'none'))
   }, [seat])
 
   useEffect(() => {
     if (!contextPopoverOpen) return
     function onPointerDown(event: MouseEvent) {
       if (contextPopoverRef.current && event.target instanceof Node && !contextPopoverRef.current.contains(event.target)) {
-        setContextPopoverOpen(false)
+        setActivePopover((cur) => (cur === 'context' ? 'none' : cur))
       }
     }
     function onEscape(event: KeyboardEvent) {
       if (event.key === 'Escape' && !event.defaultPrevented) {
         event.preventDefault()
-        setContextPopoverOpen(false)
+        setActivePopover('none')
       }
     }
     window.addEventListener('mousedown', onPointerDown)
@@ -208,7 +211,7 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
     if (modelHubEnabled) {
       void bdtoolApi.profiles().then((res) => {
         if (!active) return
-        const current = res.profiles.find((p) => p.id === res.activeProfileId || p.isActive)
+        const current = res?.profiles?.find((p) => p.id === res.activeProfileId || p.isActive)
         setActiveModelLabel(current ? `${current.displayName} (${current.modelId})` : '')
       }, () => {})
     } else {
@@ -423,11 +426,11 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
             <span>{connection === 'online' && !online ? bootstrapError ? '数据同步失败' : '正在同步' : connectionLabels[connection]}</span>
           </span>
           <span className="header-divider" />
-          {seat && <ConversationWorkers workbench={workbench} seatId={seat.id} online={online}
-            openHistory={() => openInspectorTab('subagents')}
-            onPreviewOutput={openOutputPreview}
-            onOpenChanges={() => openInspectorTab('changes')} />}
-          <NotificationBell workbench={workbench} />
+          <NotificationBell
+            workbench={workbench}
+            open={notificationsPopoverOpen}
+            onOpenChange={(next) => setActivePopover(next ? 'notifications' : 'none')}
+          />
           {seat && group && <SeatActions key={seat.id} formation={group.kind === 'formation'} renameShortcut={shortcuts.renameSeat}
             rename={renameSeat}
             archive={() => void workbench.archiveGroup(group.id, true)}
@@ -443,7 +446,7 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
                 aria-label="会话与上下文"
                 aria-expanded={contextPopoverOpen}
                 aria-controls={contextPopoverOpen ? 'session-context-popover' : undefined}
-                onClick={() => setContextPopoverOpen((open) => !open)}
+                onClick={() => setActivePopover((cur) => (cur === 'context' ? 'none' : 'context'))}
               >
                 <span className="context-pill-pct">{contextPercent != null ? `${Math.round(contextPercent)}%` : '上下文'}</span>
                 {contextCostLabel && <em className="bdtool-pill-sub">{contextCostLabel}</em>}
@@ -457,6 +460,12 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
               )}
             </div>
           )}
+          {seat && <ConversationWorkers workbench={workbench} seatId={seat.id} online={online}
+            open={workersPopoverOpen}
+            onOpenChange={(next) => setActivePopover(next ? 'workers' : 'none')}
+            openHistory={() => openInspectorTab('subagents')}
+            onPreviewOutput={openOutputPreview}
+            onOpenChanges={() => openInspectorTab('changes')} />}
         </div>
       </header>
       {showConnectionIssue && <div className="connection-banner" role="status">

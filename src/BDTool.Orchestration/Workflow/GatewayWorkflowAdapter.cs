@@ -313,6 +313,251 @@ internal static class WorkflowHostBridge
         return list;
     }
 
+    internal static async Task<string> ExecuteWorkflowToolAsync(
+        IPluginHostContext host,
+        string callerSeatId,
+        string? workspaceId,
+        DirectLlmAgentRunner.WorkflowToolRequest req,
+        CancellationToken gatewayLifetimeToken,
+        CancellationToken callToken)
+    {
+        ArgumentNullException.ThrowIfNull(host);
+        ArgumentNullException.ThrowIfNull(req);
+
+        if (!host.PluginStore.IsPluginEnabled(Plugins.BuiltIn.WorkflowPlugin.PluginId, workspaceId))
+        {
+            return JsonSerializer.Serialize(new
+            {
+                status = "failed",
+                error = "当前工作区未启用确定性工作流插件（bdtool.workflow）。"
+            }, WorkbenchJson.Options);
+        }
+
+        var runner = GetOrCreateRunner(host);
+        var callerSeat = host.WorkspaceStore.FindSeat(callerSeatId);
+        var effectiveWorkspaceId = !string.IsNullOrWhiteSpace(workspaceId)
+            ? workspaceId.Trim()
+            : callerSeat?.WorkspaceId;
+
+        switch (req.ToolName)
+        {
+            case DirectLlmAgentRunner.WorkflowCatalogToolName:
+                return JsonSerializer.Serialize(new
+                {
+                    status = "completed",
+                    workflows = runner.ListCatalog()
+                }, WorkbenchJson.Options);
+
+            case DirectLlmAgentRunner.WorkflowListToolName:
+            {
+                var filterSeat = string.IsNullOrWhiteSpace(req.SeatId) ? null : req.SeatId.Trim();
+                var runs = await runner.ListRunsAsync(effectiveWorkspaceId, filterSeat, callToken).ConfigureAwait(false);
+                return JsonSerializer.Serialize(new
+                {
+                    status = "completed",
+                    runs
+                }, WorkbenchJson.Options);
+            }
+
+            case DirectLlmAgentRunner.WorkflowStatusToolName:
+            {
+                if (string.IsNullOrWhiteSpace(req.RunId))
+                {
+                    return JsonSerializer.Serialize(new { status = "failed", error = "runId 不能为空" }, WorkbenchJson.Options);
+                }
+
+                var run = await runner.GetRunAsync(req.RunId.Trim(), callToken).ConfigureAwait(false);
+                if (run is null || (!string.IsNullOrWhiteSpace(effectiveWorkspaceId) && !string.Equals(run.WorkspaceId, effectiveWorkspaceId, StringComparison.Ordinal)))
+                {
+                    return JsonSerializer.Serialize(new { status = "not_found", error = $"未找到工作流运行实例：{req.RunId}" }, WorkbenchJson.Options);
+                }
+
+                return JsonSerializer.Serialize(new
+                {
+                    status = "completed",
+                    run
+                }, WorkbenchJson.Options);
+            }
+
+            case DirectLlmAgentRunner.WorkflowStartToolName:
+            {
+                if (string.IsNullOrWhiteSpace(req.WorkflowId))
+                {
+                    return JsonSerializer.Serialize(new { status = "failed", error = "workflowId 不能为空" }, WorkbenchJson.Options);
+                }
+
+                if (string.IsNullOrWhiteSpace(req.Objective))
+                {
+                    return JsonSerializer.Serialize(new { status = "failed", error = "objective 不能为空" }, WorkbenchJson.Options);
+                }
+
+                if (req.GateChecks is { Count: > 0 })
+                {
+                    foreach (var chk in req.GateChecks)
+                    {
+                        if (!s_allowedBuiltInGateChecks.Contains(chk.Command))
+                        {
+                            return JsonSerializer.Serialize(new
+                            {
+                                status = "failed",
+                                error = $"不支持注入自定义 Shell Gate 命令（仅允许内置检查项：{string.Join(", ", s_allowedBuiltInGateChecks)}）：{chk.Command}"
+                            }, WorkbenchJson.Options);
+                        }
+                    }
+                }
+
+                var targetSeatId = string.IsNullOrWhiteSpace(req.SeatId) ? callerSeatId : req.SeatId.Trim();
+                var targetSeat = host.WorkspaceStore.FindSeat(targetSeatId);
+                if (targetSeat is null)
+                {
+                    return JsonSerializer.Serialize(new { status = "not_found", error = $"席位不存在：{targetSeatId}" }, WorkbenchJson.Options);
+                }
+
+                var ws = !string.IsNullOrWhiteSpace(effectiveWorkspaceId)
+                    ? host.RequireWorkspace(effectiveWorkspaceId)
+                    : host.RequireWorkspace(targetSeat.WorkspaceId);
+                if (!string.Equals(targetSeat.WorkspaceId, ws.Id, StringComparison.Ordinal))
+                {
+                    return JsonSerializer.Serialize(new { status = "failed", error = "seatId 不属于当前工作区。" }, WorkbenchJson.Options);
+                }
+
+                var createRequest = new WorkflowCreateRequest
+                {
+                    WorkflowId = req.WorkflowId.Trim(),
+                    WorkspaceId = ws.Id,
+                    ProjectPath = ws.RootPath,
+                    SeatId = targetSeat.Id,
+                    Model = string.IsNullOrWhiteSpace(req.Model) ? null : req.Model.Trim(),
+                    Objective = req.Objective.Trim(),
+                    AutoStart = !req.Async,
+                    AutoMerge = req.AutoMerge,
+                    RequestId = string.IsNullOrWhiteSpace(req.RequestId) ? null : req.RequestId.Trim(),
+                    TargetFiles = req.TargetFiles?.ToList(),
+                    GateChecks = req.GateChecks?.ToList()
+                };
+
+                var run = await runner.CreateRunAsync(createRequest, callToken).ConfigureAwait(false);
+                if (req.Async && run.Status == WorkflowRunStatuses.Pending)
+                {
+                    var createdRunId = run.RunId;
+                    _ = Task.Run(() => runner.StartRunAsync(createdRunId, gatewayLifetimeToken), CancellationToken.None);
+                    return JsonSerializer.Serialize(new
+                    {
+                        status = "started",
+                        runId = run.RunId,
+                        workflowId = run.WorkflowId,
+                        currentStepId = run.CurrentStepId,
+                        run
+                    }, WorkbenchJson.Options);
+                }
+
+                return JsonSerializer.Serialize(new
+                {
+                    status = MapToolRunStatus(run.Status),
+                    runId = run.RunId,
+                    workflowId = run.WorkflowId,
+                    currentStepId = run.CurrentStepId,
+                    run
+                }, WorkbenchJson.Options);
+            }
+
+            case DirectLlmAgentRunner.WorkflowRetryToolName:
+            {
+                if (string.IsNullOrWhiteSpace(req.RunId) || string.IsNullOrWhiteSpace(req.StepId) || string.IsNullOrWhiteSpace(req.RequestId))
+                {
+                    return JsonSerializer.Serialize(new { status = "failed", error = "runId、stepId 与 requestId 不能为空" }, WorkbenchJson.Options);
+                }
+
+                var existing = await runner.GetRunAsync(req.RunId.Trim(), callToken).ConfigureAwait(false);
+                if (existing is null || (!string.IsNullOrWhiteSpace(effectiveWorkspaceId) && !string.Equals(existing.WorkspaceId, effectiveWorkspaceId, StringComparison.Ordinal)))
+                {
+                    return JsonSerializer.Serialize(new { status = "not_found", error = $"未找到工作流运行实例：{req.RunId}" }, WorkbenchJson.Options);
+                }
+
+                var step = existing.Steps.FirstOrDefault(s => string.Equals(s.StepId, req.StepId.Trim(), StringComparison.Ordinal));
+                if (step is null)
+                {
+                    return JsonSerializer.Serialize(new { status = "not_found", error = $"未找到步骤：{req.StepId}" }, WorkbenchJson.Options);
+                }
+
+                if (req.Async)
+                {
+                    if (existing.Status == WorkflowRunStatuses.Cancelled)
+                    {
+                        return JsonSerializer.Serialize(new { status = "failed", error = "工作流已取消，不能重试步骤。" }, WorkbenchJson.Options);
+                    }
+
+                    if (step.Status is not (WorkflowStepStatuses.Failed or WorkflowStepStatuses.PausedForHuman))
+                    {
+                        return JsonSerializer.Serialize(new { status = "failed", error = $"仅 Failed 或 PausedForHuman 状态的步骤允许重试（当前：{step.Status}）。" }, WorkbenchJson.Options);
+                    }
+
+                    var runIdToRetry = existing.RunId;
+                    var stepIdToRetry = step.StepId;
+                    var reqId = req.RequestId.Trim();
+                    var modelOverride = string.IsNullOrWhiteSpace(req.Model) ? null : req.Model.Trim();
+                    _ = Task.Run(() => runner.RetryStepAsync(runIdToRetry, stepIdToRetry, confirmed: true, reqId, modelOverride, gatewayLifetimeToken), CancellationToken.None);
+                    return JsonSerializer.Serialize(new
+                    {
+                        status = "started",
+                        runId = runIdToRetry,
+                        stepId = stepIdToRetry
+                    }, WorkbenchJson.Options);
+                }
+
+                var retried = await runner.RetryStepAsync(
+                    existing.RunId,
+                    step.StepId,
+                    confirmed: true,
+                    req.RequestId.Trim(),
+                    string.IsNullOrWhiteSpace(req.Model) ? null : req.Model.Trim(),
+                    callToken).ConfigureAwait(false);
+                return JsonSerializer.Serialize(new
+                {
+                    status = MapToolRunStatus(retried.Status),
+                    runId = retried.RunId,
+                    currentStepId = retried.CurrentStepId,
+                    run = retried
+                }, WorkbenchJson.Options);
+            }
+
+            case DirectLlmAgentRunner.WorkflowCancelToolName:
+            {
+                if (string.IsNullOrWhiteSpace(req.RunId))
+                {
+                    return JsonSerializer.Serialize(new { status = "failed", error = "runId 不能为空" }, WorkbenchJson.Options);
+                }
+
+                var existing = await runner.GetRunAsync(req.RunId.Trim(), callToken).ConfigureAwait(false);
+                if (existing is null || (!string.IsNullOrWhiteSpace(effectiveWorkspaceId) && !string.Equals(existing.WorkspaceId, effectiveWorkspaceId, StringComparison.Ordinal)))
+                {
+                    return JsonSerializer.Serialize(new { status = "not_found", error = $"未找到工作流运行实例：{req.RunId}" }, WorkbenchJson.Options);
+                }
+
+                var cancelled = await runner.CancelRunAsync(existing.RunId, req.Reason, callToken).ConfigureAwait(false);
+                return JsonSerializer.Serialize(new
+                {
+                    status = "cancelled",
+                    runId = cancelled.RunId,
+                    run = cancelled
+                }, WorkbenchJson.Options);
+            }
+
+            default:
+                return JsonSerializer.Serialize(new { status = "failed", error = $"不支持的工作流工具：{req.ToolName}" }, WorkbenchJson.Options);
+        }
+    }
+
+    private static string MapToolRunStatus(string status) => status switch
+    {
+        WorkflowRunStatuses.Completed => "completed",
+        WorkflowRunStatuses.Cancelled => "cancelled",
+        WorkflowRunStatuses.Failed => "failed",
+        WorkflowRunStatuses.PausedForHuman => "paused",
+        WorkflowRunStatuses.Running => "running",
+        _ => "pending"
+    };
+
     /// <summary>
     /// 使用宿主席位与 AgentWorkbenchService 执行工作流步骤，并将流/HTTP/内容三层错误映射到 StepCheckpoint。
     /// </summary>
@@ -327,19 +572,20 @@ internal static class WorkflowHostBridge
                 : host.WorkspaceStore.ListSeats().FirstOrDefault(s =>
                     string.Equals(s.WorkspaceId, request.Run.WorkspaceId, StringComparison.Ordinal) && !s.Archived);
 
-            var modelSelection = request.InputSnapshot.Model ?? seat?.Model;
-            var (profileId, modelId) = host.ResolveModelSelection(modelSelection, null);
-            if (string.IsNullOrWhiteSpace(profileId))
-            {
-                profileId = host.ModelProfiles.GetActiveProfile()?.Id;
-            }
-
-            if (string.IsNullOrWhiteSpace(profileId))
+            var backendId = seat is not null
+                ? WorkbenchWorkspaceStore.MapWireToBackend(seat.Provider, seat.InstanceId)
+                : AgentWorkbenchService.DirectModelBackendId;
+            var modelSelection = !string.IsNullOrWhiteSpace(request.InputSnapshot.Model)
+                ? request.InputSnapshot.Model
+                : seat?.Model;
+            var (resolvedOk, profileId, modelId, useOpenCodeClientProfile, modelError) =
+                ResolveStepModelBinding(host, backendId, modelSelection);
+            if (!resolvedOk)
             {
                 return new WorkflowStepExecutionResult
                 {
                     Succeeded = false,
-                    ErrorMessage = "未配置可用的模型配置（ModelProfile），无法执行 LLM 步骤。",
+                    ErrorMessage = modelError,
                     HttpLayer = new WorkbenchHttpLayerDto(null, "未发起请求"),
                     StreamLayer = new WorkbenchStreamLayerDto("missing_model_profile", "缺少模型配置"),
                     ContentLayer = new WorkbenchContentLayerDto(false, false, true, "未选择可用模型")
@@ -347,14 +593,7 @@ internal static class WorkflowHostBridge
             }
 
             var services = host.ResolveWorkspaceServices(request.Run.WorkspaceId);
-            var backendId = seat is not null
-                ? WorkbenchWorkspaceStore.MapWireToBackend(seat.Provider, seat.InstanceId)
-                : AgentWorkbenchService.DirectModelBackendId;
-
-            var session = seat is not null && !string.IsNullOrWhiteSpace(seat.WorkingDirectory)
-                ? host.AgentWorkbench.GetSession(seat.WorkingDirectory, seat.Id)
-                : null;
-            session ??= host.AgentWorkbench.CreateSession(
+            var session = host.AgentWorkbench.CreateSession(
                 request.EffectiveWorkingDirectory,
                 $"Workflow {request.Run.RunId} · {request.Step.Title}",
                 backendId,
@@ -370,10 +609,12 @@ internal static class WorkflowHostBridge
                 ProjectPath = request.EffectiveWorkingDirectory,
                 Prompt = prompt,
                 BackendId = backendId,
-                ProfileId = profileId,
+                ProfileId = profileId ?? string.Empty,
+                UseOpenCodeClientProfile = useOpenCodeClientProfile,
                 ModelId = modelId ?? string.Empty,
                 PermissionMode = request.IsReadOnly ? AgentPermissionMode.ReadOnly : AgentPermissionMode.AutoApprove,
                 ActiveProviderId = services.ActiveProviderId,
+                WorkflowPluginEnabled = false,
                 RolePresetId = request.Step.RolePresetId ?? seat?.RolePresetId ?? string.Empty,
                 PersonalServerInstructions = host.WorkspaceStore.ReadPreferences().ServerInstructions,
                 WorkbenchStorageRoot = host.WorkspaceStore.RootDirectory
@@ -382,6 +623,7 @@ internal static class WorkflowHostBridge
             AgentSessionRecord updatedSession;
             try
             {
+                using var wfStepScope = DirectLlmAgentRunner.BeginWorkflowStepScope();
                 updatedSession = await host.AgentWorkbench.RunTurnAsync(
                     turnRequest,
                     _ => { },
@@ -460,6 +702,73 @@ internal static class WorkflowHostBridge
                 StreamLayer = new WorkbenchStreamLayerDto("completed", "正常完成"),
                 ContentLayer = new WorkbenchContentLayerDto(true, hasDraft, !hasDraft, "已完成输出")
             };
+        }
+
+        private static (bool Ok, string? ProfileId, string? ModelId, bool UseOpenCodeClientProfile, string? ErrorMessage)
+            ResolveStepModelBinding(IPluginHostContext host, string backendId, string? modelSelection)
+        {
+            var isOpenCode = string.Equals(backendId, AgentWorkbenchService.OpenCodeBackendId, StringComparison.OrdinalIgnoreCase);
+            var trimmed = modelSelection?.Trim();
+
+            if (isOpenCode)
+            {
+                if (string.IsNullOrWhiteSpace(trimmed)
+                    || string.Equals(trimmed, AgentWorkbenchService.OpenCodeBackendId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return (true, null, null, false, null);
+                }
+
+                if (!trimmed.StartsWith("agg::", StringComparison.Ordinal) && OpenCodeModelCatalog.IsModelId(trimmed))
+                {
+                    return (true, null, trimmed, false, null);
+                }
+
+                var (profileId, modelId) = host.ResolveModelSelection(trimmed, null);
+                var selected = !string.IsNullOrWhiteSpace(profileId)
+                    ? host.ModelProfiles.ListProfiles().FirstOrDefault(p => string.Equals(p.Id, profileId, StringComparison.Ordinal))
+                    : null;
+
+                if (trimmed.StartsWith("agg::", StringComparison.Ordinal))
+                {
+                    if (!host.PluginStore.IsPluginEnabled(Plugins.BuiltIn.ModelHubPlugin.PluginId)
+                        || selected is null
+                        || string.IsNullOrWhiteSpace(modelId)
+                        || !host.GetEffectiveEnabledModels(selected).Contains(modelId, StringComparer.Ordinal))
+                    {
+                        return (false, null, null, false, "所选客户端模型已停用或配置不存在，请重新选择模型。");
+                    }
+
+                    var isClientHttp = selected.ProviderKind is ModelProviderKind.OpenAiCompatible
+                        or ModelProviderKind.OpenAiResponses
+                        or ModelProviderKind.Anthropic
+                        or ModelProviderKind.Gemini;
+                    return (true, selected.Id, modelId, isClientHttp, null);
+                }
+
+                if (selected is not null && !string.IsNullOrWhiteSpace(modelId))
+                {
+                    var isClientHttp = selected.ProviderKind is ModelProviderKind.OpenAiCompatible
+                        or ModelProviderKind.OpenAiResponses
+                        or ModelProviderKind.Anthropic
+                        or ModelProviderKind.Gemini;
+                    return (true, selected.Id, modelId, isClientHttp, null);
+                }
+
+                return (true, null, trimmed, false, null);
+            }
+
+            var (resolvedProfileId, resolvedModelId) = host.ResolveModelSelection(trimmed, null);
+            if (string.IsNullOrWhiteSpace(resolvedProfileId))
+            {
+                resolvedProfileId = host.ModelProfiles.GetActiveProfile()?.Id;
+            }
+
+            if (string.IsNullOrWhiteSpace(resolvedProfileId))
+            {
+                return (false, null, null, false, "未配置可用的模型配置（ModelProfile），无法执行 LLM 步骤。");
+            }
+
+            return (true, resolvedProfileId, resolvedModelId, false, null);
         }
 
         private static string BuildStepPrompt(WorkflowStepExecutionRequest request)

@@ -20,6 +20,41 @@ import { AgentMark } from './ui'
 const ContextDrawer = lazy(() => import('./SubagentContextDrawer').then(module => ({ default: module.SubagentContextDrawer })))
 
 const SUBAGENT_DEFAULT_LIMIT = 5
+const SUBAGENT_POPOVER_MAX = 8
+const RECENT_COMPLETED_PROGRESS_LIMIT = 3
+const RECENT_FILE_OUTPUTS_LIMIT = 4
+const RECENT_DRAFT_OUTPUTS_LIMIT = 2
+const LATEST_WORK_WINDOW_MS = 5 * 60 * 1000
+const RECENT_CONTEXT_TURN_LIMIT = 3
+const RECENT_MOUNTED_CONTEXT_LIMIT = 5
+
+function timestampMs(value?: string | null): number {
+  if (!value) return 0
+  const parsed = Date.parse(value)
+  return Number.isFinite(parsed) ? parsed : 0
+}
+
+function cardRecencyMs(card: Card): number {
+  return Math.max(
+    timestampMs(card.updatedAt),
+    timestampMs(card.startedAt),
+  )
+}
+
+function sortCardsNewestFirst(cards: Card[]): Card[] {
+  return cards
+    .map((card, index) => ({ card, index, ts: cardRecencyMs(card) }))
+    .sort((a, b) => (b.ts !== a.ts ? b.ts - a.ts : b.index - a.index))
+    .map(entry => entry.card)
+}
+
+function workflowRecencyMs(run: WorkflowRun): number {
+  const raw = run as WorkflowRun & { updatedAtUtc?: string; createdAtUtc?: string }
+  return Math.max(
+    timestampMs(raw.updatedAt ?? raw.updatedAtUtc),
+    timestampMs(raw.createdAt ?? raw.createdAtUtc),
+  )
+}
 
 function scopedCards(result: WorkbenchSeatSubagentsResponse) {
   return result.cards.filter(card => {
@@ -117,6 +152,8 @@ type Props = {
   workbench: Workbench
   seatId: string
   online: boolean
+  open?: boolean
+  onOpenChange?: (open: boolean) => void
   openHistory: () => void
   onPreviewOutput?: (target: OpenOutputTarget) => void
   onOpenChanges?: () => void
@@ -128,8 +165,15 @@ export function ConversationWorkers(props: Props) {
   return <WorkerPanel key={props.seatId} {...props} />
 }
 
-function WorkerPanel({ workbench, seatId, online, openHistory, onPreviewOutput, onOpenChanges }: Props) {
-  const [expanded, setExpanded] = useState(false)
+function WorkerPanel({ workbench, seatId, online, open, onOpenChange, openHistory, onPreviewOutput, onOpenChanges }: Props) {
+  const [uncontrolledExpanded, setUncontrolledExpanded] = useState(false)
+  const isControlled = open !== undefined
+  const expanded = isControlled ? open : uncontrolledExpanded
+  const setExpanded = (next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved = typeof next === 'function' ? next(expanded) : next
+    if (!isControlled) setUncontrolledExpanded(resolved)
+    onOpenChange?.(resolved)
+  }
   const [cards, setCards] = useState<Card[]>([])
   const [batches, setBatches] = useState<BatchHandoff[]>([])
   const [waits, setWaits] = useState<Wait[]>([])
@@ -202,7 +246,9 @@ function WorkerPanel({ workbench, seatId, online, openHistory, onPreviewOutput, 
       if (handoffs.status === 'fulfilled' && Array.isArray(handoffs.value?.items) && handoffs.value.items.every(b => validBatch(b) && b.reviewerSeatId === seatId)) setBatches(handoffs.value.items)
       else { setBatches([]); issues.push('批次交接暂不可用') }
       if (workflows.status === 'fulfilled' && workflows.value !== undefined) {
-        const matched = normalizeWorkflowList(workflows.value).filter(run => !run.seatId || run.seatId === seatId)
+        const matched = normalizeWorkflowList(workflows.value)
+          .filter(run => !run.seatId || run.seatId === seatId)
+          .sort((a, b) => workflowRecencyMs(b) - workflowRecencyMs(a))
         setWorkflowRuns(matched)
       } else if (workflows.status === 'rejected') {
         setWorkflowRuns([])
@@ -244,7 +290,10 @@ function WorkerPanel({ workbench, seatId, online, openHistory, onPreviewOutput, 
     )
   }, [batches, latest])
 
-  const progressEntries = latest.filter(card => (card.executionStatus || card.state) !== 'idle')
+  const progressEntries = useMemo(
+    () => sortCardsNewestFirst(latest.filter(card => (card.executionStatus || card.state) !== 'idle')),
+    [latest],
+  )
   const completedCount = progressEntries.filter(card => {
     const exec = card.executionStatus || card.state
     return exec === 'completed' && !isContentLayerEmpty(card.contentLayer) && card.contentEmpty !== true
@@ -253,9 +302,41 @@ function WorkerPanel({ workbench, seatId, online, openHistory, onPreviewOutput, 
   const displayCompletedCount = activeWorkflow && totalProgressCount === 0 ? workflowCompletedCount : completedCount
   const displayTotalCount = activeWorkflow && totalProgressCount === 0 ? workflowSteps.length : totalProgressCount
 
-  const fileOutputs = useMemo(() => {
+  // Keep all active/attention/follow-up entries plus only the most recent few terminal items.
+  const { visibleProgressEntries, trimmedProgressCount } = useMemo(() => {
+    const ongoingOrAttention: Card[] = []
+    const terminal: Card[] = []
+    for (const card of progressEntries) {
+      const exec = card.executionStatus || card.state
+      const contentEmpty = isContentLayerEmpty(card.contentLayer) || card.contentEmpty === true
+      const isTerminal = ['completed', 'cancelled'].includes(exec) && !contentEmpty && !terminalFollowUp(card)
+      if (isTerminal) terminal.push(card)
+      else ongoingOrAttention.push(card)
+    }
+    const keptTerminal = terminal.slice(0, RECENT_COMPLETED_PROGRESS_LIMIT)
+    return {
+      visibleProgressEntries: [...ongoingOrAttention, ...keptTerminal],
+      trimmedProgressCount: Math.max(0, terminal.length - keptTerminal.length),
+    }
+  }, [progressEntries])
+
+  // Outputs show only the latest work batch's artifacts (bounded by latest work window & item caps).
+  const latestNewestOutputFirst = useMemo(() => sortCardsNewestFirst(latest), [latest])
+
+  const { fileOutputs, draftOutputs, trimmedOutputsCount } = useMemo(() => {
+    const withFiles = latestNewestOutputFirst.filter(
+      card => (card.changedPaths?.length ?? 0) > 0 || (card.evidenceRefs ?? []).some(looksLikePath),
+    )
+    const withDrafts = latestNewestOutputFirst.filter(
+      card => card.outputPreview?.trim() && !(card.changedPaths?.length),
+    )
+    const newestFileTs = withFiles.length > 0 ? cardRecencyMs(withFiles[0]) : 0
+    const recentFileCards = withFiles.filter((card, idx) =>
+      idx === 0 || newestFileTs === 0 || cardRecencyMs(card) === 0 || newestFileTs - cardRecencyMs(card) <= LATEST_WORK_WINDOW_MS,
+    )
+
     const seen = new Map<string, { path: string; fileName: string; ext: string; card: Card }>()
-    for (const card of latest) {
+    for (const card of recentFileCards) {
       const paths = [
         ...(card.changedPaths ?? []),
         ...(card.evidenceRefs ?? []).filter(looksLikePath),
@@ -267,13 +348,23 @@ function WorkerPanel({ workbench, seatId, online, openHistory, onPreviewOutput, 
         }
       }
     }
-    return [...seen.values()]
-  }, [latest])
+    const allRecentFiles = [...seen.values()]
+    const cappedFiles = allRecentFiles.slice(0, RECENT_FILE_OUTPUTS_LIMIT)
 
-  const draftOutputs = useMemo(
-    () => latest.filter(card => card.outputPreview?.trim() && !(card.changedPaths?.length)),
-    [latest],
-  )
+    const newestDraftTs = withDrafts.length > 0 ? cardRecencyMs(withDrafts[0]) : 0
+    const recentDraftCards = withDrafts.filter((card, idx) =>
+      idx === 0 || newestDraftTs === 0 || cardRecencyMs(card) === 0 || newestDraftTs - cardRecencyMs(card) <= LATEST_WORK_WINDOW_MS,
+    )
+    const cappedDrafts = recentDraftCards.slice(0, RECENT_DRAFT_OUTPUTS_LIMIT)
+
+    const totalAllOutputs = withFiles.reduce((acc, c) => acc + (c.changedPaths?.length ?? 0), 0) + withDrafts.length
+    const shownOutputs = cappedFiles.length + cappedDrafts.length
+    return {
+      fileOutputs: cappedFiles,
+      draftOutputs: cappedDrafts,
+      trimmedOutputsCount: Math.max(0, totalAllOutputs - shownOutputs),
+    }
+  }, [latestNewestOutputFirst])
   const subagentOutputCount = fileOutputs.length + draftOutputs.length
 
   const orderedSubagents = useMemo(() => {
@@ -284,10 +375,12 @@ function WorkerPanel({ workbench, seatId, online, openHistory, onPreviewOutput, 
       if (exec === 'completed') return 2
       return 3
     }
-    return [...latest].sort((a, b) => priority(a) - priority(b))
-  }, [latest])
-  const visibleSubagents = showAllSubagents ? orderedSubagents : orderedSubagents.slice(0, SUBAGENT_DEFAULT_LIMIT)
-  const hiddenSubagentCount = Math.max(0, orderedSubagents.length - visibleSubagents.length)
+    return [...latestNewestOutputFirst].sort((a, b) => priority(a) - priority(b))
+  }, [latestNewestOutputFirst])
+  const recentSubagents = useMemo(() => orderedSubagents.slice(0, SUBAGENT_POPOVER_MAX), [orderedSubagents])
+  const trimmedSubagentHistoryCount = Math.max(0, orderedSubagents.length - recentSubagents.length)
+  const visibleSubagents = showAllSubagents ? recentSubagents : recentSubagents.slice(0, SUBAGENT_DEFAULT_LIMIT)
+  const hiddenSubagentCount = Math.max(0, recentSubagents.length - visibleSubagents.length)
 
   const hasProblem = latest.some(c => {
     const exec = c.executionStatus || c.state
@@ -357,12 +450,18 @@ function WorkerPanel({ workbench, seatId, online, openHistory, onPreviewOutput, 
     for (const ctx of currentSeat?.linkedContexts ?? []) {
       if (ctx?.contextId) byId.set(ctx.contextId, ctx)
     }
-    for (const entry of items ?? []) {
+    const recentItemsWithContext = (items ?? [])
+      .filter(entry => (entry.contextAttachments?.length ?? 0) > 0)
+      .slice(-RECENT_CONTEXT_TURN_LIMIT)
+      .reverse()
+    for (const entry of recentItemsWithContext) {
       for (const ctx of entry.contextAttachments ?? []) {
         if (ctx?.contextId && !byId.has(ctx.contextId)) byId.set(ctx.contextId, ctx)
+        if (byId.size >= RECENT_MOUNTED_CONTEXT_LIMIT) break
       }
+      if (byId.size >= RECENT_MOUNTED_CONTEXT_LIMIT) break
     }
-    return [...byId.values()]
+    return [...byId.values()].slice(0, RECENT_MOUNTED_CONTEXT_LIMIT)
   }, [currentSeat?.linkedContexts, items])
 
   return (
@@ -421,7 +520,16 @@ function WorkerPanel({ workbench, seatId, online, openHistory, onPreviewOutput, 
                       }}
                     />
                   )}
-                  {progressEntries.map(renderProgressRow)}
+                  {visibleProgressEntries.map(renderProgressRow)}
+                  {trimmedProgressCount > 0 && (
+                    <button
+                      type="button"
+                      className="text-button worker-history-hint"
+                      onClick={() => { setExpanded(false); openHistory() }}
+                    >
+                      仅保留最近 {RECENT_COMPLETED_PROGRESS_LIMIT} 条已结束任务（另有 {trimmedProgressCount} 条见工作视察）→
+                    </button>
+                  )}
                   {preRegisteredSuccessors.map(({ batch, item }) => (
                     <article key={`${batch.handoffId}:${item.requestId}`} className="worker-progress-item is-preregistered">
                       <div className="worker-progress-main">
@@ -509,6 +617,15 @@ function WorkerPanel({ workbench, seatId, online, openHistory, onPreviewOutput, 
               {subagentOutputCount === 0 && !parentResult && (
                 <p className="worker-section-empty">暂无子智能体产出文件或草稿</p>
               )}
+              {trimmedOutputsCount > 0 && (
+                <button
+                  type="button"
+                  className="text-button worker-history-hint"
+                  onClick={() => { setExpanded(false); openHistory() }}
+                >
+                  仅展示最近工作产物（另有 {trimmedOutputsCount} 项见工作视察）→
+                </button>
+              )}
             </div>
           </section>
 
@@ -540,9 +657,18 @@ function WorkerPanel({ workbench, seatId, online, openHistory, onPreviewOutput, 
                   再显示 {hiddenSubagentCount} 个
                 </button>
               )}
-              {online && showAllSubagents && orderedSubagents.length > SUBAGENT_DEFAULT_LIMIT && (
+              {online && showAllSubagents && recentSubagents.length > SUBAGENT_DEFAULT_LIMIT && (
                 <button type="button" className="text-button worker-show-more" onClick={() => setShowAllSubagents(false)}>
                   收起至前 {SUBAGENT_DEFAULT_LIMIT} 个
+                </button>
+              )}
+              {online && trimmedSubagentHistoryCount > 0 && (
+                <button
+                  type="button"
+                  className="text-button worker-history-hint"
+                  onClick={() => { setExpanded(false); openHistory() }}
+                >
+                  其余 {trimmedSubagentHistoryCount} 条较早记录见工作视察 →
                 </button>
               )}
               {(!online || orderedSubagents.length === 0) && (

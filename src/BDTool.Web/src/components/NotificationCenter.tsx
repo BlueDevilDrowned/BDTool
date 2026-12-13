@@ -32,7 +32,15 @@ export function RedDotBadge({
   )
 }
 
-export function NotificationBell({ workbench }: { workbench: Workbench }) {
+export function NotificationBell({
+  workbench,
+  open: controlledOpen,
+  onOpenChange,
+}: {
+  workbench: Workbench
+  open?: boolean
+  onOpenChange?: (open: boolean) => void
+}) {
   const {
     seats, groups, transcripts, backgroundAttentionSeats, unreadCompletedSeats, notifications, preferences,
   } = useStore(workbench.store, useShallow((state) => ({
@@ -45,7 +53,14 @@ export function NotificationBell({ workbench }: { workbench: Workbench }) {
     preferences: state.preferences,
   })))
 
-  const [open, setOpen] = useState(false)
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false)
+  const isControlled = controlledOpen !== undefined
+  const open = isControlled ? controlledOpen : uncontrolledOpen
+  const setOpen = (next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved = typeof next === 'function' ? next(open) : next
+    if (!isControlled) setUncontrolledOpen(resolved)
+    onOpenChange?.(resolved)
+  }
   const root = useRef<HTMLDivElement>(null)
   const { attentionTotal, completedUnreadTotal, total } = totalBadgeCounts({
     seats, groups, transcripts, backgroundAttentionSeats, unreadCompletedSeats,

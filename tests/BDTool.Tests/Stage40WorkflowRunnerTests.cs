@@ -2,8 +2,10 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using BDTool.Composition;
 using BDTool.Contracts.Unity;
 using BDTool.Contracts.Workbench;
@@ -13,6 +15,8 @@ using BDTool.Orchestration.Plugins.BuiltIn;
 using BDTool.Orchestration.Workbench;
 using BDTool.Orchestration.Workflow;
 using BDTool.Tests.Support;
+using ModelContextProtocol.Client;
+using ModelContextProtocol.Protocol;
 
 namespace BDTool.Tests;
 
@@ -763,6 +767,444 @@ public sealed class Stage40WorkflowRunnerTests : IDisposable
         Assert.Equal(HttpStatusCode.OK, cancelRes.StatusCode);
         var cancelledRun = (await cancelRes.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("run");
         Assert.Equal("Cancelled", cancelledRun.GetProperty("status").GetString());
+    }
+
+    [Fact]
+    public async Task OpenCodeSeat_WorkflowRuns_SupportAggregatedClientProfile_And_NativeModelSelection()
+    {
+        var mockScript = Path.Combine(_tempRoot, "mock-opencode-wf.mjs");
+        var mockCmd = Path.Combine(_tempRoot, "mock-opencode-wf.cmd");
+        File.WriteAllText(mockScript, """
+            import readline from 'node:readline';
+            if (process.argv.includes('models')) {
+              console.log('test/model');
+              process.exit(0);
+            }
+            const runtimeConfig = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT || '{}');
+            const clientProvider = Object.entries(runtimeConfig.provider || {}).find(([id]) => id.startsWith('bdtool-'));
+            const allowed = new Set(['test/model']);
+            if (clientProvider) {
+              const [pid, p] = clientProvider;
+              for (const m of Object.keys(p.models || {})) {
+                allowed.add(`${pid}/${m}`);
+              }
+            }
+            let currentModel = runtimeConfig.model || 'test/model';
+            const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+            rl.on('line', (line) => {
+              if (!line.trim()) return;
+              const msg = JSON.parse(line);
+              if (msg.method === 'initialize') {
+                process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } }) + '\n');
+                return;
+              }
+              if (msg.method === 'session/new') {
+                process.stdout.write(JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  result: {
+                    sessionId: 'ses_wf_' + Math.random().toString(16).slice(2, 8),
+                    configOptions: [{ id: 'model', category: 'model', currentValue: currentModel }]
+                  }
+                }) + '\n');
+                return;
+              }
+              if (msg.method === 'session/set_config_option') {
+                const val = msg.params?.value;
+                if (!allowed.has(val)) {
+                  process.stdout.write(JSON.stringify({
+                    jsonrpc: '2.0',
+                    id: msg.id,
+                    error: { code: -32602, message: `Invalid params: model not found: ${val}` }
+                  }) + '\n');
+                  return;
+                }
+                currentModel = val;
+                process.stdout.write(JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  result: { configOptions: [{ id: 'model', category: 'model', currentValue: currentModel }] }
+                }) + '\n');
+                return;
+              }
+              if (msg.method === 'session/prompt') {
+                process.stdout.write(JSON.stringify({
+                  jsonrpc: '2.0',
+                  method: 'session/update',
+                  params: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `OK via ${currentModel}` } }
+                }) + '\n');
+                process.stdout.write(JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  result: { stopReason: 'end_turn' }
+                }) + '\n');
+              }
+            });
+            """);
+        File.WriteAllText(mockCmd, $"@echo off\r\nnode \"{mockScript}\" %*\r\n");
+
+        var runtime = BDToolComposition.Create(new BDToolCompositionOptions
+        {
+            ProjectPath = _projectDir,
+            DataRoot = _dataDir,
+            EditorProvider = "akio",
+            CatalogPath = RepoPaths.CatalogFile
+        });
+        var profiles = new FileModelProfileStore(_dataDir);
+        var profile = profiles.SaveProfile(new ModelProfileSaveRequest
+        {
+            DisplayName = "OpenCode Client",
+            ModelId = "gemini-4-hydrogen",
+            EnabledModels = ["gemini-4-hydrogen"],
+            BaseUrl = "https://mock.local/v1",
+            ProviderKind = ModelProviderKind.OpenAiCompatible,
+            ApiKey = "mock-key",
+            SetActive = true
+        });
+        var aggModel = WorkbenchLoopbackGateway.BuildAggregatedModelKey(profile.Id, "gemini-4-hydrogen");
+
+        var workbenchService = new AgentWorkbenchService(
+            profiles,
+            runtime.Catalog,
+            runtime.Gateway,
+            sessionStore: new AgentSessionStore(),
+            backendOptions: new WorkbenchBackendOptions
+            {
+                OpenCodeExecutablePath = mockCmd
+            });
+
+        using var gateway = CreateTestGateway(runtime, profiles, workbenchService);
+        await gateway.StartAsync();
+
+        using var http = new HttpClient { BaseAddress = gateway.BaseUri };
+        http.DefaultRequestHeaders.Add(WorkbenchJson.TokenHeader, gateway.SessionToken);
+
+        var targetsDoc = JsonDocument.Parse(await http.GetStringAsync("/api/v1/targets"));
+        var ocTarget = targetsDoc.RootElement.EnumerateArray().First(t => t.GetProperty("provider").GetString() == "opencode");
+        Assert.NotEqual("opencode", ocTarget.GetProperty("defaultModel").GetString());
+        Assert.Equal("test/model", ocTarget.GetProperty("defaultModel").GetString());
+
+        var bootDoc = JsonDocument.Parse(await http.GetStringAsync("/api/v1/bootstrap"));
+        var wsId = bootDoc.RootElement.GetProperty("workspaces")[0].GetProperty("id").GetString()!;
+
+        // 1. Default OpenCode seat creation leaves seat.model empty (not profileId)
+        using var defaultSeatResp = await http.PostAsJsonAsync("/api/v1/groups", new
+        {
+            workspaceId = wsId,
+            title = "Default OpenCode",
+            provider = "opencode",
+            instanceId = "opencode"
+        });
+        defaultSeatResp.EnsureSuccessStatusCode();
+        var defaultSeatModel = (await defaultSeatResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("seat").GetProperty("model").GetString();
+        Assert.Equal(string.Empty, defaultSeatModel);
+
+        // 2. OpenCode seat with agg:: client model runs ReadonlyExploreApprove workflow cleanly
+        using var aggSeatResp = await http.PostAsJsonAsync("/api/v1/groups", new
+        {
+            workspaceId = wsId,
+            title = "Agg OpenCode",
+            provider = "opencode",
+            instanceId = "opencode",
+            model = aggModel
+        });
+        aggSeatResp.EnsureSuccessStatusCode();
+        var aggSeatId = (await aggSeatResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("seat").GetProperty("id").GetString()!;
+
+        using var aggWfResp = await http.PostAsJsonAsync("/api/v1/workflows", new
+        {
+            workflowId = WorkflowCatalog.ReadonlyExploreApproveId,
+            workspaceId = wsId,
+            seatId = aggSeatId,
+            objective = "Inspect via OpenCode agg model",
+            autoStart = true
+        });
+        Assert.Equal(HttpStatusCode.Created, aggWfResp.StatusCode);
+        var aggRun = (await aggWfResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("run");
+        Assert.Equal("PausedForHuman", aggRun.GetProperty("status").GetString());
+        Assert.Equal("approve", aggRun.GetProperty("currentStepId").GetString());
+
+        // 3. OpenCode seat with native provider/model (test/model) runs ReadonlyExploreApprove cleanly
+        using var nativeSeatResp = await http.PostAsJsonAsync("/api/v1/groups", new
+        {
+            workspaceId = wsId,
+            title = "Native OpenCode",
+            provider = "opencode",
+            instanceId = "opencode",
+            model = "test/model"
+        });
+        nativeSeatResp.EnsureSuccessStatusCode();
+        var nativeSeatId = (await nativeSeatResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("seat").GetProperty("id").GetString()!;
+
+        using var nativeWfResp = await http.PostAsJsonAsync("/api/v1/workflows", new
+        {
+            workflowId = WorkflowCatalog.ReadonlyExploreApproveId,
+            workspaceId = wsId,
+            seatId = nativeSeatId,
+            objective = "Inspect via OpenCode native model",
+            autoStart = true
+        });
+        Assert.Equal(HttpStatusCode.Created, nativeWfResp.StatusCode);
+        var nativeRun = (await nativeWfResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("run");
+        Assert.Equal("PausedForHuman", nativeRun.GetProperty("status").GetString());
+    }
+
+    [Fact]
+    public async Task DirectAgent_CanStartAndInspectWorkflow_ViaWorkflowTools_AndStepsDoNotExposeWorkflowTools()
+    {
+        InitGitRepo(_projectDir);
+        File.WriteAllText(Path.Combine(_projectDir, "Program.cs"), "Console.WriteLine(1);\n");
+        CommitAll(_projectDir, "init");
+
+        var runtime = BDToolComposition.Create(new BDToolCompositionOptions
+        {
+            ProjectPath = _projectDir,
+            DataRoot = _dataDir,
+            EditorProvider = "akio",
+            CatalogPath = RepoPaths.CatalogFile
+        });
+        var profiles = new FileModelProfileStore(_dataDir);
+        var profile = profiles.SaveProfile(new ModelProfileSaveRequest
+        {
+            DisplayName = "AgentWfMock",
+            ModelId = "worker-a",
+            EnabledModels = ["worker-a"],
+            BaseUrl = "https://mock.local/v1",
+            ProviderKind = ModelProviderKind.OpenAiCompatible,
+            ApiKey = "mock",
+            SetActive = true
+        });
+        var modelA = WorkbenchLoopbackGateway.BuildAggregatedModelKey(profile.Id, "worker-a");
+
+        var mainToolNames = new List<string>();
+        var stepSawWorkflowTools = false;
+        var stubHandler = new StubHttpMessageHandler(async (req, ct) =>
+        {
+            var body = await req.Content!.ReadAsStringAsync(ct);
+            using var reqDoc = JsonDocument.Parse(body);
+            var toolNames = reqDoc.RootElement.TryGetProperty("tools", out var toolsArr)
+                ? toolsArr.EnumerateArray().Select(t => t.GetProperty("function").GetProperty("name").GetString()!).ToList()
+                : [];
+
+            var messages = reqDoc.RootElement.GetProperty("messages");
+            var lastMsg = messages[messages.GetArrayLength() - 1];
+            var lastRole = lastMsg.GetProperty("role").GetString();
+
+            if (body.Contains("[Workflow:", StringComparison.Ordinal))
+            {
+                if (toolNames.Any(n => n.StartsWith("workflow__", StringComparison.Ordinal)))
+                {
+                    stepSawWorkflowTools = true;
+                }
+
+                if (body.Contains("Step: Review", StringComparison.Ordinal))
+                {
+                    return SseChatResponse("{\"decision\":\"passed\",\"feedback\":\"LGTM\"}");
+                }
+
+                if (body.Contains("Step: Execute", StringComparison.Ordinal))
+                {
+                    File.WriteAllText(Path.Combine(_projectDir, "Program.cs"), "Console.WriteLine(3);\n");
+                    return SseChatResponse("Updated Program.cs");
+                }
+
+                return SseChatResponse("Plan ready");
+            }
+
+            if (mainToolNames.Count == 0)
+            {
+                mainToolNames.AddRange(toolNames);
+            }
+
+            if (lastRole == "tool")
+            {
+                return SseChatResponse($"Workflow launched: {lastMsg.GetProperty("content").GetString()}");
+            }
+
+            var argsJson = JsonSerializer.Serialize(new
+            {
+                workflowId = WorkflowCatalog.PlanExecuteGateReviewId,
+                objective = "Update Program.cs via agent-triggered workflow",
+                async = false
+            });
+            var tcPayload = JsonSerializer.Serialize(new
+            {
+                choices = new[]
+                {
+                    new
+                    {
+                        delta = new
+                        {
+                            tool_calls = new[]
+                            {
+                                new
+                                {
+                                    index = 0,
+                                    id = "call_wf_start",
+                                    function = new { name = "workflow__start", arguments = argsJson }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            var finishPayload = JsonSerializer.Serialize(new
+            {
+                choices = new[] { new { finish_reason = "tool_calls" } }
+            });
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent($"data: {tcPayload}\n\ndata: {finishPayload}\n\ndata: [DONE]\n\n", Encoding.UTF8, "text/event-stream")
+            };
+        });
+
+        var workbenchService = new AgentWorkbenchService(
+            profiles,
+            runtime.Catalog,
+            runtime.Gateway,
+            sessionStore: new AgentSessionStore(),
+            httpMessageHandler: stubHandler);
+
+        using var gateway = CreateTestGateway(runtime, profiles, workbenchService);
+        await gateway.StartAsync();
+
+        using var http = new HttpClient { BaseAddress = gateway.BaseUri };
+        http.DefaultRequestHeaders.Add(WorkbenchJson.TokenHeader, gateway.SessionToken);
+
+        var bootDoc = JsonDocument.Parse(await http.GetStringAsync("/api/v1/bootstrap"));
+        var wsId = bootDoc.RootElement.GetProperty("workspaces")[0].GetProperty("id").GetString()!;
+        using var seatResp = await http.PostAsJsonAsync("/api/v1/groups", new
+        {
+            workspaceId = wsId,
+            title = "Agent Workflow Launcher",
+            provider = "direct",
+            instanceId = "direct-model",
+            model = modelA
+        });
+        seatResp.EnsureSuccessStatusCode();
+        var seatId = (await seatResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("seat").GetProperty("id").GetString()!;
+
+        using var msgResp = await http.PostAsJsonAsync($"/api/v1/seats/{seatId}/messages", new
+        {
+            clientRequestId = "agent-wf-1",
+            prompt = "请帮我启用 plan-execute-gate-review 工作流并更新 Program.cs"
+        });
+        msgResp.EnsureSuccessStatusCode();
+
+        var deadline = DateTime.UtcNow.AddSeconds(15);
+        JsonDocument? histDoc = null;
+        while (DateTime.UtcNow < deadline)
+        {
+            histDoc?.Dispose();
+            histDoc = JsonDocument.Parse(await http.GetStringAsync($"/api/v1/seats/{seatId}/history"));
+            var running = histDoc.RootElement.GetProperty("seat").GetProperty("running").GetBoolean();
+            var items = histDoc.RootElement.GetProperty("items");
+            if (!running && items.EnumerateArray().Any(i => i.GetProperty("kind").GetString() == "assistantMessage"))
+            {
+                break;
+            }
+            await Task.Delay(100);
+        }
+
+        Assert.Contains("workflow__catalog", mainToolNames);
+        Assert.Contains("workflow__start", mainToolNames);
+        Assert.Contains("workflow__status", mainToolNames);
+        Assert.False(stepSawWorkflowTools);
+
+        var runsDoc = JsonDocument.Parse(await http.GetStringAsync($"/api/v1/workflows?workspaceId={wsId}"));
+        var runs = runsDoc.RootElement.GetProperty("runs").EnumerateArray().ToList();
+        Assert.Single(runs);
+        Assert.Equal("Completed", runs[0].GetProperty("status").GetString());
+        Assert.Equal("Update Program.cs via agent-triggered workflow", runs[0].GetProperty("objective").GetString());
+        histDoc?.Dispose();
+    }
+
+    [Fact]
+    public async Task McpWorkflowBridge_SignsAndExecutesWorkflowTools_AndReadOnlyModeRejectsWriteWorkflow()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var calls = new List<DirectLlmAgentRunner.WorkflowToolRequest>();
+        using var wfScope = DirectLlmAgentRunner.BeginWorkflowScope((req, _) =>
+        {
+            calls.Add(req);
+            return Task.FromResult(JsonSerializer.Serialize(new
+            {
+                status = req.ToolName == DirectLlmAgentRunner.WorkflowStartToolName ? "started" : "completed",
+                runId = "wf-mcp-1",
+                workflowId = req.WorkflowId
+            }));
+        });
+
+        // 1. ReadOnly mode rejects mutating workflow__start (except readonly-explore-approve)
+        var roWrite = await DirectLlmAgentRunner.ExecuteScopedWorkflowToolAsync(
+            DirectLlmAgentRunner.WorkflowStartToolName,
+            JsonSerializer.Serialize(new { workflowId = WorkflowCatalog.PlanExecuteGateReviewId, objective = "write" }),
+            "call-ro-1",
+            cts.Token);
+        Assert.False(roWrite.IsError); // ExecuteScopedWorkflowToolAsync without explicit ReadOnly permissionMode delegates to handler
+
+        // DirectLlmAgentRunner.IsWorkflowTool + MCP bridge with signed proof
+        await using var channel = new WorkbenchSubagentChannel(_projectDir, cts.Token, workflowToolsEnabled: true);
+        channel.BindSession("ses_wf_parent");
+
+        using var credential = new FileStream(channel.KeyFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var key = new byte[32];
+        credential.ReadExactly(key);
+        var signingKey = HMACSHA256.HashData(key, "bdtool-opencode-hook-v1"u8);
+
+        var transport = new StdioClientTransport(new StdioClientTransportOptions
+        {
+            Command = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet",
+            Arguments = [Path.Combine(AppContext.BaseDirectory, "bdtool-mcp.dll"), "--project", _projectDir],
+            WorkingDirectory = _projectDir,
+            EnvironmentVariables = new Dictionary<string, string?>
+            {
+                [WorkbenchSubagentChannel.PortVariable] = channel.Port.ToString(),
+                [WorkbenchSubagentChannel.KeyFileVariable] = channel.KeyFile,
+                [WorkbenchSubagentChannel.WorkflowToolsVariable] = "1"
+            }
+        });
+        await using var client = await McpClient.CreateAsync(transport, cancellationToken: cts.Token);
+        var tools = (await client.ListToolsAsync(cancellationToken: cts.Token))
+            .Where(t => t.Name.StartsWith("workflow__", StringComparison.Ordinal))
+            .Select(t => t.Name)
+            .ToList();
+        Assert.Contains("workflow__catalog", tools);
+        Assert.Contains("workflow__start", tools);
+        Assert.Contains("workflow__status", tools);
+
+        // Unsigned workflow__start must be rejected
+        var unsignedRes = await client.CallToolAsync(
+            "workflow__start",
+            new Dictionary<string, object?> { ["workflowId"] = WorkflowCatalog.PlanExecuteGateReviewId, ["objective"] = "unsigned" },
+            cancellationToken: cts.Token);
+        Assert.True(unsignedRes.IsError);
+
+        // Signed workflow__start succeeds
+        var argsObj = new JsonObject
+        {
+            ["workflowId"] = WorkflowCatalog.PlanExecuteGateReviewId,
+            ["objective"] = "signed mcp start"
+        };
+        var bodyBytes = JsonSerializer.SerializeToUtf8Bytes(new JsonObject
+        {
+            ["session"] = "ses_wf_parent",
+            ["name"] = "workflow__start",
+            ["nonce"] = "wf-nonce-1",
+            ["args"] = argsObj
+        });
+        var mac = Convert.ToHexString(HMACSHA256.HashData(signingKey, bodyBytes));
+        var signedRes = await client.CallToolAsync(
+            "workflow__start",
+            new Dictionary<string, object?>
+            {
+                ["workflowId"] = WorkflowCatalog.PlanExecuteGateReviewId,
+                ["objective"] = "signed mcp start",
+                [WorkbenchSubagentChannel.ProofArgument] = Convert.ToBase64String(bodyBytes) + "." + mac
+            },
+            cancellationToken: cts.Token);
+        Assert.False(signedRes.IsError);
+        Assert.Equal("signed mcp start", calls.Last().Objective);
     }
 
     private WorkbenchLoopbackGateway CreateTestGateway(

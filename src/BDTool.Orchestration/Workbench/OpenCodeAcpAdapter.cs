@@ -95,11 +95,13 @@ public sealed class OpenCodeAcpAdapter
             startInfo.Environment["OPENCODE_API_KEY"] = apiKey;
         }
 
-        await using var bridge = DirectLlmAgentRunner.HasScopedSubagentBridge && !string.IsNullOrWhiteSpace(session.ProjectPath)
+        var workflowToolsEnabled = request.WorkflowPluginEnabled && DirectLlmAgentRunner.HasScopedWorkflowSupport;
+        await using var bridge = (DirectLlmAgentRunner.HasScopedSubagentBridge || workflowToolsEnabled)
+            && !string.IsNullOrWhiteSpace(session.ProjectPath)
             && string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(session.ProjectPath)),
                 Path.TrimEndingDirectorySeparator(Path.GetFullPath(effectiveProjectPath)),
                 OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)
-            ? new WorkbenchSubagentChannel(effectiveProjectPath, cancellationToken) : null;
+            ? new WorkbenchSubagentChannel(effectiveProjectPath, cancellationToken, workflowToolsEnabled) : null;
         bridge?.ConfigureOpenCode(startInfo);
         using var process = Process.Start(startInfo)
             ?? throw new InvalidOperationException("Failed to start opencode acp process.");
@@ -632,7 +634,8 @@ public sealed class OpenCodeAcpAdapter
             },
             ["env"] = bridge is null ? new JsonArray() : new JsonArray(
                 new JsonObject { ["name"] = WorkbenchSubagentChannel.PortVariable, ["value"] = bridge.Port.ToString(System.Globalization.CultureInfo.InvariantCulture) },
-                new JsonObject { ["name"] = WorkbenchSubagentChannel.KeyFileVariable, ["value"] = bridge.KeyFile })
+                new JsonObject { ["name"] = WorkbenchSubagentChannel.KeyFileVariable, ["value"] = bridge.KeyFile },
+                new JsonObject { ["name"] = WorkbenchSubagentChannel.WorkflowToolsVariable, ["value"] = bridge.WorkflowToolsEnabled ? "1" : "0" })
         }
     ];
 

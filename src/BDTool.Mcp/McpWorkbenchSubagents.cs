@@ -6,23 +6,30 @@ using ModelContextProtocol.Protocol;
 
 namespace BDTool.Mcp;
 
-internal sealed class McpWorkbenchSubagents(int port, byte[] key, string project)
+internal sealed class McpWorkbenchSubagents(int port, byte[] key, string project, bool includeWorkflowTools)
 {
-    private static readonly IReadOnlyList<Tool> Tools = DirectLlmAgentRunner.GetSubagentBridgeToolSchemas()
+    private static readonly IReadOnlyList<Tool> SubagentTools = DirectLlmAgentRunner.GetSubagentBridgeToolSchemas()
         .Select(t => new Tool { Name = t.Name, Description = t.Description, InputSchema = JsonSerializer.SerializeToElement(t.Schema) }).ToList();
+    private static readonly IReadOnlyList<Tool> WorkflowTools = DirectLlmAgentRunner.GetWorkflowToolSchemas()
+        .Select(t => new Tool { Name = t.Name, Description = t.Description, InputSchema = JsonSerializer.SerializeToElement(t.Schema) }).ToList();
+    private IReadOnlyList<Tool> Tools { get; } = includeWorkflowTools ? [.. SubagentTools, .. WorkflowTools] : SubagentTools;
 
     internal static McpWorkbenchSubagents? FromEnvironment(string project)
     {
         var file = Environment.GetEnvironmentVariable(WorkbenchSubagentChannel.KeyFileVariable);
         if (string.IsNullOrEmpty(file) || !int.TryParse(Environment.GetEnvironmentVariable(WorkbenchSubagentChannel.PortVariable), out var port)
             || port is <= 0 or > 65535) return null;
+        var includeWorkflowTools = string.Equals(
+            Environment.GetEnvironmentVariable(WorkbenchSubagentChannel.WorkflowToolsVariable),
+            "1",
+            StringComparison.Ordinal);
         try
         {
             using var input = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             if (input.Length != 32) return null;
             var key = new byte[32];
             input.ReadExactly(key);
-            return new(port, key, project);
+            return new(port, key, project, includeWorkflowTools);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
     }
