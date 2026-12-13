@@ -200,6 +200,8 @@ namespace BDTool.Contracts.Workbench
         public int MaxParallelReadTools { get; set; } = 4;
         public bool EnableExternalMcpTools { get; set; } = false;
         public string RolePresetId { get; set; } = string.Empty;
+        public string PersonalServerInstructions { get; set; } = string.Empty;
+        public string WorkbenchStorageRoot { get; set; } = string.Empty;
         public List<ToolPermissionRule> PermissionRules { get; set; } = new List<ToolPermissionRule>();
     }
 

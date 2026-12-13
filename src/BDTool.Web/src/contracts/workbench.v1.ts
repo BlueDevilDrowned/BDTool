@@ -929,6 +929,7 @@ export interface WorkbenchPreferences {
   soundVolume?: number;
   desktopNotifications?: boolean;
   formationPolicy?: "ask" | "auto" | "off";
+  serverInstructions?: string;
 }
 
 export type WorkbenchUpdatePreferencesRequest = Partial<WorkbenchPreferences>;

@@ -541,6 +541,16 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             }
         }
 
+        if (await TryHandleWorkflowRouteAsync(context, parts, method, cancellationToken).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        if (await TryHandleServerInstructionsRouteAsync(context, parts, method, cancellationToken).ConfigureAwait(false))
+        {
+            return;
+        }
+
         object? result;
         var status = 200;
 
@@ -2726,7 +2736,9 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             ActiveProviderId = activeProviderId,
             EnableExternalMcpTools = hasProjectMcpJson,
             RolePresetId = effectiveRolePresetId ?? string.Empty,
-            PermissionRules = permissionRules
+            PermissionRules = permissionRules,
+            PersonalServerInstructions = _store.ReadPreferences().ServerInstructions,
+            WorkbenchStorageRoot = _store.RootDirectory
         };
         turn.PermissionRules = permissionRules;
 

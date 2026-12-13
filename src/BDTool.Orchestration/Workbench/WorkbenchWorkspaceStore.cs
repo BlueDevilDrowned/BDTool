@@ -166,6 +166,18 @@ public sealed class WorkbenchWorkspaceStore
                 if (policy is "ask" or "auto" or "off") next = next with { FormationPolicy = policy };
             }
 
+            if (patch.TryGetProperty("serverInstructions", out var si))
+            {
+                if (si.ValueKind == JsonValueKind.String)
+                {
+                    next = next with { ServerInstructions = si.GetString() ?? string.Empty };
+                }
+                else if (si.ValueKind == JsonValueKind.Null)
+                {
+                    next = next with { ServerInstructions = string.Empty };
+                }
+            }
+
             if (patch.TryGetProperty("shortcuts", out var sc) && sc.ValueKind == JsonValueKind.Object)
             {
                 var merged = new Dictionary<string, string>(next.Shortcuts, StringComparer.Ordinal);
@@ -1227,6 +1239,7 @@ public sealed class WorkbenchWorkspaceStore
                 {
                     WindowResolution = NormalizeWindowResolution(doc.Preferences.WindowResolution),
                     FormationPolicy = NormalizeFormationPolicy(doc.Preferences.FormationPolicy),
+                    ServerInstructions = doc.Preferences.ServerInstructions ?? string.Empty,
                     Shortcuts = doc.Preferences.Shortcuts is { Count: > 0 }
                         ? new Dictionary<string, string>(doc.Preferences.Shortcuts, StringComparer.Ordinal)
                         : new Dictionary<string, string>(DefaultShortcuts, StringComparer.Ordinal)
@@ -1271,7 +1284,8 @@ public sealed class WorkbenchWorkspaceStore
         true,
         70,
         true,
-        "ask");
+        "ask",
+        string.Empty);
 
     private static string NormalizeFormationPolicy(string? value)
     {

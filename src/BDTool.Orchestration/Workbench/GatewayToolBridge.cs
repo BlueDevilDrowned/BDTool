@@ -17,7 +17,8 @@ public sealed record ToolBridgeContext(
     bool IsUnityProject = true,
     bool UnityPluginEnabled = true,
     bool FormationPluginEnabled = true,
-    string ToolExposeMode = "adaptive");
+    string ToolExposeMode = "adaptive",
+    bool ReadOnly = false);
 
 /// <summary>投影为 LLM Tool 的操作条目。</summary>
 public sealed class GatewayToolDefinition
@@ -71,6 +72,7 @@ public sealed class GatewayToolBridge
         "workspace.read",
         "workspace.search",
         "workspace.list",
+        "workspace.apply",
         "workspace.patch",
         "workspace.patch-batch",
         "git.status",
@@ -93,6 +95,7 @@ public sealed class GatewayToolBridge
         "workspace.read",
         "workspace.search",
         "workspace.list",
+        "workspace.apply",
         "workspace.patch",
         "workspace.patch-batch",
         "git.status",
@@ -220,6 +223,7 @@ public sealed class GatewayToolBridge
                 && d.Implemented
                 && !string.IsNullOrWhiteSpace(d.Id)
                 && OperationProfilePolicy.MatchesProfile(d, _profile)
+                && !(context?.ReadOnly == true && IsEffectMutating(d.Effect))
                 && (DispatchReadScope.Current.Value is { } scope
                     ? scope.AllowsTool(ToToolName(d.Id)) : MatchesToolBridgeContext(d.Id, context)))
             .OrderBy(GetPriorityScore)

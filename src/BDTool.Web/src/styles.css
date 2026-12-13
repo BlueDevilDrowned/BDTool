@@ -1757,3 +1757,93 @@ button.agent-identity:hover, button.agent-identity[aria-expanded="true"] { backg
   border: 1px solid var(--line); border-radius: 6px; background: var(--canvas); color: var(--text); font-size: 11px;
 }
 .bdtool-context-limit-badge { font-family: var(--mono); }
+
+/* Stage 40: 工作流流水线与两级 ServerInstructions */
+.workflow-pipeline-card {
+  display: grid; gap: 8px; min-width: 0; max-width: 100%;
+  padding: 9px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface);
+}
+.workflow-pipeline-card.is-compact { padding: 7px 8px; gap: 6px; }
+.workflow-pipeline-header { display: grid; gap: 4px; min-width: 0; }
+.workflow-pipeline-title-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.workflow-pipeline-name { flex: 1; min-width: 0; font-size: 12px; font-weight: 650; color: var(--text); }
+.workflow-run-badge, .workflow-step-status-pill {
+  flex: none; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--line);
+  background: var(--canvas); color: var(--muted); font-size: 10.5px; font-weight: 600;
+}
+.workflow-run-badge.state-completed, .workflow-step-status-pill.status-completed { color: var(--success-ink); border-color: color-mix(in srgb, var(--ready) 40%, var(--line)); }
+.workflow-run-badge.state-running, .workflow-step-status-pill.status-running { color: var(--running-ink); border-color: color-mix(in srgb, var(--running) 40%, var(--line)); }
+.workflow-run-badge.state-waiting_gate, .workflow-step-status-pill.status-waiting_gate,
+.workflow-step-status-pill.status-blocked { color: var(--warn-ink); border-color: color-mix(in srgb, var(--warn) 45%, var(--line)); }
+.workflow-run-badge.state-failed, .workflow-step-status-pill.status-failed { color: var(--danger-ink); border-color: color-mix(in srgb, var(--danger) 45%, var(--line)); }
+.workflow-pipeline-objective { margin: 0; font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+.workflow-pipeline-head-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
+
+.workflow-pipeline-strip {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 4px; min-width: 0; max-width: 100%;
+}
+.workflow-pipeline-node-wrap { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; min-width: 0; }
+.workflow-pipeline-arrow { color: var(--dim); font-size: 11px; flex: none; }
+.workflow-step-node {
+  display: inline-flex; align-items: center; gap: 4px; max-width: 100%; min-width: 0;
+  padding: 3px 8px; border: 1px solid var(--line); border-radius: 999px;
+  background: var(--canvas); color: var(--muted); font-size: 11px; font-weight: 560;
+}
+.workflow-step-node:hover { border-color: var(--line-strong); color: var(--text); }
+.workflow-step-node.is-selected { border-color: var(--brand); color: var(--text); background: color-mix(in srgb, var(--brand) 10%, var(--canvas)); }
+.workflow-step-node.status-completed { color: var(--success-ink); }
+.workflow-step-node.status-running { color: var(--running-ink); }
+.workflow-step-node.status-waiting_gate, .workflow-step-node.status-blocked { color: var(--warn-ink); }
+.workflow-step-node.status-failed { color: var(--danger-ink); }
+.workflow-step-marker { flex: none; font-size: 10.5px; }
+.workflow-step-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.workflow-step-detail {
+  display: grid; gap: 6px; min-width: 0; max-width: 100%;
+  padding: 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--canvas);
+}
+.workflow-step-detail-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
+.workflow-step-detail-title { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; font-size: 12px; }
+.workflow-step-meta { margin: 0; font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.workflow-step-summary { margin: 0; font-size: 11.5px; color: var(--text); overflow-wrap: anywhere; }
+.workflow-step-error { margin: 0; font-size: 11.5px; color: var(--danger-ink); overflow-wrap: anywhere; }
+.workflow-action-notice { margin: 0; font-size: 11.5px; color: var(--success-ink); }
+
+.workflow-gate-box {
+  display: grid; gap: 4px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface);
+}
+.workflow-gate-head { display: flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--text); }
+.workflow-gate-summary { margin: 0; font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.workflow-gate-checks { list-style: none; margin: 0; padding: 0; display: grid; gap: 3px; font-size: 11px; }
+.workflow-gate-checks li { display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px; }
+.workflow-gate-checks li.is-pass { color: var(--success-ink); }
+.workflow-gate-checks li.is-fail { color: var(--danger-ink); }
+.workflow-gate-checks li small { color: var(--muted); }
+
+.workflow-step-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.workflow-approval-bar { display: grid; gap: 6px; padding-top: 4px; border-top: 1px dashed var(--line); }
+.workflow-approval-input {
+  width: 100%; min-width: 0; box-sizing: border-box; min-height: 28px; padding: 4px 8px;
+  border: 1px solid var(--line); border-radius: 7px; background: var(--surface); color: var(--text); font-size: 11.5px;
+}
+.workflow-approval-buttons { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+
+.workflow-diff-box { display: grid; gap: 6px; min-width: 0; max-width: 100%; }
+.workflow-diff-pre {
+  margin: 0; padding: 8px; max-height: 220px; max-width: 100%; overflow: auto;
+  border: 1px solid var(--line); border-radius: 7px; background: var(--surface);
+  color: var(--text); font-size: 11px; line-height: 1.45; white-space: pre-wrap; word-break: break-word;
+}
+.workflow-runs-list, .workflow-start-form { display: grid; gap: 10px; min-width: 0; }
+
+.server-instructions-card { display: grid; gap: 12px; padding: 14px; }
+.server-instructions-card h3 { margin: 0; }
+.server-instructions-block { display: grid; gap: 6px; min-width: 0; }
+.server-instructions-block + .server-instructions-block { padding-top: 10px; border-top: 1px solid var(--line); }
+.server-instructions-head span { display: grid; gap: 2px; }
+.server-instructions-textarea {
+  width: 100%; min-width: 0; box-sizing: border-box; padding: 8px 10px;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--surface);
+  color: var(--text); font-size: 12px; line-height: 1.5; resize: vertical;
+}
+.server-instructions-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }

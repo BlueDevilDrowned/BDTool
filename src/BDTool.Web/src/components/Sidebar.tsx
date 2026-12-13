@@ -3,7 +3,7 @@ import type { FormEvent, MouseEvent, ReactNode } from 'react'
 import { useStore } from 'zustand'
 import { useShallow } from 'zustand/react/shallow'
 import {
-  Archive, Blocks, ChevronDown, Copy, Folder, FolderInput, FolderOpen, FolderPlus, MessagesSquare,
+  Archive, Blocks, ChevronDown, Copy, Folder, FolderInput, FolderOpen, FolderPlus, GitBranch, MessagesSquare,
   Moon, Network, PanelLeftClose, Pause, Pencil, Pin, Play, Plus, Radio, RefreshCw, Search, Settings, Sparkles, Sun, Trash2,
 } from 'lucide-react'
 import type {
@@ -29,6 +29,8 @@ import { startWindowDrag } from './TitleBar'
 import { WorkspaceActions } from './WorkspaceActions'
 import { EditWorkspace, ImportWorkspaces } from './WorkspaceDialogs'
 import { FormationDialog } from './FormationDialog'
+import { WorkflowDialog } from './WorkflowDialog'
+import type { WorkflowDialogMode } from './WorkflowDialog'
 import { formationRoles } from './FormationSeats'
 import { AgentMark, BrandMark, Dialog, ErrorLine, IconButton, pickDefaultTarget, seatTarget } from './ui'
 import { RedDotBadge } from './NotificationCenter'
@@ -41,6 +43,7 @@ type Filter = keyof typeof filters
 
 type EditTarget = { kind: 'workspace' | 'group' | 'seat'; id: string; title: string }
 type Modal = { type: 'workspace' } | { type: 'session'; workspaceId?: string } | { type: 'formation'; editRunId?: string }
+  | { type: 'workflow'; initialMode?: WorkflowDialogMode }
   | { type: 'workspace-import' } | { type: 'workspace-edit' | 'workspace-archive'; workspaceId: string }
   | { type: 'rename' | 'delete'; entry: EditTarget }
 
@@ -70,6 +73,7 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
   const { openContextMenu } = useContextMenu()
   const { isEnabled } = usePluginHost()
   const formationEnabled = isEnabled(PLUGIN_IDS.formation)
+  const workflowEnabled = isEnabled(PLUGIN_IDS.workflow)
   const ecosystemEnabled = isEnabled(PLUGIN_IDS.ecosystem)
   const workspace = workspaces.find((entry) => entry.id === workspaceId)
   const sessionWorkspace = modal?.type === 'session' && modal.workspaceId
@@ -334,6 +338,7 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
             {formationEnabled && <button type="button" className="nav-row nav-row-primary" disabled={!bootstrapReady} onClick={() => setModal({ type: 'formation' })}><Network size={14} /><span>拉编队</span></button>}
           </div>
           <div className="sidebar-utility-strip" role="group" aria-label="工作台工具">
+            {workflowEnabled && <button type="button" className="utility-chip" aria-label="工作流" title="标准工程工作流与流水线" disabled={!bootstrapReady} onClick={() => setModal({ type: 'workflow' })}><GitBranch size={13} /><span>工作流</span></button>}
             {ecosystemEnabled && <button type="button" className="utility-chip" aria-label="Skill 与规则" title="Skill 与规则" onClick={() => openSettings('skills')}><Sparkles size={13} /><span>Skill</span></button>}
             <button type="button" className="utility-chip" aria-label="插件专区" title="插件专区" onClick={() => openSettings('plugins')}><Blocks size={13} /><span>插件</span></button>
             <button type="button" className="utility-chip" aria-label="已归档的聊天" title="已归档的聊天" onClick={() => openSettings('archive')}><Archive size={13} /><span>归档</span></button>
@@ -360,6 +365,7 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
         <div className="session-scroll"
           onContextMenu={(event) => openContextMenu(event, [
             { id: 'ws-new-session', label: '新建会话', icon: <Plus size={13} />, disabled: !bootstrapReady || !targets.length, onSelect: () => setModal({ type: 'session' }) },
+            ...(workflowEnabled ? [{ id: 'ws-workflow', label: '启动工作流', icon: <GitBranch size={13} />, disabled: !bootstrapReady, onSelect: () => setModal({ type: 'workflow' }) }] : []),
             ...(formationEnabled ? [{ id: 'ws-formation', label: '拉编队', icon: <Network size={13} />, disabled: !bootstrapReady, onSelect: () => setModal({ type: 'formation' }) }] : []),
             { id: 'sep-sc', separator: true },
             { id: 'ws-plugins', label: '打开插件专区', icon: <Blocks size={13} />, onSelect: () => openSettings('plugins') },
@@ -448,6 +454,7 @@ export function Sidebar({ workbench, visible, width, hide, modal, setModal, them
     {modal?.type === 'workspace' && <WorkspaceDialog workbench={workbench} close={close} />}
     {modal?.type === 'session' && <NewSession workbench={workbench} workspace={sessionWorkspace} targets={targets} close={close} />}
     {formationEnabled && modal?.type === 'formation' && <FormationDialog workbench={workbench} workspaceId={workspaceId} workspaces={workspaces} targets={targets} initialEditRunId={modal.editRunId} close={close} />}
+    {workflowEnabled && modal?.type === 'workflow' && <WorkflowDialog workbench={workbench} workspaceId={workspaceId} workspaces={workspaces} targets={targets} seatId={seatId} initialMode={modal.initialMode ?? 'workflow'} close={close} />}
     {modal?.type === 'workspace-import' && <ImportWorkspaces workbench={workbench} sources={sources} close={close} />}
     {modal?.type === 'workspace-edit' && editedWorkspace && <EditWorkspace workbench={workbench} project={editedWorkspace} close={close}
       remove={() => setModal({ type: 'delete', entry: { kind: 'workspace', id: editedWorkspace.id, title: editedWorkspace.name } })} />}

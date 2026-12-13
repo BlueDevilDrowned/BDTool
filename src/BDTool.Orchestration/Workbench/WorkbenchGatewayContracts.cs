@@ -180,7 +180,8 @@ public sealed record WorkbenchPreferencesDto(
     bool AttentionSound = true,
     int SoundVolume = 70,
     bool DesktopNotifications = true,
-    string FormationPolicy = "ask");
+    string FormationPolicy = "ask",
+    string ServerInstructions = "");
 
 public sealed record WorkbenchBootstrapResponseDto(
     string ProtocolVersion,

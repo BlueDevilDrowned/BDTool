@@ -1,6 +1,11 @@
 import { WORKBENCH_TOKEN_HEADER } from '../types/workbench'
 import type { BatchHandoff } from '../contracts/batchHandoff'
 import type {
+  ApproveWorkflowStepRequest, CreateWorkflowRequest, MergeWorkflowStepRequest,
+  RetryWorkflowStepRequest, ServerInstructionsResponse, WorkflowCatalogItem,
+  WorkflowCatalogResponse, WorkflowListResponse, WorkflowRun, WorkflowStepDiffResponse,
+} from '../contracts/workflow'
+import type {
   WorkbenchAgentTarget, WorkbenchAnswerUserInputRequest, WorkbenchApprovalDecision, WorkbenchBootstrapResponse, WorkbenchCommandReceipt,
   WorkbenchCreateGroupRequest, WorkbenchCreateGroupResponse, WorkbenchExternalSession,
   WorkbenchGitCommitDetail, WorkbenchGitDiffResult, WorkbenchGitGraph, WorkbenchGitSnapshot, WorkbenchHistoryResponse, WorkbenchSeatSession,
@@ -159,6 +164,40 @@ export function createApi(token: string | (() => string)) {
       request<WorkbenchCreateFormationResponse>(`/formations/${id(runId)}/attach`, 'POST', { workspaceId }),
     formationAction: (runId: string, action: WorkbenchFormationActionRequest['action']) =>
       request<WorkbenchFormationSummary>(`/formations/${id(runId)}/action`, 'POST', { action }),
+    workflowCatalog: () => request<WorkflowCatalogResponse | WorkflowCatalogItem[]>('/workflows/catalog'),
+    listWorkflows: (seatId?: string, workspaceId?: string) => {
+      const params: Record<string, string> = {}
+      if (seatId) params.seatId = seatId
+      if (workspaceId) params.workspaceId = workspaceId
+      const qs = query(params)
+      return request<WorkflowListResponse | WorkflowRun[]>(qs ? `/workflows?${qs}` : '/workflows')
+    },
+    createWorkflow: async (body: CreateWorkflowRequest) => {
+      const res = await request<WorkflowRun & { run?: WorkflowRun }>('/workflows', 'POST', body)
+      return (res?.run ?? res) as WorkflowRun & { run?: WorkflowRun }
+    },
+    retryWorkflowStep: async (runId: string, stepId: string, body: RetryWorkflowStepRequest) => {
+      const res = await request<WorkflowRun & { run?: WorkflowRun }>(`/workflows/${id(runId)}/steps/${id(stepId)}/retry`, 'POST', body)
+      return (res?.run ?? res) as WorkflowRun
+    },
+    approveWorkflowStep: async (runId: string, stepId: string, body: ApproveWorkflowStepRequest) => {
+      const res = await request<WorkflowRun & { run?: WorkflowRun }>(`/workflows/${id(runId)}/steps/${id(stepId)}/approve`, 'POST', body)
+      return (res?.run ?? res) as WorkflowRun
+    },
+    mergeWorkflowStep: async (runId: string, stepId: string, body: MergeWorkflowStepRequest = {}) => {
+      const res = await request<WorkflowRun & { run?: WorkflowRun }>(`/workflows/${id(runId)}/steps/${id(stepId)}/merge`, 'POST', body)
+      return (res?.run ?? res) as WorkflowRun
+    },
+    cancelWorkflow: async (runId: string) => {
+      const res = await request<WorkflowRun & { run?: WorkflowRun }>(`/workflows/${id(runId)}/cancel`, 'POST', {})
+      return (res?.run ?? res) as WorkflowRun
+    },
+    workflowStepDiff: (runId: string, stepId: string) =>
+      request<WorkflowStepDiffResponse>(`/workflows/${id(runId)}/steps/${id(stepId)}/diff`),
+    getServerInstructions: (workspaceId: string) =>
+      request<ServerInstructionsResponse>(`${workspace(workspaceId)}/server-instructions`),
+    saveServerInstructions: (workspaceId: string, content: string) =>
+      request<ServerInstructionsResponse>(`${workspace(workspaceId)}/server-instructions`, 'PUT', { content }),
     targets: () => request<WorkbenchAgentTarget[]>('/targets'),
     addWorkspace: (rootPath: string, name?: string) => request<WorkbenchWorkspace>('/workspaces', 'POST', { rootPath, name }),
     importWorkspacePaths: (instanceId: string) => request<WorkbenchWorkspaceImportResult>('/workspaces/import', 'POST', { instanceId }),

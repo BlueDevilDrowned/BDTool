@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
-  ArrowUp, ClipboardPaste, Cpu, Eraser, FileCode2, FilePlus2, Folder, FolderPlus, KeyRound, LoaderCircle, Paperclip, SlidersHorizontal, Sparkles, X,
+  ArrowUp, ClipboardPaste, Cpu, Eraser, FileCode2, FilePlus2, Folder, FolderPlus, GitBranch, KeyRound, LoaderCircle, Paperclip, SlidersHorizontal, Sparkles, X,
 } from 'lucide-react'
 import type { WorkbenchAgentTarget, WorkbenchContextAttachment, WorkbenchPermissionMode, WorkbenchWorkspace } from '../types/workbench'
+import type { WorkflowCatalogItem } from '../contracts/workflow'
 import type { DraftContextItem, DraftImage, Workbench } from '../store/workbenchStore'
 import { errorText } from '../lib/api'
 import {
@@ -20,6 +21,7 @@ import { AgentMark, BrandMark, ErrorLine, IconButton, pickDefaultTarget } from '
 import { SlashTemplateMenu, useSlashTemplates } from './SlashTemplateMenu'
 import { usePluginHost } from '../plugins/pluginRegistry'
 import { PLUGIN_IDS } from '../plugins/types'
+import { normalizeWorkflowCatalog } from './WorkflowPipeline'
 
 const suggestions = ['检查当前 Unity 工程状态与场景结构', '帮我分析拖入的图片或文件', '梳理这个文件夹的结构与入口', '检查最近的改动有没有问题']
 const titleLength = 24
@@ -45,6 +47,8 @@ export function HomeComposer({ workbench, workspace, workspaces, targets, permis
   const [targetKey, setTargetKey] = useState(() => pickDefaultTarget(targets)?.key ?? '')
   const [selectedModel, setSelectedModel] = useState('')
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState(() => workspace?.id ?? generalWorkspaceOption)
+  const [selectedWorkflowId, setSelectedWorkflowId] = useState('')
+  const [workflowCatalog, setWorkflowCatalog] = useState<WorkflowCatalogItem[]>([])
   const [aggregatedGroups, setAggregatedGroups] = useState<BdtoolAggregatedModelGroup[]>([])
   const [prompt, setPrompt] = useState('')
   const [staged, setStaged] = useState<StagedItem[]>([])
@@ -60,6 +64,7 @@ export function HomeComposer({ workbench, workspace, workspaces, targets, permis
   const { openContextMenu } = useContextMenu()
   const { isEnabled, externalQuickPrompts } = usePluginHost()
   const modelHubEnabled = isEnabled(PLUGIN_IDS.modelHub)
+  const workflowEnabled = isEnabled(PLUGIN_IDS.workflow)
   const target = targets.find((entry) => entry.key === targetKey)
   const ready = target?.availability === 'ready'
   const supportsImages = target?.capabilities.supportsImages === true
@@ -74,6 +79,18 @@ export function HomeComposer({ workbench, workspace, workspaces, targets, permis
   useEffect(() => {
     setSelectedWorkspaceId(workspace?.id ?? generalWorkspaceOption)
   }, [workspace?.id])
+
+  useEffect(() => {
+    if (!online || !workflowEnabled || typeof workbench.api?.workflowCatalog !== 'function') {
+      if (!workflowEnabled) setWorkflowCatalog([])
+      return
+    }
+    let active = true
+    void workbench.api.workflowCatalog().then((res) => {
+      if (active) setWorkflowCatalog(normalizeWorkflowCatalog(res))
+    }, () => {})
+    return () => { active = false }
+  }, [online, workflowEnabled, workbench])
 
   useEffect(() => {
     if (!online || !modelHubEnabled) {
@@ -276,14 +293,23 @@ export function HomeComposer({ workbench, workspace, workspaces, targets, permis
         contexts: uploadedContexts,
         ...(modelToUse ? { model: modelToUse } : {}),
       }))
-      workbench.outgoing.submit(result.seat.id, {
-        clientRequestId,
-        prompt: text || undefined,
-        ...(attachmentIds.length ? { attachmentIds } : {}),
-        ...(contextIds.length ? { contextIds } : {}),
-        ...(modelToUse ? { model: modelToUse } : {}),
-        ...(target.capabilities.supportsPermissionMode ? { permissionMode } : {}),
-      }, target.capabilities.supportsSteer === true)
+      if (selectedWorkflowId && typeof workbench.api.createWorkflow === 'function') {
+        await workbench.api.createWorkflow({
+          workflowId: selectedWorkflowId,
+          workspaceId: useGeneral ? (targetWorkspaceId || undefined) : selectedWorkspaceId,
+          seatId: result.seat.id,
+          objective: text || sessionTitle(text, stagedSnapshot),
+        })
+      } else {
+        workbench.outgoing.submit(result.seat.id, {
+          clientRequestId,
+          prompt: text || undefined,
+          ...(attachmentIds.length ? { attachmentIds } : {}),
+          ...(contextIds.length ? { contextIds } : {}),
+          ...(modelToUse ? { model: modelToUse } : {}),
+          ...(target.capabilities.supportsPermissionMode ? { permissionMode } : {}),
+        }, target.capabilities.supportsSteer === true)
+      }
       if (mounted.current) setStaged([])
     } catch (failure) {
       if (mounted.current) {
@@ -457,6 +483,14 @@ export function HomeComposer({ workbench, workspace, workspaces, targets, permis
               {workspaces.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
             </StyledSelect>
           </div>
+          {workflowEnabled && (
+            <div className="home-chip"><GitBranch size={13} />
+              <StyledSelect variant="chip" aria-label="新会话工作流" value={selectedWorkflowId} onChange={setSelectedWorkflowId}>
+                <option value="">自由对话</option>
+                {workflowCatalog.map((wf) => <option key={wf.id} value={wf.id}>{wf.name}</option>)}
+              </StyledSelect>
+            </div>
+          )}
           {addWorkspace && <button type="button" className="home-chip home-more" title="添加一个本地项目作为工作区" onClick={addWorkspace}>
             <FolderPlus size={13} />添加工作区
           </button>}

@@ -2,6 +2,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using BDTool.Contracts.Workbench;
 using BDTool.Core;
 using BDTool.Core.Workspace;
@@ -356,6 +357,15 @@ public sealed partial class DirectLlmAgentRunner
                 sb.Append(lineNo).Append(": ").AppendLine(allLines[lineNo - 1]);
             }
 
+            var normalizedRelPath = PathPolicy.NormalizeRelativePath(relPath);
+            var isSkillManifest = string.Equals(normalizedRelPath, "SKILL.md", StringComparison.OrdinalIgnoreCase);
+            var resolvedReferences = isSkillManifest
+                ? ResolveSkillRelativeReferences(matched.DirectoryPath, allLines)
+                : new Dictionary<string, string>(StringComparer.Ordinal);
+            var referenceNote = isSkillManifest && resolvedReferences.Count > 0
+                ? "附注：resolvedReferences 包含 SKILL.md 中引用的相对路径到绝对路径的已校验映射；可通过 skill__read(skillName, relativePath) 进一步读取。"
+                : string.Empty;
+
             var readPayload = JsonSerializer.Serialize(new
             {
                 status = "completed",
@@ -364,11 +374,14 @@ public sealed partial class DirectLlmAgentRunner
                     skillName = matched.Name,
                     folder = matched.FolderName,
                     scope = matched.Scope,
-                    relativePath = PathPolicy.NormalizeRelativePath(relPath),
+                    skillDirectory = matched.DirectoryPath,
+                    relativePath = normalizedRelPath,
                     totalLines = allLines.Length,
                     startLine,
                     endLine = clampedEnd,
-                    content = sb.ToString()
+                    content = sb.ToString(),
+                    resolvedReferences,
+                    referenceNote
                 }
             });
 
@@ -395,7 +408,12 @@ public sealed partial class DirectLlmAgentRunner
         }
     }
 
-    private static List<DiscoveredSkillEntry> CollectAvailableSkills(string? projectPath)
+    internal static List<DiscoveredSkillEntry> CollectAvailableSkills(string? projectPath) =>
+        CollectAvailableSkills(projectPath, builtinUnityRootOverride: null);
+
+    internal static List<DiscoveredSkillEntry> CollectAvailableSkills(
+        string? projectPath,
+        string? builtinUnityRootOverride)
     {
         var results = new List<DiscoveredSkillEntry>();
         var seenFolders = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
@@ -406,12 +424,18 @@ public sealed partial class DirectLlmAgentRunner
             {
                 var root = PathPolicy.NormalizeProjectRoot(projectPath);
                 var projectSkillsRoot = PathPolicy.ResolveRelativePath(root, ".agents/skills");
-                PathPolicy.EnsureNoReparsePoint(root, projectSkillsRoot);
-                ScanSkillDirectory(projectSkillsRoot, "project", results, seenFolders);
+                if (Directory.Exists(projectSkillsRoot))
+                {
+                    PathPolicy.EnsureNoReparsePoint(root, projectSkillsRoot);
+                    ScanSkillDirectory(projectSkillsRoot, "project", results, seenFolders);
+                }
             }
             catch
             {
             }
+
+            ScanProjectPackageSkills(projectPath, "Packages", "upm-package", results, seenFolders);
+            ScanProjectPackageSkills(projectPath, "Library/PackageCache", "upm-cache", results, seenFolders);
         }
 
         try
@@ -431,14 +455,144 @@ public sealed partial class DirectLlmAgentRunner
         {
         }
 
+        ScanBuiltinUnitySkills(builtinUnityRootOverride, results, seenFolders);
+
         return results;
+    }
+
+    private static void ScanProjectPackageSkills(
+        string projectPath,
+        string relativePackagesFolder,
+        string scope,
+        List<DiscoveredSkillEntry> results,
+        HashSet<string> seenFolders)
+    {
+        try
+        {
+            var root = PathPolicy.NormalizeProjectRoot(projectPath);
+            var packagesRoot = PathPolicy.ResolveRelativePath(root, relativePackagesFolder);
+            if (!Directory.Exists(packagesRoot))
+            {
+                return;
+            }
+
+            ScanPackageSkillsContainer(root, packagesRoot, scope, results, seenFolders);
+        }
+        catch
+        {
+        }
+    }
+
+    private static void ScanBuiltinUnitySkills(
+        string? builtinUnityRootOverride,
+        List<DiscoveredSkillEntry> results,
+        HashSet<string> seenFolders)
+    {
+        try
+        {
+            var unityRoot = ResolveBuiltinUnityDirectory(builtinUnityRootOverride);
+            if (string.IsNullOrWhiteSpace(unityRoot) || !Directory.Exists(unityRoot))
+            {
+                return;
+            }
+
+            var normalizedUnityRoot = PathPolicy.NormalizeProjectRoot(unityRoot);
+            if (PathPolicy.IsReparsePoint(normalizedUnityRoot))
+            {
+                return;
+            }
+
+            ScanPackageSkillsContainer(normalizedUnityRoot, normalizedUnityRoot, "builtin", results, seenFolders);
+        }
+        catch
+        {
+        }
+    }
+
+    private static void ScanPackageSkillsContainer(
+        string guardRoot,
+        string packagesContainer,
+        string scope,
+        List<DiscoveredSkillEntry> results,
+        HashSet<string> seenFolders)
+    {
+        if (string.Equals(guardRoot, packagesContainer, PathPolicy.PathComparison))
+        {
+            if (PathPolicy.IsReparsePoint(guardRoot))
+            {
+                return;
+            }
+        }
+        else
+        {
+            PathPolicy.EnsureNoReparsePoint(guardRoot, packagesContainer);
+        }
+
+        foreach (var packageDir in Directory.EnumerateDirectories(packagesContainer).OrderBy(d => d, StringComparer.OrdinalIgnoreCase))
+        {
+            try
+            {
+                PathPolicy.EnsureNoReparsePoint(guardRoot, packageDir);
+                var skillsRoot = Path.Combine(packageDir, "Skills");
+                if (!Directory.Exists(skillsRoot))
+                {
+                    var lowerSkillsRoot = Path.Combine(packageDir, "skills");
+                    if (!Directory.Exists(lowerSkillsRoot))
+                    {
+                        continue;
+                    }
+
+                    skillsRoot = lowerSkillsRoot;
+                }
+
+                PathPolicy.EnsureNoReparsePoint(guardRoot, skillsRoot);
+                ScanSkillDirectory(skillsRoot, scope, results, seenFolders, fallbackFolderName: Path.GetFileName(packageDir));
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private static string? ResolveBuiltinUnityDirectory(string? explicitRoot)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitRoot))
+        {
+            return Directory.Exists(explicitRoot) ? Path.GetFullPath(explicitRoot) : null;
+        }
+
+        var envOverride = Environment.GetEnvironmentVariable("BDTOOL_BUILTIN_UNITY_DIR");
+        if (!string.IsNullOrWhiteSpace(envOverride) && Directory.Exists(envOverride))
+        {
+            return Path.GetFullPath(envOverride);
+        }
+
+        foreach (var start in new[] { AppContext.BaseDirectory, Directory.GetCurrentDirectory() })
+        {
+            if (string.IsNullOrWhiteSpace(start))
+            {
+                continue;
+            }
+
+            for (var dir = new DirectoryInfo(start); dir is not null; dir = dir.Parent)
+            {
+                var candidate = Path.Combine(dir.FullName, "unity");
+                if (Directory.Exists(candidate))
+                {
+                    return Path.GetFullPath(candidate);
+                }
+            }
+        }
+
+        return null;
     }
 
     private static void ScanSkillDirectory(
         string skillsRoot,
         string scope,
         List<DiscoveredSkillEntry> results,
-        HashSet<string> seenFolders)
+        HashSet<string> seenFolders,
+        string? fallbackFolderName = null)
     {
         if (!Directory.Exists(skillsRoot))
         {
@@ -469,6 +623,145 @@ public sealed partial class DirectLlmAgentRunner
             catch
             {
             }
+        }
+
+        if (!string.IsNullOrWhiteSpace(fallbackFolderName))
+        {
+            try
+            {
+                var directSkillMd = Path.Combine(skillsRoot, "SKILL.md");
+                if (File.Exists(directSkillMd))
+                {
+                    PathPolicy.EnsureNoReparsePoint(skillsRoot, directSkillMd);
+                    var (name, desc) = ParseSkillFrontmatter(directSkillMd, fallbackFolderName);
+                    if (seenFolders.Add(fallbackFolderName))
+                    {
+                        results.Add(new DiscoveredSkillEntry(name, fallbackFolderName, desc, scope, Path.GetFullPath(skillsRoot)));
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private static readonly Regex s_markdownLinkRegex = new(
+        @"\[[^\]]*\]\((?<target>[^)\r\n]+)\)",
+        RegexOptions.Compiled);
+
+    private static readonly Regex s_relativePathTokenRegex = new(
+        @"(?<![A-Za-z0-9_:/\\])(?:\.[/\\])?(?<target>(?:references|scripts|assets|templates|docs|examples)[/\\][A-Za-z0-9_.\-/\\]+[A-Za-z0-9_\-])",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    internal static Dictionary<string, string> ResolveSkillRelativeReferences(
+        string skillDirectory,
+        IReadOnlyList<string> lines)
+    {
+        var resolved = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        if (string.IsNullOrWhiteSpace(skillDirectory) || lines is null || lines.Count == 0)
+        {
+            return new Dictionary<string, string>(StringComparer.Ordinal);
+        }
+
+        var normalizedSkillRoot = PathPolicy.NormalizeProjectRoot(skillDirectory);
+        var candidates = new List<string>();
+        foreach (var line in lines)
+        {
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                continue;
+            }
+
+            foreach (Match match in s_markdownLinkRegex.Matches(line))
+            {
+                candidates.Add(match.Groups["target"].Value);
+            }
+
+            foreach (Match match in s_relativePathTokenRegex.Matches(line))
+            {
+                candidates.Add(match.Groups["target"].Value);
+            }
+        }
+
+        foreach (var rawCandidate in candidates)
+        {
+            if (!TryNormalizeReferenceCandidate(rawCandidate, out var normalizedRel))
+            {
+                continue;
+            }
+
+            if (string.Equals(normalizedRel, "SKILL.md", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            try
+            {
+                var fullPath = PathPolicy.ResolveRelativePath(normalizedSkillRoot, normalizedRel);
+                PathPolicy.EnsureNoReparsePoint(normalizedSkillRoot, fullPath);
+                if (File.Exists(fullPath))
+                {
+                    resolved[normalizedRel] = Path.GetFullPath(fullPath);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        return new Dictionary<string, string>(resolved, StringComparer.Ordinal);
+    }
+
+    private static bool TryNormalizeReferenceCandidate(string raw, out string normalized)
+    {
+        normalized = string.Empty;
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return false;
+        }
+
+        var trimmed = raw.Trim().Trim('"', '\'', '`', '<', '>');
+        var spaceIdx = trimmed.IndexOfAny([' ', '\t']);
+        if (spaceIdx > 0)
+        {
+            trimmed = trimmed[..spaceIdx];
+        }
+
+        var queryOrHashIdx = trimmed.IndexOfAny(['#', '?']);
+        if (queryOrHashIdx >= 0)
+        {
+            trimmed = trimmed[..queryOrHashIdx];
+        }
+
+        if (string.IsNullOrWhiteSpace(trimmed)
+            || trimmed.Contains("://", StringComparison.Ordinal)
+            || trimmed.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith('/')
+            || trimmed.StartsWith('\\'))
+        {
+            return false;
+        }
+
+        while (trimmed.StartsWith("./", StringComparison.Ordinal)
+            || trimmed.StartsWith(".\\", StringComparison.Ordinal))
+        {
+            trimmed = trimmed[2..];
+        }
+
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            return false;
+        }
+
+        try
+        {
+            normalized = PathPolicy.NormalizeRelativePath(trimmed);
+            return true;
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -615,7 +908,7 @@ public sealed partial class DirectLlmAgentRunner
         return results.ToList();
     }
 
-    private sealed record DiscoveredSkillEntry(
+    internal sealed record DiscoveredSkillEntry(
         string Name,
         string FolderName,
         string Description,
@@ -710,7 +1003,7 @@ public sealed partial class DirectLlmAgentRunner
 
     private static void AppendStagePatchToolForOpenAiChat(JsonArray tools, AgentTurnRequest request)
     {
-        if (request.IsGeneralWorkspace) return;
+        if (request.IsGeneralWorkspace || request.PermissionMode == AgentPermissionMode.ReadOnly) return;
         var (name, desc, schema) = GetStagePatchToolSchema();
         tools.Add(new JsonObject
         {
@@ -726,7 +1019,7 @@ public sealed partial class DirectLlmAgentRunner
 
     private static void AppendStagePatchToolForOpenAiResponses(JsonArray tools, AgentTurnRequest request)
     {
-        if (request.IsGeneralWorkspace) return;
+        if (request.IsGeneralWorkspace || request.PermissionMode == AgentPermissionMode.ReadOnly) return;
         var (name, desc, schema) = GetStagePatchToolSchema();
         tools.Add(new JsonObject
         {
@@ -739,7 +1032,7 @@ public sealed partial class DirectLlmAgentRunner
 
     private static void AppendStagePatchToolForAnthropic(JsonArray tools, AgentTurnRequest request)
     {
-        if (request.IsGeneralWorkspace) return;
+        if (request.IsGeneralWorkspace || request.PermissionMode == AgentPermissionMode.ReadOnly) return;
         var (name, desc, schema) = GetStagePatchToolSchema();
         tools.Add(new JsonObject
         {
@@ -751,7 +1044,7 @@ public sealed partial class DirectLlmAgentRunner
 
     private static void AppendStagePatchToolForGemini(JsonArray declarations, AgentTurnRequest request)
     {
-        if (request.IsGeneralWorkspace) return;
+        if (request.IsGeneralWorkspace || request.PermissionMode == AgentPermissionMode.ReadOnly) return;
         var (name, desc, schema) = GetStagePatchToolSchema(includeAdditionalProperties: false);
         declarations.Add(new JsonObject
         {

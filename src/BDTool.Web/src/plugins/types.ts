@@ -1,6 +1,7 @@
 export const PLUGIN_IDS = {
   modelHub: 'bdtool.model-hub',
   unity: 'bdtool.unity',
+  workflow: 'bdtool.workflow',
   formation: 'bdtool.formation',
   git: 'bdtool.git',
   terminal: 'bdtool.terminal',

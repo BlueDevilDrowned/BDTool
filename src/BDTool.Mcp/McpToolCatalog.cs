@@ -12,10 +12,22 @@ internal static class McpToolCatalog
 {
     public static readonly IReadOnlyList<string> SupportedProfiles = OperationProfilePolicy.SupportedProfiles;
 
+    internal static readonly IReadOnlyList<string> ToolSearchOperationIds = new[]
+    {
+        "operations.find",
+        "operations.describe",
+        "operations.invoke",
+        "operations.batch",
+        "project.context"
+    };
+
+    private static readonly HashSet<string> s_toolSearchOperationSet = new(ToolSearchOperationIds, StringComparer.Ordinal);
+
     public static ListToolsResult CreateList(
         IOperationCatalog catalog,
         string? profile = "full",
-        IReadOnlyCollection<string>? domains = null)
+        IReadOnlyCollection<string>? domains = null,
+        bool toolSearch = false)
     {
         if (!OperationProfilePolicy.IsSupportedProfile(profile))
         {
@@ -25,11 +37,22 @@ internal static class McpToolCatalog
         var normalizedProfile = OperationProfilePolicy.NormalizeProfile(profile);
         var tools = catalog.GetAll()
             .Where(IsExposed)
-            .Where(descriptor => OperationProfilePolicy.MatchesProfile(descriptor, normalizedProfile, domains))
+            .Where(descriptor => toolSearch
+                ? s_toolSearchOperationSet.Contains(descriptor.Id)
+                : OperationProfilePolicy.MatchesProfile(descriptor, normalizedProfile, domains))
             .Select(CreateTool)
             .ToList();
         return new ListToolsResult { Tools = tools };
     }
+
+    internal static bool IsToolSearchOperation(string operationId) =>
+        s_toolSearchOperationSet.Contains(operationId);
+
+    internal static bool IsToolSearchDiscoveryTool(string operationId) =>
+        operationId is "operations.find" or "operations.describe";
+
+    internal static bool IsToolSearchInvocationTool(string operationId) =>
+        operationId is "operations.invoke" or "operations.batch";
 
     internal static bool IsExposed(OperationDescriptor descriptor)
     {

@@ -4,9 +4,11 @@ import { PanelRightClose, Pencil, RefreshCw } from 'lucide-react'
 import type {
   WorkbenchAgentTarget, WorkbenchSeatSession, WorkbenchSeatSubagentCard, WorkbenchSeatSubagentsResponse, WorkbenchShadowPatch, WorkbenchWorkspace,
 } from '../types/workbench'
+import type { WorkflowRun } from '../contracts/workflow'
 import { TaskInspection } from './TaskInspection'
 import { BatchHandoffs } from './BatchHandoffs'
 import { SingleTaskDispatch } from './SingleTaskDispatch'
+import { WorkflowPipeline, normalizeWorkflowList } from './WorkflowPipeline'
 import { StyledSelect } from './StyledSelect'
 import { readTaskNotificationMode, writeTaskNotificationMode } from '../lib/taskNotifications'
 import type { TaskNotificationMode } from '../lib/taskNotifications'
@@ -383,6 +385,66 @@ function ShadowPatchesPanel({ workbench, workspaceId, active, revision }: {
   )
 }
 
+function WorkflowTracePanel({ workbench, seatId, workspaceId, active, revision }: {
+  workbench: Workbench; seatId: string; workspaceId: string; active: boolean; revision: number
+}) {
+  const [runs, setRuns] = useState<WorkflowRun[]>([])
+  const [loading, setLoading] = useState(false)
+  const [refreshTick, setRefreshTick] = useState(0)
+  const supported = typeof workbench.api?.listWorkflows === 'function'
+
+  const load = useCallback(async () => {
+    if (!supported || !active || (!seatId && !workspaceId)) return
+    setLoading(true)
+    try {
+      const res = await workbench.api.listWorkflows(seatId || undefined, workspaceId || undefined)
+      const list = normalizeWorkflowList(res).filter((run) => !seatId || !run.seatId || run.seatId === seatId)
+      setRuns(list)
+    } catch {
+      // Silently ignore if workflow endpoint is unavailable on legacy backends or mocks
+    } finally {
+      setLoading(false)
+    }
+  }, [supported, workbench, seatId, workspaceId, active])
+
+  useEffect(() => {
+    if (!supported || !active || (!seatId && !workspaceId)) return
+    void load()
+  }, [load, revision, refreshTick, supported, active, seatId, workspaceId])
+
+  if (!supported || !runs.length) return null
+
+  return (
+    <section className="inspector-card" aria-label="工作流步骤追溯">
+      <header className="inspector-section-header">
+        <h3>工作流步骤追溯</h3>
+        <div className="bdtool-actions">
+          <span className="count">{runs.length}</span>
+          <IconButton label="刷新工作流追溯" disabled={loading || !active} onClick={() => setRefreshTick((v) => v + 1)}>
+            <RefreshCw size={13} className={loading ? 'spin' : undefined} />
+          </IconButton>
+        </div>
+      </header>
+      <div className="bdtool-stack">
+        {runs.map((run) => (
+          <WorkflowPipeline
+            key={run.runId}
+            workbench={workbench}
+            run={run}
+            onUpdated={(updated) => {
+              if (updated) {
+                setRuns((prev) => prev.map((entry) => (entry.runId === updated.runId ? updated : entry)))
+              } else {
+                setRefreshTick((v) => v + 1)
+              }
+            }}
+          />
+        ))}
+      </div>
+    </section>
+  )
+}
+
 export default function Inspector({ workbench, workspace, seat, visible, online, revision, width, close, tabRequest, onUnityStatus }: {
   workbench: Workbench; workspace?: WorkbenchWorkspace; seat?: WorkbenchSeatSession; target?: WorkbenchAgentTarget;
   visible: boolean; online: boolean; revision: number; width: number; close: () => void
@@ -397,10 +459,11 @@ export default function Inspector({ workbench, workspace, seat, visible, online,
   const gitEnabled = isEnabled(PLUGIN_IDS.git)
   const unityEnabled = isEnabled(PLUGIN_IDS.unity)
   const formationEnabled = isEnabled(PLUGIN_IDS.formation)
+  const workflowEnabled = isEnabled(PLUGIN_IDS.workflow)
   const attentionTotal = useStore(workbench.store, (state) => totalBadgeCounts(state).attentionTotal)
   const gitRevision = useStore(workbench.store, (state) => state.gitRevision ?? 0)
   const unityRevision = useStore(workbench.store, (state) => state.unityRevision ?? 0)
-  const showSubagentsTab = formationEnabled || attentionTotal > 0 || tabRequest?.tab === 'subagents'
+  const showSubagentsTab = formationEnabled || workflowEnabled || attentionTotal > 0 || tabRequest?.tab === 'subagents'
 
   const visibleTabs: Array<{ id: InspectorTab; label: string }> = [
     ...(gitEnabled ? [{ id: 'changes' as const, label: '变更' }] : []),
@@ -462,6 +525,7 @@ export default function Inspector({ workbench, workspace, seat, visible, online,
     })}
     {showSubagentsTab && <div className="inspector-scroll" role="tabpanel" id={`${id}-subagents`} aria-labelledby={`${id}-subagents-tab`} hidden={currentTab !== 'subagents'}>
       <header className="inspector-section-header"><h3>历史审核与操作员兜底</h3></header>
+      <WorkflowTracePanel workbench={workbench} seatId={seat?.id ?? ''} workspaceId={workspace?.id ?? ''} active={active && currentTab === 'subagents'} revision={revision} />
       {active && currentTab === 'subagents' && seat && <BatchHandoffs key={`handoffs:${seat.id}`} workbench={workbench} seatId={seat.id} />}
       <SeatSubagents key={seat?.id} workbench={workbench} seatId={seat?.id ?? ''} active={active && currentTab === 'subagents'} revision={revision} onJumpActivity={(actId) => {
         setFocusedActivityId(actId)

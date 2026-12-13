@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using BDTool.Contracts.Workbench;
 using BDTool.Core;
+using BDTool.Core.Settings;
 using BDTool.Core.Workspace;
 
 namespace BDTool.Orchestration.Workbench;
@@ -1804,7 +1805,8 @@ public sealed partial class DirectLlmAgentRunner
             IsUnityProject: isUnityProject,
             UnityPluginEnabled: request.UnityPluginEnabled,
             FormationPluginEnabled: request.FormationPluginEnabled,
-            ToolExposeMode: string.IsNullOrWhiteSpace(request.ToolExposeMode) ? "adaptive" : request.ToolExposeMode);
+            ToolExposeMode: string.IsNullOrWhiteSpace(request.ToolExposeMode) ? "adaptive" : request.ToolExposeMode,
+            ReadOnly: request.PermissionMode == AgentPermissionMode.ReadOnly);
     }
 
     private static int? InferContextWindowTokens(string? modelId)
@@ -2185,7 +2187,7 @@ public sealed partial class DirectLlmAgentRunner
         return request;
     }
 
-    private static string BuildSystemPrompt(ModelProfile profile, AgentTurnRequest request, bool hasSubagentDispatcher = false)
+    internal static string BuildSystemPrompt(ModelProfile profile, AgentTurnRequest request, bool hasSubagentDispatcher = false)
     {
         var sb = new StringBuilder();
         var isUnityProject = !string.IsNullOrWhiteSpace(request.ProjectPath)
@@ -2317,6 +2319,21 @@ public sealed partial class DirectLlmAgentRunner
                         sb.AppendLine();
                     }
                 }
+            }
+
+            var teamServerInstructions = !request.IsGeneralWorkspace
+                ? FileServerInstructionsStore.TryReadTeamInstructions(request.ProjectPath)
+                : null;
+            var personalServerInstructions = !string.IsNullOrWhiteSpace(request.PersonalServerInstructions)
+                ? request.PersonalServerInstructions
+                : FileServerInstructionsStore.TryReadPersonalInstructions(
+                    string.IsNullOrWhiteSpace(request.WorkbenchStorageRoot) ? null : request.WorkbenchStorageRoot);
+            var mergedServerInstructions = FileServerInstructionsStore.Merge(teamServerInstructions, personalServerInstructions);
+            if (!string.IsNullOrWhiteSpace(mergedServerInstructions))
+            {
+                sb.AppendLine();
+                sb.AppendLine("Server Instructions:");
+                sb.AppendLine(mergedServerInstructions);
             }
         }
 

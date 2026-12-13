@@ -3,7 +3,7 @@ import { useStore } from 'zustand'
 import { useShallow } from 'zustand/react/shallow'
 import { Archive, Blocks, Bot, Cable, Download, FileText, FolderOpen, KeyRound, Keyboard, Network, RefreshCw, RotateCcw, Search, Settings2, Sparkles, Trash2, Volume2 } from 'lucide-react'
 import type { WorkbenchPreferences, WorkbenchEcosystemSection, WorkbenchEcosystemResponse as EcosystemResponse, WorkbenchSkillSyncRequest as SkillSyncRequest, WorkbenchSkillSyncResult as SkillSyncResult, WorkbenchStorageStatus } from '../types/workbench'
-import { errorText } from '../lib/api'
+import { ApiError, errorText } from '../lib/api'
 import { recommendedMonoFonts, recommendedSansFonts } from '../lib/font'
 import { playNotificationSound } from '../lib/notifications'
 import { transitionTheme } from '../lib/theme'
@@ -56,7 +56,182 @@ function FontOptions({ current, recommended, installed }: { current: string; rec
   </>
 }
 
-function General({ workbench, theme }: { workbench: Workbench; theme: WorkbenchPreferences['theme'] }) {
+function ServerInstructionsSection({ workbench, workspaceId, workspaceName }: {
+  workbench: Workbench; workspaceId?: string; workspaceName?: string
+}) {
+  const preferences = useStore(workbench.store, (state) => state.preferences)
+  const checking = useStore(workbench.store, (state) => !!state.preferencesCheck)
+  const savedPersonal = preferences.serverInstructions ?? ''
+  const [personalDraft, setPersonalDraft] = useState<string | null>(null)
+  const [personalNotice, setPersonalNotice] = useState('')
+
+  const [teamLoadedContent, setTeamLoadedContent] = useState('')
+  const [teamDraft, setTeamDraft] = useState<string | null>(null)
+  const [teamPath, setTeamPath] = useState('.bdtool/server-instructions.md')
+  const [teamExists, setTeamExists] = useState(false)
+  const [teamLoading, setTeamLoading] = useState(false)
+  const [teamSaving, setTeamSaving] = useState(false)
+  const [teamError, setTeamError] = useState('')
+  const [teamNotice, setTeamNotice] = useState('')
+
+  const personalValue = personalDraft ?? savedPersonal
+  const personalDirty = personalValue !== savedPersonal
+
+  const teamValue = teamDraft ?? teamLoadedContent
+  const teamDirty = teamValue !== teamLoadedContent
+  const canLoadTeam = !!workspaceId && typeof workbench.api?.getServerInstructions === 'function'
+
+  useEffect(() => {
+    setTeamDraft(null)
+    setTeamError('')
+    setTeamNotice('')
+    if (!canLoadTeam || !workspaceId) {
+      setTeamLoadedContent('')
+      setTeamPath('.bdtool/server-instructions.md')
+      setTeamExists(false)
+      return
+    }
+    let live = true
+    setTeamLoading(true)
+    void workbench.api.getServerInstructions(workspaceId).then((res) => {
+      if (!live) return
+      setTeamLoadedContent(res?.content ?? res?.teamInstructions ?? '')
+      setTeamPath(res?.path ?? res?.relativePath ?? '.bdtool/server-instructions.md')
+      setTeamExists(res?.exists ?? Boolean(res?.content ?? res?.teamInstructions))
+    }, (failure: unknown) => {
+      if (!live) return
+      if (failure instanceof ApiError && failure.status === 404) {
+        setTeamLoadedContent('')
+        setTeamPath('.bdtool/server-instructions.md')
+        setTeamExists(false)
+      } else {
+        setTeamLoadedContent('')
+        setTeamExists(false)
+      }
+    }).finally(() => {
+      if (live) setTeamLoading(false)
+    })
+    return () => { live = false }
+  }, [canLoadTeam, workbench, workspaceId])
+
+  function savePersonal() {
+    workbench.setPreferences({ serverInstructions: personalValue })
+    setPersonalDraft(null)
+    setPersonalNotice('已保存个人 ServerInstructions')
+  }
+
+  async function saveTeam() {
+    if (!workspaceId || typeof workbench.api?.saveServerInstructions !== 'function' || teamSaving) return
+    setTeamSaving(true)
+    setTeamError('')
+    setTeamNotice('')
+    try {
+      const saved = await workbench.api.saveServerInstructions(workspaceId, teamValue)
+      const nextContent = saved?.content ?? saved?.teamInstructions ?? teamValue
+      const nextPath = saved?.path ?? saved?.relativePath ?? '.bdtool/server-instructions.md'
+      setTeamLoadedContent(nextContent)
+      setTeamDraft(null)
+      setTeamPath(nextPath)
+      setTeamExists(saved?.exists ?? true)
+      setTeamNotice(`已保存至 ${nextPath}`)
+    } catch (failure) {
+      setTeamError(errorText(failure))
+    } finally {
+      setTeamSaving(false)
+    }
+  }
+
+  async function reloadTeam() {
+    if (!workspaceId || typeof workbench.api?.getServerInstructions !== 'function' || teamLoading) return
+    setTeamLoading(true)
+    setTeamError('')
+    setTeamNotice('')
+    try {
+      const res = await workbench.api.getServerInstructions(workspaceId)
+      setTeamLoadedContent(res?.content ?? res?.teamInstructions ?? '')
+      setTeamDraft(null)
+      setTeamPath(res?.path ?? res?.relativePath ?? '.bdtool/server-instructions.md')
+      setTeamExists(res?.exists ?? Boolean(res?.content ?? res?.teamInstructions))
+    } catch (failure) {
+      setTeamError(errorText(failure))
+    } finally {
+      setTeamLoading(false)
+    }
+  }
+
+  return (
+    <fieldset className="settings-card server-instructions-card" disabled={checking} aria-label="ServerInstructions 指令配置">
+      <h3>ServerInstructions 两级指令配置</h3>
+      <div className="server-instructions-block">
+        <div className="server-instructions-head">
+          <span>
+            <strong>个人级 ServerInstructions</strong>
+            <small>保存至个人偏好设置（preferences），对所有工作区会话生效</small>
+          </span>
+        </div>
+        <textarea
+          className="server-instructions-textarea mono"
+          aria-label="个人 ServerInstructions"
+          rows={4}
+          value={personalValue}
+          onChange={(e) => { setPersonalDraft(e.target.value); setPersonalNotice('') }}
+          placeholder="输入个人通用系统指令（如代码规范、回复语言偏好等）…"
+        />
+        <div className="server-instructions-actions">
+          {personalDirty && (
+            <button type="button" className="secondary-button" onClick={() => { setPersonalDraft(null); setPersonalNotice('') }}>
+              还原
+            </button>
+          )}
+          <button type="button" className="primary-button" disabled={!personalDirty} onClick={savePersonal}>
+            保存个人指令
+          </button>
+          {personalNotice && <small className="settings-result-path" role="status">{personalNotice}</small>}
+        </div>
+      </div>
+
+      <div className="server-instructions-block">
+        <div className="server-instructions-head">
+          <span>
+            <strong>工作区团队级（.bdtool/server-instructions.md）</strong>
+            <small>
+              {workspaceId
+                ? `当前工作区：${workspaceName || workspaceId} · ${teamPath}（${teamExists ? '已存在' : '未创建'}）`
+                : '请先选择或打开一个工作区以编辑团队级 .bdtool/server-instructions.md'}
+            </small>
+          </span>
+        </div>
+        <ErrorLine>{teamError}</ErrorLine>
+        {workspaceId ? (
+          <>
+            <textarea
+              className="server-instructions-textarea mono"
+              aria-label="工作区团队级 ServerInstructions"
+              rows={5}
+              value={teamValue}
+              disabled={teamLoading || teamSaving}
+              onChange={(e) => { setTeamDraft(e.target.value); setTeamNotice('') }}
+              placeholder="输入团队共享工程指令，将写入当前工作区 .bdtool/server-instructions.md…"
+            />
+            <div className="server-instructions-actions">
+              <button type="button" className="secondary-button" disabled={teamLoading || teamSaving} onClick={() => void reloadTeam()}>
+                <RefreshCw size={13} className={teamLoading ? 'spin' : undefined} />重新加载
+              </button>
+              <button type="button" className="primary-button" disabled={teamLoading || teamSaving || !teamDirty} onClick={() => void saveTeam()}>
+                {teamSaving ? '保存中…' : '保存团队指令'}
+              </button>
+              {teamNotice && <small className="settings-result-path" role="status">{teamNotice}</small>}
+            </div>
+          </>
+        ) : (
+          <p className="muted">当前未绑定工作区，无法加载团队级配置文件。</p>
+        )}
+      </div>
+    </fieldset>
+  )
+}
+
+function General({ workbench, theme, workspaceId, workspaceName }: { workbench: Workbench; theme: WorkbenchPreferences['theme']; workspaceId?: string; workspaceName?: string }) {
   const preferences = useStore(workbench.store, (state) => state.preferences)
   const checking = useStore(workbench.store, (state) => !!state.preferencesCheck)
   const [installedFonts, setInstalledFonts] = useState<string[]>([])
@@ -313,6 +488,7 @@ function General({ workbench, theme }: { workbench: Workbench; theme: WorkbenchP
         </div>
       </div>
     </fieldset>
+    <ServerInstructionsSection workbench={workbench} workspaceId={workspaceId} workspaceName={workspaceName} />
   </>
 }
 
@@ -577,7 +753,7 @@ export default function SettingsView({ workbench, theme, close, initialPage = 'g
         <h2>{pages[page].title}</h2>
         <ErrorLine>{notice}</ErrorLine>
         <PreferencesCheck workbench={workbench} />
-        {page === 'general' && <General workbench={workbench} theme={theme} />}
+        {page === 'general' && <General workbench={workbench} theme={theme} workspaceId={workspaceId} workspaceName={workspaceName} />}
         {page === 'plugins' && <PluginHubView workspaceId={workspaceId} workspaceName={workspaceName} onOpenSettingsPage={(p) => setPage(p as Page)} />}
         {page === 'models' && <ModelProfilesSettings workspaceId={workspaceId} onProfilesChanged={() => void workbench.refresh()} />}
         {page === 'shortcuts' && <ShortcutSettings workbench={workbench} />}

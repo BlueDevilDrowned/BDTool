@@ -24,6 +24,7 @@ public sealed class PluginHostService
             new ModelHubPlugin(),
             new UnityWorkbenchPlugin(),
             new FormationPlugin(),
+            new WorkflowPlugin(),
             new GitDiffPlugin(),
             new TerminalPlugin(),
             new EcosystemPlugin()

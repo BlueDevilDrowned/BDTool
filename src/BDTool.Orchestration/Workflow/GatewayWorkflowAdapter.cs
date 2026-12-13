@@ -1,0 +1,532 @@
+using System.Runtime.CompilerServices;
+using System.Text.Json;
+using BDTool.Contracts.Workbench;
+using BDTool.Orchestration.Plugins;
+using BDTool.Orchestration.Workbench;
+
+namespace BDTool.Orchestration.Workflow;
+
+/// <summary>
+/// 将 WorkflowRunner 桥接到 IPluginHostContext（WorkbenchLoopbackGateway & WorkflowPlugin 共享同一 Runner 实例），
+/// 并提供统一的路由处理与基于席位能力/Direct LLM 的步骤执行适配器。
+/// </summary>
+internal static class WorkflowHostBridge
+{
+    private static readonly ConditionalWeakTable<IPluginHostContext, WorkflowRunner> s_runners = new();
+
+    public static WorkflowRunner GetOrCreateRunner(IPluginHostContext host)
+    {
+        ArgumentNullException.ThrowIfNull(host);
+        return s_runners.GetValue(host, h =>
+        {
+            var storageRoot = h.WorkspaceStore.RootDirectory;
+            var store = new FileWorkflowStore(storageRoot);
+            var worktrees = new WorkflowWorktreeManager(storageRoot);
+            var executor = new HostSeatWorkflowStepExecutor(h);
+            return new WorkflowRunner(
+                store,
+                worktrees,
+                executor,
+                seatProvider: wsId => ListSeatCandidates(h, wsId),
+                eventPublisher: h.BroadcastEvent);
+        });
+    }
+
+    internal static void SetRunnerForTest(IPluginHostContext host, WorkflowRunner runner)
+    {
+        s_runners.AddOrUpdate(host, runner);
+    }
+
+    public static IReadOnlyList<WorkflowSeatCandidate> ListSeatCandidates(IPluginHostContext host, string workspaceId)
+    {
+        var seats = host.WorkspaceStore.ListSeats()
+            .Where(s => string.Equals(s.WorkspaceId, workspaceId, StringComparison.Ordinal))
+            .ToList();
+
+        var result = new List<WorkflowSeatCandidate>(seats.Count);
+        foreach (var seat in seats)
+        {
+            var backendId = WorkbenchWorkspaceStore.MapWireToBackend(seat.Provider, seat.InstanceId);
+            var isReadOnlyRole = string.Equals(seat.RolePresetId, RolePresetCatalog.CodeReviewerId, StringComparison.OrdinalIgnoreCase);
+            var canWrite = !isReadOnlyRole && !string.Equals(seat.PermissionMode, "ask", StringComparison.OrdinalIgnoreCase);
+            var caps = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "workspace.read",
+                "workspace.fingerprint"
+            };
+            if (canWrite)
+            {
+                caps.Add("workspace.apply");
+                caps.Add("unity.editor.write");
+            }
+
+            result.Add(new WorkflowSeatCandidate(
+                SeatId: seat.Id,
+                Title: seat.Title,
+                WorkspaceId: seat.WorkspaceId,
+                BackendId: backendId,
+                PermissionMode: seat.PermissionMode,
+                Model: seat.Model,
+                Capabilities: caps,
+                Archived: seat.Archived,
+                Running: host.IsTurnRunning(seat.Id),
+                RolePresetId: seat.RolePresetId));
+        }
+
+        return result;
+    }
+
+    public static async Task<PluginRouteResult?> TryHandleRouteAsync(
+        PluginHttpContext ctx,
+        string[] parts,
+        CancellationToken cancellationToken)
+    {
+        var method = ctx.Method;
+        var runner = GetOrCreateRunner(ctx.Host);
+
+        switch (parts)
+        {
+            case ["workflows", "catalog"] when method == "GET":
+                return new PluginRouteResult(200, new { workflows = runner.ListCatalog() });
+
+            case ["workflows"] when method == "GET":
+            {
+                var workspaceId = ctx.Query["workspaceId"];
+                var seatId = ctx.Query["seatId"];
+                var runs = await runner.ListRunsAsync(workspaceId, seatId, cancellationToken).ConfigureAwait(false);
+                return new PluginRouteResult(200, new { runs });
+            }
+
+            case ["workflows"] when method == "POST":
+            {
+                var body = await ctx.ReadJsonAsync(cancellationToken).ConfigureAwait(false);
+                var workflowId = ctx.RequiredText(body, "workflowId");
+                var objective = ctx.RequiredText(body, "objective");
+                var requestedWsId = PluginHttpContext.OptionalText(body, "workspaceId");
+                var requestedSeatId = PluginHttpContext.OptionalText(body, "seatId");
+
+                WorkbenchSeatSessionDto? seat = null;
+                if (!string.IsNullOrWhiteSpace(requestedSeatId))
+                {
+                    seat = ctx.Host.WorkspaceStore.FindSeat(requestedSeatId.Trim())
+                        ?? throw ctx.NotFound("席位不存在：" + requestedSeatId);
+                }
+
+                var workspace = ResolveWorkspace(ctx, requestedWsId ?? seat?.WorkspaceId);
+                if (seat is not null && !string.Equals(seat.WorkspaceId, workspace.Id, StringComparison.Ordinal))
+                {
+                    throw ctx.BadRequest("seatId 不属于指定的 workspaceId。");
+                }
+
+                var autoStart = PluginHttpContext.OptionalBool(body, "autoStart") ?? true;
+                var autoMerge = PluginHttpContext.OptionalBool(body, "autoMerge") ?? false;
+                var requestId = PluginHttpContext.OptionalText(body, "requestId");
+                var model = PluginHttpContext.OptionalText(body, "model");
+                var targetFiles = ReadOptionalStringArray(body, "targetFiles");
+                var gateChecks = ReadGateChecks(ctx, body);
+
+                var run = await runner.CreateRunAsync(new WorkflowCreateRequest
+                {
+                    WorkflowId = workflowId,
+                    WorkspaceId = workspace.Id,
+                    ProjectPath = workspace.RootPath,
+                    SeatId = seat?.Id ?? requestedSeatId,
+                    Model = model,
+                    Objective = objective,
+                    AutoStart = autoStart,
+                    AutoMerge = autoMerge,
+                    RequestId = requestId,
+                    TargetFiles = targetFiles,
+                    GateChecks = gateChecks
+                }, cancellationToken).ConfigureAwait(false);
+
+                return new PluginRouteResult(201, new { run });
+            }
+
+            case ["workflows", var runId] when method == "GET":
+            {
+                var run = await runner.GetRunAsync(runId, cancellationToken).ConfigureAwait(false)
+                    ?? throw ctx.NotFound("工作流运行实例不存在：" + runId);
+                return new PluginRouteResult(200, new { run });
+            }
+
+            case ["workflows", var runId, "steps", var stepId, "retry"] when method == "POST":
+            {
+                var body = await ctx.ReadJsonAsync(cancellationToken).ConfigureAwait(false);
+                var confirmedProp = PluginHttpContext.Field(body, "confirmed");
+                if (confirmedProp.ValueKind != JsonValueKind.True)
+                {
+                    throw ctx.BadRequest("单步重试需要显式确认 confirmed: true");
+                }
+
+                var requestId = ctx.RequiredText(body, "requestId");
+                var modelProp = PluginHttpContext.Field(body, "model");
+                string? model = null;
+                if (modelProp.ValueKind != JsonValueKind.Undefined && modelProp.ValueKind != JsonValueKind.Null)
+                {
+                    if (modelProp.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(modelProp.GetString()))
+                    {
+                        throw ctx.BadRequest("model 必须是非空字符串");
+                    }
+
+                    model = modelProp.GetString()!.Trim();
+                }
+
+                var run = await runner.RetryStepAsync(runId, stepId, confirmed: true, requestId, model, cancellationToken).ConfigureAwait(false);
+                return new PluginRouteResult(200, new { run });
+            }
+
+            case ["workflows", var runId, "steps", var stepId, "approve"] when method == "POST":
+            {
+                var body = await ctx.ReadJsonAsync(cancellationToken).ConfigureAwait(false);
+                var decision = PluginHttpContext.OptionalText(body, "decision");
+                var approved = PluginHttpContext.OptionalBool(body, "approved")
+                    ?? (string.Equals(decision, "approve", StringComparison.OrdinalIgnoreCase)
+                        ? true
+                        : string.Equals(decision, "reject", StringComparison.OrdinalIgnoreCase)
+                            ? false
+                            : (bool?)null)
+                    ?? throw ctx.BadRequest("approved 必须是布尔值");
+                var requestId = PluginHttpContext.OptionalText(body, "requestId")
+                    ?? ("http-app-" + Guid.NewGuid().ToString("N")[..12]);
+                var feedback = PluginHttpContext.OptionalText(body, "feedback")
+                    ?? PluginHttpContext.OptionalText(body, "comment");
+
+                var run = await runner.ApproveStepAsync(runId, stepId, approved, feedback, requestId, cancellationToken).ConfigureAwait(false);
+                return new PluginRouteResult(200, new { run });
+            }
+
+            case ["workflows", var runId, "steps", var stepId, "merge"] when method == "POST":
+            {
+                var body = await ctx.ReadJsonAsync(cancellationToken).ConfigureAwait(false);
+                var requestId = PluginHttpContext.OptionalText(body, "requestId")
+                    ?? ("http-mrg-" + Guid.NewGuid().ToString("N")[..12]);
+
+                var run = await runner.MergeStepAsync(runId, stepId, requestId, cancellationToken).ConfigureAwait(false);
+                return new PluginRouteResult(200, new { run });
+            }
+
+            case ["workflows", var runId, "cancel"] when method == "POST":
+            {
+                string? reason = null;
+                if (ctx.Http.Request.HasEntityBody && ctx.Http.Request.ContentLength64 != 0)
+                {
+                    try
+                    {
+                        var body = await ctx.ReadJsonAsync(cancellationToken).ConfigureAwait(false);
+                        reason = PluginHttpContext.OptionalText(body, "reason");
+                    }
+                    catch (JsonException)
+                    {
+                    }
+                }
+
+                var run = await runner.CancelRunAsync(runId, reason, cancellationToken).ConfigureAwait(false);
+                return new PluginRouteResult(200, new { run });
+            }
+
+            case ["workflows", var runId, "steps", var stepId, "diff"] when method == "GET":
+            {
+                var diff = await runner.GetStepDiffAsync(runId, stepId, cancellationToken).ConfigureAwait(false);
+                return new PluginRouteResult(200, new
+                {
+                    diffText = diff.DiffText,
+                    changedFiles = diff.ChangedFiles,
+                    stepId = diff.StepId,
+                    worktreePath = diff.WorktreePath,
+                    isGitRepository = diff.IsGitRepository,
+                    degradedMessage = diff.DegradedMessage
+                });
+            }
+
+            default:
+                return null;
+        }
+    }
+
+    private static WorkbenchWorkspaceDto ResolveWorkspace(PluginHttpContext ctx, string? workspaceId)
+    {
+        if (!string.IsNullOrWhiteSpace(workspaceId))
+        {
+            return ctx.Host.RequireWorkspace(workspaceId.Trim());
+        }
+
+        return ctx.Host.WorkspaceStore.ListWorkspaces().FirstOrDefault(w => !w.IsGeneral)
+            ?? ctx.Host.WorkspaceStore.ListWorkspaces().FirstOrDefault()
+            ?? throw ctx.BadRequest("缺少可用工作区，请先创建或绑定工作区。");
+    }
+
+    private static List<string>? ReadOptionalStringArray(JsonElement body, string name)
+    {
+        var el = PluginHttpContext.Field(body, name);
+        if (el.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        return el.EnumerateArray()
+            .Where(item => item.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(item.GetString()))
+            .Select(item => item.GetString()!.Trim())
+            .ToList();
+    }
+
+    private static readonly HashSet<string> s_allowedBuiltInGateChecks = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "require-changes",
+        "no-conflict-markers",
+        "file-sha256-integrity"
+    };
+
+    private static List<WorkflowGateCheckSpecOverride>? ReadGateChecks(PluginHttpContext ctx, JsonElement body)
+    {
+        var el = PluginHttpContext.Field(body, "gateChecks");
+        if (el.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        var list = new List<WorkflowGateCheckSpecOverride>();
+        foreach (var item in el.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            var checkId = PluginHttpContext.OptionalText(item, "checkId")
+                ?? PluginHttpContext.OptionalText(item, "command");
+            var name = PluginHttpContext.OptionalText(item, "name") ?? checkId;
+            if (string.IsNullOrWhiteSpace(checkId))
+            {
+                continue;
+            }
+
+            var normalizedCheckId = checkId.Trim();
+            if (!s_allowedBuiltInGateChecks.Contains(normalizedCheckId))
+            {
+                throw ctx.BadRequest($"不支持通过 HTTP 注入自定义 Shell Gate 命令（仅允许内置检查项：{string.Join(", ", s_allowedBuiltInGateChecks)}）：{normalizedCheckId}");
+            }
+
+            list.Add(new WorkflowGateCheckSpecOverride(name!.Trim(), normalizedCheckId));
+        }
+
+        return list;
+    }
+
+    /// <summary>
+    /// 使用宿主席位与 AgentWorkbenchService 执行工作流步骤，并将流/HTTP/内容三层错误映射到 StepCheckpoint。
+    /// </summary>
+    private sealed class HostSeatWorkflowStepExecutor(IPluginHostContext host) : IWorkflowStepExecutor
+    {
+        public async Task<WorkflowStepExecutionResult> ExecuteStepAsync(
+            WorkflowStepExecutionRequest request,
+            CancellationToken cancellationToken)
+        {
+            var seat = request.TargetSeat is not null
+                ? host.WorkspaceStore.FindSeat(request.TargetSeat.SeatId)
+                : host.WorkspaceStore.ListSeats().FirstOrDefault(s =>
+                    string.Equals(s.WorkspaceId, request.Run.WorkspaceId, StringComparison.Ordinal) && !s.Archived);
+
+            var modelSelection = request.InputSnapshot.Model ?? seat?.Model;
+            var (profileId, modelId) = host.ResolveModelSelection(modelSelection, null);
+            if (string.IsNullOrWhiteSpace(profileId))
+            {
+                profileId = host.ModelProfiles.GetActiveProfile()?.Id;
+            }
+
+            if (string.IsNullOrWhiteSpace(profileId))
+            {
+                return new WorkflowStepExecutionResult
+                {
+                    Succeeded = false,
+                    ErrorMessage = "未配置可用的模型配置（ModelProfile），无法执行 LLM 步骤。",
+                    HttpLayer = new WorkbenchHttpLayerDto(null, "未发起请求"),
+                    StreamLayer = new WorkbenchStreamLayerDto("missing_model_profile", "缺少模型配置"),
+                    ContentLayer = new WorkbenchContentLayerDto(false, false, true, "未选择可用模型")
+                };
+            }
+
+            var services = host.ResolveWorkspaceServices(request.Run.WorkspaceId);
+            var backendId = seat is not null
+                ? WorkbenchWorkspaceStore.MapWireToBackend(seat.Provider, seat.InstanceId)
+                : AgentWorkbenchService.DirectModelBackendId;
+
+            var session = seat is not null && !string.IsNullOrWhiteSpace(seat.WorkingDirectory)
+                ? host.AgentWorkbench.GetSession(seat.WorkingDirectory, seat.Id)
+                : null;
+            session ??= host.AgentWorkbench.CreateSession(
+                request.EffectiveWorkingDirectory,
+                $"Workflow {request.Run.RunId} · {request.Step.Title}",
+                backendId,
+                profileId,
+                request.IsReadOnly ? AgentPermissionMode.ReadOnly : AgentPermissionMode.AutoApprove);
+
+            var prompt = BuildStepPrompt(request);
+            var turnId = "wf-turn-" + Guid.NewGuid().ToString("N")[..10];
+            var turnRequest = new AgentTurnRequest
+            {
+                TurnId = turnId,
+                SessionId = session.SessionId,
+                ProjectPath = request.EffectiveWorkingDirectory,
+                Prompt = prompt,
+                BackendId = backendId,
+                ProfileId = profileId,
+                ModelId = modelId ?? string.Empty,
+                PermissionMode = request.IsReadOnly ? AgentPermissionMode.ReadOnly : AgentPermissionMode.AutoApprove,
+                ActiveProviderId = services.ActiveProviderId,
+                RolePresetId = request.Step.RolePresetId ?? seat?.RolePresetId ?? string.Empty,
+                PersonalServerInstructions = host.WorkspaceStore.ReadPreferences().ServerInstructions,
+                WorkbenchStorageRoot = host.WorkspaceStore.RootDirectory
+            };
+
+            AgentSessionRecord updatedSession;
+            try
+            {
+                updatedSession = await host.AgentWorkbench.RunTurnAsync(
+                    turnRequest,
+                    _ => { },
+                    approveMutatingToolAsync: (_, _) => Task.FromResult(!request.IsReadOnly),
+                    cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                return new WorkflowStepExecutionResult
+                {
+                    Succeeded = false,
+                    ErrorMessage = ex.Message,
+                    HttpLayer = new WorkbenchHttpLayerDto(null, "请求异常"),
+                    StreamLayer = new WorkbenchStreamLayerDto("turn_exception", ex.GetType().Name),
+                    ContentLayer = new WorkbenchContentLayerDto(false, false, true, ex.Message)
+                };
+            }
+
+            var msg = updatedSession.Messages.LastOrDefault(m => string.Equals(m.TurnId, turnId, StringComparison.Ordinal) && m.Role == "assistant")
+                ?? updatedSession.Messages.LastOrDefault(m => m.Role == "assistant");
+            var evidence = msg?.TurnEvidence;
+            var hasDraft = !string.IsNullOrWhiteSpace(msg?.Content)
+                || !string.IsNullOrWhiteSpace(msg?.ReasoningContent)
+                || (msg?.ToolCalls.Count ?? 0) > 0;
+            var hasPreOutput = hasDraft
+                || evidence?.UpstreamStage is "overload_output_possible" or "overload_after_prior_request" or "stream_error_after_output" or "stream_error_after_prior_request"
+                || (evidence is not null && (evidence.ReportedInputTokens > 0 || evidence.ReportedOutputTokens > 0 || evidence.ReportedTotalTokens > 0));
+
+            if (msg is null || !string.IsNullOrWhiteSpace(msg.ErrorMessage))
+            {
+                var err = msg?.ErrorMessage ?? "未收到模型助手输出";
+                var httpStatus = evidence?.UpstreamHttpStatus is >= 100 and <= 599 ? evidence.UpstreamHttpStatus : null;
+                var httpLayer = new WorkbenchHttpLayerDto(
+                    httpStatus,
+                    httpStatus is { } code ? $"HTTP {code}" : "未取得上游 HTTP 状态");
+                var streamLayer = new WorkbenchStreamLayerDto(
+                    evidence?.UpstreamStage ?? "failed",
+                    evidence?.UpstreamStage ?? "执行失败");
+                var contentLayer = new WorkbenchContentLayerDto(
+                    hasPreOutput,
+                    hasDraft,
+                    !hasPreOutput && !hasDraft,
+                    hasDraft ? "已产生部分草稿" : hasPreOutput ? "前置输出或用量后失败" : "未收到前置输出与草稿");
+
+                return new WorkflowStepExecutionResult
+                {
+                    Succeeded = false,
+                    OutputText = msg?.Content,
+                    ErrorMessage = err,
+                    HttpLayer = httpLayer,
+                    StreamLayer = streamLayer,
+                    ContentLayer = contentLayer
+                };
+            }
+
+            var content = msg.Content.Trim();
+            string? reviewDecision = null;
+            string? reviewFeedback = null;
+            if (request.Step.StepType == WorkflowStepTypes.Review)
+            {
+                (reviewDecision, reviewFeedback) = TryParseReviewJson(content);
+            }
+
+            return new WorkflowStepExecutionResult
+            {
+                Succeeded = true,
+                Summary = content.Length > 400 ? content[..400] + "..." : content,
+                OutputText = content,
+                ReviewDecision = reviewDecision,
+                ReviewFeedback = reviewFeedback,
+                HttpLayer = new WorkbenchHttpLayerDto(evidence?.UpstreamHttpStatus ?? 200, "HTTP 200 OK"),
+                StreamLayer = new WorkbenchStreamLayerDto("completed", "正常完成"),
+                ContentLayer = new WorkbenchContentLayerDto(true, hasDraft, !hasDraft, "已完成输出")
+            };
+        }
+
+        private static string BuildStepPrompt(WorkflowStepExecutionRequest request)
+        {
+            var lines = new List<string>
+            {
+                $"[Workflow: {request.Run.WorkflowName} | Step: {request.Step.Title} ({request.Step.StepType})]",
+                $"StepType: {request.Step.StepType}",
+                $"Objective: {request.InputSnapshot.Objective}",
+                $"WorkingDirectory: {request.EffectiveWorkingDirectory}",
+                $"AccessMode: {(request.IsReadOnly ? "ReadOnly" : request.Step.CapabilityIntent)}"
+            };
+
+            if (!string.IsNullOrWhiteSpace(request.InputSnapshot.Feedback))
+            {
+                lines.Add($"PreviousFeedback: {request.InputSnapshot.Feedback}");
+            }
+
+            if (request.InputSnapshot.DependencySummaries.Count > 0)
+            {
+                lines.Add("UpstreamSummaries:");
+                foreach (var kv in request.InputSnapshot.DependencySummaries)
+                {
+                    lines.Add($"- {kv.Key}: {kv.Value}");
+                }
+            }
+
+            if (request.PackedArtifacts.Count > 0)
+            {
+                lines.Add("PackedObjectiveArtifacts:");
+                foreach (var art in request.PackedArtifacts.Take(20))
+                {
+                    lines.Add($"- [{art.Kind}] {art.Path} (sha256={art.Sha256})");
+                }
+            }
+
+            if (request.Step.StepType == WorkflowStepTypes.Review)
+            {
+                lines.Add("Please perform a strict read-only review based only on the packed objective artifacts. Return JSON {\"decision\":\"passed\"|\"rejected\",\"feedback\":\"...\"} when possible.");
+            }
+
+            return string.Join("\n", lines);
+        }
+
+        private static (string? Decision, string? Feedback) TryParseReviewJson(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text) || !text.TrimStart().StartsWith('{'))
+            {
+                return ("passed", null);
+            }
+
+            try
+            {
+                using var doc = JsonDocument.Parse(text);
+                var root = doc.RootElement;
+                var decision = root.TryGetProperty("decision", out var d) && d.ValueKind == JsonValueKind.String
+                    ? d.GetString()
+                    : (root.TryGetProperty("acceptanceStatus", out var a) && a.ValueKind == JsonValueKind.String ? a.GetString() : "passed");
+                var feedback = root.TryGetProperty("feedback", out var f) && f.ValueKind == JsonValueKind.String
+                    ? f.GetString()
+                    : (root.TryGetProperty("conclusion", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() : null);
+                return (decision, feedback);
+            }
+            catch
+            {
+                return ("passed", null);
+            }
+        }
+    }
+}

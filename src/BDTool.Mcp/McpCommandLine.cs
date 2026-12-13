@@ -29,6 +29,8 @@ internal sealed class McpCommandLineOptions
     public string Profile { get; set; } = "full";
     public IReadOnlyList<string> Domains { get; set; } = Array.Empty<string>();
     public string? HolderId { get; set; }
+    public bool ToolSearch { get; set; }
+    public bool DumpMedia { get; set; }
     public string Error { get; set; } = string.Empty;
 }
 
@@ -83,6 +85,8 @@ internal static class McpCommandLine
         var domainsSeen = false;
         var holderSeen = false;
         var formatSeen = false;
+        var toolSearchSeen = false;
+        var dumpMediaSeen = false;
 
         for (; index < args.Length; index++)
         {
@@ -174,6 +178,24 @@ internal static class McpCommandLine
 
                     holderSeen = true;
                     result.HolderId = holderId.Trim();
+                    break;
+                case "--tool-search" when result.Kind is McpCommandKind.Serve or McpCommandKind.Config:
+                    if (toolSearchSeen)
+                    {
+                        return Fail(result, "重复选项 --tool-search。");
+                    }
+
+                    toolSearchSeen = true;
+                    result.ToolSearch = true;
+                    break;
+                case "--dump-media" when result.Kind is McpCommandKind.Serve or McpCommandKind.Config:
+                    if (dumpMediaSeen)
+                    {
+                        return Fail(result, "重复选项 --dump-media。");
+                    }
+
+                    dumpMediaSeen = true;
+                    result.DumpMedia = true;
                     break;
                 case "--format" when result.Kind == McpCommandKind.Config:
                     if (formatSeen || !TryReadValue(args, ref index, out var format))

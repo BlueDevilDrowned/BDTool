@@ -374,6 +374,25 @@ public sealed class UnityEnvironmentService : IUnityEnvironmentService
             .ToList();
     }
 
+    public static RunningUnityEditorInfo? FindRunningEditorForProject(
+        string projectPath,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(projectPath))
+        {
+            return null;
+        }
+
+        var normalized = NormalizePathOrEmpty(projectPath);
+        if (string.IsNullOrWhiteSpace(normalized))
+        {
+            return null;
+        }
+
+        return DiscoverRunningEditors(cancellationToken)
+            .FirstOrDefault(r => string.Equals(r.ProjectPath, normalized, StringComparison.OrdinalIgnoreCase));
+    }
+
     internal static List<RunningUnityEditorInfo> DiscoverRunningEditors(CancellationToken cancellationToken)
     {
         var result = new Dictionary<int, RunningUnityEditorInfo>();

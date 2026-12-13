@@ -8,11 +8,13 @@ import { useShallow } from 'zustand/react/shallow'
 import { validBatch } from '../contracts/batchHandoff'
 import type { BatchHandoff } from '../contracts/batchHandoff'
 import { errorText } from '../lib/api'
+import type { WorkflowRun } from '../contracts/workflow'
 import type { Workbench } from '../store/workbenchStore'
 import type { WorkbenchSeatSubagentCard as Card, WorkbenchSeatSubagentsResponse } from '../types/workbench'
 import type { OpenOutputTarget } from './ChatOutput'
 import { isContentLayerEmpty } from './HandoffDiagnostics'
 import { taskStatusLabels } from './TaskInspection'
+import { normalizeWorkflowList, orderedWorkflowSteps, WorkflowPipeline } from './WorkflowPipeline'
 import { AgentMark } from './ui'
 
 const ContextDrawer = lazy(() => import('./SubagentContextDrawer').then(module => ({ default: module.SubagentContextDrawer })))
@@ -131,6 +133,7 @@ function WorkerPanel({ workbench, seatId, online, openHistory, onPreviewOutput, 
   const [cards, setCards] = useState<Card[]>([])
   const [batches, setBatches] = useState<BatchHandoff[]>([])
   const [waits, setWaits] = useState<Wait[]>([])
+  const [workflowRuns, setWorkflowRuns] = useState<WorkflowRun[]>([])
   const [loaded, setLoaded] = useState(false)
   const [error, setError] = useState('')
   const [selected, setSelected] = useState<Card>()
@@ -179,9 +182,13 @@ function WorkerPanel({ workbench, seatId, online, openHistory, onPreviewOutput, 
     let live = true
     let timer: ReturnType<typeof setTimeout>
     async function read() {
-      const [tasks, handoffs] = await Promise.allSettled([
+      const hasWorkflowsApi = typeof workbench.api?.listWorkflows === 'function'
+      const [tasks, handoffs, workflows] = await Promise.allSettled([
         Promise.resolve().then(() => workbench.api.subagents(seatId)),
         Promise.resolve().then(() => workbench.api.batchHandoffs(seatId)),
+        hasWorkflowsApi
+          ? Promise.resolve().then(() => workbench.api.listWorkflows(seatId))
+          : Promise.resolve(undefined),
       ])
       if (!live) return
       const issues = []
@@ -194,6 +201,12 @@ function WorkerPanel({ workbench, seatId, online, openHistory, onPreviewOutput, 
       }
       if (handoffs.status === 'fulfilled' && Array.isArray(handoffs.value?.items) && handoffs.value.items.every(b => validBatch(b) && b.reviewerSeatId === seatId)) setBatches(handoffs.value.items)
       else { setBatches([]); issues.push('批次交接暂不可用') }
+      if (workflows.status === 'fulfilled' && workflows.value !== undefined) {
+        const matched = normalizeWorkflowList(workflows.value).filter(run => !run.seatId || run.seatId === seatId)
+        setWorkflowRuns(matched)
+      } else if (workflows.status === 'rejected') {
+        setWorkflowRuns([])
+      }
       setError(issues.join('；')); setLoaded(true)
       timer = setTimeout(read, 4000)
     }
@@ -209,12 +222,18 @@ function WorkerPanel({ workbench, seatId, online, openHistory, onPreviewOutput, 
     const action = terminalFollowUp(card)
     return action ? [{ card, action }] : []
   })
+  const activeWorkflow = workflowRuns.find(run => !['completed', 'cancelled'].includes(run.status)) ?? workflowRuns[0]
+  const workflowSteps = orderedWorkflowSteps(activeWorkflow?.steps)
+  const workflowCompletedCount = workflowSteps.filter(step => step.status === 'completed').length
+  const workflowActiveCount = workflowSteps.filter(step => ['running', 'waiting_gate', 'blocked', 'failed'].includes(step.status)).length
+
   const followUps = batchTodos(batches)
   for (const wait of waits) {
     const action = wakeAction(wait)
     if (action) followUps.set(wait.waitId, `${action} · 下一责任：${wait.callerSeatId}`)
   }
   const count = active.length + pending.length + followUps.size
+  const triggerCount = count > 0 ? count : workflowActiveCount
 
   const preRegisteredSuccessors = useMemo(() => {
     const existingDispatchIds = new Set(latest.map(c => c.dispatchId).filter(Boolean))
@@ -231,6 +250,8 @@ function WorkerPanel({ workbench, seatId, online, openHistory, onPreviewOutput, 
     return exec === 'completed' && !isContentLayerEmpty(card.contentLayer) && card.contentEmpty !== true
   }).length
   const totalProgressCount = progressEntries.length + preRegisteredSuccessors.length
+  const displayCompletedCount = activeWorkflow && totalProgressCount === 0 ? workflowCompletedCount : completedCount
+  const displayTotalCount = activeWorkflow && totalProgressCount === 0 ? workflowSteps.length : totalProgressCount
 
   const fileOutputs = useMemo(() => {
     const seen = new Map<string, { path: string; fileName: string; ext: string; card: Card }>()
@@ -271,8 +292,8 @@ function WorkerPanel({ workbench, seatId, online, openHistory, onPreviewOutput, 
   const hasProblem = latest.some(c => {
     const exec = c.executionStatus || c.state
     return exec === 'failed' || c.state === 'attention' || isContentLayerEmpty(c.contentLayer) || c.contentEmpty === true
-  }) || batches.some(b => b.state === 'paused')
-  const triggerTone = !online ? 'offline' : hasProblem ? 'attention' : active.length > 0 || batches.some(b => b.state === 'running' || b.state === 'waiting') ? 'running' : completedCount > 0 ? 'ready' : 'idle'
+  }) || batches.some(b => b.state === 'paused') || workflowSteps.some(s => ['failed', 'waiting_gate', 'blocked'].includes(s.status))
+  const triggerTone = !online ? 'offline' : hasProblem ? 'attention' : active.length > 0 || batches.some(b => b.state === 'running' || b.state === 'waiting') || workflowSteps.some(s => s.status === 'running') ? 'running' : displayCompletedCount > 0 ? 'ready' : 'idle'
 
   const toggleSection = (key: SectionKey) => {
     setCollapsedSections(prev => ({ ...prev, [key]: !prev[key] }))
@@ -349,16 +370,16 @@ function WorkerPanel({ workbench, seatId, online, openHistory, onPreviewOutput, 
       <button
         type="button"
         className={`worker-trigger tone-${triggerTone}`}
-        aria-label={online && count > 0 ? `当前对话工作 · ${count}` : '当前对话工作'}
+        aria-label={online && triggerCount > 0 ? `当前对话工作 · ${triggerCount}` : '当前对话工作'}
         aria-expanded={expanded}
         aria-controls={expanded ? id : undefined}
         aria-haspopup="dialog"
-        title={online && count > 0 ? `当前对话工作 · ${count} 项待跟进或进行中` : '当前对话工作'}
+        title={online && triggerCount > 0 ? `当前对话工作 · ${triggerCount} 项待跟进或进行中` : '当前对话工作'}
         onClick={() => setExpanded(open => !open)}
       >
         <Network size={15} />
         <span className={`worker-trigger-dot tone-${triggerTone}`} aria-hidden="true" />
-        {online && count > 0 && <span className="worker-trigger-count">{count}</span>}
+        {online && triggerCount > 0 && <span className="worker-trigger-count">{triggerCount}</span>}
       </button>
 
       {expanded && (
@@ -366,9 +387,9 @@ function WorkerPanel({ workbench, seatId, online, openHistory, onPreviewOutput, 
           <header className="worker-popover-header">
             <div className="worker-popover-title">
               <h3>当前对话工作</h3>
-              {totalProgressCount > 0 && <span className="worker-progress-ratio">{completedCount} of {totalProgressCount}</span>}
+              {displayTotalCount > 0 && <span className="worker-progress-ratio">{displayCompletedCount} of {displayTotalCount}</span>}
             </div>
-            <p className="worker-popover-goal truncate" title={goal || undefined}>当前目标：{goal || '未取得当前对话目标'}</p>
+            <p className="worker-popover-goal truncate" title={goal || undefined}>当前目标：{goal || activeWorkflow?.objective || '未取得当前对话目标'}</p>
           </header>
 
           {!online ? (
@@ -381,11 +402,25 @@ function WorkerPanel({ workbench, seatId, online, openHistory, onPreviewOutput, 
             <button type="button" className="worker-section-toggle" aria-expanded={!collapsedSections.progress} onClick={() => toggleSection('progress')}>
               {collapsedSections.progress ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
               <span>Progress · 任务进度</span>
-              <span className="worker-section-count">{totalProgressCount > 0 ? `${completedCount} of ${totalProgressCount}` : '0'}</span>
+              <span className="worker-section-count">{displayTotalCount > 0 ? `${displayCompletedCount} of ${displayTotalCount}` : '0'}</span>
             </button>
             <div className="worker-section-body" hidden={collapsedSections.progress}>
               {online && (
                 <>
+                  {activeWorkflow && (
+                    <WorkflowPipeline
+                      workbench={workbench}
+                      run={activeWorkflow}
+                      compact
+                      onUpdated={(updated) => {
+                        if (updated) {
+                          setWorkflowRuns(prev => prev.map(r => r.runId === updated.runId ? updated : r))
+                        } else {
+                          setRevision(value => value + 1)
+                        }
+                      }}
+                    />
+                  )}
                   {progressEntries.map(renderProgressRow)}
                   {preRegisteredSuccessors.map(({ batch, item }) => (
                     <article key={`${batch.handoffId}:${item.requestId}`} className="worker-progress-item is-preregistered">
@@ -409,7 +444,7 @@ function WorkerPanel({ workbench, seatId, online, openHistory, onPreviewOutput, 
                       </div>
                     </article>
                   ))}
-                  {!totalProgressCount && !followUps.size && !error && (
+                  {!activeWorkflow && !totalProgressCount && !followUps.size && !error && (
                     <p className="worker-section-empty">{loaded ? '暂无进行中的子任务或待办' : '正在读取子任务…'}</p>
                   )}
                 </>

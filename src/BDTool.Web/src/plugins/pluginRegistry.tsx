@@ -176,7 +176,16 @@ export function PluginHostProvider({
     return map
   }, [plugins])
 
-  const isEnabled = useCallback((pluginId: string) => enabledMap.get(pluginId) ?? true, [enabledMap])
+  const isEnabled = useCallback((pluginId: string) => {
+    if (enabledMap.has(pluginId)) return enabledMap.get(pluginId)!
+    if (pluginId === PLUGIN_IDS.workflow && enabledMap.has(PLUGIN_IDS.formation)) {
+      return enabledMap.get(PLUGIN_IDS.formation)!
+    }
+    if (pluginId === PLUGIN_IDS.formation && enabledMap.has(PLUGIN_IDS.workflow)) {
+      return enabledMap.get(PLUGIN_IDS.workflow)!
+    }
+    return true
+  }, [enabledMap])
 
   const setEnabled = useCallback(async (pluginId: string, enabled: boolean, targetWs?: string) => {
     const res = await pluginApi.setEnabled(pluginId, enabled, targetWs)

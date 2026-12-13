@@ -27,7 +27,9 @@ public static class McpConfigurationGenerator
         string serverAssemblyPath,
         string editorProvider,
         string? profile,
-        IReadOnlyCollection<string>? domains = null)
+        IReadOnlyCollection<string>? domains = null,
+        bool toolSearch = false,
+        bool dumpMedia = false)
     {
         var resolvedProject = Path.GetFullPath(
             string.IsNullOrWhiteSpace(projectPath) ? Directory.GetCurrentDirectory() : projectPath);
@@ -35,7 +37,7 @@ public static class McpConfigurationGenerator
         var normalizedProvider = string.IsNullOrWhiteSpace(editorProvider)
             ? "auto"
             : editorProvider.Trim().ToLowerInvariant();
-        var args = BuildArgs(resolvedProject, resolvedAssembly, normalizedProvider, profile, domains);
+        var args = BuildArgs(resolvedProject, resolvedAssembly, normalizedProvider, profile, domains, toolSearch, dumpMedia);
         return format == McpConfigFormat.CodexToml
             ? GenerateCodexToml(resolvedProject, args)
             : GenerateJson(resolvedProject, args);
@@ -46,7 +48,9 @@ public static class McpConfigurationGenerator
         string serverAssemblyPath,
         string editorProvider,
         string? profile,
-        IReadOnlyCollection<string>? domains)
+        IReadOnlyCollection<string>? domains,
+        bool toolSearch,
+        bool dumpMedia)
     {
         var args = new List<string>
         {
@@ -70,6 +74,16 @@ public static class McpConfigurationGenerator
         {
             args.Add("--domains");
             args.Add(string.Join(",", domains));
+        }
+
+        if (toolSearch)
+        {
+            args.Add("--tool-search");
+        }
+
+        if (dumpMedia)
+        {
+            args.Add("--dump-media");
         }
 
         return args.ToArray();
