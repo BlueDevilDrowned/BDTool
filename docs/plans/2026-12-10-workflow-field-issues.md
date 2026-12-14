@@ -17,4 +17,15 @@
 | 预登记后继被首批拦截时易误判状态 | `recovery-long-v4-idle` 在首批失败后保持 `pending`，未启动 | 保留严格门禁；UI 同时显示“后继已登记”与“后继未启动（等待首批验收通过）”。 |
 | 子智能体写入能力仍未在现场独立闭环 | 写入曾受 `TASK_SCOPE_UNSUPPORTED` / `TASK_CAPABILITY_UNSUPPORTED: workspace.apply` 阻塞；`RECOVERY_BINDING_NOTE.md` 属父席位静态对照稿 | 先行能力预检；草稿返回与主审落盘保持独立路径；定向写复验必须使用专用新空文件、精确单文件 `writeScope` 并回读 diff，绝不以父席位对照稿代签。 |
 
-对应计划与实测：[Stage 37](2026-12-10-bdtool-stage37-handoff-results-and-retries.md)、[Stage 38](2026-12-10-bdtool-stage38-conversation-workers.md)、[Stage 39（规划中）](2026-12-11-bdtool-stage39-ui-redesign-and-stream-recovery.md)。
+对应计划与实测：[Stage 37](2026-12-10-bdtool-stage37-handoff-results-and-retries.md)、[Stage 38](2026-12-10-bdtool-stage38-conversation-workers.md)、[Stage 39](2026-12-11-bdtool-stage39-ui-redesign-and-stream-recovery.md)、[Stage 40](2026-12-11-bdtool-stage40-workflow-module-and-ue-mcp.md)、[Stage 41（待接手）](2026-12-14-bdtool-stage41-workflow-durability-and-mcp-parity-plan.md)。
+
+---
+
+## Stage 41 现场问题增补（2026-12-14 · `v1.11.2`）
+
+来源：真实 Unity 项目会话 `ses-edcd7b70145649fb.json`、`.agents/skills/bdtool-unity-work/SKILL.md` 及实时 `bdtool-mcp` 返回。详见 [Stage 41 规划](2026-12-14-bdtool-stage41-workflow-durability-and-mcp-parity-plan.md) 与 [Stage 41 交接文档](../handoffs/2026-12-14-stage41-workflow-and-mcp-handoff.md)。
+
+1. **Workbench 通道易失且无项目内工作流持久化**：`workflow__status` / `workflow__list` 在通道断开后报 `Workbench turn channel unavailable.`，项目 `.bdtool/state/` 下无 `workflows/` 状态落盘，无法只读回退或跨会话恢复。
+2. **缺少 `workflow__wait` 与精简视图**：主控被迫高频轮询 `workflow__status`（单次 18KB–29KB 触发截断）并耗尽轮次；同时 `StepNode.AssignedSeatId` 与 `attempts[]` 同步滞后。
+3. **直接 MCP 工具 `-32602` Output Schema 失配**：`project.console-status`、`git.status`、`git.diff`、`project.context(compact:true)`、`formation.status` 直接调用触发 Schema 校验失败，而 `operations.invoke` 可通过；`git.status` 在大变更工作区下易 60s 超时。
+4. **工具能力与模型路由细节不一致**：`workspace.search` 不支持单文件路径与尾斜杠；`SKILL.md` 推荐的 `workspace.patch-batch` 在受限子代理沙盒未开放；`agg::<profileId>::<modelId>` 路由到 OpenCode 时易报 `model not found`。
