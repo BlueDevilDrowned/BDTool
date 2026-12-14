@@ -1,3 +1,4 @@
+using System;
 using System.Threading;
 using System.Threading.Tasks;
 using BDTool.Contracts.Operations;
@@ -29,6 +30,11 @@ namespace BDTool.Contracts.Formation
         Task<OperationResult<FormationCommandData>> StartManualTaskAsync(
             TaskCommandRequest request,
             CancellationToken cancellationToken);
+
+        Task<OperationResult<FormationCommandData>> ReleaseTaskAsync(
+            ReleaseTaskRequest request,
+            CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
 
         Task<OperationResult<FormationCommandData>> SubmitTaskAsync(
             SubmitFormationTaskRequest request,

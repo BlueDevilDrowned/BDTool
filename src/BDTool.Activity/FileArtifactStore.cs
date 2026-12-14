@@ -43,6 +43,32 @@ public sealed class FileArtifactStore : IArtifactStore, IArtifactCatalog
         ArgumentNullException.ThrowIfNull(request);
 
         var fileName = NormalizeFileName(request.FileName);
+        if (request.ReuseIfExists)
+        {
+            var existingPath = Path.Combine(_artifactsRoot, fileName);
+            if (File.Exists(existingPath) && !IsReparsePoint(_artifactsRoot) && !IsReparsePoint(existingPath))
+            {
+                var info = new FileInfo(existingPath);
+                if (info.Exists && info.Length > 0)
+                {
+                    var existingBytes = await File.ReadAllBytesAsync(existingPath, cancellationToken).ConfigureAwait(false);
+                    if (existingBytes.LongLength > 0)
+                    {
+                        var existingRelativePath = ToRelativePath(existingPath);
+                        return new ArtifactReference
+                        {
+                            ArtifactId = CreateArtifactId(existingRelativePath),
+                            FileName = Path.GetFileName(existingPath),
+                            RelativePath = existingRelativePath,
+                            ContentType = NormalizeContentType(request.ContentType, existingPath),
+                            SizeBytes = existingBytes.LongLength,
+                            Sha256 = ComputeSha256(existingBytes)
+                        };
+                    }
+                }
+            }
+        }
+
         var content = request.Content ?? Array.Empty<byte>();
         var path = await WriteUniqueAsync(fileName, content, cancellationToken).ConfigureAwait(false);
         var relativePath = ToRelativePath(path);

@@ -20,7 +20,8 @@ public sealed partial class DirectLlmAgentRunner
     private static readonly TimeSpan StreamIdleTimeout = TimeSpan.FromMinutes(5);
     internal const string ListSeatsTool = "subagent__list_seats";
     internal const string CollapseSeatTool = "subagent__collapse_seat";
-    internal static bool IsSeatTool(string name) => name is ListSeatsTool or CollapseSeatTool;
+    internal const string CreateSeatTool = "subagent__create_seat";
+    internal static bool IsSeatTool(string name) => name is ListSeatsTool or CollapseSeatTool or CreateSeatTool;
     private const string SubagentDispatchToolName = "subagent__dispatch";
     private const string SubagentStatusToolName = "subagent__status";
     private const string SubagentWaitToolName = "subagent__wait";
@@ -46,7 +47,9 @@ public sealed partial class DirectLlmAgentRunner
         bool FreshContext = true,
         string? TaskCardJson = null,
         JsonElement? ReviewArguments = null,
-        JsonElement? HandoffArguments = null);
+        JsonElement? HandoffArguments = null,
+        string? Title = null,
+        string? PermissionMode = null);
 
     private static readonly AsyncLocal<Func<string, string, string?, CancellationToken, Task<string>>?> s_ambientSubagentDispatcher = new();
     private static readonly AsyncLocal<Func<SubagentToolRequest, CancellationToken, Task<string>>?> s_ambientSubagentBridge = new();
@@ -3056,6 +3059,45 @@ public sealed partial class DirectLlmAgentRunner
             return schema;
         }
 
+        JsonObject BuildCreateSeatSchema()
+        {
+            var s = new JsonObject
+            {
+                ["type"] = "object",
+                ["properties"] = new JsonObject
+                {
+                    ["title"] = new JsonObject
+                    {
+                        ["type"] = "string",
+                        ["description"] = "Optional display title for the created worker seat."
+                    },
+                    ["model"] = new JsonObject
+                    {
+                        ["type"] = "string",
+                        ["description"] = "Optional Direct HTTP model override (agg::profile::model or enabled model ID)."
+                    },
+                    ["role"] = new JsonObject
+                    {
+                        ["type"] = "string",
+                        ["description"] = "Optional worker role label (e.g. executor, reviewer)."
+                    },
+                    ["permissionMode"] = new JsonObject
+                    {
+                        ["type"] = "string",
+                        ["enum"] = new JsonArray("ask", "auto"),
+                        ["description"] = "Optional permission mode for the worker seat: \"ask\" or \"auto\"."
+                    },
+                    ["seatId"] = new JsonObject
+                    {
+                        ["type"] = "string",
+                        ["description"] = "Optional member label / formationMemberId for the worker seat."
+                    }
+                }
+            };
+            if (includeAdditionalProperties) s["additionalProperties"] = false;
+            return s;
+        }
+
         JsonObject BuildWaitSchema()
         {
             var s = new JsonObject
@@ -3108,7 +3150,8 @@ public sealed partial class DirectLlmAgentRunner
         return
         [
             GetSubagentDispatchToolSchema(includeAdditionalProperties, taskCards: true),
-            (ListSeatsTool, "List execution seats owned by this conversation and their dispatch IDs. Create a new seat using subagent__dispatch with no seatId.", SeatSchema(false)),
+            (ListSeatsTool, "List execution seats owned by this conversation and their dispatch IDs. Create a new seat using subagent__dispatch (with no seatId) or subagent__create_seat.", SeatSchema(false)),
+            (CreateSeatTool, "Create a new isolated direct-model worker execution seat owned by this conversation in the current workspace.", BuildCreateSeatSchema()),
             (CollapseSeatTool, "Hide your terminal execution seat from current work without deleting tasks, review or history. Cancel by dispatchId and confirm terminal status first.", SeatSchema(true)),
             (SubagentStatusToolName, "Query the current status and output of a subagent dispatch by dispatchId.", BuildStatusSchema()),
             (SubagentWaitToolName, "Wait for one or more async subagent dispatches to complete.", BuildWaitSchema()),
@@ -3315,7 +3358,9 @@ public sealed partial class DirectLlmAgentRunner
                     FreshContext: !root.TryGetProperty("freshContext", out var freshContext) || freshContext.GetBoolean(),
                     TaskCardJson: card,
                     ReviewArguments: toolName is ReviewEvidenceTool or InspectReviewTool or FinalizeReviewTool ? ValidateReviewArguments(toolName, root) : null,
-                    HandoffArguments: IsHandoffTool(toolName) ? ValidateHandoffArguments(toolName, root) : null);
+                    HandoffArguments: IsHandoffTool(toolName) ? ValidateHandoffArguments(toolName, root) : null,
+                    Title: OptionalDispatchString(root, "title"),
+                    PermissionMode: OptionalDispatchString(root, "permissionMode"));
                 if (root.TryGetProperty("freshContext", out _) && !req.FreshContext && string.IsNullOrWhiteSpace(req.TaskId))
                     throw new ArgumentException("freshContext=false 必须明确要续办的 taskId。");
                 rawOutput = await bridge(req, cancellationToken).ConfigureAwait(false);

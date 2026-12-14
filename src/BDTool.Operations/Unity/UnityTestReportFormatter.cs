@@ -121,7 +121,8 @@ internal static class UnityTestReportFormatter
         IReadOnlyList<UnityTestCaseResultData> tests,
         IReadOnlyList<UnityTestCaseResultData> failures,
         List<KernelWarning> warnings,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool reuseIfExists = false)
     {
         var xmlBytes = BuildNUnitXml(
             runId,
@@ -145,7 +146,8 @@ internal static class UnityTestReportFormatter
                         ProjectPath = projectRoot,
                         FileName = $"test-results-{safeId}.xml",
                         ContentType = "application/xml",
-                        Content = xmlBytes
+                        Content = xmlBytes,
+                        ReuseIfExists = reuseIfExists
                     },
                     cancellationToken)
                 .ConfigureAwait(false);
@@ -332,7 +334,7 @@ internal static class UnityTestReportFormatter
 
     private static string Escape(string? value) => SecurityElement.Escape(value ?? string.Empty) ?? string.Empty;
 
-    private static string SanitizeFileToken(string value)
+    internal static string SanitizeFileToken(string value)
     {
         var chars = (value ?? "run")
             .Where(ch => ch is (>= 'a' and <= 'z') or (>= 'A' and <= 'Z') or (>= '0' and <= '9') or '_' or '-')

@@ -516,6 +516,7 @@ public sealed class Stage25CollaborationGovernanceTests : IDisposable
         Assert.Contains(implementer.Tools, t => t.Name == "workspace.patch");
         Assert.Contains(implementer.Tools, t => t.Name == "formation.status");
         Assert.Contains(implementer.Tools, t => t.Name == "formation.task-claim");
+        Assert.Contains(implementer.Tools, t => t.Name == "formation.task-release");
         Assert.Contains(implementer.Tools, t => t.Name == "formation.task-submit");
         Assert.Contains(implementer.Tools, t => t.Name == "unity.script.create");
         Assert.Contains(implementer.Tools, t => t.Name == "unity.tests.run");
@@ -535,6 +536,7 @@ public sealed class Stage25CollaborationGovernanceTests : IDisposable
         Assert.DoesNotContain(reviewer.Tools, t => t.Name == "workspace.patch");
         Assert.DoesNotContain(reviewer.Tools, t => t.Name == "formation.create");
         Assert.DoesNotContain(reviewer.Tools, t => t.Name == "formation.task-claim");
+        Assert.DoesNotContain(reviewer.Tools, t => t.Name == "formation.task-release");
 
         // McpOperationInvoker enforces profile on CallTool
         var runtime = BDToolComposition.Create(new BDToolCompositionOptions

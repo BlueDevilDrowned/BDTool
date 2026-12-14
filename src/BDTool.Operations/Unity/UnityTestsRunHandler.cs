@@ -99,15 +99,16 @@ public sealed class UnityTestsRunHandler : IOperationHandler
         }
         catch (OperationCanceledException)
         {
-            return OperationResults.Failure<UnityTestsRunData>(
+            return BuildFailureResult(
+                jobId,
+                input,
                 ErrorCodes.Cancelled,
-                "editor",
                 "unity.tests.run 已取消。",
                 OperationStatus.Cancelled);
         }
         catch (EditorException exception)
         {
-            return MapEditorException(exception);
+            return MapEditorException(jobId, input, exception);
         }
 
         EditorOperationResult editorResult;
@@ -126,15 +127,16 @@ public sealed class UnityTestsRunHandler : IOperationHandler
                 // 取消请求尽力送达；随后按取消/未收敛状态返回。
             }
 
-            return OperationResults.Failure<UnityTestsRunData>(
+            return BuildFailureResult(
+                jobId,
+                input,
                 ErrorCodes.Cancelled,
-                "editor",
                 "unity.tests.run 已取消。",
                 OperationStatus.Cancelled);
         }
         catch (EditorException exception)
         {
-            return MapEditorException(exception);
+            return MapEditorException(jobId, input, exception);
         }
 
         if (editorResult.Status != OperationStatus.Completed)
@@ -149,7 +151,7 @@ public sealed class UnityTestsRunHandler : IOperationHandler
             failure.Data.WaitForCompletion = input.WaitForCompletion;
             failure.Data.RunState = editorResult.Status == OperationStatus.Cancelled
                 ? "cancelled"
-                : code == ErrorCodes.Timeout ? "timeout" : "error";
+                : code == ErrorCodes.Timeout ? "timed_out" : "failed";
             failure.Data.IsTerminal = editorResult.Status is not (OperationStatus.Queued or OperationStatus.Running);
             failure.Data.AllPassed = false;
             failure.Data.Message = message;
@@ -327,14 +329,56 @@ public sealed class UnityTestsRunHandler : IOperationHandler
         }
     }
 
-    private static OperationResult<UnityTestsRunData> MapEditorException(EditorException exception)
+    private static OperationResult<UnityTestsRunData> MapEditorException(
+        string jobId,
+        UnityTestsRunInput input,
+        EditorException exception)
     {
         var cancelled = string.Equals(exception.Code, ErrorCodes.Cancelled, StringComparison.Ordinal);
-        return OperationResults.Failure<UnityTestsRunData>(
+        return BuildFailureResult(
+            jobId,
+            input,
             exception.Code,
-            "editor",
             exception.Message,
             cancelled ? OperationStatus.Cancelled : OperationStatus.Failed,
             exception.Details);
+    }
+
+    private static OperationResult<UnityTestsRunData> BuildFailureResult(
+        string jobId,
+        UnityTestsRunInput input,
+        string code,
+        string message,
+        OperationStatus status,
+        IReadOnlyDictionary<string, string>? details = null)
+    {
+        var runState = string.Equals(code, ErrorCodes.Timeout, StringComparison.Ordinal)
+            ? "timed_out"
+            : (string.Equals(code, ErrorCodes.Cancelled, StringComparison.Ordinal) || status == OperationStatus.Cancelled)
+                ? "cancelled"
+                : "failed";
+        var failure = OperationResults.Failure<UnityTestsRunData>(code, "editor", message, status, details);
+        failure.Data.JobId = jobId;
+        failure.Data.Mode = input.Mode;
+        failure.Data.Filter = input.Filter;
+        failure.Data.FilterType = input.FilterType;
+        failure.Data.WaitForCompletion = input.WaitForCompletion;
+        failure.Data.RunState = runState;
+        failure.Data.IsTerminal = true;
+        failure.Data.AllPassed = false;
+        failure.Data.Message = message;
+        failure.Proof = UnityTestReportFormatter.BuildTestProof(
+            jobId,
+            input.Mode,
+            runState,
+            isTerminal: true,
+            allPassed: false,
+            0,
+            0,
+            0,
+            0,
+            0,
+            null);
+        return failure;
     }
 }

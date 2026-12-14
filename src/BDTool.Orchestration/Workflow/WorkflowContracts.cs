@@ -131,6 +131,8 @@ public sealed record WorkflowRun
     public required string ProjectPath { get; init; }
     public string? SeatId { get; init; }
     public string? Model { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyDictionary<string, string>? StepModels { get; init; }
     public required string Objective { get; init; }
     public string Status { get; init; } = WorkflowRunStatuses.Pending;
     public string? BlockedReason { get; init; }
@@ -336,6 +338,7 @@ public sealed record WorkflowCreateRequest
     public required string ProjectPath { get; init; }
     public string? SeatId { get; init; }
     public string? Model { get; init; }
+    public IReadOnlyDictionary<string, string>? StepModels { get; init; }
     public required string Objective { get; init; }
     public bool AutoStart { get; init; } = true;
     public bool AutoMerge { get; init; }

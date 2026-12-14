@@ -369,6 +369,7 @@ public static class BDToolComposition
         handlers.Register(new BDTool.Operations.Formation.FormationResumeHandler(formationFactory));
         handlers.Register(new BDTool.Operations.Formation.FormationCloseHandler(formationFactory, leaseService));
         handlers.Register(new BDTool.Operations.Formation.FormationTaskClaimHandler(formationFactory, leaseService));
+        handlers.Register(new BDTool.Operations.Formation.FormationTaskReleaseHandler(formationFactory, leaseService));
         handlers.Register(new BDTool.Operations.Formation.FormationTaskSubmitHandler(formationFactory, leaseService));
         handlers.Register(new BDTool.Operations.Formation.FormationTaskReviewHandler(formationFactory));
         handlers.Register(new BDTool.Operations.Formation.FormationReviewBundleHandler(formationFactory, leaseService, gitService));
@@ -994,11 +995,11 @@ public static class BDToolComposition
         var adapterVersion = TryReadLocalPackageJsonVersion(projectPath, UnityPackageManagerService.BdtoolAkioAdapterPackage);
 
         Dictionary<string, bool>? calibratedCaps = null;
-        var adapterToolsDir = Path.Combine(projectPath, "Packages", UnityPackageManagerService.BdtoolAkioAdapterPackage, "Editor", "Tools");
-        var toolsDirExists = Directory.Exists(adapterToolsDir);
-        var isPreStage26Version = !string.IsNullOrWhiteSpace(adapterVersion)
-            && Version.TryParse(adapterVersion, out var parsedAdapterVer)
-            && parsedAdapterVer < new Version(0, 3, 1);
+        var adapterDir = TryResolveLocalPackageDirectory(projectPath, UnityPackageManagerService.BdtoolAkioAdapterPackage);
+        var adapterToolsDir = adapterDir is not null ? Path.Combine(adapterDir, "Editor", "Tools") : null;
+        var toolsDirExists = adapterToolsDir is not null && Directory.Exists(adapterToolsDir);
+        var parsedAdapterVer = TryParsePackageSemVer(adapterVersion);
+        var isPreStage26Version = parsedAdapterVer is not null && parsedAdapterVer < new Version(0, 3, 1);
 
         void MarkUnsupported(params string[] ids)
         {
@@ -1012,7 +1013,7 @@ public static class BDToolComposition
             }
         }
 
-        if (isPreStage26Version || (toolsDirExists && !File.Exists(Path.Combine(adapterToolsDir, "CoreStage26Tools.cs"))))
+        if (isPreStage26Version || (toolsDirExists && !File.Exists(Path.Combine(adapterToolsDir!, "CoreStage26Tools.cs"))))
         {
             MarkUnsupported(
                 CapabilityIds.UnityEditorControl,
@@ -1027,19 +1028,35 @@ public static class BDToolComposition
 
         if (toolsDirExists)
         {
-            if (!File.Exists(Path.Combine(adapterToolsDir, "CoreConsoleTools.cs")))
+            if (!File.Exists(Path.Combine(adapterToolsDir!, "CoreSceneInspectTool.cs")))
+            {
+                MarkUnsupported(CapabilityIds.UnitySceneInspect);
+            }
+            if (!File.Exists(Path.Combine(adapterToolsDir!, "CorePrefabInspectTool.cs")))
+            {
+                MarkUnsupported(CapabilityIds.UnityPrefabInspect);
+            }
+            if (!File.Exists(Path.Combine(adapterToolsDir!, "CoreComponentInspectTool.cs")))
+            {
+                MarkUnsupported(CapabilityIds.UnityComponentInspect);
+            }
+            if (!File.Exists(Path.Combine(adapterToolsDir!, "CorePrefabSetActiveTool.cs")))
+            {
+                MarkUnsupported(CapabilityIds.EditorToolWrite);
+            }
+            if (!File.Exists(Path.Combine(adapterToolsDir!, "CoreConsoleTools.cs")))
             {
                 MarkUnsupported(CapabilityIds.EditorConsoleStatus, CapabilityIds.EditorConsoleGet, CapabilityIds.EditorConsoleClear);
             }
-            if (!File.Exists(Path.Combine(adapterToolsDir, "CoreStage15Tools.cs")))
+            if (!File.Exists(Path.Combine(adapterToolsDir!, "CoreStage15Tools.cs")))
             {
                 MarkUnsupported(CapabilityIds.UnityRuntimeInteract, CapabilityIds.UnityEditorMenu);
             }
-            if (!File.Exists(Path.Combine(adapterToolsDir, "CoreStage14Tools.cs")))
+            if (!File.Exists(Path.Combine(adapterToolsDir!, "CoreStage14Tools.cs")))
             {
                 MarkUnsupported(CapabilityIds.UnityTimelineManage, CapabilityIds.UnityAddressablesBuild, CapabilityIds.UnityVfxManage, CapabilityIds.UnityInputManage, CapabilityIds.UnitySceneModify);
             }
-            if (!File.Exists(Path.Combine(adapterToolsDir, "CoreStage13Tools.cs")))
+            if (!File.Exists(Path.Combine(adapterToolsDir!, "CoreStage13Tools.cs")))
             {
                 MarkUnsupported(CapabilityIds.UnityComponentAddGeneric, CapabilityIds.UnitySerializedWrite, CapabilityIds.UnityMaterialManage, CapabilityIds.UnityScriptableObjectManage, CapabilityIds.UnityUiManage, CapabilityIds.UnityAssetImporter, CapabilityIds.UnityAssetUsages, CapabilityIds.UnityAssetRefactor);
             }
@@ -1099,11 +1116,115 @@ public static class BDToolComposition
         };
     }
 
-    private static string? TryReadLocalPackageJsonVersion(string projectPath, string packageName)
+    private static string? TryResolveLocalPackageDirectory(string projectPath, string packageName)
     {
         try
         {
-            var pkgJsonPath = Path.Combine(projectPath, "Packages", packageName, "package.json");
+            var packagesDir = Path.Combine(projectPath, "Packages", packageName);
+            if (Directory.Exists(packagesDir))
+            {
+                return packagesDir;
+            }
+
+            var cacheRoot = Path.Combine(projectPath, "Library", "PackageCache");
+            if (!Directory.Exists(cacheRoot))
+            {
+                return null;
+            }
+
+            var candidates = Directory.GetDirectories(cacheRoot, packageName + "@*");
+            if (candidates.Length == 0)
+            {
+                return null;
+            }
+
+            string? bestDir = null;
+            Version? bestVersion = null;
+            DateTime bestWriteTimeUtc = DateTime.MinValue;
+            foreach (var candidate in candidates)
+            {
+                var version = TryParsePackageSemVer(TryReadPackageJsonVersionFromFile(Path.Combine(candidate, "package.json")));
+                var writeTimeUtc = Directory.GetLastWriteTimeUtc(candidate);
+                if (bestDir is null
+                    || ComparePackageCacheCandidate(version, writeTimeUtc, candidate, bestVersion, bestWriteTimeUtc, bestDir) > 0)
+                {
+                    bestDir = candidate;
+                    bestVersion = version;
+                    bestWriteTimeUtc = writeTimeUtc;
+                }
+            }
+
+            return bestDir;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static int ComparePackageCacheCandidate(
+        Version? leftVersion,
+        DateTime leftWriteTimeUtc,
+        string leftPath,
+        Version? rightVersion,
+        DateTime rightWriteTimeUtc,
+        string rightPath)
+    {
+        if (leftVersion is not null && rightVersion is not null)
+        {
+            var versionCmp = leftVersion.CompareTo(rightVersion);
+            if (versionCmp != 0)
+            {
+                return versionCmp;
+            }
+        }
+        else if (leftVersion is not null)
+        {
+            return 1;
+        }
+        else if (rightVersion is not null)
+        {
+            return -1;
+        }
+
+        var timeCmp = leftWriteTimeUtc.CompareTo(rightWriteTimeUtc);
+        if (timeCmp != 0)
+        {
+            return timeCmp;
+        }
+
+        return StringComparer.OrdinalIgnoreCase.Compare(leftPath, rightPath);
+    }
+
+    private static Version? TryParsePackageSemVer(string? rawVersion)
+    {
+        if (string.IsNullOrWhiteSpace(rawVersion))
+        {
+            return null;
+        }
+
+        var trimmed = rawVersion.Trim();
+        var dashIndex = trimmed.IndexOf('-');
+        if (dashIndex >= 0)
+        {
+            trimmed = trimmed[..dashIndex];
+        }
+
+        return Version.TryParse(trimmed, out var parsed) ? parsed : null;
+    }
+
+    private static string? TryReadLocalPackageJsonVersion(string projectPath, string packageName)
+    {
+        var packageDir = TryResolveLocalPackageDirectory(projectPath, packageName);
+        return packageDir is null
+            ? null
+            : TryReadPackageJsonVersionFromFile(Path.Combine(packageDir, "package.json"));
+    }
+
+    private static string? TryReadPackageJsonVersionFromFile(string pkgJsonPath)
+    {
+        try
+        {
             if (!File.Exists(pkgJsonPath))
             {
                 return null;

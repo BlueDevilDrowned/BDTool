@@ -277,8 +277,9 @@ public sealed class Stage40McpAndSkillTests : IDisposable
         Assert.Contains("operations.batch", names);
         Assert.Contains("project.context", names);
         Assert.Contains("subagent__dispatch", names);
+        Assert.Contains("subagent__create_seat", names);
         Assert.DoesNotContain("workspace.read", names);
-        Assert.Equal(5 + 12, names.Count);
+        Assert.Equal(5 + 13, names.Count);
     }
 
     #endregion

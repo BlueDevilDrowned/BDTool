@@ -57,6 +57,7 @@ namespace BDTool.Contracts.Providers
         public const string FormationTaskProgress = "formation.task-progress";
         public const string FormationRenew = "formation.renew";
         public const string FormationTaskClaim = "formation.task-claim";
+        public const string FormationTaskRelease = "formation.task-release";
         public const string FormationTaskSubmit = "formation.task-submit";
         public const string FormationTaskReview = "formation.task-review";
         public const string FormationReviewBundle = "formation.review-bundle";

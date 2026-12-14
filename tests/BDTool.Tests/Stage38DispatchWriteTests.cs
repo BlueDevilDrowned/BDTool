@@ -14,15 +14,25 @@ public sealed partial class Stage28FormationBindingAndParallelTests
     [Fact]
     public void Stage38_MissingInputDiagnosticsDistinguishEachDeclaredPath()
     {
+        File.WriteAllText(Path.Combine(_projectDir, "existing.txt"), "not a dir");
         var message = Assert.Throws<InvalidOperationException>(() => new DispatchReadScope(_projectDir, "direct-model", """
-            {"readScope":"input.md\nsame.md","writeScope":"same.md\nnew.md\nmissing/new.md"}
+            {"readScope":"input.md\nsame.md","writeScope":"same.md\nnew.md\nmissing/new.md\nexisting.txt/new.txt"}
             """)).Message;
         Assert.Contains("readScope input.md：读取输入缺失", message);
         Assert.Contains("readScope same.md：读取输入缺失", message);
         Assert.Contains("writeScope same.md：可创建写目标", message);
         Assert.Contains("writeScope new.md：可创建写目标", message);
-        Assert.Contains("writeScope missing/new.md：父目录不存在", message);
+        Assert.Contains("writeScope missing/new.md：可创建写目标", message);
+        Assert.Contains("writeScope existing.txt/new.txt：父路径不是目录", message);
         Assert.False(File.Exists(Path.Combine(_projectDir, "same.md")));
+
+        var nestedCreatable = new DispatchReadScope(_projectDir, "direct-model", """
+            {"readScope":"none","writeScope":"missing/deep/new.md"}
+            """);
+        Assert.True(nestedCreatable.AllowsTool("workspace__apply"));
+        Assert.Throws<InvalidOperationException>(() => new DispatchReadScope(_projectDir, "direct-model", """
+            {"readScope":"none","writeScope":"existing.txt/new.txt"}
+            """));
     }
 
     [Theory]

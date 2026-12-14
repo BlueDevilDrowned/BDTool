@@ -24,6 +24,7 @@ namespace BDTool.Contracts.Artifacts
         public string ContentType { get; set; } = "application/octet-stream";
         public byte[] Content { get; set; } = System.Array.Empty<byte>();
         public string? SourceActivityId { get; set; }
+        public bool ReuseIfExists { get; set; }
     }
 
     /// <summary>读取到的 artifact 内容。</summary>

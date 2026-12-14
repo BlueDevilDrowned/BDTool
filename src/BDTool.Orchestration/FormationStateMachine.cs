@@ -157,6 +157,61 @@ internal static class FormationStateMachine
         ConsumeHandoffs(formation, task.Id, "rework", now);
     }
 
+    public static void ReleaseManualTask(
+        FormationData formation,
+        string taskId,
+        string? reason = null)
+    {
+        EnsureFormationStatus(formation, FormationStatuses.InProgress, "Formation 当前状态不允许释放任务。");
+        var task = RequireTask(formation, taskId);
+        if (!string.Equals(task.State, FormationTaskStates.ManualInProgress, StringComparison.Ordinal))
+        {
+            throw Conflict("只有 ManualInProgress 任务可以释放。", task.State, "state");
+        }
+
+        var attempt = RequireActiveAttempt(task, AttemptStates.ManualInProgress);
+        var now = DateTimeOffset.UtcNow;
+        attempt.State = AttemptStates.Cancelled;
+        attempt.CompletedAt = now;
+        attempt.FailureCode = "TASK_RELEASED";
+        attempt.CancellationEvidence = string.IsNullOrWhiteSpace(reason) ? "released" : reason.Trim();
+
+        task.State = FormationTaskStates.Ready;
+        task.UpdatedAt = now;
+
+        var seat = formation.Seats.FirstOrDefault(item =>
+            string.Equals(item.Id, task.ExecutorSeatId, StringComparison.Ordinal));
+        if (seat is not null && string.Equals(seat.ActiveTaskId, task.Id, StringComparison.Ordinal))
+        {
+            ClearActiveSeat(formation, task.ExecutorSeatId);
+        }
+
+        var lastRejectedReview = task.Reviews.LastOrDefault(review => !review.Passed);
+        if (lastRejectedReview is not null)
+        {
+            EnqueueHandoff(
+                formation,
+                "rework",
+                task,
+                fromSeatId: lastRejectedReview.ReviewerSeatId,
+                targetSeatId: task.ExecutorSeatId,
+                submissionId: lastRejectedReview.SubmissionId,
+                reviewId: lastRejectedReview.Id,
+                reworkInstruction: lastRejectedReview.ReworkInstruction,
+                timestamp: now);
+        }
+        else
+        {
+            EnqueueHandoff(
+                formation,
+                "execute",
+                task,
+                fromSeatId: "coordinator",
+                targetSeatId: task.ExecutorSeatId,
+                timestamp: now);
+        }
+    }
+
     public static FormationAttemptData PrepareRuntimeDispatch(
         FormationData formation,
         string taskId,

@@ -2560,7 +2560,14 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 {
                     useOpenCodeProfile = true;
                 }
-                else if (selected.ProviderKind != ModelProviderKind.OpenCodeCli)
+                else if (selected.ProviderKind == ModelProviderKind.OpenCodeCli)
+                {
+                    if (!OpenCodeModelCatalog.IsModelId(resolvedModelId))
+                    {
+                        throw BadRequest($"OpenCode 席位要求原生模型为 provider/model 格式（当前：{resolvedModelId}）。");
+                    }
+                }
+                else
                 {
                     throw BadRequest($"OpenCode 席位不支持路由非 HTTP 模型配置（{selected.DisplayName} / {selected.ProviderKind}）。");
                 }
@@ -2575,10 +2582,25 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 {
                     useOpenCodeProfile = true;
                 }
-                else if (selected is not null && selected.ProviderKind != ModelProviderKind.OpenCodeCli)
+                else if (selected is { ProviderKind: ModelProviderKind.OpenCodeCli })
+                {
+                    if (!OpenCodeModelCatalog.IsModelId(resolvedModelId))
+                    {
+                        throw BadRequest($"OpenCode 席位要求原生模型为 provider/model 格式（当前：{resolvedModelId}）。");
+                    }
+                }
+                else if (selected is not null)
                 {
                     throw BadRequest($"OpenCode 席位不支持路由非 HTTP 模型配置（{selected.DisplayName} / {selected.ProviderKind}）。");
                 }
+                else if (!OpenCodeModelCatalog.IsModelId(trimmedEffectiveModel))
+                {
+                    throw BadRequest($"OpenCode 席位要求模型为 agg::<profileId>::<modelId> 或 provider/model 格式，当前模型 '{trimmedEffectiveModel}' 未匹配到已启用的客户端配置。");
+                }
+            }
+            else if (!OpenCodeModelCatalog.IsModelId(trimmedEffectiveModel))
+            {
+                throw BadRequest($"OpenCode 席位要求模型为 agg::<profileId>::<modelId> 或 provider/model 格式，当前模型 '{trimmedEffectiveModel}' 未匹配到已启用的客户端配置。");
             }
         }
         var effectiveThinking = thinking ?? seat.Thinking;
@@ -2735,7 +2757,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         {
             Running = true,
             ActiveTurnId = turnId,
-            Model = effectiveModel,
+            Model = effectiveModel ?? string.Empty,
             Thinking = effectiveThinking,
             PermissionMode = effectivePermission,
             RolePresetId = effectiveRolePresetId
@@ -3393,6 +3415,21 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             if (byId is not null)
             {
                 return (byId.Id, byId.ModelId);
+            }
+
+            if (!string.IsNullOrWhiteSpace(explicitProfileId))
+            {
+                var preferredProfile = profiles.FirstOrDefault(p =>
+                    string.Equals(p.Id, explicitProfileId.Trim(), StringComparison.OrdinalIgnoreCase));
+                if (preferredProfile is not null)
+                {
+                    var preferredMatch = GetEffectiveEnabledModels(preferredProfile)
+                        .FirstOrDefault(m => string.Equals(m, candidate, StringComparison.OrdinalIgnoreCase));
+                    if (preferredMatch is not null)
+                    {
+                        return (preferredProfile.Id, preferredMatch);
+                    }
+                }
             }
 
             foreach (var profile in profiles)

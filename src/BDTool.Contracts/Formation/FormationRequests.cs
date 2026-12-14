@@ -234,4 +234,13 @@ namespace BDTool.Contracts.Formation
         public bool ReactivateTimedOut { get; set; } = true;
         public string RequestId { get; set; } = string.Empty;
     }
+
+    public sealed class ReleaseTaskRequest
+    {
+        public string FormationId { get; set; } = string.Empty;
+        public string TaskId { get; set; } = string.Empty;
+        public string SeatId { get; set; } = string.Empty;
+        public string Reason { get; set; } = string.Empty;
+        public string RequestId { get; set; } = string.Empty;
+    }
 }

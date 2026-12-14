@@ -714,7 +714,7 @@ public sealed class Stage39StreamRecoveryTests : IDisposable
                 goal = "preflight-all",
                 background = "check",
                 readScope = "existing.txt\nmissing_input.txt\nconflict.txt\ndenied.txt",
-                writeScope = "conflict.txt\ncreatable.txt\nmissing_dir/new.txt",
+                writeScope = "conflict.txt\ncreatable.txt\nmissing_dir/new.txt\nexisting.txt/new.txt",
                 acceptanceCriteria = "all diagnosed",
                 stopConditions = "none"
             }
@@ -732,8 +732,10 @@ public sealed class Stage39StreamRecoveryTests : IDisposable
         Assert.Contains("同路径读写冲突", byPath["conflict.txt"].GetProperty("message").GetString());
         Assert.Equal("creatable_write_target", byPath["creatable.txt"].GetProperty("status").GetString());
         Assert.Contains("可创建写目标", byPath["creatable.txt"].GetProperty("message").GetString());
-        Assert.Equal("missing_parent_directory", byPath["missing_dir/new.txt"].GetProperty("status").GetString());
-        Assert.Contains("父目录缺失", byPath["missing_dir/new.txt"].GetProperty("message").GetString());
+        Assert.Equal("creatable_write_target", byPath["missing_dir/new.txt"].GetProperty("status").GetString());
+        Assert.Contains("可创建写目标", byPath["missing_dir/new.txt"].GetProperty("message").GetString());
+        Assert.Equal("missing_parent_directory", byPath["existing.txt/new.txt"].GetProperty("status").GetString());
+        Assert.Contains("父路径不是目录", byPath["existing.txt/new.txt"].GetProperty("message").GetString());
         Assert.Equal("denied_by_rule", byPath["denied.txt"].GetProperty("status").GetString());
         Assert.Contains("规则拒绝", byPath["denied.txt"].GetProperty("message").GetString());
 

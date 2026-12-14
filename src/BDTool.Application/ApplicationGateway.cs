@@ -773,8 +773,27 @@ public sealed class ApplicationGateway : IApplicationGateway
     {
         if (result is OperationResult<UnityTestsRunData> { Data: not null } testRun)
         {
+            var mode = string.IsNullOrWhiteSpace(testRun.Data.Mode) ? "EditMode" : testRun.Data.Mode;
+            var runState = testRun.Data.RunState;
+            if (result.Status is OperationStatus.Failed or OperationStatus.Cancelled or OperationStatus.Uncertain
+                && (string.IsNullOrWhiteSpace(runState) || string.Equals(runState, "running", StringComparison.OrdinalIgnoreCase)))
+            {
+                runState = result.Errors.Count > 0 && string.Equals(result.Errors[0].Code, ErrorCodes.Timeout, StringComparison.Ordinal)
+                    ? "timed_out"
+                    : result.Status == OperationStatus.Cancelled
+                        ? "cancelled"
+                        : "failed";
+            }
+
+            if (result.Status is OperationStatus.Failed or OperationStatus.Cancelled)
+            {
+                return string.IsNullOrWhiteSpace(testRun.Data.Message)
+                    ? $"{operationId} ({mode}: {runState})"
+                    : $"{operationId} ({mode}: {runState}) - {testRun.Data.Message}";
+            }
+
             return string.IsNullOrWhiteSpace(testRun.Data.Message)
-                ? $"{operationId} ({testRun.Data.Mode}: {testRun.Data.RunState})"
+                ? $"{operationId} ({mode}: {runState})"
                 : testRun.Data.Message;
         }
 

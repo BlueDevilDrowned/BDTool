@@ -17,6 +17,7 @@ public sealed partial class Stage28FormationBindingAndParallelTests
     [InlineData("subagent__status")]
     [InlineData("subagent__review_evidence")]
     [InlineData("subagent__list_seats")]
+    [InlineData("subagent__create_seat")]
     [InlineData("subagent__collapse_seat")]
     public async Task Stage33WorkbenchMcp_SignedCallsAreBoundToTheTurnProjectToolAndNonce(string tool)
     {
@@ -26,7 +27,7 @@ public sealed partial class Stage28FormationBindingAndParallelTests
         using var scope = DirectLlmAgentRunner.BeginSubagentBridgeScope((request, _) =>
         {
             Interlocked.Increment(ref calls);
-            if (tool == "subagent__collapse_seat") Assert.Equal("fixture-seat", request.SeatId);
+            if (tool is "subagent__collapse_seat" or "subagent__create_seat") Assert.Equal("fixture-seat", request.SeatId);
             else if (tool != "subagent__list_seats") Assert.Equal("fixture-dispatch", request.DispatchId);
             return Task.FromResult("{\"status\":\"running\"}");
         });
@@ -39,6 +40,7 @@ public sealed partial class Stage28FormationBindingAndParallelTests
         var signingKey = HMACSHA256.HashData(key, "bdtool-opencode-hook-v1"u8);
         var args = tool switch {
             "subagent__list_seats" => new JsonObject(),
+            "subagent__create_seat" => new JsonObject { ["seatId"] = "fixture-seat", ["role"] = "implementer" },
             "subagent__collapse_seat" => new JsonObject { ["seatId"] = "fixture-seat" },
             _ => new JsonObject { ["dispatchId"] = "fixture-dispatch" }
         };
@@ -151,7 +153,8 @@ public sealed partial class Stage28FormationBindingAndParallelTests
         });
         await using var client = await McpClient.CreateAsync(transport, cancellationToken: token);
         var tools = (await client.ListToolsAsync(cancellationToken: token)).Where(t => t.Name.StartsWith("subagent__", StringComparison.Ordinal)).ToList();
-        Assert.Equal(12, tools.Count);
+        Assert.Equal(13, tools.Count);
+        Assert.Contains(tools, t => t.Name == "subagent__create_seat");
         var finalSchema = tools.Single(t => t.Name == "subagent__finalize_review").JsonSchema;
         Assert.Equal(new[] { "dispatchId", "taskId", "attemptId", "requestId", "expectedReviewRevision", "acceptanceStatus", "checkResults" },
             finalSchema.GetProperty("required").EnumerateArray().Select(e => e.GetString()));

@@ -10,6 +10,7 @@ using BDTool.Contracts.Git;
 using BDTool.Contracts.Operations;
 using BDTool.Contracts.Projects;
 using BDTool.Contracts.Providers;
+using BDTool.Contracts.Unity;
 using BDTool.Mcp;
 using BDTool.Operations.Catalog;
 using BDTool.Tests.Support;
@@ -190,6 +191,22 @@ public sealed class McpToolOutputSchemaConformanceTests : IDisposable
                 {
                     FormationId = null,
                     ActiveFormationCount = 0
+                }
+            },
+            ["unity.compile.diagnose"] = new OperationResult<UnityCompileDiagnoseData>
+            {
+                Status = OperationStatus.Completed,
+                Data = new UnityCompileDiagnoseData
+                {
+                    ProjectPath = _rootDir,
+                    ModeUsed = "dotnet",
+                    HasErrors = false,
+                    ErrorCount = 0,
+                    WarningCount = 0,
+                    BuildCommandRan = "dotnet build Sample.sln --no-restore -v minimal",
+                    ExitCode = 0,
+                    Diagnostics = [],
+                    Summary = "dotnet build succeeded with 0 errors."
                 }
             }
         };

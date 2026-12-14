@@ -31,7 +31,8 @@ public sealed partial class DirectLlmAgentRunner
         bool Async = true,
         int? TimeoutSeconds = null,
         string? WaitForStepId = null,
-        bool Compact = true);
+        bool Compact = true,
+        IReadOnlyDictionary<string, string>? StepModels = null);
 
     private static readonly AsyncLocal<Func<WorkflowToolRequest, CancellationToken, Task<string>>?> s_ambientWorkflowHandler = new();
     private static readonly AsyncLocal<bool> s_inWorkflowStep = new();
@@ -120,13 +121,30 @@ public sealed partial class DirectLlmAgentRunner
                 ["properties"] = new JsonObject
                 {
                     ["runId"] = new JsonObject { ["type"] = "string", ["description"] = "Workflow run ID to wait for." },
-                    ["timeoutSeconds"] = new JsonObject { ["type"] = "integer", ["description"] = "Max seconds to wait before returning current state with timedOut=true (default 30, range 1..120)." },
+                    ["timeoutSeconds"] = new JsonObject { ["type"] = "integer", ["description"] = "Max seconds to wait before returning current state with timedOut=true (default 30, range 1..300)." },
                     ["waitForStepId"] = new JsonObject { ["type"] = "string", ["description"] = "Optional step ID to wait for completion/pause instead of full run completion." },
                     ["compact"] = new JsonObject { ["type"] = "boolean", ["description"] = "Return compact run/step summary (default true)." }
                 },
                 ["required"] = new JsonArray { "runId" }
             };
             if (includeAdditionalProperties) s["additionalProperties"] = false;
+            return s;
+        }
+
+        JsonObject BuildStepModelsSchema()
+        {
+            var s = new JsonObject
+            {
+                ["type"] = "object",
+                ["description"] = "Optional per-step model overrides keyed by LLM step type (plan, execute, review) or workflow stepId (e.g. agg::<profileId>::<modelId> or provider/model).",
+                ["properties"] = new JsonObject
+                {
+                    ["plan"] = new JsonObject { ["type"] = "string", ["description"] = "Optional model override for plan steps." },
+                    ["execute"] = new JsonObject { ["type"] = "string", ["description"] = "Optional model override for execute steps." },
+                    ["review"] = new JsonObject { ["type"] = "string", ["description"] = "Optional model override for review steps." }
+                }
+            };
+            if (includeAdditionalProperties) s["additionalProperties"] = new JsonObject { ["type"] = "string" };
             return s;
         }
 
@@ -160,6 +178,7 @@ public sealed partial class DirectLlmAgentRunner
                     },
                     ["objective"] = new JsonObject { ["type"] = "string", ["description"] = "Clear engineering goal and acceptance criteria for the workflow run." },
                     ["model"] = new JsonObject { ["type"] = "string", ["description"] = "Optional model selection key or ID override (e.g. agg::<profileId>::<modelId> or provider/model)." },
+                    ["stepModels"] = BuildStepModelsSchema(),
                     ["targetFiles"] = new JsonObject
                     {
                         ["type"] = "array",
@@ -496,6 +515,41 @@ public sealed partial class DirectLlmAgentRunner
                 }
             }
 
+            Dictionary<string, string>? stepModels = null;
+            if (root.TryGetProperty("stepModels", out var stepModelsEl) && stepModelsEl.ValueKind != JsonValueKind.Null)
+            {
+                if (stepModelsEl.ValueKind != JsonValueKind.Object)
+                {
+                    throw new ArgumentException("stepModels must be a JSON object mapping step IDs or types to model strings.");
+                }
+
+                stepModels = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var prop in stepModelsEl.EnumerateObject())
+                {
+                    if (string.IsNullOrWhiteSpace(prop.Name))
+                    {
+                        throw new ArgumentException("stepModels keys must be non-empty strings.");
+                    }
+
+                    if (prop.Value.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(prop.Value.GetString()))
+                    {
+                        throw new ArgumentException($"stepModels['{prop.Name.Trim()}'] must be a non-empty string.");
+                    }
+
+                    var key = prop.Name.Trim();
+                    var val = prop.Value.GetString()!.Trim();
+                    if (!stepModels.TryAdd(key, val))
+                    {
+                        throw new ArgumentException($"stepModels contains duplicate key '{key}'.");
+                    }
+                }
+
+                if (stepModels.Count == 0)
+                {
+                    stepModels = null;
+                }
+            }
+
             var req = new WorkflowToolRequest(
                 ToolName: toolName,
                 WorkflowId: workflowId,
@@ -512,7 +566,8 @@ public sealed partial class DirectLlmAgentRunner
                 Async: isAsync,
                 TimeoutSeconds: timeoutSeconds,
                 WaitForStepId: waitForStepId,
-                Compact: compact);
+                Compact: compact,
+                StepModels: stepModels);
 
             var resultJson = await handler(req, cancellationToken).ConfigureAwait(false);
             var isError = false;

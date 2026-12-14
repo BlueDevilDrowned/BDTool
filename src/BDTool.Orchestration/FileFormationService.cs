@@ -98,6 +98,36 @@ public sealed class FileFormationService : IFormationService
             },
             cancellationToken);
 
+    public Task<OperationResult<FormationCommandData>> ReleaseTaskAsync(
+        ReleaseTaskRequest request,
+        CancellationToken cancellationToken) =>
+        MutateAsync(
+            request.FormationId,
+            request.RequestId,
+            FormationRequestCommands.ReleaseTask,
+            BuildEntityId(request.FormationId, "task", request.TaskId),
+            request,
+            formation =>
+            {
+                _validator.ValidateIdentifier(request.TaskId, "taskId");
+                if (!string.IsNullOrWhiteSpace(request.SeatId))
+                {
+                    var seatId = request.SeatId.Trim();
+                    _validator.ValidateIdentifier(seatId, "seatId");
+                    var task = FormationStateMachine.RequireTask(formation, request.TaskId);
+                    if (!string.Equals(task.ExecutorSeatId, seatId, StringComparison.Ordinal))
+                    {
+                        throw Conflict(
+                            $"任务 {request.TaskId} 分配给席位 {task.ExecutorSeatId}，不能由 {seatId} 释放。",
+                            seatId,
+                            "seatId");
+                    }
+                }
+
+                FormationStateMachine.ReleaseManualTask(formation, request.TaskId, request.Reason);
+            },
+            cancellationToken);
+
     public Task<OperationResult<FormationCommandData>> SubmitTaskAsync(
         SubmitFormationTaskRequest request,
         CancellationToken cancellationToken) =>

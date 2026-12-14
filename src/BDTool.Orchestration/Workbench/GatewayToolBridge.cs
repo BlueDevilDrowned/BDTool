@@ -84,6 +84,7 @@ public sealed class GatewayToolBridge
         "formation.status",
         "formation.create",
         "formation.task-claim",
+        "formation.task-release",
         "formation.task-submit"
     };
 

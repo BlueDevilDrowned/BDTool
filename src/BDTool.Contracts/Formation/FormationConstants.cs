@@ -112,6 +112,7 @@ namespace BDTool.Contracts.Formation
         public const string RenewFormation = "formation.renew";
         public const string DispatchTask = "formation.task.dispatch";
         public const string StartTask = "formation.task.start";
+        public const string ReleaseTask = "formation.task.release";
         public const string SubmitTask = "formation.task.submit";
         public const string ReviewTask = "formation.task.review";
         public const string PrepareRework = "formation.task.rework";

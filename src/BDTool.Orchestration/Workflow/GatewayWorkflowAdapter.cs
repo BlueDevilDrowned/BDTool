@@ -128,6 +128,7 @@ internal static class WorkflowHostBridge
                 var autoMerge = PluginHttpContext.OptionalBool(body, "autoMerge") ?? false;
                 var requestId = PluginHttpContext.OptionalText(body, "requestId");
                 var model = PluginHttpContext.OptionalText(body, "model");
+                var stepModels = ReadStepModels(ctx, body);
                 var targetFiles = ReadOptionalStringArray(body, "targetFiles");
                 var gateChecks = ReadGateChecks(ctx, body);
 
@@ -138,6 +139,7 @@ internal static class WorkflowHostBridge
                     ProjectPath = workspace.RootPath,
                     SeatId = seat?.Id ?? requestedSeatId,
                     Model = model,
+                    StepModels = stepModels,
                     Objective = objective,
                     AutoStart = autoStart,
                     AutoMerge = autoMerge,
@@ -260,6 +262,43 @@ internal static class WorkflowHostBridge
         return ctx.Host.WorkspaceStore.ListWorkspaces().FirstOrDefault(w => !w.IsGeneral)
             ?? ctx.Host.WorkspaceStore.ListWorkspaces().FirstOrDefault()
             ?? throw ctx.BadRequest("缺少可用工作区，请先创建或绑定工作区。");
+    }
+
+    private static IReadOnlyDictionary<string, string>? ReadStepModels(PluginHttpContext ctx, JsonElement body)
+    {
+        var el = PluginHttpContext.Field(body, "stepModels");
+        if (el.ValueKind == JsonValueKind.Undefined || el.ValueKind == JsonValueKind.Null)
+        {
+            return null;
+        }
+
+        if (el.ValueKind != JsonValueKind.Object)
+        {
+            throw ctx.BadRequest("stepModels 必须是 JSON 对象（例如 {\"plan\":\"...\",\"execute\":\"...\",\"review\":\"...\"}）。");
+        }
+
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var prop in el.EnumerateObject())
+        {
+            if (string.IsNullOrWhiteSpace(prop.Name))
+            {
+                throw ctx.BadRequest("stepModels 的键必须是非空字符串。");
+            }
+
+            if (prop.Value.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(prop.Value.GetString()))
+            {
+                throw ctx.BadRequest($"stepModels['{prop.Name.Trim()}'] 必须是非空字符串。");
+            }
+
+            var key = prop.Name.Trim();
+            var value = prop.Value.GetString()!.Trim();
+            if (!map.TryAdd(key, value))
+            {
+                throw ctx.BadRequest($"stepModels 包含重复的步骤键 '{key}'。");
+            }
+        }
+
+        return map.Count > 0 ? map : null;
     }
 
     private static List<string>? ReadOptionalStringArray(JsonElement body, string name)
@@ -405,7 +444,7 @@ internal static class WorkflowHostBridge
                 }
 
                 var normalizedRunId = req.RunId.Trim();
-                var timeoutSeconds = Math.Clamp(req.TimeoutSeconds ?? 30, 1, 120);
+                var timeoutSeconds = Math.Clamp(req.TimeoutSeconds ?? 30, 1, 300);
                 var (run, timedOut, stepNotFound) = await runner.WaitForRunAsync(
                     normalizedRunId,
                     TimeSpan.FromSeconds(timeoutSeconds),
@@ -482,6 +521,7 @@ internal static class WorkflowHostBridge
                     ProjectPath = ws.RootPath,
                     SeatId = targetSeat.Id,
                     Model = string.IsNullOrWhiteSpace(req.Model) ? null : req.Model.Trim(),
+                    StepModels = req.StepModels,
                     Objective = req.Objective.Trim(),
                     AutoStart = !req.Async,
                     AutoMerge = req.AutoMerge,
@@ -836,13 +876,18 @@ internal static class WorkflowHostBridge
 
                     if (selected.ProviderKind == ModelProviderKind.OpenCodeCli)
                     {
+                        if (!OpenCodeModelCatalog.IsModelId(modelId))
+                        {
+                            return (false, null, null, false, $"OpenCode 席位要求原生模型为 provider/model 格式（当前：{modelId}）。");
+                        }
+
                         return (true, selected.Id, modelId, false, null);
                     }
 
                     return (false, null, null, false, $"OpenCode 席位不支持路由非 HTTP 模型配置（{selected.DisplayName} / {selected.ProviderKind}）。");
                 }
 
-                return (true, null, trimmed, false, null);
+                return (false, null, null, false, $"OpenCode 席位要求模型为 agg::<profileId>::<modelId> 或 provider/model 格式，当前模型 '{trimmed}' 未匹配到已启用的客户端配置。");
             }
 
             var (resolvedProfileId, resolvedModelId) = host.ResolveModelSelection(trimmed, null);

@@ -85,8 +85,12 @@ public sealed class Stage33DirectDelegationTests
             Assert.Throws<InvalidOperationException>(() => new DispatchReadScope(root.FullName, "opencode", """
                 {"readScope":"allowed.txt","writeScope":"none"}
                 """));
-            Assert.Throws<InvalidOperationException>(() => new DispatchReadScope(root.FullName, "direct-model", """
+            var nestedCreate = new DispatchReadScope(root.FullName, "direct-model", """
                 {"readScope":"allowed.txt","writeScope":"missing/child.txt"}
+                """);
+            Assert.True(nestedCreate.AllowsTool("workspace__apply"));
+            Assert.Throws<InvalidOperationException>(() => new DispatchReadScope(root.FullName, "direct-model", """
+                {"readScope":"allowed.txt","writeScope":"allowed.txt/child.txt"}
                 """));
         }
         finally { root.Delete(true); }

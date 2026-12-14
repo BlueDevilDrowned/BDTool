@@ -325,6 +325,14 @@ public sealed partial class WorkbenchLoopbackGateway
             ? null
             : _store.FindSeat(trimmedRequested) ?? workspaceSeats.FirstOrDefault(s =>
                 MatchesSeatIdentity(s.FormationMemberId, trimmedRequested) || string.Equals(s.Title, trimmedRequested, StringComparison.OrdinalIgnoreCase));
+        FormationSeatData? formationSeat = null;
+        if (explicitSeat is null
+            && !string.IsNullOrWhiteSpace(trimmedRequested)
+            && !trimmedRequested.StartsWith("ses-", StringComparison.OrdinalIgnoreCase)
+            && !trimmedRequested.StartsWith("ses_", StringComparison.OrdinalIgnoreCase))
+        {
+            formationSeat = FindInProgressFormationSeat(workspace.RootPath, trimmedRequested);
+        }
         var initialDiagnostics = explicitSeat is not null && explicitSeat.Id != callerSeat.Id
             ? DispatchReadScope.DiagnosePaths(workspace.RootPath, cardJson, [callerRules, MergePermissionRules(explicitSeat.Id)])
             : DispatchReadScope.DiagnosePaths(workspace.RootPath, cardJson, [callerRules]);
@@ -381,6 +389,7 @@ public sealed partial class WorkbenchLoopbackGateway
         }
 
         WorkbenchSeatSessionDto? resolvedTarget = null;
+        var synthesizedDirect = false;
         if (!string.IsNullOrWhiteSpace(trimmedRequested))
         {
             if (explicitSeat is not null)
@@ -405,26 +414,88 @@ public sealed partial class WorkbenchLoopbackGateway
             {
                 return Task.FromResult(BuildResult(false, AgentWorkbenchService.DirectModelBackendId, trimmedRequested, "subagent__dispatch", "指定的执行会话不存在", initialDiagnostics));
             }
-            else
+            else if (Backend(callerSeat) != AgentWorkbenchService.DirectModelBackendId)
             {
-                var template = Backend(callerSeat) == AgentWorkbenchService.DirectModelBackendId
-                    ? callerSeat
-                    : compatibleSeats.FirstOrDefault(CanSelect);
-                if (template is null)
-                    return Task.FromResult(BuildResult(false, deniedCapability is not null ? AgentWorkbenchService.DirectModelBackendId : Backend(callerSeat),
-                        null, deniedCapability ?? (needsWrite ? "workspace.apply" : "subagent__dispatch"),
-                        deniedReason ?? "当前工作区没有空闲的兼容 Direct 模型席位", initialDiagnostics));
-                resolvedTarget = template == callerSeat ? null : template;
+                var template = compatibleSeats.FirstOrDefault(CanSelect);
+                if (template is not null)
+                {
+                    resolvedTarget = template;
+                }
+                else if (deniedCapability is not null)
+                {
+                    return Task.FromResult(BuildResult(false, AgentWorkbenchService.DirectModelBackendId,
+                        null, deniedCapability, deniedReason, initialDiagnostics));
+                }
+                else if (TryResolveDirectModelFallback(requestedModel, callerSeat, formationSeat, out _, out _, out var fallbackError))
+                {
+                    var defaultPerm = !string.IsNullOrWhiteSpace(callerSeat.PermissionMode)
+                        ? callerSeat.PermissionMode
+                        : _store.ReadPreferences().DefaultPermissionMode;
+                    var syntheticPerm = NarrowDispatchPermission(callerSeat.PermissionMode, defaultPerm, cardJson);
+                    try
+                    {
+                        scope.CheckPermissions(WorkbenchWorkspaceStore.MapWireToPermission(syntheticPerm), callerRules);
+                    }
+                    catch (DispatchReadScope.CapabilityMismatch ex)
+                    {
+                        return Task.FromResult(BuildResult(false, AgentWorkbenchService.DirectModelBackendId,
+                            null, ex.Capability, ex.Reason, initialDiagnostics));
+                    }
+                    synthesizedDirect = true;
+                }
+                else if (!string.IsNullOrWhiteSpace(requestedModel))
+                {
+                    return Task.FromResult(BuildResult(false, AgentWorkbenchService.DirectModelBackendId,
+                        null, "model", fallbackError ?? ("指定的执行模型不可用：" + requestedModel), initialDiagnostics));
+                }
+                else
+                {
+                    return Task.FromResult(BuildResult(false, Backend(callerSeat),
+                        null, needsWrite ? "workspace.apply" : "subagent__dispatch",
+                        fallbackError ?? "当前工作区没有空闲的兼容 Direct 模型席位", initialDiagnostics));
+                }
             }
         }
         else if (Backend(callerSeat) != AgentWorkbenchService.DirectModelBackendId)
         {
             var template = compatibleSeats.FirstOrDefault(CanSelect);
-            if (template is null)
-                return Task.FromResult(BuildResult(false, deniedCapability is not null ? AgentWorkbenchService.DirectModelBackendId : Backend(callerSeat),
-                    null, deniedCapability ?? (needsWrite ? "workspace.apply" : "subagent__dispatch"),
-                    deniedReason ?? "当前工作区没有空闲的兼容 Direct 模型席位", initialDiagnostics));
-            resolvedTarget = template;
+            if (template is not null)
+            {
+                resolvedTarget = template;
+            }
+            else if (deniedCapability is not null)
+            {
+                return Task.FromResult(BuildResult(false, AgentWorkbenchService.DirectModelBackendId,
+                    null, deniedCapability, deniedReason, initialDiagnostics));
+            }
+            else if (TryResolveDirectModelFallback(requestedModel, callerSeat, formationSeat, out _, out _, out var fallbackError))
+            {
+                var defaultPerm = !string.IsNullOrWhiteSpace(callerSeat.PermissionMode)
+                    ? callerSeat.PermissionMode
+                    : _store.ReadPreferences().DefaultPermissionMode;
+                var syntheticPerm = NarrowDispatchPermission(callerSeat.PermissionMode, defaultPerm, cardJson);
+                try
+                {
+                    scope.CheckPermissions(WorkbenchWorkspaceStore.MapWireToPermission(syntheticPerm), callerRules);
+                }
+                catch (DispatchReadScope.CapabilityMismatch ex)
+                {
+                    return Task.FromResult(BuildResult(false, AgentWorkbenchService.DirectModelBackendId,
+                        null, ex.Capability, ex.Reason, initialDiagnostics));
+                }
+                synthesizedDirect = true;
+            }
+            else if (!string.IsNullOrWhiteSpace(requestedModel))
+            {
+                return Task.FromResult(BuildResult(false, AgentWorkbenchService.DirectModelBackendId,
+                    null, "model", fallbackError ?? ("指定的执行模型不可用：" + requestedModel), initialDiagnostics));
+            }
+            else
+            {
+                return Task.FromResult(BuildResult(false, Backend(callerSeat),
+                    null, needsWrite ? "workspace.apply" : "subagent__dispatch",
+                    fallbackError ?? "当前工作区没有空闲的兼容 Direct 模型席位", initialDiagnostics));
+            }
         }
 
         var effectiveSeat = resolvedTarget ?? callerSeat;
@@ -432,7 +503,7 @@ public sealed partial class WorkbenchLoopbackGateway
             ? initialDiagnostics
             : DispatchReadScope.DiagnosePaths(workspace.RootPath, cardJson, [callerRules, MergePermissionRules(effectiveSeat.Id)]);
 
-        if (requestedModel is not null)
+        if (!synthesizedDirect && requestedModel is not null)
         {
             var selected = ResolveSeatModel(effectiveSeat, requestedModel, null);
             if (string.IsNullOrWhiteSpace(selected.ModelId) || (selected.ProfileId is not null &&
@@ -762,6 +833,7 @@ public sealed partial class WorkbenchLoopbackGateway
                     throw new ApiError(403, "active_parent_required", "需要当前对话的活动父轮");
                 if (req.ToolName == DirectLlmAgentRunner.ListSeatsTool) return OwnedSeatRoster(callerSeatId).GetRawText();
                 if (req.ToolName == DirectLlmAgentRunner.CollapseSeatTool) return CollapseOwnedSeatLocked(callerSeatId, req.SeatId);
+                if (req.ToolName == DirectLlmAgentRunner.CreateSeatTool) return CreateOwnedDirectSeatLocked(callerSeatId, req);
             }
         }
         if (DirectLlmAgentRunner.IsHandoffTool(req.ToolName))
@@ -1009,7 +1081,7 @@ public sealed partial class WorkbenchLoopbackGateway
                 effectiveRole,
                 targetExecutorSeat,
                 cancellationToken, freshContext || (callId is null && string.IsNullOrWhiteSpace(requestedSeatId)), CheckSeat, Permission,
-                scope?.AllowsTool("workspace__apply") == true, () => selectedExisting = true).ConfigureAwait(false);
+                scope?.AllowsTool("workspace__apply") == true, () => selectedExisting = true, model).ConfigureAwait(false);
 
 
             if (freshContext && selectedExisting && targetSeat.Id != callerSeatId)
@@ -1690,13 +1762,247 @@ public sealed partial class WorkbenchLoopbackGateway
         public string MissingCapability => missingCapability;
     }
 
+    private static bool IsDirectHttpProfile(ModelProfile profile) =>
+        profile.ProviderKind is ModelProviderKind.OpenAiCompatible
+            or ModelProviderKind.OpenAiResponses
+            or ModelProviderKind.Anthropic
+            or ModelProviderKind.Gemini;
+
+    private static FormationSeatData? FindInProgressFormationSeat(string workspaceRoot, string requestedSeatId)
+    {
+        if (string.IsNullOrWhiteSpace(workspaceRoot) || string.IsNullOrWhiteSpace(requestedSeatId) || !Directory.Exists(workspaceRoot))
+            return null;
+        var formations = FormationWorkspaceScopeGuard.LoadInProgressFormations(workspaceRoot);
+        foreach (var formation in formations)
+        {
+            var match = formation.Seats.FirstOrDefault(s =>
+                string.Equals(s.Id, requestedSeatId, StringComparison.OrdinalIgnoreCase)
+                || MatchesSeatIdentity(s.Id, requestedSeatId));
+            if (match is not null) return match;
+        }
+        return null;
+    }
+
+    private bool TryResolveDirectModelFallback(
+        string? requestedModel,
+        WorkbenchSeatSessionDto callerSeat,
+        FormationSeatData? formationSeat,
+        out string? resolvedModel,
+        out string? resolvedProfileId,
+        out string? error)
+    {
+        var profiles = _modelProfiles.ListProfiles();
+
+        bool TryResolveDirectCandidate(string? selection, out string? modelKey, out string? profileId)
+        {
+            modelKey = null;
+            profileId = null;
+            if (string.IsNullOrWhiteSpace(selection)) return false;
+            var trimmed = selection.Trim();
+
+            if (trimmed.StartsWith("agg::", StringComparison.Ordinal))
+            {
+                var parts = trimmed.Split("::", 3, StringSplitOptions.None);
+                if (parts.Length != 3 || string.IsNullOrWhiteSpace(parts[1]) || string.IsNullOrWhiteSpace(parts[2]))
+                    return false;
+                var prof = profiles.FirstOrDefault(p => string.Equals(p.Id, parts[1], StringComparison.OrdinalIgnoreCase));
+                if (prof is null || !IsDirectHttpProfile(prof)) return false;
+                var enabled = GetEffectiveEnabledModels(prof);
+                var exact = enabled.FirstOrDefault(m => string.Equals(m, parts[2], StringComparison.OrdinalIgnoreCase));
+                if (exact is null) return false;
+                profileId = prof.Id;
+                modelKey = BuildAggregatedModelKey(prof.Id, exact);
+                return true;
+            }
+
+            var marker = trimmed.IndexOf("::", StringComparison.Ordinal);
+            var candidate = marker > 0 ? trimmed[..marker] : trimmed;
+            var byId = profiles.FirstOrDefault(p => string.Equals(p.Id, candidate, StringComparison.OrdinalIgnoreCase));
+            if (byId is not null)
+            {
+                if (!IsDirectHttpProfile(byId)) return false;
+                var enabled = GetEffectiveEnabledModels(byId);
+                if (enabled.Count == 0) return false;
+                var exact = enabled.FirstOrDefault(m => string.Equals(m, byId.ModelId, StringComparison.OrdinalIgnoreCase)) ?? enabled[0];
+                profileId = byId.Id;
+                modelKey = BuildAggregatedModelKey(byId.Id, exact);
+                return true;
+            }
+
+            foreach (var prof in profiles)
+            {
+                if (!IsDirectHttpProfile(prof)) continue;
+                var matched = GetEffectiveEnabledModels(prof)
+                    .FirstOrDefault(m => string.Equals(m, candidate, StringComparison.OrdinalIgnoreCase));
+                if (matched is not null)
+                {
+                    profileId = prof.Id;
+                    modelKey = BuildAggregatedModelKey(prof.Id, matched);
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(requestedModel))
+        {
+            if (TryResolveDirectCandidate(requestedModel, out resolvedModel, out resolvedProfileId))
+            {
+                error = null;
+                return true;
+            }
+            resolvedModel = null;
+            resolvedProfileId = null;
+            error = "指定的执行模型不可用或不支持 Direct 模式：" + requestedModel.Trim();
+            return false;
+        }
+
+        if (TryResolveDirectCandidate(formationSeat?.Model, out resolvedModel, out resolvedProfileId))
+        {
+            error = null;
+            return true;
+        }
+
+        if (TryResolveDirectCandidate(callerSeat.Model, out resolvedModel, out resolvedProfileId))
+        {
+            error = null;
+            return true;
+        }
+
+        var activeProfile = _modelProfiles.GetActiveProfile();
+        if (activeProfile is not null && IsDirectHttpProfile(activeProfile))
+        {
+            var activeModels = GetEffectiveEnabledModels(activeProfile);
+            if (activeModels.Count > 0)
+            {
+                resolvedProfileId = activeProfile.Id;
+                resolvedModel = BuildAggregatedModelKey(activeProfile.Id, activeModels[0]);
+                error = null;
+                return true;
+            }
+        }
+
+        foreach (var profile in profiles)
+        {
+            if (!IsDirectHttpProfile(profile)) continue;
+            var enabled = GetEffectiveEnabledModels(profile);
+            if (enabled.Count > 0)
+            {
+                resolvedProfileId = profile.Id;
+                resolvedModel = BuildAggregatedModelKey(profile.Id, enabled[0]);
+                error = null;
+                return true;
+            }
+        }
+
+        resolvedModel = null;
+        resolvedProfileId = null;
+        error = "当前工作区未配置可用的 Direct HTTP 模型。";
+        return false;
+    }
+
+    private string CreateOwnedDirectSeatLocked(string callerSeatId, DirectLlmAgentRunner.SubagentToolRequest req)
+    {
+        var callerSeat = RequireSeat(callerSeatId);
+        var group = _store.FindGroup(callerSeat.GroupId);
+        var workspace = RequireWorkspace(callerSeat.WorkspaceId);
+        if (!CanDispatchWebTask(callerSeat, group))
+            throw Conflict("当前席位或分组已归档，不可创建执行席位");
+
+        var memberId = string.IsNullOrWhiteSpace(req.SeatId) ? null : req.SeatId.Trim();
+        var formationSeat = memberId is not null
+            && !memberId.StartsWith("ses-", StringComparison.OrdinalIgnoreCase)
+            && !memberId.StartsWith("ses_", StringComparison.OrdinalIgnoreCase)
+            ? FindInProgressFormationSeat(workspace.RootPath, memberId)
+            : null;
+
+        if (!TryResolveDirectModelFallback(req.Model, callerSeat, formationSeat, out var resolvedModel, out var resolvedProfileId, out var modelError))
+            throw BadRequest(modelError ?? "没有可用的 Direct HTTP 模型配置");
+
+        string? requestedPerm = null;
+        if (!string.IsNullOrWhiteSpace(req.PermissionMode))
+        {
+            requestedPerm = req.PermissionMode.Trim().ToLowerInvariant();
+            if (requestedPerm is not ("ask" or "auto"))
+                throw BadRequest("permissionMode 仅支持 ask 或 auto");
+        }
+
+        var basePerm = requestedPerm
+            ?? (!string.IsNullOrWhiteSpace(callerSeat.PermissionMode)
+                ? callerSeat.PermissionMode
+                : _store.ReadPreferences().DefaultPermissionMode);
+        var effectivePermWire = NarrowDispatchPermission(callerSeat.PermissionMode, basePerm, card: null);
+        var permission = WorkbenchWorkspaceStore.MapWireToPermission(effectivePermWire);
+
+        var trimmedRole = string.IsNullOrWhiteSpace(req.Role) ? formationSeat?.Role : req.Role.Trim();
+        var label = memberId ?? trimmedRole ?? "worker-" + Guid.NewGuid().ToString("N")[..6];
+        var title = !string.IsNullOrWhiteSpace(req.Title)
+            ? req.Title.Trim()
+            : !string.IsNullOrWhiteSpace(formationSeat?.DisplayName)
+                ? formationSeat.DisplayName
+                : !string.IsNullOrWhiteSpace(trimmedRole)
+                    ? $"{RoleDisplayName(trimmedRole)} ({label})"
+                    : $"子智能体 ({label})";
+
+        var effectiveDir = !string.IsNullOrWhiteSpace(callerSeat.WorkingDirectory) && Directory.Exists(callerSeat.WorkingDirectory)
+            ? callerSeat.WorkingDirectory
+            : workspace.RootPath;
+        var (wireProvider, wireInstanceId) = WorkbenchWorkspaceStore.MapBackendToWire(AgentWorkbenchService.DirectModelBackendId);
+        var createdSession = _agentWorkbench.CreateSession(
+            effectiveDir,
+            title,
+            AgentWorkbenchService.DirectModelBackendId,
+            resolvedProfileId ?? string.Empty,
+            permission);
+
+        var now = DateTimeOffset.UtcNow;
+        var workerSeat = new WorkbenchSeatSessionDto(
+            createdSession.SessionId,
+            group?.Id ?? callerSeat.GroupId,
+            workspace.Id,
+            wireProvider,
+            wireInstanceId,
+            createdSession.SessionId,
+            title,
+            resolvedModel!,
+            formationSeat?.Effort ?? string.Empty,
+            "workbench",
+            memberId,
+            WorkbenchWorkspaceStore.MapPermissionToWire(permission),
+            false,
+            null,
+            effectiveDir,
+            false,
+            false,
+            0,
+            now,
+            now,
+            OwnerSeatId: callerSeatId);
+
+        var events = new List<WorkbenchEventEnvelopeDto>();
+        var saved = AppendSeatLocked(workerSeat, events);
+        PublishEvents(events);
+        return JsonSerializer.Serialize(new
+        {
+            status = "completed",
+            seatId = saved.Id,
+            backend = AgentWorkbenchService.DirectModelBackendId,
+            model = saved.Model,
+            ownerSeatId = callerSeatId,
+            formationMemberId = saved.FormationMemberId,
+            title = saved.Title,
+            permissionMode = saved.PermissionMode
+        }, WorkbenchJson.Options);
+    }
+
     private async Task<WorkbenchSeatSessionDto> ResolveOrCreateSubagentTargetSeatAsync(
         string callerSeatId,
         string requestedSeatId,
         string? role,
         FormationSeatData? formationSeat,
         CancellationToken cancellationToken, bool freshContext, Action<WorkbenchSeatSessionDto> checkSeat, Func<WorkbenchSeatSessionDto, string> permissionFor,
-        bool needsWrite, Action selectedExisting)
+        bool needsWrite, Action selectedExisting, string? requestedModel = null)
     {
         WorkbenchSeatSessionDto callerSeat;
         WorkbenchThreadGroupDto? group;
@@ -1716,7 +2022,14 @@ public sealed partial class WorkbenchLoopbackGateway
         }
 
         var trimmedRequested = requestedSeatId?.Trim() ?? string.Empty;
-        var trimmedRole = string.IsNullOrWhiteSpace(role) ? null : role.Trim();
+        if (formationSeat is null
+            && !string.IsNullOrWhiteSpace(trimmedRequested)
+            && !trimmedRequested.StartsWith("ses-", StringComparison.OrdinalIgnoreCase)
+            && !trimmedRequested.StartsWith("ses_", StringComparison.OrdinalIgnoreCase))
+        {
+            formationSeat = FindInProgressFormationSeat(workspace.RootPath, trimmedRequested);
+        }
+        var trimmedRole = string.IsNullOrWhiteSpace(role) ? formationSeat?.Role : role.Trim();
         static string Backend(WorkbenchSeatSessionDto seat) => WorkbenchWorkspaceStore.MapWireToBackend(seat.Provider, seat.InstanceId);
         var compatibleSeats = workspaceSeats.Where(s => (s.OwnerSeatId is null || s.OwnerSeatId == callerSeatId) && s.Id != callerSeatId && !s.Archived && !s.Running &&
             !runningSeatIds.Contains(s.Id) && Backend(s) == AgentWorkbenchService.DirectModelBackendId)
@@ -1810,10 +2123,36 @@ public sealed partial class WorkbenchLoopbackGateway
 
         // 3. Spawn an isolated worker seat in the caller's workspace & group
         // Borrow a compatible model configuration, never the template's transcript or broader permissions.
+        var synthesizedDirect = false;
+        string? synthesizedModel = null;
+        string? synthesizedProfileId = null;
         var template = callerSeat;
         if (Backend(callerSeat) != AgentWorkbenchService.DirectModelBackendId)
-            template = compatibleSeats.FirstOrDefault(CanSelect)
-                ?? (rejected is not null ? throw rejected : RequireDirect(callerSeat));
+        {
+            var compatibleTemplate = compatibleSeats.FirstOrDefault(CanSelect);
+            if (compatibleTemplate is not null)
+            {
+                template = compatibleTemplate;
+            }
+            else if (rejected is not null)
+            {
+                throw rejected;
+            }
+            else if (TryResolveDirectModelFallback(requestedModel, callerSeat, formationSeat, out var fallbackModel, out var fallbackProfileId, out var fallbackError))
+            {
+                synthesizedDirect = true;
+                synthesizedModel = fallbackModel;
+                synthesizedProfileId = fallbackProfileId;
+            }
+            else if (!string.IsNullOrWhiteSpace(requestedModel))
+            {
+                throw BadRequest(fallbackError ?? ("指定的执行模型不可用：" + requestedModel));
+            }
+            else
+            {
+                RequireDirect(callerSeat);
+            }
+        }
         var effectiveDir = !string.IsNullOrWhiteSpace(callerSeat.WorkingDirectory) && Directory.Exists(callerSeat.WorkingDirectory)
             ? callerSeat.WorkingDirectory
             : workspace.RootPath;
@@ -1826,18 +2165,31 @@ public sealed partial class WorkbenchLoopbackGateway
                 ? $"{RoleDisplayName(trimmedRole)} ({memberLabel})"
                 : $"子智能体 ({memberLabel})");
 
-        var effectiveModel = !string.IsNullOrWhiteSpace(formationSeat?.Model)
-            ? formationSeat.Model
-            : template.Model;
+        var effectiveModel = synthesizedDirect
+            ? synthesizedModel!
+            : (!string.IsNullOrWhiteSpace(formationSeat?.Model)
+                ? formationSeat.Model
+                : template.Model);
         var effectiveThinking = !string.IsNullOrWhiteSpace(formationSeat?.Effort)
             ? formationSeat.Effort
-            : template.Thinking;
+            : (synthesizedDirect ? string.Empty : template.Thinking);
 
-        var backendId = Backend(template);
+        var backendId = synthesizedDirect ? AgentWorkbenchService.DirectModelBackendId : Backend(template);
         var (wireProvider, wireInstanceId) = WorkbenchWorkspaceStore.MapBackendToWire(backendId);
-        var (profId, _) = ResolveModelSelection(effectiveModel, null);
-        checkSeat(template);
-        var permission = WorkbenchWorkspaceStore.MapWireToPermission(permissionFor(template));
+        var profId = synthesizedDirect ? synthesizedProfileId : ResolveModelSelection(effectiveModel, null).ProfileId;
+        var effectiveTemplate = synthesizedDirect
+            ? callerSeat with
+            {
+                Provider = wireProvider,
+                InstanceId = wireInstanceId,
+                Model = effectiveModel,
+                PermissionMode = !string.IsNullOrWhiteSpace(callerSeat.PermissionMode)
+                    ? callerSeat.PermissionMode
+                    : _store.ReadPreferences().DefaultPermissionMode
+            }
+            : template;
+        checkSeat(effectiveTemplate);
+        var permission = WorkbenchWorkspaceStore.MapWireToPermission(permissionFor(effectiveTemplate));
         var createdSession = _agentWorkbench.CreateSession(
             effectiveDir,
             workerTitle,

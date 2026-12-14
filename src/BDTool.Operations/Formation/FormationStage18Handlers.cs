@@ -661,6 +661,237 @@ public sealed class FormationTaskClaimHandler(
         };
 }
 
+/// <summary>formation.task-release：由 Executor 席位释放已认领的 ManualInProgress 任务并退回 Ready。</summary>
+public sealed class FormationTaskReleaseHandler(
+    IFormationServiceFactory formationFactory,
+    IWorkspaceLeaseService? leaseService = null) : IOperationHandler
+{
+    public const string StableOperationId = CapabilityIds.FormationTaskRelease;
+    private static readonly string[] s_allowed = ["formationId", "taskId", "seatId", "reason", "requestId", "dryRun"];
+    private readonly IFormationServiceFactory _factory = formationFactory ?? throw new ArgumentNullException(nameof(formationFactory));
+    private readonly IWorkspaceLeaseService? _leases = leaseService;
+
+    public string OperationId => StableOperationId;
+
+    public async Task<OperationResult> ExecuteAsync(OperationRequest request, IOperationContext context, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(context);
+
+        string formationId;
+        string taskId;
+        string seatId;
+        string reason;
+        string reqId;
+        bool dryRun;
+        try
+        {
+            using var doc = OperationInputParser.ParseObject(request.InputJson, s_allowed);
+            var root = doc.RootElement;
+            formationId = OperationInputParser.RequireString(root, "formationId").Trim();
+            taskId = OperationInputParser.RequireString(root, "taskId").Trim();
+            seatId = OperationInputParser.RequireString(root, "seatId").Trim();
+            reason = OperationInputParser.GetNullableString(root, "reason")?.Trim() ?? string.Empty;
+            var rawReqId = OperationInputParser.GetNullableString(root, "requestId")?.Trim();
+            reqId = string.IsNullOrWhiteSpace(rawReqId)
+                ? "release-" + Guid.NewGuid().ToString("N")[..10]
+                : rawReqId;
+            dryRun = OperationInputParser.GetBoolean(root, "dryRun", true) || request.DryRun;
+        }
+        catch (OperationInputException ex)
+        {
+            return OperationResults.Failure<FormationTaskOperationData>(ErrorCodes.InvalidArgument, "input", ex.Message);
+        }
+
+        var service = _factory.Create(request.ProjectPath);
+        var current = await service.GetFormationAsync(formationId, includeReceipts: false, cancellationToken).ConfigureAwait(false);
+        if (current.Status != OperationStatus.Completed)
+        {
+            return OperationResults.Failure<FormationTaskOperationData>(
+                current.Errors.FirstOrDefault()?.Code ?? ErrorCodes.NotFound,
+                "formation",
+                current.Errors.FirstOrDefault()?.Message ?? "Formation 不存在。");
+        }
+
+        var task = current.Data.Tasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.Ordinal));
+        if (task is null)
+        {
+            return OperationResults.Failure<FormationTaskOperationData>(ErrorCodes.NotFound, "formation", "未找到任务：" + taskId);
+        }
+
+        if (!string.Equals(task.ExecutorSeatId, seatId, StringComparison.Ordinal))
+        {
+            return OperationResults.Failure<FormationTaskOperationData>(
+                ErrorCodes.PreconditionFailed,
+                "formation",
+                $"任务 {taskId} 分配给席位 {task.ExecutorSeatId}，不能由 {seatId} 释放。");
+        }
+
+        if (!string.Equals(task.State, FormationTaskStates.ManualInProgress, StringComparison.Ordinal))
+        {
+            return OperationResults.Failure<FormationTaskOperationData>(
+                ErrorCodes.PreconditionFailed,
+                "formation",
+                $"当前任务状态为 {task.State}，仅 ManualInProgress 任务可释放。");
+        }
+
+        var activeAttempt = task.Attempts.LastOrDefault(a =>
+                a.CompletedAt is null && string.Equals(a.State, AttemptStates.ManualInProgress, StringComparison.Ordinal))
+            ?? task.Attempts.LastOrDefault();
+        var startRequest = activeAttempt?.StartRequestId;
+        if (startRequest is null && activeAttempt?.BindingAttestation?.HostId == "workbench")
+        {
+            startRequest = activeAttempt.DispatchId + "-start";
+        }
+
+        if (dryRun)
+        {
+            return new OperationResult<FormationTaskOperationData>
+            {
+                Status = OperationStatus.Completed,
+                Data = new FormationTaskOperationData
+                {
+                    Action = "release",
+                    FormationId = formationId,
+                    TaskId = taskId,
+                    SeatId = seatId,
+                    TaskState = task.State,
+                    FormationStatus = current.Data.Status,
+                    DryRun = true,
+                    Executed = false,
+                    RecommendedHolderId = seatId,
+                    Access = task.Workspace.Access,
+                    WritePaths = new List<string>(task.Workspace.WritePaths),
+                    AttemptId = activeAttempt?.Id ?? string.Empty,
+                    PendingHandoffs = current.Data.Handoffs.Where(h => !h.Consumed).OrderBy(h => h.CreatedAt).ToList(),
+                    Message = $"dry-run：席位 {seatId} 可释放任务 {taskId} 并退回 {FormationTaskStates.Ready}。"
+                }
+            };
+        }
+
+        var released = await service.ReleaseTaskAsync(new ReleaseTaskRequest
+        {
+            FormationId = formationId,
+            TaskId = taskId,
+            SeatId = seatId,
+            Reason = reason,
+            RequestId = reqId
+        }, cancellationToken).ConfigureAwait(false);
+        if (released.Status != OperationStatus.Completed)
+        {
+            return FormationTaskClaimHandler.ForwardFailure(released, "release", formationId, taskId, seatId);
+        }
+
+        var updatedFormation = released.Data.Formation;
+        var updatedTask = updatedFormation.Tasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.Ordinal));
+        var updatedTaskState = updatedTask?.State ?? FormationTaskStates.Ready;
+        var attemptId = activeAttempt?.Id ?? updatedTask?.Attempts.LastOrDefault()?.Id ?? string.Empty;
+        var warnings = new List<KernelWarning>();
+        var releasedLeases = await ReleaseLeasesBestEffortAsync(
+            request.ProjectPath,
+            formationId,
+            taskId,
+            seatId,
+            task,
+            updatedFormation,
+            startRequest,
+            warnings,
+            cancellationToken).ConfigureAwait(false);
+
+        var pendingHandoffs = updatedFormation.Handoffs
+            .Where(h => !h.Consumed)
+            .OrderBy(h => h.CreatedAt)
+            .ToList();
+
+        return new OperationResult<FormationTaskOperationData>
+        {
+            Status = OperationStatus.Completed,
+            Warnings = warnings,
+            Data = new FormationTaskOperationData
+            {
+                Action = "release",
+                FormationId = formationId,
+                TaskId = taskId,
+                SeatId = seatId,
+                TaskState = updatedTaskState,
+                FormationStatus = updatedFormation.Status,
+                DryRun = false,
+                Executed = true,
+                RecommendedHolderId = seatId,
+                Access = updatedTask?.Workspace.Access ?? task.Workspace.Access,
+                WritePaths = new List<string>(updatedTask?.Workspace.WritePaths ?? task.Workspace.WritePaths),
+                AttemptId = attemptId,
+                ReleasedLeases = releasedLeases,
+                PendingHandoffs = pendingHandoffs,
+                Message = $"席位 {seatId} 已释放任务 {taskId}（状态：{updatedTaskState}）。"
+            }
+        };
+    }
+
+    private async Task<List<string>> ReleaseLeasesBestEffortAsync(
+        string projectPath,
+        string formationId,
+        string taskId,
+        string seatId,
+        FormationTaskData task,
+        FormationData updatedFormation,
+        string? startRequest,
+        List<KernelWarning> warnings,
+        CancellationToken cancellationToken)
+    {
+        var releasedLeases = new List<string>();
+        if (_leases is null
+            || !string.Equals(task.Workspace.Access, WorkspaceAccesses.Write, StringComparison.Ordinal)
+            || task.Workspace.WritePaths.Count == 0)
+        {
+            return releasedLeases;
+        }
+
+        var otherActiveWritePaths = updatedFormation.Tasks
+            .Where(t => !string.Equals(t.Id, taskId, StringComparison.Ordinal)
+                && string.Equals(t.ExecutorSeatId, seatId, StringComparison.Ordinal)
+                && t.State is FormationTaskStates.DispatchRequested or FormationTaskStates.ManualInProgress or FormationTaskStates.Running
+                && string.Equals(t.Workspace.Access, WorkspaceAccesses.Write, StringComparison.Ordinal))
+            .SelectMany(t => t.Workspace.WritePaths)
+            .ToList();
+
+        foreach (var writePath in task.Workspace.WritePaths)
+        {
+            if (otherActiveWritePaths.Any(other => FormationTaskSubmitHandler.PathsOverlap(other, writePath)))
+            {
+                continue;
+            }
+
+            try
+            {
+                var releaseRes = await _leases.ExecuteAsync(new WorkspaceLeaseRequest
+                {
+                    ProjectPath = projectPath,
+                    Action = "release",
+                    RelativePath = writePath,
+                    ClaimId = startRequest is null ? null : $"formation:{formationId}:task:{taskId}:{startRequest}",
+                    HolderId = seatId,
+                    DryRun = false
+                }, cancellationToken).ConfigureAwait(false);
+                if (releaseRes.Released)
+                {
+                    releasedLeases.Add(writePath);
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                warnings.Add(new KernelWarning
+                {
+                    Code = "FORMATION_LEASE_RELEASE_FAILED",
+                    Message = $"释放任务后释放写租约 {writePath}（holder={seatId}）失败：{ex.Message}"
+                });
+            }
+        }
+
+        return releasedLeases;
+    }
+}
+
 /// <summary>formation.task-submit：Executor 提交阶段性成果并交接 Reviewer。</summary>
 public sealed class FormationTaskSubmitHandler(
     IFormationServiceFactory formationFactory,
@@ -961,7 +1192,7 @@ public sealed class FormationTaskSubmitHandler(
         string.Equals(path, scope, PathPolicy.PathComparison)
         || path.StartsWith(scope + "/", PathPolicy.PathComparison);
 
-    private static bool PathsOverlap(string left, string right) =>
+    internal static bool PathsOverlap(string left, string right) =>
         IsWithinScope(left, right) || IsWithinScope(right, left);
 
     internal static List<KernelWarning> BuildEvidenceWarnings(FormationEvidenceVerificationData verification)

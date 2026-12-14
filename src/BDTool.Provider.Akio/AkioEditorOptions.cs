@@ -15,7 +15,7 @@ public sealed class AkioEditorOptions
     /// 完成结果在 Job 表中最短保留时间。调用方可在此窗口内重复查询同一结果；
     /// 窗口结束后移除 Job 并释放其取消令牌源，避免长期占用内存。
     /// </summary>
-    public int CompletedJobRetentionMilliseconds { get; set; } = 30_000;
+    public int CompletedJobRetentionMilliseconds { get; set; } = 600_000;
 
     /// <summary>
     /// Cancel 发出取消后等待 Job 收敛完成的有界时间。测试可缩短该值，

@@ -231,8 +231,10 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             Capabilities = CreateDefaultCapabilities(),
             Limits = new Dictionary<string, string>(StringComparer.Ordinal)
             {
-                ["maxTimeoutMilliseconds"] =
+                ["defaultTimeoutMilliseconds"] =
                     _options.DefaultTimeoutMilliseconds.ToString(CultureInfo.InvariantCulture),
+                ["maxTimeoutMilliseconds"] =
+                    Math.Max(_options.DefaultTimeoutMilliseconds, 3_600_000).ToString(CultureInfo.InvariantCulture),
                 ["completedJobRetentionMilliseconds"] =
                     _options.CompletedJobRetentionMilliseconds.ToString(CultureInfo.InvariantCulture)
             }
@@ -248,10 +250,8 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
 
         var resolvedProjectPath = NormalizeProjectPath(
             string.IsNullOrWhiteSpace(projectPath) ? _options.ProjectPath : projectPath);
-        var coreVersion = TryReadPackageVersion(
-            Path.Combine(resolvedProjectPath, "Packages", "com.bdtool.ai-core", "package.json"));
-        var adapterVersion = TryReadPackageVersion(
-            Path.Combine(resolvedProjectPath, "Packages", "com.bdtool.ai-adapter-akio", "package.json"));
+        var coreVersion = TryReadInstalledPackageVersion(resolvedProjectPath, "com.bdtool.ai-core");
+        var adapterVersion = TryReadInstalledPackageVersion(resolvedProjectPath, "com.bdtool.ai-adapter-akio");
 
         var capabilities = CreateDefaultCapabilities();
         var hasCore = TryParseSemVer(coreVersion, out var coreSemVer);
@@ -481,6 +481,79 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         }
         catch
         {
+            DisableCapabilities(capabilities, targetCapabilities);
+        }
+    }
+
+    private static string? TryReadInstalledPackageVersion(string projectPath, string packageName)
+    {
+        var direct = TryReadPackageVersion(Path.Combine(projectPath, "Packages", packageName, "package.json"));
+        if (!string.IsNullOrWhiteSpace(direct))
+        {
+            return direct;
+        }
+
+        try
+        {
+            var cacheRoot = Path.Combine(projectPath, "Library", "PackageCache");
+            if (!Directory.Exists(cacheRoot))
+            {
+                return null;
+            }
+
+            var candidates = Directory.GetDirectories(cacheRoot, packageName + "@*");
+            if (candidates.Length == 0)
+            {
+                return null;
+            }
+
+            string? bestVersionText = null;
+            Version? bestSemVer = null;
+            DateTime bestWriteTimeUtc = DateTime.MinValue;
+            string? bestPath = null;
+            foreach (var candidate in candidates)
+            {
+                var versionText = TryReadPackageVersion(Path.Combine(candidate, "package.json"));
+                TryParseSemVer(versionText, out var semVer);
+                var writeTimeUtc = Directory.GetLastWriteTimeUtc(candidate);
+
+                var isBetter = bestPath is null;
+                if (!isBetter)
+                {
+                    if (semVer is not null && bestSemVer is not null)
+                    {
+                        var cmp = semVer.CompareTo(bestSemVer);
+                        isBetter = cmp > 0
+                            || (cmp == 0 && (writeTimeUtc > bestWriteTimeUtc
+                                || (writeTimeUtc == bestWriteTimeUtc
+                                    && StringComparer.OrdinalIgnoreCase.Compare(candidate, bestPath) > 0)));
+                    }
+                    else if (semVer is not null)
+                    {
+                        isBetter = true;
+                    }
+                    else if (bestSemVer is null)
+                    {
+                        isBetter = writeTimeUtc > bestWriteTimeUtc
+                            || (writeTimeUtc == bestWriteTimeUtc
+                                && StringComparer.OrdinalIgnoreCase.Compare(candidate, bestPath) > 0);
+                    }
+                }
+
+                if (isBetter)
+                {
+                    bestVersionText = versionText;
+                    bestSemVer = semVer;
+                    bestWriteTimeUtc = writeTimeUtc;
+                    bestPath = candidate;
+                }
+            }
+
+            return bestVersionText;
+        }
+        catch
+        {
+            return null;
         }
     }
 
@@ -857,6 +930,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         // 进程启动前完成项目身份、Editor 就绪状态与工具预期写入性检查。
         // 任何一项失败都不创建 Job，也不执行 tool call。
         var preflightStage = StatusStage;
+        var preflightToolName = "editor_status";
         EditorStatus preflightStatus;
         var probeFallback = false;
         try
@@ -876,6 +950,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             EnsureReadyForToolCall(preflightStatus);
 
             preflightStage = ToolSchemaStage;
+            preflightToolName = operation.ToolName;
             if (dependencyRequest is not null)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -911,6 +986,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             }
             if (testsRunRequest is { WaitForCompletion: true })
             {
+                preflightToolName = AkioTestsAndScreenshotProtocol.GetTestStatusToolName;
                 await EnsureToolSchemaAsync(
                         AkioTestsAndScreenshotProtocol.GetTestStatusToolName,
                         false,
@@ -929,9 +1005,9 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         {
             var mapped = MapException(
                 exception,
-                dependencyRequest is null ? ToolSchemaStage : preflightStage,
+                preflightStage,
                 cancellationToken,
-                operation.ToolName);
+                preflightToolName);
             throw dependencyRequest is null
                 ? mapped
                 : AkioAssetDependenciesProtocol.SanitizeInfrastructureFailure(mapped, preflightStage);
@@ -4465,7 +4541,9 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
     private static int ResolvePreflightTimeoutMilliseconds(int totalTimeoutMilliseconds, Stopwatch operationStopwatch)
     {
         var remainingMs = ResolveRemainingTimeoutMilliseconds(totalTimeoutMilliseconds, operationStopwatch);
-        return totalTimeoutMilliseconds > 15_000 ? Math.Min(remainingMs, 15_000) : remainingMs;
+        return totalTimeoutMilliseconds > 30_000
+            ? Math.Min(remainingMs, Math.Max(30_000, Math.Min(45_000, totalTimeoutMilliseconds / 2)))
+            : remainingMs;
     }
 
     private static string ValidateInputJson(string? inputJson)

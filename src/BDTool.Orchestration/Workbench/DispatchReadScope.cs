@@ -305,12 +305,12 @@ internal sealed class DispatchReadScope
                 continue;
             }
 
-            var parentExists = Directory.Exists(Path.GetDirectoryName(fullPath));
+            var creatableParent = HasValidCreatableParentChain(normalizedRoot, fullPath, out var parentFailure);
             if (inRead && inWrite)
             {
-                diagnostics.Add(new(relative, mode, "read_write_conflict", parentExists
+                diagnostics.Add(new(relative, mode, "read_write_conflict", creatableParent
                     ? $"同路径读写冲突：{relative} 读取输入缺失，同时在 writeScope 声明为可创建写目标；新建文件请仅在 writeScope 声明。"
-                    : $"同路径读写冲突且父目录缺失：{relative} 读取输入缺失，且父目录不存在。"));
+                    : $"同路径读写冲突且父路径不可创建：{relative} 读取输入缺失，且{parentFailure ?? "父路径不是目录"}。"));
             }
             else if (inRead)
             {
@@ -318,12 +318,57 @@ internal sealed class DispatchReadScope
             }
             else
             {
-                diagnostics.Add(new(relative, mode, parentExists ? "creatable_write_target" : "missing_parent_directory", parentExists
-                    ? $"可创建写目标：{relative} 尚不存在但父目录存在（不授予读取权限）。"
-                    : $"父目录缺失：{relative} 的父目录不存在，无法创建写目标。"));
+                diagnostics.Add(new(relative, mode, creatableParent ? "creatable_write_target" : "missing_parent_directory", creatableParent
+                    ? $"可创建写目标：{relative} 尚不存在（写入时将自动创建所需父目录，不授予读取权限）。"
+                    : $"父目录无效：{relative} 的{parentFailure ?? "父路径不是目录"}，无法创建写目标。"));
             }
         }
         return diagnostics;
+    }
+
+    private static bool HasValidCreatableParentChain(string root, string fullPath, out string? failureReason)
+    {
+        var normalizedRoot = Path.TrimEndingDirectorySeparator(PathPolicy.NormalizeProjectRoot(root));
+        if (!Directory.Exists(normalizedRoot))
+        {
+            failureReason = "项目根目录不存在";
+            return false;
+        }
+        if (PathPolicy.IsReparsePoint(normalizedRoot))
+        {
+            failureReason = "项目根目录包含重解析点";
+            return false;
+        }
+
+        var current = Path.GetDirectoryName(fullPath);
+        while (!string.IsNullOrEmpty(current))
+        {
+            var trimmed = Path.TrimEndingDirectorySeparator(current);
+            if (string.Equals(trimmed, normalizedRoot, PathPolicy.PathComparison))
+                break;
+            if (!PathPolicy.IsWithinProjectRoot(normalizedRoot, trimmed))
+            {
+                failureReason = "父路径超出项目根目录";
+                return false;
+            }
+            if (File.Exists(trimmed))
+            {
+                failureReason = "父路径不是目录";
+                return false;
+            }
+            if (Directory.Exists(trimmed) && PathPolicy.IsReparsePoint(trimmed))
+            {
+                failureReason = "父路径包含重解析点";
+                return false;
+            }
+            var parent = Path.GetDirectoryName(trimmed);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, trimmed, PathPolicy.PathComparison))
+                break;
+            current = parent;
+        }
+
+        failureReason = null;
+        return true;
     }
 
     private static void LoadPaths(string? text, HashSet<string> paths)
@@ -351,9 +396,9 @@ internal sealed class DispatchReadScope
             }
             if (_writes.Contains(relative))
             {
-                bool parentExists = Directory.Exists(Path.GetDirectoryName(path));
-                invalid |= !parentExists;
-                diagnostics.Add($"writeScope {relative}：" + (parentExists ? "可创建写目标；这不授予读取权限。" : "父目录不存在，无法创建写目标。"));
+                bool creatable = HasValidCreatableParentChain(_root, path, out var failureReason);
+                invalid |= !creatable;
+                diagnostics.Add($"writeScope {relative}：" + (creatable ? "可创建写目标；这不授予读取权限。" : $"{failureReason ?? "父路径不是目录"}，无法创建写目标。"));
             }
         }
         if (invalid) throw new InvalidOperationException("TASK_SCOPE_UNSUPPORTED: " + string.Join("；", diagnostics));

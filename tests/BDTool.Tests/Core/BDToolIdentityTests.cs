@@ -13,7 +13,7 @@ public sealed class BDToolIdentityTests
     public void Milestone_IsM8Point1_AndProductVersionIsOneThreeZero()
     {
         Assert.Equal("M8.1", BDToolIdentity.Milestone);
-        Assert.Equal("1.11.4", BDToolIdentity.Version);
+        Assert.Equal("1.11.5", BDToolIdentity.Version);
         Assert.Equal(BDToolIdentity.Milestone, DoctorHandler.CurrentMilestone);
     }
 }

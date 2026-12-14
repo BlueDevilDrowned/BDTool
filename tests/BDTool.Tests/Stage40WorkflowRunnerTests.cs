@@ -1207,6 +1207,334 @@ public sealed class Stage40WorkflowRunnerTests : IDisposable
         Assert.Equal("signed mcp start", calls.Last().Objective);
     }
 
+    [Fact]
+    public async Task StepModels_PerStepOverrides_ExecuteWithDistinctModels_ValidateKeys_AndWaitSupports300s()
+    {
+        InitGitRepo(_projectDir);
+        File.WriteAllText(Path.Combine(_projectDir, "app.cs"), "// initial\n");
+        CommitAll(_projectDir, "initial");
+
+        const string modelA = "model-alpha";
+        const string modelB = "model-beta";
+        var recordedModels = new List<(string StepId, string? SnapshotModel, string? AssignedModel)>();
+
+        var executor = new DelegateStepExecutor(req =>
+        {
+            recordedModels.Add((req.Step.StepId, req.InputSnapshot.Model, req.Step.AssignedModel));
+            if (req.Step.StepId == "execute")
+            {
+                File.WriteAllText(Path.Combine(req.EffectiveWorkingDirectory, "app.cs"), "// updated\n");
+            }
+
+            return Task.FromResult(new WorkflowStepExecutionResult
+            {
+                Succeeded = true,
+                Summary = $"{req.Step.StepId} via {req.InputSnapshot.Model}",
+                ChangedPaths = req.Step.StepId == "execute" ? ["app.cs"] : [],
+                ReviewDecision = req.Step.StepId == "review" ? "passed" : null
+            });
+        });
+
+        var runner = CreateRunner(executor);
+        var run = await runner.CreateRunAsync(new WorkflowCreateRequest
+        {
+            WorkflowId = WorkflowCatalog.PlanExecuteGateReviewId,
+            WorkspaceId = "ws-step-models",
+            ProjectPath = _projectDir,
+            Model = "fallback-model",
+            StepModels = new Dictionary<string, string>
+            {
+                ["plan"] = modelA,
+                ["execute"] = modelB,
+                ["review"] = modelA
+            },
+            Objective = "Verify per-step model overrides across plan/execute/review",
+            TargetFiles = ["app.cs"]
+        });
+
+        Assert.Equal(WorkflowRunStatuses.Completed, run.Status);
+        Assert.NotNull(run.StepModels);
+        Assert.Equal(modelA, run.StepModels!["plan"]);
+        Assert.Equal(modelB, run.StepModels["execute"]);
+        Assert.Equal(modelA, run.StepModels["review"]);
+        Assert.Equal(
+        [
+            ("plan", modelA, modelA),
+            ("execute", modelB, modelB),
+            ("review", modelA, modelA)
+        ], recordedModels);
+        Assert.Null(run.Steps.Single(s => s.StepId == "gate").AssignedModel);
+
+        // Reload from disk preserves StepModels & per-step AssignedModel
+        var reloaded = await new FileWorkflowStore(_storageDir).GetAsync(run.RunId);
+        Assert.NotNull(reloaded);
+        Assert.Equal(modelB, reloaded!.StepModels!["execute"]);
+        Assert.Equal(modelB, reloaded.Steps.Single(s => s.StepId == "execute").AssignedModel);
+
+        // StepId overrides StepType when both are supplied (unity-safe-change: dryrun-snapshot has stepType=plan)
+        var stepIdOverrideRun = await runner.CreateRunAsync(new WorkflowCreateRequest
+        {
+            WorkflowId = WorkflowCatalog.UnitySafeChangeId,
+            WorkspaceId = "ws-step-models",
+            ProjectPath = _projectDir,
+            AutoStart = false,
+            StepModels = new Dictionary<string, string>
+            {
+                ["plan"] = modelA,
+                ["dryrun-snapshot"] = modelB
+            },
+            Objective = "Verify stepId precedence over stepType"
+        });
+        Assert.Equal(modelB, stepIdOverrideRun.Steps.Single(s => s.StepId == "dryrun-snapshot").AssignedModel);
+        Assert.Null(stepIdOverrideRun.Steps.Single(s => s.StepId == "compile-verify-gate").AssignedModel);
+
+        // Reject deterministic non-LLM steps, unknown keys, and blank keys/values
+        await Assert.ThrowsAsync<ArgumentException>(() => runner.CreateRunAsync(new WorkflowCreateRequest
+        {
+            WorkflowId = WorkflowCatalog.PlanExecuteGateReviewId,
+            WorkspaceId = "ws-step-models",
+            ProjectPath = _projectDir,
+            AutoStart = false,
+            StepModels = new Dictionary<string, string> { ["gate"] = modelA },
+            Objective = "reject gate override"
+        }));
+        await Assert.ThrowsAsync<ArgumentException>(() => runner.CreateRunAsync(new WorkflowCreateRequest
+        {
+            WorkflowId = WorkflowCatalog.ReadonlyExploreApproveId,
+            WorkspaceId = "ws-step-models",
+            ProjectPath = _projectDir,
+            AutoStart = false,
+            StepModels = new Dictionary<string, string> { ["approve"] = modelA },
+            Objective = "reject approve override"
+        }));
+        await Assert.ThrowsAsync<ArgumentException>(() => runner.CreateRunAsync(new WorkflowCreateRequest
+        {
+            WorkflowId = WorkflowCatalog.ParallelCodeWorktreeId,
+            WorkspaceId = "ws-step-models",
+            ProjectPath = _projectDir,
+            AutoStart = false,
+            StepModels = new Dictionary<string, string> { ["merge"] = modelA },
+            Objective = "reject merge override"
+        }));
+        await Assert.ThrowsAsync<ArgumentException>(() => runner.CreateRunAsync(new WorkflowCreateRequest
+        {
+            WorkflowId = WorkflowCatalog.PlanExecuteGateReviewId,
+            WorkspaceId = "ws-step-models",
+            ProjectPath = _projectDir,
+            AutoStart = false,
+            StepModels = new Dictionary<string, string> { ["unknown-step"] = modelA },
+            Objective = "reject unknown step"
+        }));
+        await Assert.ThrowsAsync<ArgumentException>(() => runner.CreateRunAsync(new WorkflowCreateRequest
+        {
+            WorkflowId = WorkflowCatalog.PlanExecuteGateReviewId,
+            WorkspaceId = "ws-step-models",
+            ProjectPath = _projectDir,
+            AutoStart = false,
+            StepModels = new Dictionary<string, string> { ["plan"] = "   " },
+            Objective = "reject blank value"
+        }));
+
+        // Verify workflow__start schema (with & without additionalProperties) and workflow__wait 300s range
+        var schemasWithAp = DirectLlmAgentRunner.GetWorkflowToolSchemas(includeAdditionalProperties: true);
+        var startSchemaWithAp = schemasWithAp.Single(t => t.Name == DirectLlmAgentRunner.WorkflowStartToolName).Schema;
+        var stepModelsSchemaWithAp = startSchemaWithAp["properties"]!["stepModels"]!.AsObject();
+        Assert.Equal("object", stepModelsSchemaWithAp["type"]!.GetValue<string>());
+        Assert.Equal("string", stepModelsSchemaWithAp["additionalProperties"]!["type"]!.GetValue<string>());
+
+        var schemasGemini = DirectLlmAgentRunner.GetWorkflowToolSchemas(includeAdditionalProperties: false);
+        var startSchemaGemini = schemasGemini.Single(t => t.Name == DirectLlmAgentRunner.WorkflowStartToolName).Schema;
+        Assert.False(startSchemaGemini["properties"]!["stepModels"]!.AsObject().ContainsKey("additionalProperties"));
+
+        var waitSchema = schemasWithAp.Single(t => t.Name == DirectLlmAgentRunner.WorkflowWaitToolName).Schema;
+        Assert.Contains("1..300", waitSchema["properties"]!["timeoutSeconds"]!["description"]!.GetValue<string>(), StringComparison.Ordinal);
+
+        // Verify ExecuteScopedWorkflowToolAsync parses stepModels & timeoutSeconds=300 and rejects non-string stepModels
+        DirectLlmAgentRunner.WorkflowToolRequest? capturedStart = null;
+        DirectLlmAgentRunner.WorkflowToolRequest? capturedWait = null;
+        using var scope = DirectLlmAgentRunner.BeginWorkflowScope((req, _) =>
+        {
+            if (req.ToolName == DirectLlmAgentRunner.WorkflowStartToolName) capturedStart = req;
+            if (req.ToolName == DirectLlmAgentRunner.WorkflowWaitToolName) capturedWait = req;
+            return Task.FromResult(JsonSerializer.Serialize(new { status = "completed" }));
+        });
+
+        var parsedStart = await DirectLlmAgentRunner.ExecuteScopedWorkflowToolAsync(
+            DirectLlmAgentRunner.WorkflowStartToolName,
+            JsonSerializer.Serialize(new
+            {
+                workflowId = WorkflowCatalog.PlanExecuteGateReviewId,
+                objective = "tool start",
+                stepModels = new { plan = modelA, execute = modelB, review = modelA }
+            }),
+            "call-step-models",
+            CancellationToken.None);
+        Assert.False(parsedStart.IsError);
+        Assert.NotNull(capturedStart?.StepModels);
+        Assert.Equal(modelA, capturedStart!.StepModels!["plan"]);
+        Assert.Equal(modelB, capturedStart.StepModels["execute"]);
+        Assert.Equal(modelA, capturedStart.StepModels["review"]);
+
+        var badStart = await DirectLlmAgentRunner.ExecuteScopedWorkflowToolAsync(
+            DirectLlmAgentRunner.WorkflowStartToolName,
+            """{"workflowId":"plan-execute-gate-review","objective":"bad","stepModels":{"plan":123}}""",
+            "call-step-models-bad",
+            CancellationToken.None);
+        Assert.True(badStart.IsError);
+
+        var parsedWait = await DirectLlmAgentRunner.ExecuteScopedWorkflowToolAsync(
+            DirectLlmAgentRunner.WorkflowWaitToolName,
+            JsonSerializer.Serialize(new { runId = run.RunId, timeoutSeconds = 300 }),
+            "call-wait-300",
+            CancellationToken.None);
+        Assert.False(parsedWait.IsError);
+        Assert.Equal(300, capturedWait?.TimeoutSeconds);
+    }
+
+    [Fact]
+    public async Task WorkflowHttpAndToolBridge_StepModelsRoutesDistinctModelsPerStep_AndWaitAccepts300Seconds()
+    {
+        var runtime = BDToolComposition.Create(new BDToolCompositionOptions
+        {
+            ProjectPath = _projectDir,
+            DataRoot = _dataDir,
+            EditorProvider = "akio",
+            CatalogPath = RepoPaths.CatalogFile
+        });
+        var profiles = new FileModelProfileStore(_dataDir);
+        var profile = profiles.SaveProfile(new ModelProfileSaveRequest
+        {
+            DisplayName = "Multi-Model Stub",
+            ModelId = "model-a",
+            EnabledModels = ["model-a", "model-b"],
+            BaseUrl = "http://stub.local/v1",
+            ProviderKind = ModelProviderKind.OpenAiCompatible,
+            ApiKey = "stub-key",
+            SetActive = true
+        });
+        var aggModelA = WorkbenchLoopbackGateway.BuildAggregatedModelKey(profile.Id, "model-a");
+        var aggModelB = WorkbenchLoopbackGateway.BuildAggregatedModelKey(profile.Id, "model-b");
+
+        var observedUpstreamModels = new List<string>();
+        var stubHandler = new StubHttpMessageHandler(async (req, ct) =>
+        {
+            var body = await req.Content!.ReadAsStringAsync(ct);
+            using var doc = JsonDocument.Parse(body);
+            var model = doc.RootElement.GetProperty("model").GetString() ?? string.Empty;
+            observedUpstreamModels.Add(model);
+            if (body.Contains("StepType: review", StringComparison.Ordinal))
+            {
+                return SseChatResponse("""{"decision":"passed","feedback":"ok"}""");
+            }
+
+            return SseChatResponse($"done via {model}");
+        });
+
+        var workbenchService = new AgentWorkbenchService(
+            profiles,
+            runtime.Catalog,
+            runtime.Gateway,
+            sessionStore: new AgentSessionStore(),
+            httpMessageHandler: stubHandler);
+
+        using var gateway = CreateTestGateway(runtime, profiles, workbenchService);
+        await gateway.StartAsync();
+        using var http = new HttpClient { BaseAddress = gateway.BaseUri };
+        http.DefaultRequestHeaders.Add(WorkbenchJson.TokenHeader, gateway.SessionToken);
+
+        var bootDoc = JsonDocument.Parse(await http.GetStringAsync("/api/v1/bootstrap"));
+        var wsId = bootDoc.RootElement.GetProperty("workspaces")[0].GetProperty("id").GetString()!;
+        using var seatResp = await http.PostAsJsonAsync("/api/v1/groups", new
+        {
+            workspaceId = wsId,
+            title = "Direct Multi-Model Seat",
+            provider = "direct",
+            instanceId = "direct-model",
+            model = aggModelA
+        });
+        seatResp.EnsureSuccessStatusCode();
+        var seatId = (await seatResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("seat").GetProperty("id").GetString()!;
+
+        // 1. POST /api/v1/workflows with stepModels: plan=A, execute=B, review=A
+        using var createResp = await http.PostAsJsonAsync("/api/v1/workflows", new
+        {
+            workflowId = WorkflowCatalog.PlanExecuteGateReviewId,
+            workspaceId = wsId,
+            seatId,
+            stepModels = new Dictionary<string, string>
+            {
+                ["plan"] = aggModelA,
+                ["execute"] = aggModelB,
+                ["review"] = aggModelA
+            },
+            objective = "HTTP stepModels routing test",
+            autoStart = true
+        });
+        Assert.Equal(HttpStatusCode.Created, createResp.StatusCode);
+        var createdRun = (await createResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("run");
+        Assert.Equal("Completed", createdRun.GetProperty("status").GetString());
+        Assert.Equal(["model-a", "model-b", "model-a"], observedUpstreamModels);
+
+        // 2. POST /api/v1/workflows rejects invalid stepModels (non-object / blank value / deterministic gate)
+        using var nonObjResp = await http.PostAsJsonAsync("/api/v1/workflows", new
+        {
+            workflowId = WorkflowCatalog.PlanExecuteGateReviewId,
+            workspaceId = wsId,
+            seatId,
+            stepModels = "model-a",
+            objective = "bad stepModels"
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, nonObjResp.StatusCode);
+
+        using var gateResp = await http.PostAsJsonAsync("/api/v1/workflows", new
+        {
+            workflowId = WorkflowCatalog.PlanExecuteGateReviewId,
+            workspaceId = wsId,
+            seatId,
+            stepModels = new Dictionary<string, string> { ["gate"] = aggModelA },
+            objective = "bad deterministic stepModels"
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, gateResp.StatusCode);
+
+        // 3. workflow__start + workflow__wait (timeoutSeconds=300) via WorkflowHostBridge
+        observedUpstreamModels.Clear();
+        var toolStartJson = await WorkflowHostBridge.ExecuteWorkflowToolAsync(
+            gateway,
+            seatId,
+            wsId,
+            new DirectLlmAgentRunner.WorkflowToolRequest(
+                ToolName: DirectLlmAgentRunner.WorkflowStartToolName,
+                WorkflowId: WorkflowCatalog.PlanExecuteGateReviewId,
+                Objective: "Tool stepModels routing test",
+                Async: false,
+                StepModels: new Dictionary<string, string>
+                {
+                    ["plan"] = aggModelA,
+                    ["execute"] = aggModelB,
+                    ["review"] = aggModelA
+                }),
+            CancellationToken.None,
+            CancellationToken.None);
+        using var toolStartDoc = JsonDocument.Parse(toolStartJson);
+        Assert.Equal("completed", toolStartDoc.RootElement.GetProperty("status").GetString());
+        Assert.Equal(["model-a", "model-b", "model-a"], observedUpstreamModels);
+        var toolRunId = toolStartDoc.RootElement.GetProperty("runId").GetString()!;
+
+        var waitJson = await WorkflowHostBridge.ExecuteWorkflowToolAsync(
+            gateway,
+            seatId,
+            wsId,
+            new DirectLlmAgentRunner.WorkflowToolRequest(
+                ToolName: DirectLlmAgentRunner.WorkflowWaitToolName,
+                RunId: toolRunId,
+                TimeoutSeconds: 300),
+            CancellationToken.None,
+            CancellationToken.None);
+        using var waitDoc = JsonDocument.Parse(waitJson);
+        Assert.Equal("completed", waitDoc.RootElement.GetProperty("status").GetString());
+        Assert.False(waitDoc.RootElement.GetProperty("timedOut").GetBoolean());
+    }
+
     private WorkbenchLoopbackGateway CreateTestGateway(
         BDToolRuntime runtime,
         FileModelProfileStore profiles,

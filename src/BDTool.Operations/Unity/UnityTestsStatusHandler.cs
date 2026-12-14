@@ -174,23 +174,53 @@ public sealed class UnityTestsStatusHandler : IOperationHandler
                 && data.Inconclusive == 0
                 && string.Equals(data.RunState, "completed", StringComparison.OrdinalIgnoreCase);
 
-            reportArtifact = await UnityTestReportFormatter.TryWriteReportArtifactAsync(
-                    context,
-                    projectRoot,
-                    data.RemoteRunId ?? data.JobId ?? "status",
-                    string.IsNullOrWhiteSpace(data.Mode) ? "EditMode" : data.Mode,
-                    data.RunState,
-                    data.Total,
-                    data.Passed,
-                    data.Failed,
-                    data.Skipped,
-                    data.Inconclusive,
-                    data.DurationSeconds,
-                    data.Tests,
-                    data.Failures,
-                    warnings,
-                    cancellationToken)
-                .ConfigureAwait(false);
+            var reportId = data.RemoteRunId ?? data.JobId ?? "status";
+            var safeId = UnityTestReportFormatter.SanitizeFileToken(reportId);
+            var reuse = !string.IsNullOrWhiteSpace(data.RemoteRunId);
+            var skipEmptyShell = false;
+            if (!input.IncludeDetails && data.Tests.Count == 0 && data.Failures.Count == 0 && data.Total > 0)
+            {
+                var candidateFileName = $"test-results-{safeId}.xml";
+                var alreadyExists = await context.Artifacts.ExistsAsync(
+                        new ArtifactReference
+                        {
+                            FileName = candidateFileName,
+                            RelativePath = $".bdtool/artifacts/{candidateFileName}"
+                        },
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                if (alreadyExists)
+                {
+                    reuse = true;
+                }
+                else
+                {
+                    skipEmptyShell = true;
+                }
+            }
+
+            if (!skipEmptyShell)
+            {
+                reportArtifact = await UnityTestReportFormatter.TryWriteReportArtifactAsync(
+                        context,
+                        projectRoot,
+                        reportId,
+                        string.IsNullOrWhiteSpace(data.Mode) ? "EditMode" : data.Mode,
+                        data.RunState,
+                        data.Total,
+                        data.Passed,
+                        data.Failed,
+                        data.Skipped,
+                        data.Inconclusive,
+                        data.DurationSeconds,
+                        data.Tests,
+                        data.Failures,
+                        warnings,
+                        cancellationToken,
+                        reuseIfExists: reuse)
+                    .ConfigureAwait(false);
+            }
+
             data.ReportArtifact = reportArtifact;
         }
 

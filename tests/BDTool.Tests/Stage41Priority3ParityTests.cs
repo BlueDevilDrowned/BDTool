@@ -269,6 +269,244 @@ public sealed class Stage41Priority3ParityTests : IDisposable
     }
 
     [Fact]
+    public async Task OpenCodeWorkflowAndTurn_StepModelsRoutesAggHttp_RejectsBareUnresolvedAndInvalidCliModels()
+    {
+        var mockScript = Path.Combine(_rootDir, "mock-opencode-s42.mjs");
+        var mockCmd = Path.Combine(_rootDir, "mock-opencode-s42.cmd");
+        var logFile = Path.Combine(_rootDir, "opencode-s42-models.log");
+        File.WriteAllText(mockScript, $$"""
+            import fs from 'node:fs';
+            import readline from 'node:readline';
+            const cfg = process.env.OPENCODE_CONFIG_CONTENT || '';
+            let configuredModel = '';
+            let configuredBaseUrl = '';
+            try {
+              const parsed = JSON.parse(cfg || '{}');
+              configuredModel = parsed.model || '';
+              const providerKey = configuredModel.includes('/') ? configuredModel.split('/')[0] : '';
+              configuredBaseUrl = (providerKey && parsed.provider && parsed.provider[providerKey] && parsed.provider[providerKey].options && parsed.provider[providerKey].options.baseURL) || '';
+            } catch {}
+            const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+            let currentModel = configuredModel || 'opencode/default';
+            rl.on('line', (line) => {
+              if (!line.trim()) return;
+              const msg = JSON.parse(line);
+              if (msg.method === 'initialize') {
+                process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\n');
+                return;
+              }
+              if (msg.method === 'session/new') {
+                process.stdout.write(JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  result: { sessionId: 'ses-oc-s42', configOptions: [{ id: 'model', category: 'model', currentValue: currentModel }] }
+                }) + '\n');
+                return;
+              }
+              if (msg.method === 'session/set_config_option' || msg.method === 'session/set_model') {
+                const requested = msg.params.value || msg.params.modelId || '';
+                if (!requested.includes('/')) {
+                  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'Invalid params: model not found' } }) + '\n');
+                  return;
+                }
+                currentModel = requested;
+                process.stdout.write(JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  result: { configOptions: [{ id: 'model', category: 'model', currentValue: currentModel }] }
+                }) + '\n');
+                return;
+              }
+              if (msg.method === 'session/prompt') {
+                fs.appendFileSync({{JsonSerializer.Serialize(logFile)}}, `${currentModel}|${configuredBaseUrl}\n`, 'utf8');
+                const promptText = JSON.stringify(msg.params || {});
+                const reply = promptText.includes('StepType: review')
+                  ? '{"decision":"passed","feedback":"looks good"}'
+                  : `OK via ${currentModel}`;
+                process.stdout.write(JSON.stringify({
+                  jsonrpc: '2.0',
+                  method: 'session/update',
+                  params: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: reply } }
+                }) + '\n');
+                process.stdout.write(JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  result: { stopReason: 'end_turn' }
+                }) + '\n');
+              }
+            });
+            """);
+        File.WriteAllText(mockCmd, $"@echo off\r\nnode \"{mockScript}\" %*\r\n");
+
+        var runtime = BDToolComposition.Create(new BDToolCompositionOptions
+        {
+            ProjectPath = _projectDir,
+            DataRoot = _dataDir,
+            EditorProvider = "akio",
+            CatalogPath = RepoPaths.CatalogFile
+        });
+        var profiles = new FileModelProfileStore(_dataDir);
+        var profileA = profiles.SaveProfile(new ModelProfileSaveRequest
+        {
+            DisplayName = "HTTP Alpha",
+            ModelId = "claude-sonnet-4",
+            EnabledModels = ["claude-sonnet-4", "shared-model"],
+            BaseUrl = "https://alpha.local/v1",
+            ProviderKind = ModelProviderKind.OpenAiCompatible,
+            ApiKey = "key-a",
+            SetActive = true
+        });
+        var profileB = profiles.SaveProfile(new ModelProfileSaveRequest
+        {
+            DisplayName = "HTTP Beta",
+            ModelId = "gpt-5.2",
+            EnabledModels = ["gpt-5.2", "shared-model"],
+            BaseUrl = "https://beta.local/v1",
+            ProviderKind = ModelProviderKind.OpenAiCompatible,
+            ApiKey = "key-b"
+        });
+        var invalidCliProfile = profiles.SaveProfile(new ModelProfileSaveRequest
+        {
+            DisplayName = "Broken OpenCode CLI",
+            ModelId = "bare-cli-model",
+            EnabledModels = ["bare-cli-model"],
+            ProviderKind = ModelProviderKind.OpenCodeCli
+        });
+
+        var aggA = WorkbenchLoopbackGateway.BuildAggregatedModelKey(profileA.Id, "claude-sonnet-4");
+        var aggB = WorkbenchLoopbackGateway.BuildAggregatedModelKey(profileB.Id, "gpt-5.2");
+        var aggBadCli = WorkbenchLoopbackGateway.BuildAggregatedModelKey(invalidCliProfile.Id, "bare-cli-model");
+
+        var workbenchService = new AgentWorkbenchService(
+            profiles,
+            runtime.Catalog,
+            runtime.Gateway,
+            sessionStore: new AgentSessionStore(),
+            backendOptions: new WorkbenchBackendOptions { OpenCodeExecutablePath = mockCmd });
+
+        using var gateway = CreateTestGateway(runtime, profiles, workbenchService);
+        await gateway.StartAsync();
+        using var http = new HttpClient { BaseAddress = gateway.BaseUri };
+        http.DefaultRequestHeaders.Add(WorkbenchJson.TokenHeader, gateway.SessionToken);
+
+        var bootDoc = JsonDocument.Parse(await http.GetStringAsync("/api/v1/bootstrap"));
+        var wsId = bootDoc.RootElement.GetProperty("workspaces")[0].GetProperty("id").GetString()!;
+
+        using var seatResp = await http.PostAsJsonAsync("/api/v1/groups", new
+        {
+            workspaceId = wsId,
+            title = "OpenCode StepModels Seat",
+            provider = "opencode",
+            instanceId = "opencode",
+            permissionMode = "auto"
+        });
+        seatResp.EnsureSuccessStatusCode();
+        var ocSeatId = (await seatResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("seat").GetProperty("id").GetString()!;
+
+        // 1. Per-step stepModels routes plan -> aggA, execute -> aggB, review -> aggA via OpenCode HTTP profile injection
+        using var okResp = await http.PostAsJsonAsync("/api/v1/workflows", new
+        {
+            workflowId = WorkflowCatalog.PlanExecuteGateReviewId,
+            workspaceId = wsId,
+            seatId = ocSeatId,
+            stepModels = new Dictionary<string, string>
+            {
+                ["plan"] = aggA,
+                ["execute"] = aggB,
+                ["review"] = aggA
+            },
+            objective = "Verify OpenCode stepModels routing across plan/execute/review",
+            autoStart = true
+        });
+        Assert.Equal(HttpStatusCode.Created, okResp.StatusCode);
+        var okRun = (await okResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("run");
+        Assert.Equal("Completed", okRun.GetProperty("status").GetString());
+
+        var executedModels = File.ReadAllLines(logFile).Where(l => !string.IsNullOrWhiteSpace(l)).ToArray();
+        Assert.Equal(3, executedModels.Length);
+        Assert.Contains("/claude-sonnet-4|https://alpha.local/v1", executedModels[0], StringComparison.Ordinal);
+        Assert.Contains("/gpt-5.2|https://beta.local/v1", executedModels[1], StringComparison.Ordinal);
+        Assert.Contains("/claude-sonnet-4|https://alpha.local/v1", executedModels[2], StringComparison.Ordinal);
+
+        // 2. Unresolved bare model name ("gemini-4-hydrogen") is rejected at workflow preflight (not passed raw to OpenCode)
+        using var bareWfResp = await http.PostAsJsonAsync("/api/v1/workflows", new
+        {
+            workflowId = WorkflowCatalog.ReadonlyExploreApproveId,
+            workspaceId = wsId,
+            seatId = ocSeatId,
+            model = "gemini-4-hydrogen",
+            objective = "Verify unresolved bare model is rejected at preflight",
+            autoStart = true
+        });
+        Assert.Equal(HttpStatusCode.Created, bareWfResp.StatusCode);
+        var bareWfRun = (await bareWfResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("run");
+        Assert.Equal("Failed", bareWfRun.GetProperty("status").GetString());
+        Assert.Contains("未匹配到已启用的客户端配置", bareWfRun.GetProperty("blockedReason").GetString(), StringComparison.Ordinal);
+        Assert.Equal(3, File.ReadAllLines(logFile).Count(l => !string.IsNullOrWhiteSpace(l)));
+
+        // 3. Bare model matched to OpenCodeCli profile (non-agg::) fails provider/model validation
+        using var badCliWfResp = await http.PostAsJsonAsync("/api/v1/workflows", new
+        {
+            workflowId = WorkflowCatalog.ReadonlyExploreApproveId,
+            workspaceId = wsId,
+            seatId = ocSeatId,
+            model = "bare-cli-model",
+            objective = "Verify OpenCodeCli non-agg bare model is rejected",
+            autoStart = true
+        });
+        Assert.Equal(HttpStatusCode.Created, badCliWfResp.StatusCode);
+        var badCliWfRun = (await badCliWfResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("run");
+        Assert.Equal("Failed", badCliWfRun.GetProperty("status").GetString());
+        Assert.Contains("provider/model 格式", badCliWfRun.GetProperty("blockedReason").GetString(), StringComparison.Ordinal);
+
+        // 4. Direct OpenCode seat turn rejects unresolved bare model & invalid OpenCodeCli agg:: model with 400 BadRequest
+        using var bareTurnResp = await http.PostAsJsonAsync($"/api/v1/seats/{ocSeatId}/messages", new
+        {
+            clientRequestId = "oc-bare-reject-1",
+            prompt = "hi",
+            model = "gemini-4-hydrogen"
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, bareTurnResp.StatusCode);
+        var bareTurnBody = await bareTurnResp.Content.ReadAsStringAsync();
+        Assert.Contains("provider/model", bareTurnBody, StringComparison.Ordinal);
+
+        using var badCliTurnResp = await http.PostAsJsonAsync($"/api/v1/seats/{ocSeatId}/messages", new
+        {
+            clientRequestId = "oc-bad-cli-reject-1",
+            prompt = "hi",
+            model = aggBadCli
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, badCliTurnResp.StatusCode);
+        var badCliTurnBody = await badCliTurnResp.Content.ReadAsStringAsync();
+        Assert.Contains("provider/model", badCliTurnBody, StringComparison.Ordinal);
+
+        // 5. Explicit profileId is prioritized over earlier profiles when resolving a shared bare model
+        using var explicitProfileResp = await http.PostAsJsonAsync($"/api/v1/seats/{ocSeatId}/messages", new
+        {
+            clientRequestId = "oc-explicit-profile-1",
+            prompt = "hello",
+            profileId = profileB.Id,
+            model = "shared-model"
+        });
+        Assert.Equal(HttpStatusCode.Accepted, explicitProfileResp.StatusCode);
+
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline)
+        {
+            var lines = File.ReadAllLines(logFile).Where(l => !string.IsNullOrWhiteSpace(l)).ToArray();
+            if (lines.Length >= 4)
+            {
+                break;
+            }
+            await Task.Delay(50);
+        }
+
+        var finalModels = File.ReadAllLines(logFile).Where(l => !string.IsNullOrWhiteSpace(l)).ToArray();
+        Assert.Equal(4, finalModels.Length);
+        Assert.Contains("/shared-model|https://beta.local/v1", finalModels[3], StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task ProjectContextAndTaskCardPrompt_ClarifyToolBoundariesAndFallbackGuidance()
     {
         var runtime = BDToolComposition.Create(new BDToolCompositionOptions

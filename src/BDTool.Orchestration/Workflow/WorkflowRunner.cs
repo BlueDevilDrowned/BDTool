@@ -278,6 +278,7 @@ public sealed class WorkflowRunner
         var definition = WorkflowCatalog.FindById(request.WorkflowId)
             ?? throw new KeyNotFoundException($"未找到工作流模板：{request.WorkflowId}");
         WorkflowCatalog.ValidateDefinition(definition);
+        var normalizedStepModels = NormalizeAndValidateStepModels(definition, request.StepModels);
 
         if (!string.IsNullOrWhiteSpace(request.RequestId))
         {
@@ -291,20 +292,33 @@ public sealed class WorkflowRunner
 
         var now = DateTimeOffset.UtcNow;
         var runId = "wf-" + Guid.NewGuid().ToString("N")[..12];
-        var steps = definition.Steps.Select(def => new StepNode
+        var steps = definition.Steps.Select(def =>
         {
-            StepId = def.StepId,
-            Title = def.Title,
-            StepType = def.StepType,
-            DependsOn = [.. def.DependsOn],
-            CapabilityIntent = def.CapabilityIntent,
-            IsolationMode = def.IsolationMode,
-            MaxRetries = def.MaxRetries,
-            AllowFanOut = def.AllowFanOut,
-            RolePresetId = def.RolePresetId,
-            Description = def.Description,
-            GateSpec = def.GateSpec,
-            Status = def.DependsOn.Count == 0 ? WorkflowStepStatuses.Ready : WorkflowStepStatuses.Pending
+            string? initialModel = null;
+            if (normalizedStepModels is not null && IsLlmStepType(def.StepType))
+            {
+                if (!normalizedStepModels.TryGetValue(def.StepId, out initialModel))
+                {
+                    normalizedStepModels.TryGetValue(def.StepType, out initialModel);
+                }
+            }
+
+            return new StepNode
+            {
+                StepId = def.StepId,
+                Title = def.Title,
+                StepType = def.StepType,
+                DependsOn = [.. def.DependsOn],
+                CapabilityIntent = def.CapabilityIntent,
+                IsolationMode = def.IsolationMode,
+                MaxRetries = def.MaxRetries,
+                AllowFanOut = def.AllowFanOut,
+                RolePresetId = def.RolePresetId,
+                Description = def.Description,
+                GateSpec = def.GateSpec,
+                AssignedModel = initialModel,
+                Status = def.DependsOn.Count == 0 ? WorkflowStepStatuses.Ready : WorkflowStepStatuses.Pending
+            };
         }).ToList();
 
         var receipts = new Dictionary<string, WorkflowRequestReceipt>(StringComparer.Ordinal);
@@ -327,6 +341,7 @@ public sealed class WorkflowRunner
             ProjectPath = projectPath,
             SeatId = string.IsNullOrWhiteSpace(request.SeatId) ? null : request.SeatId.Trim(),
             Model = string.IsNullOrWhiteSpace(request.Model) ? null : request.Model.Trim(),
+            StepModels = normalizedStepModels,
             Objective = request.Objective.Trim(),
             Status = WorkflowRunStatuses.Pending,
             CurrentStepId = steps.FirstOrDefault()?.StepId,
@@ -349,6 +364,75 @@ public sealed class WorkflowRunner
         }
 
         return run;
+    }
+
+    private static bool IsLlmStepType(string stepType) =>
+        stepType is WorkflowStepTypes.Plan
+            or WorkflowStepTypes.Explore
+            or WorkflowStepTypes.Execute
+            or WorkflowStepTypes.Review;
+
+    private static bool IsDeterministicStepType(string stepType) =>
+        stepType is WorkflowStepTypes.Gate
+            or WorkflowStepTypes.Approve
+            or WorkflowStepTypes.Merge;
+
+    private static IReadOnlyDictionary<string, string>? NormalizeAndValidateStepModels(
+        WorkflowDefinition definition,
+        IReadOnlyDictionary<string, string>? stepModels)
+    {
+        if (stepModels is null)
+        {
+            return null;
+        }
+
+        var normalized = new Dictionary<string, string>(StringComparer.Ordinal);
+        var stepById = definition.Steps.ToDictionary(s => s.StepId, StringComparer.Ordinal);
+
+        foreach (var (rawKey, rawValue) in stepModels)
+        {
+            if (string.IsNullOrWhiteSpace(rawKey))
+            {
+                throw new ArgumentException("stepModels 的键不能为空或空白字符串。", nameof(stepModels));
+            }
+
+            if (string.IsNullOrWhiteSpace(rawValue))
+            {
+                throw new ArgumentException($"stepModels['{rawKey.Trim()}'] 的模型值不能为空或空白字符串。", nameof(stepModels));
+            }
+
+            var key = rawKey.Trim();
+            var value = rawValue.Trim();
+
+            if (stepById.TryGetValue(key, out var matchedStep))
+            {
+                if (!IsLlmStepType(matchedStep.StepType))
+                {
+                    throw new ArgumentException(
+                        $"stepModels 不支持为确定性非 LLM 步骤 '{key}'（类型：{matchedStep.StepType}）配置模型覆盖。",
+                        nameof(stepModels));
+                }
+            }
+            else if (IsDeterministicStepType(key.ToLowerInvariant()))
+            {
+                throw new ArgumentException(
+                    $"stepModels 不支持为确定性非 LLM 步骤类型 '{key}' 配置模型覆盖。",
+                    nameof(stepModels));
+            }
+            else if (!IsLlmStepType(key))
+            {
+                throw new ArgumentException(
+                    $"stepModels 包含未知的步骤或步骤类型 '{key}'（仅允许当前工作流的 LLM 步骤 ID 或 plan/explore/execute/review）。",
+                    nameof(stepModels));
+            }
+
+            if (!normalized.TryAdd(key, value))
+            {
+                throw new ArgumentException($"stepModels 包含重复的步骤键 '{key}'。", nameof(stepModels));
+            }
+        }
+
+        return normalized.Count > 0 ? normalized : null;
     }
 
     public async Task<WorkflowRun> StartRunAsync(string runId, CancellationToken cancellationToken = default)

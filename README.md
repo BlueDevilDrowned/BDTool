@@ -2,19 +2,19 @@
 
 **BDTool** 是面向 Unity 工程与 AI 编程协作的本地工具链与桌面工作台（**BDTool Studio**）。项目将受控的本地 Workspace、Git、Unity Editor 双向桥接、多智能体编队（Formation）、CLI / stdio MCP 服务以及基于 WebView2 + React 的 AI 对话工作台整合在同一套契约驱动架构中。
 
-> **当前版本**：`v1.11.4`（里程碑 `M8.1` · 公共契约 `1.0.0` · 内置 Unity 插件 `0.3.3`）
+> **当前版本**：`v1.11.5`（里程碑 `M8.1` · 公共契约 `1.0.0` · 内置 Unity 插件 `0.3.3`）
 
 ---
 
 ## 核心特性
 
-### 1. 统一操作目录与受控网关（136 项公共操作）
+### 1. 统一操作目录与受控网关（137 项公共操作）
 所有能力通过 [`catalog/operations.json`](catalog/operations.json) 统一声明 JSON Schema，并经由 `ApplicationGateway` 进行输入校验、能力门禁、写作用域隔离、Editor 独占写锁与 Activity 审计追踪，CLI、stdio MCP 与桌面工作台共享同一套执行语义：
 
 | 领域前缀 | 数量 | 核心能力 |
 | --- | ---: | --- |
 | `unity.*` | 69 | 场景/层级/GameObject/Prefab/Variant、序列化组件检视与写入（含 `compact` 瘦身）、材质/Shader、UGUI、Animator、Timeline、VFX、Addressables、InputSystem、ECS/Burst、PlayMode 交互、Test Runner、Profiler/Benchmark 解析、Build 验证与截图 |
-| `formation.*` | 15 | 多智能体编队创建（原子前置校验与 Git 基线捕获）、席位分配/更新、任务认领/进度/提交/审核、持久交接队列、写租约联动与基线隔离交付审查包（`review-bundle`） |
+| `formation.*` | 16 | 多智能体编队创建（原子前置校验与 Git 基线捕获）、席位分配/更新、任务认领/释放/进度/提交/审核、持久交接队列、写租约联动与基线隔离交付审查包（`review-bundle`） |
 | `workspace.*` | 13 | 路径安全读取、检索、指纹校验、Patch/Apply/Batch、文件删除/移动、符号检索与重命名、多 Agent 文件写租约（`workspace.lease`） |
 | `workflow.*` | 12 | 一键项目自举（`workflow.bootstrap`）、静态/编译诊断、代码修改验证、Prefab 检查/安全修改、性能剖析、UI/渲染巡检与工作流汇总 |
 | `project.*` | 10 | 项目上下文（含细粒度宿主派发能力标志）、资产快照、Console 状态/日志/清理、Prefabs 激活、探针与僵尸状态清理（`project.gc`） |
@@ -52,7 +52,7 @@ BDTool/
 │  ├─ BDTool.Provider.Local/    # 本地工作区 Provider
 │  ├─ BDTool.Provider.Akio/     # Akio unity-cli Editor Provider
 │  ├─ BDTool.Provider.Official/ # Unity 官方 Pipeline Provider
-│  ├─ BDTool.Operations/        # 136 项公共 Operation Handler
+│  ├─ BDTool.Operations/        # 137 项公共 Operation Handler
 │  ├─ BDTool.Application/       # ApplicationGateway 网关、权限与并发锁门禁
 │  ├─ BDTool.Orchestration/     # Formation 服务、Workbench 网关与多后端 LLM Runner
 │  ├─ BDTool.Composition/       # 依赖装配、CompositeEditorKernel 与热刷新槽位

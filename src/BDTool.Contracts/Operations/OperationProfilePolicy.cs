@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using BDTool.Contracts.Providers;
 
 namespace BDTool.Contracts.Operations
 {
@@ -80,6 +81,7 @@ namespace BDTool.Contracts.Operations
             "job.status",
             "formation.status",
             "formation.task-claim",
+            CapabilityIds.FormationTaskRelease,
             "formation.task-progress",
             "formation.task-submit",
             "git.status",

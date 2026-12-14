@@ -8658,7 +8658,7 @@
                 "type": "string"
               },
               "buildCommandRan": {
-                "type": "boolean"
+                "type": "string"
               },
               "exitCode": {
                 "type": [
@@ -15164,6 +15164,178 @@
       "artifacts": [],
       "implemented": true,
       "milestone": "S18",
+      "availability": "available"
+    },
+    {
+      "id": "formation.task-release",
+      "description": "由 Executor 席位释放已认领的 ManualInProgress 编队任务，退回 Ready 状态、释放写租约并重新入队交接。",
+      "effect": "workspace-write",
+      "environment": [
+        "workspace"
+      ],
+      "requiredCapabilities": [
+        "workspace.write"
+      ],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "formationId",
+          "taskId",
+          "seatId"
+        ],
+        "properties": {
+          "formationId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "taskId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "seatId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reason": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "dryRun": {
+            "type": "boolean",
+            "default": true
+          }
+        }
+      },
+      "resultSchema": {
+        "type": "object",
+        "required": [
+          "status",
+          "data",
+          "changedAssets",
+          "warnings",
+          "errors",
+          "artifacts",
+          "proof",
+          "next"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "data": {
+            "type": "object",
+            "required": [
+              "action",
+              "formationId",
+              "taskId",
+              "seatId",
+              "taskState",
+              "formationStatus",
+              "dryRun",
+              "executed"
+            ],
+            "properties": {
+              "action": {
+                "type": "string"
+              },
+              "formationId": {
+                "type": "string"
+              },
+              "taskId": {
+                "type": "string"
+              },
+              "seatId": {
+                "type": "string"
+              },
+              "taskState": {
+                "type": "string"
+              },
+              "formationStatus": {
+                "type": "string"
+              },
+              "dryRun": {
+                "type": "boolean"
+              },
+              "executed": {
+                "type": "boolean"
+              },
+              "recommendedHolderId": {
+                "type": "string"
+              },
+              "access": {
+                "type": "string"
+              },
+              "writePaths": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "agentId": {
+                "type": "string"
+              },
+              "sessionId": {
+                "type": "string"
+              },
+              "attemptId": {
+                "type": "string"
+              },
+              "submissionId": {
+                "type": "string"
+              },
+              "reviewId": {
+                "type": "string"
+              },
+              "acquiredLeases": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "releasedLeases": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "pendingHandoffs": {
+                "type": "array"
+              },
+              "message": {
+                "type": "string"
+              }
+            }
+          },
+          "changedAssets": {
+            "type": "array"
+          },
+          "warnings": {
+            "type": "array"
+          },
+          "errors": {
+            "type": "array"
+          },
+          "artifacts": {
+            "type": "array"
+          },
+          "proof": {
+            "type": "object"
+          },
+          "next": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        }
+      },
+      "timeoutSeconds": 30,
+      "artifacts": [],
+      "implemented": true,
+      "milestone": "S42",
       "availability": "available"
     },
     {
