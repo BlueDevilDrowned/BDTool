@@ -501,7 +501,7 @@ public sealed partial class DirectLlmAgentRunner
                 ResultJson = resultJson
             };
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             record.Status = "cancelled";
             record.ErrorCode = "CANCELLED";

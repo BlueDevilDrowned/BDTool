@@ -930,6 +930,7 @@ export interface WorkbenchPreferences {
   desktopNotifications?: boolean;
   formationPolicy?: "ask" | "auto" | "off";
   serverInstructions?: string;
+  replyLanguage?: "zh-CN" | "auto" | "en";
 }
 
 export type WorkbenchUpdatePreferencesRequest = Partial<WorkbenchPreferences>;

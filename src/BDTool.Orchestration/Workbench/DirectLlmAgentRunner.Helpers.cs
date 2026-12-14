@@ -2546,15 +2546,15 @@ public sealed partial class DirectLlmAgentRunner
             {
                 case "openai_chat":
                     if (string.Equals(GetJsonString(obj, "role"), "user", StringComparison.OrdinalIgnoreCase)
-                        || (string.Equals(GetJsonString(obj, "role"), "assistant", StringComparison.OrdinalIgnoreCase)
-                            && !obj.ContainsKey("tool_calls")))
+                        || string.Equals(GetJsonString(obj, "role"), "assistant", StringComparison.OrdinalIgnoreCase))
                     {
                         return idx;
                     }
                     break;
 
                 case "openai_responses":
-                    if (string.Equals(GetJsonString(obj, "role"), "user", StringComparison.OrdinalIgnoreCase))
+                    if (string.Equals(GetJsonString(obj, "role"), "user", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(GetJsonString(obj, "type"), "function_call", StringComparison.OrdinalIgnoreCase))
                     {
                         return idx;
                     }

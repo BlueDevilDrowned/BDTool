@@ -2745,27 +2745,29 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             && !string.IsNullOrWhiteSpace(effectiveProjectPath)
             && File.Exists(Path.Combine(effectiveProjectPath, ".mcp.json"));
         var permissionRules = MergePermissionRules(seat.Id);
-        var turnRequest = new AgentTurnRequest
-        {
-            TurnId = turnId,
-            SessionId = seat.Id,
-            ProjectPath = effectiveProjectPath,
-            Prompt = prompt,
-            BackendId = backendId,
-            ProfileId = resolvedProfileId ?? _modelProfiles.GetActiveProfile()?.Id ?? string.Empty,
-            UseOpenCodeClientProfile = useOpenCodeProfile,
-            ModelId = resolvedModelId ?? string.Empty,
-            PermissionMode = WorkbenchWorkspaceStore.MapWireToPermission(effectivePermission),
-            Attachments = turnAttachments,
-            LinkedPaths = distinctLinkedPaths,
-            IsGeneralWorkspace = isGeneral,
-            ActiveProviderId = activeProviderId,
-            EnableExternalMcpTools = hasProjectMcpJson,
-            RolePresetId = effectiveRolePresetId ?? string.Empty,
-            PermissionRules = permissionRules,
-            PersonalServerInstructions = _store.ReadPreferences().ServerInstructions,
-            WorkbenchStorageRoot = _store.RootDirectory
-        };
+            var preferences = _store.ReadPreferences();
+            var turnRequest = new AgentTurnRequest
+            {
+                TurnId = turnId,
+                SessionId = seat.Id,
+                ProjectPath = effectiveProjectPath,
+                Prompt = prompt,
+                BackendId = backendId,
+                ProfileId = resolvedProfileId ?? _modelProfiles.GetActiveProfile()?.Id ?? string.Empty,
+                UseOpenCodeClientProfile = useOpenCodeProfile,
+                ModelId = resolvedModelId ?? string.Empty,
+                PermissionMode = WorkbenchWorkspaceStore.MapWireToPermission(effectivePermission),
+                Attachments = turnAttachments,
+                LinkedPaths = distinctLinkedPaths,
+                IsGeneralWorkspace = isGeneral,
+                ActiveProviderId = activeProviderId,
+                EnableExternalMcpTools = hasProjectMcpJson,
+                RolePresetId = effectiveRolePresetId ?? string.Empty,
+                PermissionRules = permissionRules,
+                PersonalServerInstructions = preferences.ServerInstructions,
+                ReplyLanguage = preferences.ReplyLanguage,
+                WorkbenchStorageRoot = _store.RootDirectory
+            };
         turn.PermissionRules = permissionRules;
 
         turn.Completion = Task.Run(() => ExecuteTurnAsync(seatId, turn, turnRequest, taskScope));
@@ -3103,7 +3105,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                     evidence?.UpstreamHttpStatus, evidence?.UpstreamStage);
                 return;
             }
-            if (assistantBuffer.Length == 0)
+            if (string.IsNullOrWhiteSpace(assistantBuffer.ToString()))
             {
                 if (!string.IsNullOrWhiteSpace(lastAssistant?.Content))
                 {
@@ -3134,7 +3136,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
 
             CompleteTurn(seatId, turn, "completed", string.Empty);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (turn.Token.IsCancellationRequested)
         {
             CompleteTurn(seatId, turn, "cancelled", "已取消当前轮次");
         }
@@ -3270,7 +3272,11 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 AppendItemLocked(item with { Status = itemStatus }, "item.upsert", events);
             }
 
-            if (terminalState == "failed" && !string.IsNullOrWhiteSpace(errorMessage))
+            var effectiveError = terminalState == "failed" && string.IsNullOrWhiteSpace(errorMessage)
+                ? "本轮执行异常中断。"
+                : errorMessage;
+
+            if (terminalState == "failed")
             {
                 AppendItemLocked(new WorkbenchTranscriptItemDto(
                     turn.TurnId + ":error",
@@ -3278,14 +3284,14 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                     turn.TurnId,
                     "systemNotice",
                     "failed",
-                    errorMessage,
+                    effectiveError,
                     null,
                     null,
                     0,
                     DateTimeOffset.UtcNow), "item.upsert", events);
             }
 
-            AppendReceiptLocked(seatId, turn.ClientRequestId, turn.TurnId, terminalState, errorMessage, events, failureCode, upstreamHttpStatus, upstreamStage);
+            AppendReceiptLocked(seatId, turn.ClientRequestId, turn.TurnId, terminalState, effectiveError, events, failureCode, upstreamHttpStatus, upstreamStage);
             if (_subagentDispatches.TryGetValue(turn.ClientRequestId, out var dispatch))
                 ReconcileSubagentLocked(dispatch);
             var seat = _store.FindSeat(seatId);
@@ -3301,7 +3307,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 _ => "turn.failed"
             };
             events.Add(_store.AppendEvent(seatId, turn.TurnId, string.Empty, eventType, (_, _) =>
-                WorkbenchJson.ToElement(new { state = terminalState, errorMessage, failureCode })));
+                WorkbenchJson.ToElement(new { state = terminalState, errorMessage = effectiveError, failureCode })));
             PublishEvents(events);
 
             if (string.Equals(terminalState, "completed", StringComparison.Ordinal))

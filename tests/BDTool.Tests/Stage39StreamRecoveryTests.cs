@@ -846,6 +846,300 @@ public sealed class Stage39StreamRecoveryTests : IDisposable
         Assert.False(Directory.Exists(leaseDir) && Directory.GetFiles(leaseDir).Length > 0);
     }
 
+    [Theory]
+    [InlineData("whitespaceZeroExit", 0, "\n", null, "提前结束")]
+    [InlineData("partialCrash", 1, "partial preamble", null, "exited with code 1")]
+    [InlineData("cancelledStopReason", 0, "", "cancelled", "stopReason=cancelled")]
+    public async Task Stage39_OpenCodeAcpAdapter_PrematureExitOrEmptyStop_FailsVisiblyInsteadOfSilentCompletion(
+        string scenario,
+        int exitCode,
+        string chunkText,
+        string? stopReason,
+        string expectedErrorSubstring)
+    {
+        var mockScript = Path.Combine(_projectDir, $"mock-oc-{scenario}.mjs");
+        var mockCmd = Path.Combine(_projectDir, $"mock-oc-{scenario}.cmd");
+        var scriptBody = """
+            import readline from 'node:readline';
+            if (process.argv.includes('models')) { console.log('test/model'); process.exit(0); }
+            const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+            rl.on('line', (line) => {
+              if (!line.trim()) return;
+              const msg = JSON.parse(line);
+              if (msg.method === 'initialize') {
+                console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }));
+                return;
+              }
+              if (msg.method === 'session/new') {
+                console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'ses-oc-fail-1' } }));
+                return;
+              }
+              if (msg.method === 'session/set_model') {
+                console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+                return;
+              }
+              if (msg.method === 'session/prompt') {
+                const chunk = CHUNK_JSON;
+                if (chunk) {
+                  console.log(JSON.stringify({
+                    jsonrpc: '2.0',
+                    method: 'session/update',
+                    params: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: chunk } }
+                  }));
+                }
+                const stopReason = STOP_REASON_JSON;
+                if (stopReason !== null) {
+                  console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason } }));
+                } else {
+                  console.error('opencode simulated crash tail');
+                  process.exit(EXIT_CODE);
+                }
+              }
+            });
+            """
+            .Replace("CHUNK_JSON", JsonSerializer.Serialize(chunkText), StringComparison.Ordinal)
+            .Replace("STOP_REASON_JSON", stopReason is null ? "null" : JsonSerializer.Serialize(stopReason), StringComparison.Ordinal)
+            .Replace("EXIT_CODE", exitCode.ToString(), StringComparison.Ordinal);
+        File.WriteAllText(mockScript, scriptBody);
+        File.WriteAllText(mockCmd, $"@echo off\r\nnode \"{mockScript}\" %*\r\n");
+
+        var runtime = BDToolComposition.Create(new BDToolCompositionOptions
+        {
+            ProjectPath = _projectDir,
+            DataRoot = _dataDir,
+            EditorProvider = "akio",
+            CatalogPath = RepoPaths.CatalogFile
+        });
+        var profiles = new FileModelProfileStore(_dataDir);
+        var service = new AgentWorkbenchService(
+            profiles,
+            runtime.Catalog,
+            runtime.Gateway,
+            sessionStore: new AgentSessionStore(),
+            backendOptions: new WorkbenchBackendOptions { OpenCodeExecutablePath = mockCmd });
+        using var gateway = CreateTestGateway(runtime, profiles, service);
+        await gateway.StartAsync();
+        using var http = CreateClient(gateway);
+        var token = CancellationToken.None;
+        var ws = await CreateWorkspaceAsync(http, token);
+        using var seatResp = await http.PostAsJsonAsync("/api/v1/groups",
+            new { workspaceId = ws, title = "OC Fail", provider = "opencode", instanceId = "opencode", model = "test/model" }, token);
+        seatResp.EnsureSuccessStatusCode();
+        var seatId = (await seatResp.Content.ReadFromJsonAsync<JsonElement>(token)).GetProperty("seat").GetProperty("id").GetString()!;
+
+        using var sendResp = await http.PostAsJsonAsync($"/api/v1/seats/{seatId}/messages",
+            new { clientRequestId = "req-oc-" + scenario, prompt = "run long task" }, token);
+        sendResp.EnsureSuccessStatusCode();
+
+        JsonElement history = default;
+        for (var i = 0; i < 60; i++)
+        {
+            history = await http.GetFromJsonAsync<JsonElement>($"/api/v1/seats/{seatId}/history", token);
+            if (!history.GetProperty("seat").GetProperty("running").GetBoolean()
+                && history.GetProperty("receipts").EnumerateArray().Any(r => r.GetProperty("state").GetString() is "failed" or "completed" or "cancelled"))
+            {
+                break;
+            }
+            await Task.Delay(50, token);
+        }
+
+        var receipt = history.GetProperty("receipts").EnumerateArray().Single(r => r.GetProperty("clientRequestId").GetString() == "req-oc-" + scenario);
+        Assert.Equal("failed", receipt.GetProperty("state").GetString());
+        Assert.Contains(expectedErrorSubstring, receipt.GetProperty("errorMessage").GetString() ?? string.Empty, StringComparison.Ordinal);
+        Assert.Contains(history.GetProperty("items").EnumerateArray(), item =>
+            item.GetProperty("kind").GetString() == "systemNotice"
+            && item.GetProperty("status").GetString() == "failed"
+            && (item.GetProperty("text").GetString() ?? string.Empty).Contains(expectedErrorSubstring, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Stage39_DirectLlm_InternalTaskCanceled_ReportsFailureInsteadOfCancelled()
+    {
+        var runtime = BDToolComposition.Create(new BDToolCompositionOptions
+        {
+            ProjectPath = _projectDir,
+            DataRoot = _dataDir,
+            EditorProvider = "akio",
+            CatalogPath = RepoPaths.CatalogFile
+        });
+        var profiles = new FileModelProfileStore(_dataDir);
+        var profile = profiles.SaveProfile(new ModelProfileSaveRequest
+        {
+            DisplayName = "TimeoutFixture",
+            ModelId = "worker",
+            BaseUrl = "https://mock.local/v1",
+            ProviderKind = ModelProviderKind.OpenAiCompatible,
+            ApiKey = "mock"
+        });
+        var service = new AgentWorkbenchService(
+            profiles,
+            runtime.Catalog,
+            runtime.Gateway,
+            sessionStore: new AgentSessionStore(),
+            httpMessageHandler: new StubHttpMessageHandler((_, _) => throw new TaskCanceledException("Simulated upstream request timeout.")));
+        using var gateway = CreateTestGateway(runtime, profiles, service);
+        await gateway.StartAsync();
+        using var http = CreateClient(gateway);
+        var token = CancellationToken.None;
+        var ws = await CreateWorkspaceAsync(http, token);
+        var seatId = await CreateGroupSeatAsync(http, ws, "DirectTimeout", $"agg::{profile.Id}::worker", token);
+
+        using var sendResp = await http.PostAsJsonAsync($"/api/v1/seats/{seatId}/messages",
+            new { clientRequestId = "req-direct-timeout", prompt = "long task" }, token);
+        sendResp.EnsureSuccessStatusCode();
+
+        JsonElement history = default;
+        for (var i = 0; i < 60; i++)
+        {
+            history = await http.GetFromJsonAsync<JsonElement>($"/api/v1/seats/{seatId}/history", token);
+            if (!history.GetProperty("seat").GetProperty("running").GetBoolean()
+                && history.GetProperty("receipts").EnumerateArray().Any(r => r.GetProperty("state").GetString() is "failed" or "completed" or "cancelled"))
+            {
+                break;
+            }
+            await Task.Delay(50, token);
+        }
+
+        var receipt = history.GetProperty("receipts").EnumerateArray().Single(r => r.GetProperty("clientRequestId").GetString() == "req-direct-timeout");
+        Assert.Equal("failed", receipt.GetProperty("state").GetString());
+        Assert.Contains("Simulated upstream request timeout.", receipt.GetProperty("errorMessage").GetString() ?? string.Empty, StringComparison.Ordinal);
+        Assert.Contains(history.GetProperty("items").EnumerateArray(), item =>
+            item.GetProperty("kind").GetString() == "systemNotice"
+            && item.GetProperty("status").GetString() == "failed");
+    }
+
+    [Theory]
+    [InlineData(ModelProviderKind.Anthropic)]
+    [InlineData(ModelProviderKind.Gemini)]
+    public async Task Stage39_DirectLlm_MaxToolRounds_MergesSummaryInstructionWithoutConsecutiveUserTurns(ModelProviderKind kind)
+    {
+        var notePath = Path.Combine(_projectDir, "note.txt");
+        File.WriteAllText(notePath, "verified-content");
+        var runtime = BDToolComposition.Create(new BDToolCompositionOptions
+        {
+            ProjectPath = _projectDir,
+            DataRoot = _dataDir,
+            EditorProvider = "akio",
+            CatalogPath = RepoPaths.CatalogFile
+        });
+        var profiles = new FileModelProfileStore(_dataDir);
+        var profile = profiles.SaveProfile(new ModelProfileSaveRequest
+        {
+            DisplayName = "LimitFixture",
+            ModelId = "worker",
+            BaseUrl = "https://mock.local/v1",
+            ProviderKind = kind,
+            ApiKey = "mock"
+        });
+        var capturedPayloads = new List<string>();
+        var callIndex = 0;
+        var handler = new StubHttpMessageHandler(async (req, ct) =>
+        {
+            var body = await req.Content!.ReadAsStringAsync(ct);
+            capturedPayloads.Add(body);
+            var idx = Interlocked.Increment(ref callIndex);
+            if (kind == ModelProviderKind.Anthropic)
+            {
+                if (idx == 1)
+                {
+                    return SseResponse(
+                        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n" +
+                        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"workspace__read\"}}\n\n" +
+                        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"relativePath\\\":\\\"note.txt\\\"}\"}}\n\n" +
+                        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+                        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n" +
+                        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+                }
+                return SseResponse(
+                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":20}}}\n\n" +
+                    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"总结完成。\"}}\n\n" +
+                    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n" +
+                    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+            }
+
+            if (idx == 1)
+            {
+                return SseResponse("data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"workspace__read\",\"args\":{\"relativePath\":\"note.txt\"}}}]},\"finishReason\":\"STOP\"}]}\n\n");
+            }
+            return SseResponse("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"总结完成。\"}]},\"finishReason\":\"STOP\"}]}\n\n");
+        });
+
+        var runner = new DirectLlmAgentRunner(
+            profiles,
+            new GatewayToolBridge(runtime.Catalog, runtime.Gateway),
+            httpMessageHandler: handler,
+            maxToolRounds: 1);
+        var session = new AgentSessionRecord { SessionId = "ses-limit", ProjectPath = _projectDir, ProfileId = profile.Id };
+        var assistantMsg = new AgentMessageRecord { MessageId = "msg-limit", Role = "assistant" };
+        await runner.RunTurnAsync(
+            session,
+            new AgentTurnRequest { SessionId = session.SessionId, ProjectPath = _projectDir, Prompt = "读取 note.txt" },
+            profile,
+            assistantMsg,
+            "turn-limit",
+            _ => { },
+            null,
+            CancellationToken.None);
+
+        Assert.Equal("总结完成。", assistantMsg.Content);
+        Assert.Equal(2, capturedPayloads.Count);
+        using var secondDoc = JsonDocument.Parse(capturedPayloads[1]);
+        var arrayProp = kind == ModelProviderKind.Anthropic ? "messages" : "contents";
+        var roles = secondDoc.RootElement.GetProperty(arrayProp).EnumerateArray()
+            .Select(item => item.GetProperty("role").GetString()!)
+            .ToList();
+        for (var i = 1; i < roles.Count; i++)
+        {
+            Assert.NotEqual(roles[i - 1], roles[i]);
+        }
+    }
+
+    [Fact]
+    public void Stage39_CompactMessagesInLoop_CompactsSingleTurnToolChains()
+    {
+        var chatMessages = new JsonArray
+        {
+            new JsonObject { ["role"] = "system", ["content"] = "sys" },
+            new JsonObject { ["role"] = "user", ["content"] = "initial goal" }
+        };
+        for (var i = 0; i < 6; i++)
+        {
+            chatMessages.Add(new JsonObject
+            {
+                ["role"] = "assistant",
+                ["content"] = null,
+                ["tool_calls"] = new JsonArray { new JsonObject { ["id"] = $"call_{i}", ["type"] = "function" } }
+            });
+            chatMessages.Add(new JsonObject
+            {
+                ["role"] = "tool",
+                ["tool_call_id"] = $"call_{i}",
+                ["content"] = $"result_{i}"
+            });
+        }
+
+        Assert.True(DirectLlmAgentRunner.CompactMessagesInLoop(chatMessages, "openai_chat"));
+        Assert.True(chatMessages.Count < 14);
+        Assert.Equal("user", chatMessages[1]!["role"]!.GetValue<string>());
+        Assert.Equal("assistant", chatMessages[2]!["role"]!.GetValue<string>());
+
+        var responsesItems = new JsonArray
+        {
+            new JsonObject { ["role"] = "user", ["content"] = "initial goal" }
+        };
+        for (var i = 0; i < 6; i++)
+        {
+            responsesItems.Add(new JsonObject { ["type"] = "function_call", ["call_id"] = $"fc_{i}", ["name"] = "workspace__read" });
+            responsesItems.Add(new JsonObject { ["type"] = "function_call_output", ["call_id"] = $"fc_{i}", ["output"] = $"out_{i}" });
+        }
+
+        Assert.True(DirectLlmAgentRunner.CompactMessagesInLoop(responsesItems, "openai_responses"));
+        Assert.True(responsesItems.Count < 13);
+        Assert.Equal("user", responsesItems[0]!["role"]!.GetValue<string>());
+        Assert.Equal("function_call", responsesItems[1]!["type"]!.GetValue<string>());
+    }
+
     private WorkbenchLoopbackGateway CreateTestGateway(BDToolRuntime runtime, FileModelProfileStore profiles, AgentWorkbenchService service)
     {
         WorkbenchWorkspaceServices ServicesFactory(string projectPath, string? providerId) => new()

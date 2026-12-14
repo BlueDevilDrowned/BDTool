@@ -590,6 +590,49 @@ public sealed class Stage40McpAndSkillTests : IDisposable
         Assert.Contains("Personal instruction: explain trade-offs.", generalPrompt, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void ReplyLanguagePolicy_DefaultsToSimplifiedChinese_AndPropagatesAcrossPromptsAndMcp()
+    {
+        var projectDir = Path.Combine(_rootDir, "reply-lang-project");
+        var storageDir = Path.Combine(_rootDir, "reply-lang-storage");
+        Directory.CreateDirectory(projectDir);
+        Directory.CreateDirectory(storageDir);
+
+        var store = new WorkbenchWorkspaceStore(storageDir);
+        Assert.Equal("zh-CN", store.ReadPreferences().ReplyLanguage);
+
+        var profile = new ModelProfile { Id = "p1", ModelId = "gpt-5.2" };
+        var zhPrompt = DirectLlmAgentRunner.BuildSystemPrompt(profile, new AgentTurnRequest { ProjectPath = projectDir });
+        Assert.Contains("Simplified Chinese (简体中文)", zhPrompt, StringComparison.Ordinal);
+
+        var zhRestricted = DirectLlmAgentRunner.BuildRestrictedSystemPrompt(profile, new AgentTurnRequest { ProjectPath = projectDir });
+        Assert.Contains("Simplified Chinese (简体中文)", zhRestricted, StringComparison.Ordinal);
+
+        var autoPrompt = DirectLlmAgentRunner.BuildSystemPrompt(profile, new AgentTurnRequest { ProjectPath = projectDir, ReplyLanguage = "auto" });
+        Assert.DoesNotContain("Response Language Policy:", autoPrompt, StringComparison.Ordinal);
+
+        var enRestricted = DirectLlmAgentRunner.BuildRestrictedSystemPrompt(profile, new AgentTurnRequest { ProjectPath = projectDir, ReplyLanguage = "en" });
+        Assert.Contains("reports in English", enRestricted, StringComparison.Ordinal);
+
+        var cliZh = CliAgentLocator.BuildPromptWithAssets(new AgentTurnRequest { Prompt = "Check scene", ReplyLanguage = "zh-CN" });
+        Assert.Contains("[Response Language Policy]", cliZh, StringComparison.Ordinal);
+        Assert.Contains("Simplified Chinese (简体中文)", cliZh, StringComparison.Ordinal);
+
+        var cliAuto = CliAgentLocator.BuildPromptWithAssets(new AgentTurnRequest { Prompt = "Check scene", ReplyLanguage = "auto" });
+        Assert.Equal("Check scene", cliAuto);
+
+        var cliCompact = CliAgentLocator.BuildPromptWithAssets(new AgentTurnRequest { Prompt = "/compact", ReplyLanguage = "zh-CN" });
+        Assert.Equal("/compact", cliCompact);
+
+        var defaultMcpInstructions = McpServerHost.BuildServerInstructions(projectDir, hasSubagents: false, workbenchStorageRoot: storageDir);
+        Assert.Contains("Simplified Chinese (简体中文)", defaultMcpInstructions, StringComparison.Ordinal);
+
+        store.UpdatePreferences(JsonSerializer.SerializeToElement(new { replyLanguage = "auto" }));
+        Assert.Equal("auto", new WorkbenchWorkspaceStore(storageDir).ReadPreferences().ReplyLanguage);
+        var autoMcpInstructions = McpServerHost.BuildServerInstructions(projectDir, hasSubagents: false, workbenchStorageRoot: storageDir);
+        Assert.DoesNotContain("Response Language Policy:", autoMcpInstructions, StringComparison.Ordinal);
+    }
+
     #endregion
 
     #region 3. Progress Heartbeat & Cancellation Propagation

@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using BDTool.Contracts.Workbench;
 using BDTool.Core;
+using BDTool.Core.Settings;
 using BDTool.Core.Workspace;
 
 namespace BDTool.Orchestration.Workbench;
@@ -176,6 +177,11 @@ public sealed class WorkbenchWorkspaceStore
                 {
                     next = next with { ServerInstructions = string.Empty };
                 }
+            }
+
+            if (patch.TryGetProperty("replyLanguage", out var rl) && rl.ValueKind == JsonValueKind.String)
+            {
+                next = next with { ReplyLanguage = ReplyLanguagePolicy.Normalize(rl.GetString()) };
             }
 
             if (patch.TryGetProperty("shortcuts", out var sc) && sc.ValueKind == JsonValueKind.Object)
@@ -1240,6 +1246,7 @@ public sealed class WorkbenchWorkspaceStore
                     WindowResolution = NormalizeWindowResolution(doc.Preferences.WindowResolution),
                     FormationPolicy = NormalizeFormationPolicy(doc.Preferences.FormationPolicy),
                     ServerInstructions = doc.Preferences.ServerInstructions ?? string.Empty,
+                    ReplyLanguage = ReplyLanguagePolicy.Normalize(doc.Preferences.ReplyLanguage),
                     Shortcuts = doc.Preferences.Shortcuts is { Count: > 0 }
                         ? new Dictionary<string, string>(doc.Preferences.Shortcuts, StringComparer.Ordinal)
                         : new Dictionary<string, string>(DefaultShortcuts, StringComparer.Ordinal)
@@ -1285,7 +1292,8 @@ public sealed class WorkbenchWorkspaceStore
         70,
         true,
         "ask",
-        string.Empty);
+        string.Empty,
+        ReplyLanguagePolicy.Default);
 
     private static string NormalizeFormationPolicy(string? value)
     {

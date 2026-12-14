@@ -257,7 +257,7 @@ public sealed class ExternalMcpStdioBridge : IDisposable
                 ResultJson = contentJson
             };
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             record.Status = "cancelled";
             record.ErrorCode = "CANCELLED";

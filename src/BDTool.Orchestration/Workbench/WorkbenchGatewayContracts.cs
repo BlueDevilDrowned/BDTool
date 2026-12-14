@@ -181,7 +181,8 @@ public sealed record WorkbenchPreferencesDto(
     int SoundVolume = 70,
     bool DesktopNotifications = true,
     string FormationPolicy = "ask",
-    string ServerInstructions = "");
+    string ServerInstructions = "",
+    string ReplyLanguage = "zh-CN");
 
 public sealed record WorkbenchBootstrapResponseDto(
     string ProtocolVersion,

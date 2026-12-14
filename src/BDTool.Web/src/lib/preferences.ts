@@ -32,6 +32,7 @@ export const defaultPreferences: WorkbenchPreferences = {
   windowResolution: defaultWindowResolution,
   soundEnabled: true, completionSound: true, attentionSound: true, soundVolume: 70, desktopNotifications: true,
   formationPolicy: 'ask',
+  replyLanguage: 'zh-CN',
 }
 
 export function mergePreferencePatch(base: WorkbenchPreferences, patch?: Partial<WorkbenchPreferences>): WorkbenchPreferences

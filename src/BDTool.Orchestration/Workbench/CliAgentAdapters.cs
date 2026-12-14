@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using BDTool.Contracts.Workbench;
+using BDTool.Core.Settings;
 
 namespace BDTool.Orchestration.Workbench;
 
@@ -229,6 +230,13 @@ public static class CliAgentLocator
                     sb.AppendLine("```");
                 }
             }
+        }
+
+        var languageDirective = ReplyLanguagePolicy.BuildDirective(request.ReplyLanguage);
+        if (!string.IsNullOrWhiteSpace(languageDirective)
+            && !string.Equals(request.Prompt?.Trim(), "/compact", StringComparison.Ordinal))
+        {
+            sb.Append("\n\n[Response Language Policy]\n").Append(languageDirective);
         }
 
         return sb.ToString().Trim();
@@ -715,7 +723,7 @@ public sealed class CodexAppServerAdapter
 
             await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
             await stderrTask.ConfigureAwait(false);
-            if (process.ExitCode != 0 && string.IsNullOrEmpty(assistantMessage.Content))
+            if (process.ExitCode != 0 && string.IsNullOrWhiteSpace(assistantMessage.Content))
             {
                 var err = stderrBuffer.ToString().Trim();
                 throw new InvalidOperationException(
@@ -724,7 +732,7 @@ public sealed class CodexAppServerAdapter
                         : err);
             }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             try
             {

@@ -568,7 +568,7 @@ public sealed class GatewayToolBridge
             else
                 result = await _gateway.ExecuteAsync(request, activity, cancellationToken).ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             record.Status = "cancelled";
             record.ErrorCode = "CANCELLED";

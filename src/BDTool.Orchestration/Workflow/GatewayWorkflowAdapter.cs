@@ -602,6 +602,7 @@ internal static class WorkflowHostBridge
 
             var prompt = BuildStepPrompt(request);
             var turnId = "wf-turn-" + Guid.NewGuid().ToString("N")[..10];
+            var preferences = host.WorkspaceStore.ReadPreferences();
             var turnRequest = new AgentTurnRequest
             {
                 TurnId = turnId,
@@ -616,7 +617,8 @@ internal static class WorkflowHostBridge
                 ActiveProviderId = services.ActiveProviderId,
                 WorkflowPluginEnabled = false,
                 RolePresetId = request.Step.RolePresetId ?? seat?.RolePresetId ?? string.Empty,
-                PersonalServerInstructions = host.WorkspaceStore.ReadPreferences().ServerInstructions,
+                PersonalServerInstructions = preferences.ServerInstructions,
+                ReplyLanguage = preferences.ReplyLanguage,
                 WorkbenchStorageRoot = host.WorkspaceStore.RootDirectory
             };
 

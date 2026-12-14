@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using BDTool.Contracts.Workbench;
+using BDTool.Core.Settings;
 
 namespace BDTool.Orchestration.Workbench;
 
@@ -122,7 +123,7 @@ public sealed class OpenCodeAcpAdapter
             {
             }
 
-            var mcpServers = BuildMcpServersNode(mcpDll, effectiveProjectPath, providerId, bridge);
+            var mcpServers = BuildMcpServersNode(mcpDll, effectiveProjectPath, providerId, bridge, request);
 
             if (!string.IsNullOrWhiteSpace(session.ExternalThreadId))
             {
@@ -229,6 +230,7 @@ public sealed class OpenCodeAcpAdapter
                 cancellationToken).ConfigureAwait(false);
 
             var promptCompleted = false;
+            string? promptStopReason = null;
             while (!promptCompleted)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -275,6 +277,13 @@ public sealed class OpenCodeAcpAdapter
 
                             if (root.TryGetProperty("result", out var resultEl) && resultEl.ValueKind == JsonValueKind.Object)
                             {
+                                if (resultEl.TryGetProperty("error", out var resultErr) && resultErr.ValueKind != JsonValueKind.Null)
+                                {
+                                    throw new InvalidOperationException(ExtractJsonRpcError(resultErr));
+                                }
+
+                                promptStopReason = GetString(resultEl, "stopReason")
+                                    ?? GetString(resultEl, "stop_reason");
                                 ApplyPromptResultUsage(session, turnId, assistantMessage, resultEl, onEvent);
                             }
 
@@ -331,17 +340,27 @@ public sealed class OpenCodeAcpAdapter
             {
                 await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
                 await stderrTask.ConfigureAwait(false);
-                if (process.ExitCode != 0 && string.IsNullOrEmpty(assistantMessage.Content))
-                {
-                    var err = stderrBuffer.ToString().Trim();
-                    throw new InvalidOperationException(
-                        string.IsNullOrEmpty(err)
-                            ? $"opencode acp exited with code {process.ExitCode}."
-                            : err);
-                }
+                var err = ReadStderrTail(stderrBuffer);
+                throw new InvalidOperationException(
+                    process.ExitCode != 0
+                        ? (string.IsNullOrEmpty(err)
+                            ? $"opencode acp exited with code {process.ExitCode} before completing the turn."
+                            : $"opencode acp exited with code {process.ExitCode}: {err}")
+                        : (string.IsNullOrEmpty(err)
+                            ? "opencode acp 在完成本轮响应前提前结束（未收到 session/prompt 结束响应）。"
+                            : $"opencode acp 在完成本轮响应前提前结束：{err}"));
+            }
+
+            if (string.IsNullOrWhiteSpace(assistantMessage.Content))
+            {
+                await Task.WhenAny(stderrTask, Task.Delay(150, cancellationToken)).ConfigureAwait(false);
+                var err = ReadStderrTail(stderrBuffer);
+                var reasonLabel = string.IsNullOrWhiteSpace(promptStopReason) ? "unknown" : promptStopReason;
+                var detail = string.IsNullOrEmpty(err) ? string.Empty : $"：{err}";
+                throw new InvalidOperationException($"OpenCode ACP 未返回有效回复（stopReason={reasonLabel}）{detail}");
             }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             await TrySendCancelAsync(process, activeSessionId).ConfigureAwait(false);
             CliAgentLocator.TryKillProcessTree(process);
@@ -570,7 +589,7 @@ public sealed class OpenCodeAcpAdapter
 
             if (process.ExitCode != 0)
             {
-                var err = stderrBuffer.ToString().Trim();
+                var err = ReadStderrTail(stderrBuffer);
                 throw new InvalidOperationException(
                     string.IsNullOrEmpty(err)
                         ? $"opencode acp compact exited with code {process.ExitCode}."
@@ -579,7 +598,7 @@ public sealed class OpenCodeAcpAdapter
 
             return "已完成原生上下文压缩";
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             await TrySendCancelAsync(process, activeSessionId).ConfigureAwait(false);
             CliAgentLocator.TryKillProcessTree(process);
@@ -617,27 +636,47 @@ public sealed class OpenCodeAcpAdapter
             cancellationToken).ConfigureAwait(false);
     }
 
-    private static JsonArray BuildMcpServersNode(string mcpDll, string projectPath, string providerId, WorkbenchSubagentChannel? bridge) =>
-    [
-        new JsonObject
+    private static JsonArray BuildMcpServersNode(
+        string mcpDll,
+        string projectPath,
+        string providerId,
+        WorkbenchSubagentChannel? bridge,
+        AgentTurnRequest? request = null)
+    {
+        var env = new JsonArray
         {
-            ["name"] = "bdtool-mcp",
-            ["command"] = "dotnet",
-            ["args"] = new JsonArray
-            {
-                mcpDll,
-                "serve",
-                "--project",
-                projectPath,
-                "--editor-provider",
-                providerId
-            },
-            ["env"] = bridge is null ? new JsonArray() : new JsonArray(
-                new JsonObject { ["name"] = WorkbenchSubagentChannel.PortVariable, ["value"] = bridge.Port.ToString(System.Globalization.CultureInfo.InvariantCulture) },
-                new JsonObject { ["name"] = WorkbenchSubagentChannel.KeyFileVariable, ["value"] = bridge.KeyFile },
-                new JsonObject { ["name"] = WorkbenchSubagentChannel.WorkflowToolsVariable, ["value"] = bridge.WorkflowToolsEnabled ? "1" : "0" })
+            new JsonObject { ["name"] = "BDTOOL_REPLY_LANGUAGE", ["value"] = ReplyLanguagePolicy.Normalize(request?.ReplyLanguage) }
+        };
+        if (!string.IsNullOrWhiteSpace(request?.WorkbenchStorageRoot))
+        {
+            env.Add(new JsonObject { ["name"] = "BDTOOL_WORKBENCH_STORAGE", ["value"] = request.WorkbenchStorageRoot });
         }
-    ];
+        if (bridge is not null)
+        {
+            env.Add(new JsonObject { ["name"] = WorkbenchSubagentChannel.PortVariable, ["value"] = bridge.Port.ToString(System.Globalization.CultureInfo.InvariantCulture) });
+            env.Add(new JsonObject { ["name"] = WorkbenchSubagentChannel.KeyFileVariable, ["value"] = bridge.KeyFile });
+            env.Add(new JsonObject { ["name"] = WorkbenchSubagentChannel.WorkflowToolsVariable, ["value"] = bridge.WorkflowToolsEnabled ? "1" : "0" });
+        }
+
+        return
+        [
+            new JsonObject
+            {
+                ["name"] = "bdtool-mcp",
+                ["command"] = "dotnet",
+                ["args"] = new JsonArray
+                {
+                    mcpDll,
+                    "serve",
+                    "--project",
+                    projectPath,
+                    "--editor-provider",
+                    providerId
+                },
+                ["env"] = env
+            }
+        ];
+    }
 
     private static void HandleSessionUpdate(
         string sessionId,
@@ -1450,8 +1489,17 @@ public sealed class OpenCodeAcpAdapter
         return GetString(errProp, "message") ?? errProp.GetRawText();
     }
 
+    private static string ReadStderrTail(StringBuilder buffer)
+    {
+        lock (buffer)
+        {
+            return buffer.ToString().Trim();
+        }
+    }
+
     private static async Task DrainStderrAsync(StreamReader stderr, StringBuilder buffer)
     {
+        const int maxBufferedChars = 8192;
         try
         {
             while (true)
@@ -1462,9 +1510,13 @@ public sealed class OpenCodeAcpAdapter
                     break;
                 }
 
-                if (buffer.Length < 4096)
+                lock (buffer)
                 {
                     buffer.AppendLine(line);
+                    if (buffer.Length > maxBufferedChars)
+                    {
+                        buffer.Remove(0, buffer.Length - maxBufferedChars);
+                    }
                 }
             }
         }

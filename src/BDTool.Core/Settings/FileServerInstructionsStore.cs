@@ -201,6 +201,19 @@ public sealed class FileServerInstructionsStore
     /// <summary>只读读取工作台 topology.json 中的个人偏好 ServerInstructions；缺失或损坏时返回 null。</summary>
     public static string? TryReadPersonalInstructions(string? storageRoot = null)
     {
+        var text = TryReadPersonalPreferenceString(storageRoot, "serverInstructions")?.Trim();
+        return string.IsNullOrWhiteSpace(text) ? null : text;
+    }
+
+    /// <summary>只读读取工作台 topology.json 中的默认汇报语言偏好；缺失或损坏时返回 null。</summary>
+    public static string? TryReadPersonalReplyLanguage(string? storageRoot = null)
+    {
+        var text = TryReadPersonalPreferenceString(storageRoot, "replyLanguage")?.Trim();
+        return string.IsNullOrWhiteSpace(text) ? null : ReplyLanguagePolicy.Normalize(text);
+    }
+
+    private static string? TryReadPersonalPreferenceString(string? storageRoot, string propertyName)
+    {
         try
         {
             var workbenchDir = BDToolDataPaths.ResolveWorkbenchDirectory(storageRoot);
@@ -230,14 +243,13 @@ public sealed class FileServerInstructionsStore
             if (doc.RootElement.ValueKind != JsonValueKind.Object
                 || !doc.RootElement.TryGetProperty("preferences", out var prefs)
                 || prefs.ValueKind != JsonValueKind.Object
-                || !prefs.TryGetProperty("serverInstructions", out var si)
-                || si.ValueKind != JsonValueKind.String)
+                || !prefs.TryGetProperty(propertyName, out var prop)
+                || prop.ValueKind != JsonValueKind.String)
             {
                 return null;
             }
 
-            var text = si.GetString()?.Trim();
-            return string.IsNullOrWhiteSpace(text) ? null : text;
+            return prop.GetString();
         }
         catch
         {

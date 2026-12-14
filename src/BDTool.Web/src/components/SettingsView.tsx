@@ -326,6 +326,13 @@ function General({ workbench, theme, workspaceId, workspaceName }: { workbench: 
           <option value="off">单兵模式</option>
         </StyledSelect>
       </label>
+      <label className="settings-row"><span><strong>默认汇报语言</strong><small>统一约束主对话、子智能体、工作流与 OpenCode 的汇报语言</small></span>
+        <StyledSelect aria-label="默认汇报语言" value={preferences.replyLanguage ?? 'zh-CN'} onChange={(next) => workbench.setPreferences({ replyLanguage: next as WorkbenchPreferences['replyLanguage'] })}>
+          <option value="zh-CN">简体中文（默认）</option>
+          <option value="auto">跟随提问语言</option>
+          <option value="en">English</option>
+        </StyledSelect>
+      </label>
       <label className="settings-row"><span><strong>默认折叠过程步骤</strong><small>回答结束时收起思考与工具调用</small></span>
         <input className="settings-switch" type="checkbox" role="switch" aria-label="默认折叠过程步骤" checked={preferences.collapseStepsByDefault}
           onChange={(event) => workbench.setPreferences({ collapseStepsByDefault: event.target.checked })} />

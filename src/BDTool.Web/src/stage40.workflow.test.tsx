@@ -383,6 +383,11 @@ describe('Stage 40 workflow & two-level ServerInstructions', () => {
     fireEvent.change(teamBox, { target: { value: '# Updated Team Instructions' } })
     fireEvent.click(screen.getByRole('button', { name: '保存团队指令' }))
     await waitFor(() => expect(saveServerInstructions).toHaveBeenCalledWith(workspace.id, '# Updated Team Instructions'))
+
+    const replyLangSelect = screen.getByRole('combobox', { name: '默认汇报语言' }) as HTMLSelectElement
+    expect(replyLangSelect.value).toBe('zh-CN')
+    fireEvent.change(replyLangSelect, { target: { value: 'auto' } })
+    await waitFor(() => expect(savePreferences).toHaveBeenCalledWith({ replyLanguage: 'auto' }))
   })
 
   it('anchors ConversationWorkers at the far right of workspace-tools and keeps it mutually exclusive with context popover', async () => {

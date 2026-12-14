@@ -15,7 +15,9 @@ namespace BDTool.Orchestration.Workbench;
 /// </summary>
 public sealed partial class DirectLlmAgentRunner
 {
-    private const int DefaultMaxToolRounds = 24;
+    private const int DefaultMaxToolRounds = 64;
+    private static readonly TimeSpan RequestHeaderTimeout = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan StreamIdleTimeout = TimeSpan.FromMinutes(5);
     internal const string ListSeatsTool = "subagent__list_seats";
     internal const string CollapseSeatTool = "subagent__collapse_seat";
     internal static bool IsSeatTool(string name) => name is ListSeatsTool or CollapseSeatTool;
@@ -66,13 +68,13 @@ public sealed partial class DirectLlmAgentRunner
     {
         _profileStore = profileStore ?? throw new ArgumentNullException(nameof(profileStore));
         _toolBridge = toolBridge ?? throw new ArgumentNullException(nameof(toolBridge));
-        _maxToolRounds = Math.Clamp(maxToolRounds, 1, 64);
+        _maxToolRounds = Math.Clamp(maxToolRounds, 1, 200);
         _dispatchSubagentAsync = dispatchSubagentAsync;
         _externalMcpBridge = externalMcpBridge;
 
         _httpClient = httpMessageHandler is not null
-            ? new HttpClient(httpMessageHandler, disposeHandler: false) { Timeout = TimeSpan.FromMinutes(10) }
-            : new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+            ? new HttpClient(httpMessageHandler, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan }
+            : new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
     }
 
     internal static IDisposable BeginSubagentScope(Func<string, string, string?, CancellationToken, Task<string>> dispatcher)
@@ -160,7 +162,7 @@ public sealed partial class DirectLlmAgentRunner
                 throw new InvalidOperationException("TASK_SCOPE_DENIED: 受限派发不接受附加上下文。");
         }
         var systemPrompt = restricted
-            ? profile.SystemPrompt + "\nUse only the available tools. Read and fingerprint exact files in readScope. workspace__apply may write exact files in writeScope with permission and a lease. No nested delegation."
+            ? BuildRestrictedSystemPrompt(profile, request)
             : BuildSystemPrompt(profile, request, HasSubagentSupport());
         var permissionMode = request.PermissionMode;
         var traceId = string.IsNullOrWhiteSpace(turnId) ? Guid.NewGuid().ToString("N") : turnId;
@@ -245,7 +247,7 @@ public sealed partial class DirectLlmAgentRunner
                 throw new InvalidOperationException("模型未返回有效的文本回复（可能由于流式响应提前中断、安全过滤或工具轮次超限）。");
             }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
         }
@@ -318,11 +320,7 @@ public sealed partial class DirectLlmAgentRunner
             var allowTools = round < _maxToolRounds;
             if (!allowTools)
             {
-                messages.Add(new JsonObject
-                {
-                    ["role"] = "user",
-                    ["content"] = ToolLimitSummaryInstruction
-                });
+                AppendToolLimitSummaryMessage(messages, "openai_chat");
             }
 
             var toolsSchemaTokens = 0;
@@ -617,11 +615,7 @@ public sealed partial class DirectLlmAgentRunner
             var allowTools = round < _maxToolRounds;
             if (!allowTools)
             {
-                inputItems.Add(new JsonObject
-                {
-                    ["role"] = "user",
-                    ["content"] = ToolLimitSummaryInstruction
-                });
+                AppendToolLimitSummaryMessage(inputItems, "openai_responses");
             }
 
             var toolsSchemaTokens = 0;
@@ -1003,11 +997,7 @@ public sealed partial class DirectLlmAgentRunner
             var allowTools = round < _maxToolRounds;
             if (!allowTools)
             {
-                messages.Add(new JsonObject
-                {
-                    ["role"] = "user",
-                    ["content"] = ToolLimitSummaryInstruction
-                });
+                AppendToolLimitSummaryMessage(messages, "anthropic");
             }
 
             var toolsSchemaTokens = 0;
@@ -1355,14 +1345,7 @@ public sealed partial class DirectLlmAgentRunner
             var allowTools = round < _maxToolRounds;
             if (!allowTools)
             {
-                contents.Add(new JsonObject
-                {
-                    ["role"] = "user",
-                    ["parts"] = new JsonArray
-                    {
-                        new JsonObject { ["text"] = ToolLimitSummaryInstruction }
-                    }
-                });
+                AppendToolLimitSummaryMessage(contents, "gemini");
             }
 
             var toolsSchemaTokens = 0;
@@ -2003,10 +1986,23 @@ public sealed partial class DirectLlmAgentRunner
         {
             using var httpRequest = requestFactory();
             if (progress is not null) progress.Requests++;
-            var response = await _httpClient.SendAsync(
-                httpRequest,
-                HttpCompletionOption.ResponseHeadersRead,
-                cancellationToken).ConfigureAwait(false);
+            using var headerTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            headerTimeoutCts.CancelAfter(RequestHeaderTimeout);
+            HttpResponseMessage response;
+            try
+            {
+                response = await _httpClient.SendAsync(
+                    httpRequest,
+                    HttpCompletionOption.ResponseHeadersRead,
+                    headerTimeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested && headerTimeoutCts.IsCancellationRequested)
+            {
+                var message = $"模型服务响应超时（等待响应头超过 {RequestHeaderTimeout.TotalSeconds:0}s）。";
+                throw progress is not null
+                    ? progress.StreamFailure(message, ex)
+                    : new TimeoutException(message, ex);
+            }
 
             if (progress != null) progress.Status = (int)response.StatusCode;
             if (response.IsSuccessStatusCode)
@@ -2019,7 +2015,7 @@ public sealed partial class DirectLlmAgentRunner
             string body = string.Empty;
             try
             {
-                body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                body = await response.Content.ReadAsStringAsync(headerTimeoutCts.Token).ConfigureAwait(false);
                 if (progress is not null && statusCode is 429 or >= 500 and < 600)
                 {
                     using var doc = JsonDocument.Parse(body);
@@ -2084,9 +2080,11 @@ public sealed partial class DirectLlmAgentRunner
         CancellationToken cancellationToken,
         ProviderProgress? progress = null)
     {
+        using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        idleCts.CancelAfter(StreamIdleTimeout);
         try
         {
-            await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+            await using var stream = await response.Content.ReadAsStreamAsync(idleCts.Token).ConfigureAwait(false);
             using var reader = new StreamReader(stream, Encoding.UTF8);
 
             var currentEvent = string.Empty;
@@ -2095,7 +2093,8 @@ public sealed partial class DirectLlmAgentRunner
             while (true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+                idleCts.CancelAfter(StreamIdleTimeout);
+                var line = await reader.ReadLineAsync(idleCts.Token).ConfigureAwait(false);
                 if (line is null)
                 {
                     FlushEvent(currentEvent, dataLines, onEventData);
@@ -2130,6 +2129,13 @@ public sealed partial class DirectLlmAgentRunner
                     dataLines.Add(payload);
                 }
             }
+        }
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested && idleCts.IsCancellationRequested)
+        {
+            var message = $"模型流式响应空闲超时（超过 {StreamIdleTimeout.TotalSeconds:0}s 未收到新数据）。";
+            throw progress is not null
+                ? progress.StreamFailure(message, ex)
+                : new TimeoutException(message, ex);
         }
         catch (Exception ex) when (ex is IOException or HttpRequestException && progress?.Status is not null && !cancellationToken.IsCancellationRequested)
         {
@@ -2351,6 +2357,31 @@ public sealed partial class DirectLlmAgentRunner
                 sb.AppendLine("Server Instructions:");
                 sb.AppendLine(mergedServerInstructions);
             }
+        }
+
+        var languageDirective = ReplyLanguagePolicy.BuildDirective(request.ReplyLanguage);
+        if (!string.IsNullOrWhiteSpace(languageDirective))
+        {
+            sb.AppendLine();
+            sb.AppendLine(languageDirective);
+        }
+
+        return sb.ToString().Trim();
+    }
+
+    internal static string BuildRestrictedSystemPrompt(ModelProfile profile, AgentTurnRequest request)
+    {
+        var sb = new StringBuilder();
+        if (!string.IsNullOrWhiteSpace(profile.SystemPrompt))
+        {
+            sb.AppendLine(profile.SystemPrompt.Trim());
+        }
+        sb.Append("Use only the available tools. Read and fingerprint exact files in readScope. workspace__apply may write exact files in writeScope with permission and a lease. No nested delegation.");
+        var languageDirective = ReplyLanguagePolicy.BuildDirective(request.ReplyLanguage);
+        if (!string.IsNullOrWhiteSpace(languageDirective))
+        {
+            sb.AppendLine();
+            sb.Append(languageDirective);
         }
 
         return sb.ToString().Trim();
@@ -3324,7 +3355,7 @@ public sealed partial class DirectLlmAgentRunner
                 IsError = isError
             };
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             record.Status = "cancelled";
             record.ErrorCode = "CANCELLED";
@@ -3726,6 +3757,59 @@ public sealed partial class DirectLlmAgentRunner
 
         throw new InvalidOperationException(
             $"{providerLabel} 返回了空响应（未包含正文或工具调用）。");
+    }
+
+    private static void AppendToolLimitSummaryMessage(JsonArray messages, string providerFormat)
+    {
+        if (messages.Count > 0
+            && messages[^1] is JsonObject lastObj
+            && string.Equals(GetJsonString(lastObj, "role"), "user", StringComparison.OrdinalIgnoreCase))
+        {
+            if (providerFormat == "gemini"
+                && lastObj.TryGetPropertyValue("parts", out var partsNode)
+                && partsNode is JsonArray partsArr)
+            {
+                partsArr.Add(new JsonObject { ["text"] = ToolLimitSummaryInstruction });
+                return;
+            }
+
+            if (lastObj.TryGetPropertyValue("content", out var contentNode))
+            {
+                if (contentNode is JsonArray contentArr)
+                {
+                    contentArr.Add(new JsonObject
+                    {
+                        ["type"] = providerFormat == "openai_responses" ? "input_text" : "text",
+                        ["text"] = ToolLimitSummaryInstruction
+                    });
+                    return;
+                }
+
+                if (contentNode is JsonValue val && val.TryGetValue<string>(out var existingText))
+                {
+                    lastObj["content"] = string.IsNullOrWhiteSpace(existingText)
+                        ? ToolLimitSummaryInstruction
+                        : existingText + "\n\n" + ToolLimitSummaryInstruction;
+                    return;
+                }
+            }
+        }
+
+        if (providerFormat == "gemini")
+        {
+            messages.Add(new JsonObject
+            {
+                ["role"] = "user",
+                ["parts"] = new JsonArray { new JsonObject { ["text"] = ToolLimitSummaryInstruction } }
+            });
+            return;
+        }
+
+        messages.Add(new JsonObject
+        {
+            ["role"] = "user",
+            ["content"] = ToolLimitSummaryInstruction
+        });
     }
 
     private static PendingToolCall GetOrCreatePending(

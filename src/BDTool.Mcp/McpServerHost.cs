@@ -29,6 +29,7 @@ internal sealed class McpServerHostTestOptions
     public McpInstanceFingerprint? InstanceFingerprint { get; init; }
     public TimeSpan? ProgressHeartbeatInterval { get; init; }
     public string? PersonalServerInstructionsOverride { get; init; }
+    public string? ReplyLanguageOverride { get; init; }
     public string? WorkbenchStorageRoot { get; init; }
     public bool? SupportsReceiptReadback { get; init; }
 }
@@ -137,7 +138,8 @@ internal static class McpServerHost
             subagents is not null,
             command.ToolSearch,
             testOptions?.WorkbenchStorageRoot,
-            testOptions?.PersonalServerInstructionsOverride);
+            testOptions?.PersonalServerInstructionsOverride,
+            testOptions?.ReplyLanguageOverride);
 
         var serverOptions = new McpServerOptions();
         ConfigureServerOptionsCore(
@@ -291,7 +293,8 @@ internal static class McpServerHost
         bool hasSubagents,
         bool toolSearch = false,
         string? workbenchStorageRoot = null,
-        string? personalInstructionsOverride = null)
+        string? personalInstructionsOverride = null,
+        string? replyLanguageOverride = null)
     {
         string baseInstructions;
         if (hasSubagents)
@@ -312,9 +315,26 @@ internal static class McpServerHost
             ? (string.IsNullOrWhiteSpace(personalInstructionsOverride) ? null : personalInstructionsOverride.Trim())
             : FileServerInstructionsStore.TryReadPersonalInstructions(workbenchStorageRoot);
         var custom = FileServerInstructionsStore.Merge(team, personal);
-        return string.IsNullOrWhiteSpace(custom)
-            ? baseInstructions
-            : baseInstructions + "\n\n" + custom;
+
+        var effectiveReplyLanguage = !string.IsNullOrWhiteSpace(replyLanguageOverride)
+            ? replyLanguageOverride
+            : (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("BDTOOL_REPLY_LANGUAGE"))
+                ? Environment.GetEnvironmentVariable("BDTOOL_REPLY_LANGUAGE")
+                : FileServerInstructionsStore.TryReadPersonalReplyLanguage(workbenchStorageRoot));
+        var languageDirective = ReplyLanguagePolicy.BuildDirective(effectiveReplyLanguage);
+
+        var sections = new List<string>(3) { baseInstructions };
+        if (!string.IsNullOrWhiteSpace(custom))
+        {
+            sections.Add(custom);
+        }
+
+        if (!string.IsNullOrWhiteSpace(languageDirective))
+        {
+            sections.Add(languageDirective);
+        }
+
+        return string.Join("\n\n", sections);
     }
 
     private static string ResolveHolderId(McpCommandLineOptions command) =>
