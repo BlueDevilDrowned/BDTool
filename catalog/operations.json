@@ -1123,7 +1123,7 @@
           }
         }
       },
-      "timeoutSeconds": 30,
+      "timeoutSeconds": 45,
       "artifacts": [],
       "implemented": true,
       "milestone": "M8.2",
@@ -4075,7 +4075,7 @@
       "implemented": true,
       "milestone": "M1",
       "availability": "available",
-      "notes": "空或全空白 query 返回 INVALID_ARGUMENT；支持可选 relativePath 限定搜索起始子目录（不存在返回 NOT_FOUND）；排除 .git/.bdtool/bin/obj/Library/Temp/Logs/UserSettings/node_modules/.vs；maxResults 先收敛到 Provider 上限，匹配最多收集有效 maxResults+1 条并继续统计 skipped，超过上限时 truncated=true；打开候选前整链复检 reparse（计入 skippedSymlink）；排序先按路径序再按 Ordinal 兜底。输入不含 projectPath，项目边界由 --project/绑定根决定。"
+      "notes": "空或全空白 query 返回 INVALID_ARGUMENT；支持可选 relativePath 限定搜索起始子目录或单文件路径（自动裁剪末尾斜杠，不存在返回 NOT_FOUND）；排除 .git/.bdtool/bin/obj/Library/Temp/Logs/UserSettings/node_modules/.vs；maxResults 先收敛到 Provider 上限，匹配最多收集有效 maxResults+1 条并继续统计 skipped，超过上限时 truncated=true；打开候选前整链复检 reparse（计入 skippedSymlink）；排序先按路径序再按 Ordinal 兜底。输入不含 projectPath，项目边界由 --project/绑定根决定。"
     },
     {
       "id": "workspace.fingerprint",

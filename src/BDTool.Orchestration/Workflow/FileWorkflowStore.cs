@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using BDTool.Core;
 using BDTool.Core.IO;
 using BDTool.Orchestration.Workbench;
 
@@ -63,6 +64,168 @@ public sealed class FileWorkflowStore
         }
     }
 
+    public static bool HasAnyWorkflowRunsForProject(string projectPath, string? storageRoot = null)
+    {
+        if (string.IsNullOrWhiteSpace(projectPath))
+        {
+            return false;
+        }
+
+        if (HasProjectWorkflowRuns(projectPath))
+        {
+            return true;
+        }
+
+        try
+        {
+            var workbenchDir = BDToolDataPaths.ResolveWorkbenchDirectory(storageRoot);
+            var storageWorkflowsDir = Path.Combine(workbenchDir, "workflows");
+            if (!Directory.Exists(storageWorkflowsDir))
+            {
+                return false;
+            }
+
+            var normalizedProject = Path.TrimEndingDirectorySeparator(Path.GetFullPath(projectPath));
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            foreach (var file in Directory.EnumerateFiles(storageWorkflowsDir, "*.json", SearchOption.TopDirectoryOnly))
+            {
+                var run = TryReadRunSync(file);
+                if (run is null || string.IsNullOrWhiteSpace(run.ProjectPath))
+                {
+                    continue;
+                }
+
+                var runProject = Path.TrimEndingDirectorySeparator(Path.GetFullPath(run.ProjectPath));
+                if (string.Equals(runProject, normalizedProject, comparison))
+                {
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+            return false;
+        }
+
+        return false;
+    }
+
+    public int MirrorMissingProjectRuns() =>
+        Task.Run(() => MirrorMissingProjectRunsAsync()).GetAwaiter().GetResult();
+
+    public async Task<int> MirrorMissingProjectRunsAsync(CancellationToken cancellationToken = default)
+    {
+        if (!Directory.Exists(_workflowsDirectory))
+        {
+            return 0;
+        }
+
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var knownRoots = new Dictionary<string, string>(comparer);
+        if (_projectRootsProvider is not null)
+        {
+            try
+            {
+                foreach (var root in _projectRootsProvider())
+                {
+                    if (string.IsNullOrWhiteSpace(root))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        var normalized = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+                        knownRoots.TryAdd(normalized, normalized);
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        var mirroredCount = 0;
+        var files = Directory.EnumerateFiles(_workflowsDirectory, "*.json", SearchOption.TopDirectoryOnly)
+            .OrderBy(Path.GetFileName, StringComparer.Ordinal)
+            .ToArray();
+
+        foreach (var file in files)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!File.Exists(file))
+            {
+                continue;
+            }
+
+            WorkflowRun? run;
+            try
+            {
+                var json = await ReadSharedTextAsync(file, cancellationToken).ConfigureAwait(false);
+                run = Deserialize(file, json);
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
+            {
+                continue;
+            }
+
+            if (!IsSafeRunId(run.RunId) || string.IsNullOrWhiteSpace(run.ProjectPath))
+            {
+                continue;
+            }
+
+            string? targetProjectPath = null;
+            try
+            {
+                var normalizedRunProject = Path.TrimEndingDirectorySeparator(Path.GetFullPath(run.ProjectPath));
+                if (Directory.Exists(normalizedRunProject))
+                {
+                    targetProjectPath = normalizedRunProject;
+                }
+                else if (knownRoots.TryGetValue(normalizedRunProject, out var matchedRoot) && Directory.Exists(matchedRoot))
+                {
+                    targetProjectPath = matchedRoot;
+                }
+            }
+            catch
+            {
+                continue;
+            }
+
+            if (targetProjectPath is null)
+            {
+                continue;
+            }
+
+            var mirrorPath = GetProjectRunFilePath(targetProjectPath, run.RunId);
+            if (string.Equals(Path.GetFullPath(mirrorPath), Path.GetFullPath(file), comparison))
+            {
+                continue;
+            }
+
+            if (!await ShouldMirrorRunAsync(run, mirrorPath, cancellationToken).ConfigureAwait(false))
+            {
+                continue;
+            }
+
+            Directory.CreateDirectory(Path.GetDirectoryName(mirrorPath)!);
+            using var mirrorLock = await KeyedFileLock.AcquireAsync(mirrorPath, cancellationToken).ConfigureAwait(false);
+            if (!await ShouldMirrorRunAsync(run, mirrorPath, cancellationToken).ConfigureAwait(false))
+            {
+                continue;
+            }
+
+            await WriteLockedAsync(mirrorPath, run, cancellationToken).ConfigureAwait(false);
+            mirroredCount++;
+        }
+
+        return mirroredCount;
+    }
+
     public string GetRunFilePath(string runId)
     {
         ValidateRunId(runId);
@@ -117,6 +280,8 @@ public sealed class FileWorkflowStore
         string? seatId = null,
         CancellationToken cancellationToken = default)
     {
+        await MirrorMissingProjectRunsAsync(cancellationToken).ConfigureAwait(false);
+
         var merged = new Dictionary<string, WorkflowRun>(StringComparer.Ordinal);
         foreach (var run in await ListFromDirectoryAsync(_workflowsDirectory, workspaceId, seatId, cancellationToken).ConfigureAwait(false))
         {
@@ -321,6 +486,48 @@ public sealed class FileWorkflowStore
         Directory.CreateDirectory(Path.GetDirectoryName(mirrorPath)!);
         using var mirrorLock = await KeyedFileLock.AcquireAsync(mirrorPath, cancellationToken).ConfigureAwait(false);
         await WriteLockedAsync(mirrorPath, run, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<bool> ShouldMirrorRunAsync(
+        WorkflowRun sourceRun,
+        string mirrorPath,
+        CancellationToken cancellationToken)
+    {
+        if (!File.Exists(mirrorPath))
+        {
+            return true;
+        }
+
+        try
+        {
+            var json = await ReadSharedTextAsync(mirrorPath, cancellationToken).ConfigureAwait(false);
+            var existing = Deserialize(mirrorPath, json);
+            return IsNewer(sourceRun, existing);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or JsonException or InvalidDataException)
+        {
+            return true;
+        }
+    }
+
+    private static WorkflowRun? TryReadRunSync(string path)
+    {
+        try
+        {
+            using var stream = new FileStream(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 16384,
+                FileOptions.SequentialScan);
+            using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            return Deserialize(path, reader.ReadToEnd());
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static bool IsNewer(WorkflowRun candidate, WorkflowRun current) =>

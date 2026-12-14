@@ -5,6 +5,7 @@ using BDTool.Composition;
 using BDTool.Contracts.Providers;
 using BDTool.Core.Settings;
 using BDTool.Core.Unity;
+using BDTool.Core.Workspace;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -57,6 +58,7 @@ internal static class McpServerHost
         var invoker = CreateInvoker(command, runtime, capture, holderId, testOptions: null);
         var resources = new McpResources(runtime.Catalog, invoker, session);
         var subagents = McpWorkbenchSubagents.FromEnvironment(runtime.ProjectPath);
+        using var hostDispatchScope = PushHostDispatchCapabilitiesIfEnabled(subagents);
         var fingerprint = await ProbeInstanceFingerprintAsync(
                 runtime,
                 command.EditorProvider,
@@ -67,7 +69,8 @@ internal static class McpServerHost
         var instanceMeta = BuildInstanceMetaNode(fingerprint);
         var serverInstructions = BuildServerInstructions(
             runtime.ProjectPath,
-            subagents is not null,
+            subagents?.HasSubagentTools ?? false,
+            subagents?.HasWorkflowTools ?? false,
             command.ToolSearch,
             workbenchStorageRoot: null,
             personalInstructionsOverride: null);
@@ -124,7 +127,8 @@ internal static class McpServerHost
         var holderId = ResolveHolderId(command);
         var invoker = CreateInvoker(command, runtime, capture, holderId, testOptions);
         var resources = new McpResources(runtime.Catalog, invoker, session);
-        var subagents = McpWorkbenchSubagents.FromEnvironment(runtime.ProjectPath);
+        var subagents = McpWorkbenchSubagents.FromEnvironment(runtime.ProjectPath, testOptions?.WorkbenchStorageRoot);
+        using var hostDispatchScope = PushHostDispatchCapabilitiesIfEnabled(subagents);
         var fingerprint = await ProbeInstanceFingerprintAsync(
                 runtime,
                 command.EditorProvider,
@@ -135,7 +139,8 @@ internal static class McpServerHost
         var instanceMeta = BuildInstanceMetaNode(fingerprint);
         var serverInstructions = BuildServerInstructions(
             runtime.ProjectPath,
-            subagents is not null,
+            subagents?.HasSubagentTools ?? false,
+            subagents?.HasWorkflowTools ?? false,
             command.ToolSearch,
             testOptions?.WorkbenchStorageRoot,
             testOptions?.PersonalServerInstructionsOverride,
@@ -288,18 +293,59 @@ internal static class McpServerHost
         ["editorPid"] = fingerprint.EditorPid is null ? null : JsonValue.Create(fingerprint.EditorPid.Value)
     };
 
+    private static IDisposable? PushHostDispatchCapabilitiesIfEnabled(McpWorkbenchSubagents? subagents)
+    {
+        if (subagents is { HasSubagentTools: true }
+            && !string.Equals(Environment.GetEnvironmentVariable("BDTOOL_HOST_SUBAGENTS"), "0", StringComparison.Ordinal))
+        {
+            return FormationWorkspaceScopeGuard.PushHostDispatchCapabilities(
+                canDispatchDirectly: true,
+                canBindFormationTasks: true,
+                canAutoSchedule: false);
+        }
+
+        return null;
+    }
+
     internal static string BuildServerInstructions(
         string projectPath,
         bool hasSubagents,
+        string? workbenchStorageRoot,
+        bool toolSearch = false,
+        string? personalInstructionsOverride = null,
+        string? replyLanguageOverride = null) =>
+        BuildServerInstructions(
+            projectPath,
+            hasSubagentTools: hasSubagents,
+            hasWorkflowTools: hasSubagents,
+            toolSearch: toolSearch,
+            workbenchStorageRoot: workbenchStorageRoot,
+            personalInstructionsOverride: personalInstructionsOverride,
+            replyLanguageOverride: replyLanguageOverride);
+
+    internal static string BuildServerInstructions(
+        string projectPath,
+        bool hasSubagentTools,
+        bool hasWorkflowTools,
         bool toolSearch = false,
         string? workbenchStorageRoot = null,
         string? personalInstructionsOverride = null,
         string? replyLanguageOverride = null)
     {
         string baseInstructions;
-        if (hasSubagents)
+        if (hasSubagentTools && hasWorkflowTools)
+        {
+            baseInstructions = "Use subagent__dispatch/status/wait/cancel for Workbench-managed delegated tasks and workflow__catalog/list/status/start/wait/retry/cancel for durable workflows. Other tools use catalog operation IDs.";
+        }
+        else if (hasSubagentTools)
         {
             baseInstructions = "Use subagent__dispatch/status/wait/cancel for Workbench-managed delegated tasks. Other tools use catalog operation IDs.";
+        }
+        else if (hasWorkflowTools)
+        {
+            baseInstructions = toolSearch
+                ? "BDTool tool-search mode is active. Use workflow__catalog/list/status to inspect project workflows (and workflow__start/wait/retry/cancel when a live Workbench turn channel is active), operations.find and operations.describe to discover catalog operations, operations.invoke or operations.batch to execute them, and project.context to inspect project state."
+                : "Use workflow__catalog/list/status to inspect project workflows (and workflow__start/wait/retry/cancel when a live Workbench turn channel is active). Other tools use catalog operation IDs.";
         }
         else if (toolSearch)
         {

@@ -220,6 +220,21 @@ public sealed class McpToolOutputSchemaConformanceTests : IDisposable
     }
 
     [Fact]
+    public void CatalogDescriptors_ConsoleStatusTimeoutAndWorkspaceSearchNotes_MatchExpectations()
+    {
+        var catalog = OperationCatalogLoader.Load(RepoPaths.CatalogFile);
+
+        var consoleStatus = catalog.Find("project.console-status");
+        Assert.NotNull(consoleStatus);
+        Assert.Equal(45, consoleStatus.TimeoutSeconds);
+
+        var workspaceSearch = catalog.Find("workspace.search");
+        Assert.NotNull(workspaceSearch);
+        Assert.Contains("单文件", workspaceSearch.Notes, StringComparison.Ordinal);
+        Assert.Contains("末尾斜杠", workspaceSearch.Notes, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task GitStatus_LargeWorkspaceWithHundredsOfFiles_CompletesFastWithCompactAndPathPrefix()
     {
         var repoDir = Path.Combine(_rootDir, "large-repo");

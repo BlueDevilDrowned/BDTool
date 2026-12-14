@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
 using BDTool.Contracts;
@@ -851,6 +852,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         var isGameObjectAuthoring = gameObjectAuthoringRequest is not null;
         var isPrefabAuthoring = prefabAuthoringRequest is not null;
         var timeoutMilliseconds = ResolveTimeoutMilliseconds(request.TimeoutSeconds);
+        var operationStopwatch = Stopwatch.StartNew();
 
         // 进程启动前完成项目身份、Editor 就绪状态与工具预期写入性检查。
         // 任何一项失败都不创建 Job，也不执行 tool call。
@@ -866,7 +868,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
 
             preflightStatus = await QueryStatusAsync(
                     projectPath,
-                    timeoutMilliseconds,
+                    ResolvePreflightTimeoutMilliseconds(timeoutMilliseconds, operationStopwatch),
                     cancellationToken,
                     validateDependencyEnvelope: dependencyRequest is not null,
                     rejectPlayMode: isSceneLifecycle || isGameObjectAuthoring || isPrefabAuthoring)
@@ -892,7 +894,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                         operation.ToolName,
                         schemaExpectedMutating,
                         projectPath,
-                        timeoutMilliseconds,
+                        ResolvePreflightTimeoutMilliseconds(timeoutMilliseconds, operationStopwatch),
                         cancellationToken)
                     .ConfigureAwait(false);
             }
@@ -902,7 +904,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                         operation.ToolName,
                         schemaExpectedMutating,
                         projectPath,
-                        timeoutMilliseconds,
+                        ResolvePreflightTimeoutMilliseconds(timeoutMilliseconds, operationStopwatch),
                         cancellationToken,
                         validateDependencySchema: dependencyRequest is not null)
                     .ConfigureAwait(false);
@@ -913,7 +915,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
                         AkioTestsAndScreenshotProtocol.GetTestStatusToolName,
                         false,
                         projectPath,
-                        timeoutMilliseconds,
+                        ResolvePreflightTimeoutMilliseconds(timeoutMilliseconds, operationStopwatch),
                         cancellationToken,
                         validateDependencySchema: false)
                     .ConfigureAwait(false);
@@ -976,6 +978,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
             projectPath,
             inputJson,
             timeoutMilliseconds,
+            operationStopwatch,
             dependencyRequest,
             sceneOpenRequest,
             sceneSaveRequest,
@@ -1122,6 +1125,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         string projectPath,
         string inputJson,
         int timeoutMilliseconds,
+        Stopwatch operationStopwatch,
         AkioAssetDependenciesProtocol.Request? dependencyRequest,
         AkioSceneLifecycleProtocol.SceneOpenRequest? sceneOpenRequest,
         AkioSceneLifecycleProtocol.SceneSaveRequest? sceneSaveRequest,
@@ -1307,7 +1311,7 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
         {
             var processResult = await InvokeToolAsync(
                     projectPath,
-                    timeoutMilliseconds,
+                    ResolveRemainingTimeoutMilliseconds(timeoutMilliseconds, operationStopwatch),
                     job.ToolName,
                     inputJson,
                     job.CancellationToken)
@@ -4449,6 +4453,19 @@ public sealed class AkioEditorKernel : IEditorKernel, IDisposable
 
         var milliseconds = (long)timeoutSeconds * 1000L;
         return (int)Math.Clamp(milliseconds, 1L, int.MaxValue);
+    }
+
+    private static int ResolveRemainingTimeoutMilliseconds(int totalTimeoutMilliseconds, Stopwatch operationStopwatch)
+    {
+        var floor = Math.Min(totalTimeoutMilliseconds, 1_000);
+        var remaining = totalTimeoutMilliseconds - operationStopwatch.ElapsedMilliseconds;
+        return (int)Math.Max(floor, remaining);
+    }
+
+    private static int ResolvePreflightTimeoutMilliseconds(int totalTimeoutMilliseconds, Stopwatch operationStopwatch)
+    {
+        var remainingMs = ResolveRemainingTimeoutMilliseconds(totalTimeoutMilliseconds, operationStopwatch);
+        return totalTimeoutMilliseconds > 15_000 ? Math.Min(remainingMs, 15_000) : remainingMs;
     }
 
     private static string ValidateInputJson(string? inputJson)

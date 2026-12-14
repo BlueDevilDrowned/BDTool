@@ -12,6 +12,7 @@ using BDTool.Contracts.Operations;
 using BDTool.Contracts.Projects;
 using BDTool.Contracts.Providers;
 using BDTool.Contracts.Workspace;
+using BDTool.Core;
 using BDTool.Core.Activity;
 using BDTool.Core.Capabilities;
 using BDTool.Core.Workspace;
@@ -383,10 +384,17 @@ public sealed class ProjectContextHandler : IOperationHandler
 
         var activeLeaseCount = await CountActiveLeasesAsync(projectPath, cancellationToken).ConfigureAwait(false);
         var editorWriteLockActive = IsEditorWriteLockActive(projectPath);
+        var (hasProjectWorkflowRuns, hasAppDataWorkflowRuns) = DetectWorkflowRunLocations(projectPath);
+
+        var workflowStateNote = hasProjectWorkflowRuns
+            ? " 当前项目 .bdtool/state/workflows/ 中存在工作流记录，可通过 workflow__list / workflow__status 只读检查。"
+            : (hasAppDataWorkflowRuns
+                ? " 工作台 AppData 存储目录中存在该项目的历史工作流记录，可通过离线 AppData 回退读取。"
+                : string.Empty);
 
         var guidance = hostSubagentSupported
-            ? "宿主支持子智能体派发：可使用 formation.* 拆解任务并派发叶子席位（受限 taskCard 写子代理仅开放 workspace.apply，协调者可使用 workspace.patch-batch），回填真实 agentId/sessionId；多步骤工作流状态机请使用 workflow__*（如 workflow__start/wait/status），单步 Unity 编译测试闭环请使用 workflow.verify-code-change。"
-            : "当前宿主未启用子智能体派发（fallbackMode=single-coordinator-sequential）：formation 席位仅代表逻辑角色分区（Logical Role Scope），无法为席位独立切换模型；请直接由单协调者按 4 阶段顺序推进，优先使用 workspace.patch-batch 与单步闭环 workflow.verify-code-change，并用 formation.task-progress 持久化断点检查点；项目 .bdtool/state/workflows/ 中的已有工作流记录仍可通过 workflow__list / workflow__status 只读检查，不阻断只读核查。";
+            ? $"宿主支持工作台 subagent__* 子智能体派发：可使用 formation.* 拆解任务并由 subagent__dispatch/status/wait/cancel 派发叶子席位（受限 taskCard 写子代理仅开放 workspace.apply，协调者可使用 workspace.patch-batch），回填真实 agentId/sessionId；独立的持久化工作流状态机由 workflow__*（通过 bdtool-mcp 通道或离线磁盘/AppData 回退）提供，与 hostSubagentDispatchSupported 相互独立，多步骤编排请使用 workflow__*，单步 Unity 编译测试闭环请使用 workflow.verify-code-change。{workflowStateNote}"
+            : $"当前宿主未启用工作台 subagent__* 子智能体派发（fallbackMode=single-coordinator-sequential）：formation 席位仅代表逻辑角色分区（Logical Role Scope），无法为席位独立切换模型；请直接由单协调者按 4 阶段顺序推进，优先使用 workspace.patch-batch 与单步闭环 workflow.verify-code-change，并用 formation.task-progress 持久化断点检查点。workflow__* 工具独立于 hostSubagentDispatchSupported，可通过 bdtool-mcp 通道或离线磁盘/AppData 回退运行（只读检查可用 workflow__catalog / workflow__list / workflow__status）。{workflowStateNote}";
 
         return new ProjectCollaborationContext
         {
@@ -488,6 +496,82 @@ public sealed class ProjectContextHandler : IOperationHandler
             return true;
         }
         catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    private static (bool HasProjectRuns, bool HasAppDataRuns) DetectWorkflowRunLocations(string projectPath)
+    {
+        var hasProjectRuns = false;
+        var hasAppDataRuns = false;
+        try
+        {
+            var normalizedProject = Path.TrimEndingDirectorySeparator(Path.GetFullPath(projectPath));
+            var projectWorkflowsDir = Path.Combine(normalizedProject, ".bdtool", "state", "workflows");
+            hasProjectRuns = Directory.Exists(projectWorkflowsDir)
+                && Directory.EnumerateFiles(projectWorkflowsDir, "*.json", SearchOption.TopDirectoryOnly).Any();
+
+            var workbenchDir = BDToolDataPaths.ResolveWorkbenchDirectory();
+            var storageWorkflowsDir = Path.Combine(Path.GetFullPath(workbenchDir), "workflows");
+            if (Directory.Exists(storageWorkflowsDir))
+            {
+                var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+                foreach (var file in Directory.EnumerateFiles(storageWorkflowsDir, "*.json", SearchOption.TopDirectoryOnly))
+                {
+                    if (MatchesWorkflowRunProject(file, normalizedProject, comparison))
+                    {
+                        hasAppDataRuns = true;
+                        break;
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return (hasProjectRuns, hasAppDataRuns);
+    }
+
+    private static bool MatchesWorkflowRunProject(string filePath, string normalizedProject, StringComparison comparison)
+    {
+        try
+        {
+            using var stream = new FileStream(
+                filePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 16384,
+                FileOptions.SequentialScan);
+            using var doc = JsonDocument.Parse(stream);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            if (!doc.RootElement.TryGetProperty("projectPath", out var prop)
+                && !doc.RootElement.TryGetProperty("ProjectPath", out prop))
+            {
+                return false;
+            }
+
+            if (prop.ValueKind != JsonValueKind.String)
+            {
+                return false;
+            }
+
+            var runProject = prop.GetString();
+            if (string.IsNullOrWhiteSpace(runProject))
+            {
+                return false;
+            }
+
+            var normalizedRunProject = Path.TrimEndingDirectorySeparator(Path.GetFullPath(runProject));
+            return string.Equals(normalizedRunProject, normalizedProject, comparison);
+        }
+        catch
         {
             return false;
         }

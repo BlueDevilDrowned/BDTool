@@ -115,3 +115,42 @@
 3. **零 `-32602` Schema 失配**：新增 `McpToolOutputSchemaConformanceTests`，覆盖 `project.console-status`、`project.context(compact:true/false)`、`git.status`、`git.diff`、`formation.status` 等高危工具的成功与失败信封均通过 `Tool.OutputSchema` 校验。
 4. **`git.status` 性能达标 & `workspace.search` 易用性**：大变更集（例如数百个变更/未跟踪文件）下 `git.status(compact:true)` 快速返回不超时；`workspace.search` 对 `Assets/` 和 `Assets/Scripts/Foo.cs` 均正常命中。
 5. **模型路由与构建全绿**：`agg::<profileId>::<modelId>` 路由到 OpenCode 工作流步骤的回归测试通过；`npm test && npm run build` 与 `dotnet build BDTool.sln -c Release` 及定向/全量相关测试全部通过。
+
+---
+
+## 五、 Stage 41.1 实测复核增补（`v1.11.4`）
+
+基于 `v1.11.3` 真实 Unity 工程实测复核，以下 4 项问题纳入 Stage 41.1 补齐并发布 `v1.11.4`：
+
+### 5.1 待修问题与方案
+
+1. **【严重】`workflow__list` / `status` / `wait` 在 `compact: true` 下仍膨胀至 ~218 KB**
+   - **根因**：
+     - `WorkflowRunner.CreateRunAsync` 未捕获运行前工作区脏文件基线（`BaselineDirtyHashes`），导致 `SharedReadOnly` / `EditorExclusive` 非 worktree 步骤在 `run.ProjectPath` 下调用 `WorkflowWorktreeManager.GetDiffAsync` 时，把全仓既有脏/未跟踪文件（1,397+ 项）全数归入 `execute` 与 `gate` 的 `ChangedFiles`。
+     - `ExecuteDeterministicGateAsync` 将全部 `fileHashes` 生成 `"file-sha256"` 条目写入 `checkpoint.Artifacts`。
+     - `WorkflowCompactProjector.ProjectStep` 未对 `ArtifactPaths` 做数量截断，对历史大 run（如 `wf-e35269e92bd8`）同样展开全部 ~1,400 条路径。
+   - **修复**：
+     - 为 `WorkflowRun` 新增可选 `BaselineDirtyHashes`，在 `CreateRunAsync` 中轻量捕获 Git 脏/未跟踪文件基线；非 worktree `execute`/`gate` 计算差异时扣除未改动的基线脏文件（显式在 `ChangedPaths` 或 `TargetFiles` 中的保留）。
+     - `ExecuteDeterministicGateAsync` 优先保留核心产物并限制 `"file-sha256"` 写入 `checkpoint.Artifacts` 的上限（默认 20 条，完整哈希仍在 `FileHashes` 与 `gate-bundle.json` 中）；`GetDiffAsync` 增加 `maxChangedFiles` 保护上限。
+     - `WorkflowCompactProjector.ProjectStep` 优先保留非 `"file-sha256"` 产物，并将 `ArtifactPaths` 硬截断至最多 **20** 条，同时新增可选 `TotalArtifactCount` 反映真实总数，确保历史和新建工作流在 `compact: true` 下均控制在数 KB 内。
+
+2. **【重要】存量工作流未镜像至 `.bdtool/state/workflows/` 且 `project.context` / `ServerInstructions` 能力提示错位**
+   - **根因**：
+     - `v1.11.3` 之前生成的工作流仅存于 AppData（`WorkspaceStore.RootDirectory/workflows/`），`FileWorkflowStore` 仅在写入/变更时镜像；且独立 `bdtool-mcp` 在未设置 `BDTOOL_WORKBENCH_STORAGE` 时未回退检索 `BDToolDataPaths.ResolveWorkbenchDirectory()`。
+     - `OpenCodeAcpAdapter` 向 `bdtool-mcp` 注入了 `BDTOOL_TURN_PORT` / `BDTOOL_TURN_KEY_FILE` / `BDTOOL_WORKFLOW_TOOLS`，但未注入 `BDTOOL_HOST_SUBAGENTS`（`McpServerHost` 也未推送 `PushHostDispatchCapabilities`），导致 `subagent__*` 实际可用时 `project.context` 仍报告 `hostSubagentDispatchSupported: false`；同时 `McpServerHost.BuildServerInstructions` 未区分 `hasSubagents` 与 `hasWorkflowTools`，导致纯离线工作流模式错误提示 `subagent__dispatch`。
+   - **修复**：
+     - `FileWorkflowStore` 增加幂等 `MirrorMissingProjectRuns` 回填逻辑（在宿主初始化/恢复读取时自动把 AppData 存量 run 镜像至 `<project>/.bdtool/state/workflows/`）；`McpWorkbenchSubagents` 在 `BDTOOL_WORKBENCH_STORAGE` 缺失时回退检索 `BDToolDataPaths.ResolveWorkbenchDirectory()`。
+     - `OpenCodeAcpAdapter` 与 `McpServerHost` 准确透传并同步 `BDTOOL_HOST_SUBAGENTS` / `BDTOOL_SUBAGENT_TOOLS`，区分 `HasSubagentTools` 与 `HasWorkflowTools`，修正 `BuildServerInstructions` 与 `ProjectContextHandler.Guidance` 的多体系边界说明。
+
+3. **【中】`project.console-status` 冷启/唤醒偶发 30s 超时**
+   - **根因**：`catalog/operations.json` 中 `timeoutSeconds` 为 `30`，而 `AkioEditorKernel.SubmitAsync` + `RunJobAsync` 单次冷调用需串行启动至多 3 个 `unity-cli` 子进程（`editor status` + `tool schema` + `tool call`），共享同一个 30s 网关超时预算。
+   - **修复**：将 `project.console-status` 的 `timeoutSeconds` 放宽至 `45`，并在 `AkioEditorKernel` 中使用剩余时间预算分配预检与执行子进程超时，避免单步预检吃满整段预算。
+
+4. **【轻】`workspace.search` 契约说明与 `capabilities.list(domain="workflow")` 检索对齐**
+   - 更新 `catalog/operations.json` 中 `workspace.search` 的 `notes`，补充单文件 `relativePath` 与末尾斜杠裁剪说明。
+   - 在 `CapabilityRegistry.Matches` 中为 `domain="workflow"` 增加 `workflow.*` ID 前缀匹配兼容，避免 `capabilities.list(domain="workflow")` 返回空数组。
+
+### 5.2 Stage 41.1 新增验收标准
+1. 含 1,400 条产物/变更路径的存量与新建工作流在 `compact: true` 下 `ArtifactPaths.Count <= 20`（总 JSON < 8 KB），且新跑共享工作区工作流自动扣除既有基线脏文件。
+2. 仅存于 AppData 的存量工作流在独立 `bdtool-mcp` 离线查询与宿主启动时可自动发现并镜像到 `<project>/.bdtool/state/workflows/`；`subagent__*` 与 `workflow__*` 能力标志及 `ServerInstructions` 完全一致。
+3. `capabilities.list(domain="workflow")` 稳定返回已注册的 `workflow.*` 能力；`workspace.search` 说明及 `project.console-status` 45s 预算配置通过契约测试。

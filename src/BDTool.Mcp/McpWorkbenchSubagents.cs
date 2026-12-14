@@ -1,6 +1,7 @@
 using System.Net.Sockets;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using BDTool.Core;
 using BDTool.Orchestration.Workbench;
 using BDTool.Orchestration.Workflow;
 using ModelContextProtocol;
@@ -13,24 +14,48 @@ internal sealed class McpWorkbenchSubagents(
     byte[] key,
     string project,
     bool includeWorkflowTools,
-    bool offlineWorkflowOnly = false)
+    bool offlineWorkflowOnly = false,
+    bool includeSubagentTools = true,
+    string? workbenchStorageRoot = null)
 {
     private const string OfflineChannelState = "offline_disk_fallback";
+    internal const string SubagentToolsVariable = "BDTOOL_SUBAGENT_TOOLS";
 
     private static readonly IReadOnlyList<Tool> SubagentTools = DirectLlmAgentRunner.GetSubagentBridgeToolSchemas()
         .Select(t => new Tool { Name = t.Name, Description = t.Description, InputSchema = JsonSerializer.SerializeToElement(t.Schema) }).ToList();
     private static readonly IReadOnlyList<Tool> WorkflowTools = DirectLlmAgentRunner.GetWorkflowToolSchemas()
         .Select(t => new Tool { Name = t.Name, Description = t.Description, InputSchema = JsonSerializer.SerializeToElement(t.Schema) }).ToList();
 
-    private IReadOnlyList<Tool> Tools { get; } = offlineWorkflowOnly
-        ? WorkflowTools
-        : (includeWorkflowTools ? [.. SubagentTools, .. WorkflowTools] : SubagentTools);
+    internal bool HasSubagentTools { get; } = !offlineWorkflowOnly && includeSubagentTools;
+    internal bool HasWorkflowTools { get; } = offlineWorkflowOnly || includeWorkflowTools;
 
-    internal static McpWorkbenchSubagents? FromEnvironment(string project)
+    private IReadOnlyList<Tool> Tools { get; } = BuildTools(
+        includeSubagentTools: !offlineWorkflowOnly && includeSubagentTools,
+        includeWorkflowTools: offlineWorkflowOnly || includeWorkflowTools);
+
+    private static IReadOnlyList<Tool> BuildTools(bool includeSubagentTools, bool includeWorkflowTools) =>
+        (includeSubagentTools, includeWorkflowTools) switch
+        {
+            (true, true) => [.. SubagentTools, .. WorkflowTools],
+            (true, false) => SubagentTools,
+            (false, true) => WorkflowTools,
+            _ => []
+        };
+
+    internal static McpWorkbenchSubagents? FromEnvironment(string? projectPath, string? workbenchStorageRoot = null)
     {
+        if (string.IsNullOrWhiteSpace(projectPath))
+        {
+            return null;
+        }
+
         var includeWorkflowTools = string.Equals(
             Environment.GetEnvironmentVariable(WorkbenchSubagentChannel.WorkflowToolsVariable),
             "1",
+            StringComparison.Ordinal);
+        var includeSubagentTools = !string.Equals(
+            Environment.GetEnvironmentVariable(SubagentToolsVariable),
+            "0",
             StringComparison.Ordinal);
 
         var file = Environment.GetEnvironmentVariable(WorkbenchSubagentChannel.KeyFileVariable);
@@ -45,7 +70,17 @@ internal sealed class McpWorkbenchSubagents(
                 {
                     var key = new byte[32];
                     input.ReadExactly(key);
-                    return new(port, key, project, includeWorkflowTools, offlineWorkflowOnly: false);
+                    if (includeSubagentTools || includeWorkflowTools)
+                    {
+                        return new(
+                            port,
+                            key,
+                            projectPath,
+                            includeWorkflowTools,
+                            offlineWorkflowOnly: false,
+                            includeSubagentTools: includeSubagentTools,
+                            workbenchStorageRoot: workbenchStorageRoot);
+                    }
                 }
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
@@ -53,9 +88,16 @@ internal sealed class McpWorkbenchSubagents(
             }
         }
 
-        if (includeWorkflowTools || FileWorkflowStore.HasProjectWorkflowRuns(project))
+        if (includeWorkflowTools || FileWorkflowStore.HasAnyWorkflowRunsForProject(projectPath, workbenchStorageRoot))
         {
-            return new(0, [], project, includeWorkflowTools: true, offlineWorkflowOnly: true);
+            return new(
+                0,
+                [],
+                projectPath,
+                includeWorkflowTools: true,
+                offlineWorkflowOnly: true,
+                includeSubagentTools: false,
+                workbenchStorageRoot: workbenchStorageRoot);
         }
 
         return null;
@@ -225,25 +267,33 @@ internal sealed class McpWorkbenchSubagents(
             merged[run.RunId] = run;
         }
 
-        var storageRoot = Environment.GetEnvironmentVariable("BDTOOL_WORKBENCH_STORAGE");
-        if (!string.IsNullOrWhiteSpace(storageRoot))
+        var resolvedStorageRoot = BDToolDataPaths.ResolveWorkbenchDirectory(workbenchStorageRoot);
+        if (!string.IsNullOrWhiteSpace(resolvedStorageRoot))
         {
             var normalizedProject = Path.TrimEndingDirectorySeparator(Path.GetFullPath(project));
             var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-            var storageWorkflowsDir = Path.Combine(Path.GetFullPath(storageRoot), "workflows");
-            foreach (var run in await FileWorkflowStore.ListFromDirectoryAsync(storageWorkflowsDir, workspaceId: null, seatId: seatId, cancellationToken).ConfigureAwait(false))
+            var storageWorkflowsDir = Path.Combine(Path.GetFullPath(resolvedStorageRoot), "workflows");
+            if (!string.Equals(
+                    Path.TrimEndingDirectorySeparator(Path.GetFullPath(storageWorkflowsDir)),
+                    Path.TrimEndingDirectorySeparator(Path.GetFullPath(projectDir)),
+                    comparison))
             {
-                var runProject = string.IsNullOrWhiteSpace(run.ProjectPath)
-                    ? string.Empty
-                    : Path.TrimEndingDirectorySeparator(Path.GetFullPath(run.ProjectPath));
-                if (!string.Equals(runProject, normalizedProject, comparison))
+                foreach (var run in await FileWorkflowStore.ListFromDirectoryAsync(storageWorkflowsDir, workspaceId: null, seatId: seatId, cancellationToken).ConfigureAwait(false))
                 {
-                    continue;
-                }
+                    var runProject = string.IsNullOrWhiteSpace(run.ProjectPath)
+                        ? string.Empty
+                        : Path.TrimEndingDirectorySeparator(Path.GetFullPath(run.ProjectPath));
+                    if (!string.Equals(runProject, normalizedProject, comparison))
+                    {
+                        continue;
+                    }
 
-                if (!merged.TryGetValue(run.RunId, out var existing) || run.UpdatedAtUtc > existing.UpdatedAtUtc)
-                {
-                    merged[run.RunId] = run;
+                    if (!merged.TryGetValue(run.RunId, out var existing)
+                        || run.UpdatedAtUtc > existing.UpdatedAtUtc
+                        || (run.UpdatedAtUtc == existing.UpdatedAtUtc && run.CreatedAtUtc > existing.CreatedAtUtc))
+                    {
+                        merged[run.RunId] = run;
+                    }
                 }
             }
         }

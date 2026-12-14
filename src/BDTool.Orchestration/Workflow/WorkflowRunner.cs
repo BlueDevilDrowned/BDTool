@@ -314,6 +314,9 @@ public sealed class WorkflowRunner
             receipts[$"create:{reqId}"] = new WorkflowRequestReceipt(reqId, "create", null, null, null, now);
         }
 
+        var projectPath = Path.GetFullPath(request.ProjectPath);
+        var baselineDirtyHashes = await _worktrees.CaptureDirtyBaselineAsync(projectPath, cancellationToken).ConfigureAwait(false);
+
         var run = new WorkflowRun
         {
             SchemaVersion = 1,
@@ -321,7 +324,7 @@ public sealed class WorkflowRunner
             WorkflowId = definition.WorkflowId,
             WorkflowName = definition.Name,
             WorkspaceId = request.WorkspaceId,
-            ProjectPath = Path.GetFullPath(request.ProjectPath),
+            ProjectPath = projectPath,
             SeatId = string.IsNullOrWhiteSpace(request.SeatId) ? null : request.SeatId.Trim(),
             Model = string.IsNullOrWhiteSpace(request.Model) ? null : request.Model.Trim(),
             Objective = request.Objective.Trim(),
@@ -330,6 +333,7 @@ public sealed class WorkflowRunner
             AutoMerge = request.AutoMerge,
             TargetFiles = request.TargetFiles?.Where(f => !string.IsNullOrWhiteSpace(f)).Select(f => f.Trim()).ToList() ?? [],
             CustomGateChecks = request.GateChecks?.ToList() ?? [],
+            BaselineDirtyHashes = baselineDirtyHashes.Count > 0 ? baselineDirtyHashes : null,
             Steps = steps,
             RequestReceipts = receipts,
             CreatedAtUtc = now,
@@ -1333,7 +1337,8 @@ public sealed class WorkflowRunner
                 {
                     var wsDiff = await _worktrees.GetDiffAsync(effectiveDir, wsProbe.HeadSha, true, cancellationToken).ConfigureAwait(false);
                     diffText = wsDiff.DiffText;
-                    changedFiles = wsDiff.ChangedFiles;
+                    var protectedPaths = BuildProtectedPathSet(effectiveDir, run.TargetFiles, execResult.ChangedPaths);
+                    changedFiles = FilterBaselineDirtyFiles(wsDiff.ChangedFiles, run.BaselineDirtyHashes, protectedPaths);
                 }
             }
 
@@ -1900,7 +1905,11 @@ public sealed class WorkflowRunner
             {
                 var wsDiff = await _worktrees.GetDiffAsync(effectiveDir, probe.HeadSha, true, cancellationToken).ConfigureAwait(false);
                 diffBuilder.Append(wsDiff.DiffText);
-                changedFiles.AddRange(wsDiff.ChangedFiles);
+                var protectedPaths = BuildProtectedPathSet(
+                    effectiveDir,
+                    run.TargetFiles,
+                    executeStep?.LatestCheckpoint?.ChangedFiles.Select(cf => cf.Path));
+                changedFiles.AddRange(FilterBaselineDirtyFiles(wsDiff.ChangedFiles, run.BaselineDirtyHashes, protectedPaths));
                 checks.Add(new WorkflowGateCheckResult("git-diff-capture", true, $"已采集工作区 Git Diff（{changedFiles.Count} 个变更文件）"));
             }
             else
@@ -2017,13 +2026,14 @@ public sealed class WorkflowRunner
         var diffSha = WorkflowWorktreeManager.ComputeTextSha256(diffText);
         var bundleSha = WorkflowWorktreeManager.ComputeTextSha256(bundleJson);
 
+        const int maxGateFileSha256Artifacts = 20;
         var artifacts = new List<WorkflowArtifactEntry>
         {
             new("gate-evidence-bundle", $"workflow/{gateStep.StepId}/gate-bundle.json", bundleSha, Encoding.UTF8.GetByteCount(bundleJson), bundleJson),
             new("git-diff", $"workflow/{gateStep.StepId}/changes.diff", diffSha, Encoding.UTF8.GetByteCount(diffText),
                 diffText.Length > 4000 ? diffText[..4000] + "\n...[truncated]" : diffText)
         };
-        foreach (var kv in fileHashes)
+        foreach (var kv in fileHashes.Take(maxGateFileSha256Artifacts))
         {
             artifacts.Add(new WorkflowArtifactEntry("file-sha256", kv.Key, kv.Value));
         }
@@ -2632,6 +2642,67 @@ public sealed class WorkflowRunner
         {
             return false;
         }
+    }
+
+    private static HashSet<string> BuildProtectedPathSet(
+        string effectiveDir,
+        IEnumerable<string> targetFiles,
+        IEnumerable<string>? explicitChangedPaths = null)
+    {
+        var protectedPaths = new HashSet<string>(StringComparer.Ordinal);
+        var candidates = explicitChangedPaths is null
+            ? targetFiles
+            : explicitChangedPaths.Concat(targetFiles);
+        foreach (var rel in candidates)
+        {
+            if (string.IsNullOrWhiteSpace(rel))
+            {
+                continue;
+            }
+
+            if (TryResolveSafeWorkspaceFile(effectiveDir, rel, out var normalizedRel, out _))
+            {
+                protectedPaths.Add(normalizedRel);
+            }
+            else
+            {
+                protectedPaths.Add(rel.Trim().Replace('\\', '/'));
+            }
+        }
+
+        return protectedPaths;
+    }
+
+    private static List<WorkflowChangedFile> FilterBaselineDirtyFiles(
+        IEnumerable<WorkflowChangedFile> diffFiles,
+        IReadOnlyDictionary<string, string>? baselineDirtyHashes,
+        IReadOnlySet<string> protectedPaths)
+    {
+        if (baselineDirtyHashes is not { Count: > 0 })
+        {
+            return diffFiles.ToList();
+        }
+
+        var filtered = new List<WorkflowChangedFile>();
+        foreach (var cf in diffFiles)
+        {
+            if (!protectedPaths.Contains(cf.Path)
+                && baselineDirtyHashes.TryGetValue(cf.Path, out var baselineHash))
+            {
+                var currentHash = string.Equals(cf.Status, "D", StringComparison.Ordinal)
+                    || string.Equals(cf.Sha256, "(deleted)", StringComparison.Ordinal)
+                        ? string.Empty
+                        : (cf.Sha256 ?? string.Empty);
+                if (string.Equals(currentHash, baselineHash, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+            }
+
+            filtered.Add(cf);
+        }
+
+        return filtered;
     }
 
     private static WorkflowGateCheckResult EvaluateBuiltInDeterministicCheck(

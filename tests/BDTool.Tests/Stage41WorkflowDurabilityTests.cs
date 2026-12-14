@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using BDTool.Composition;
@@ -484,6 +486,207 @@ public sealed class Stage41WorkflowDurabilityTests : IDisposable
         var offlineClientNode = JsonNode.Parse(Assert.IsType<TextContentBlock>(Assert.Single(offlineClientList.Content)).Text)!;
         Assert.Equal("offline_disk_fallback", offlineClientNode["channelState"]!.GetValue<string>());
         Assert.Contains(created.RunId, offlineClientNode["runs"]!.ToJsonString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void WorkflowCompactProjector_CapsArtifactPathsTo20_AndSetsTotalArtifactCount()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var dummySha = new string('a', 64);
+        var artifacts = new List<WorkflowArtifactEntry>
+        {
+            new("gate-evidence-bundle", "workflow/gate/gate-bundle.json", dummySha, 1024, "{}"),
+            new("git-diff", "workflow/gate/changes.diff", dummySha, 512, "diff")
+        };
+        var changedFiles = new List<WorkflowChangedFile>(1400);
+        for (var i = 0; i < 1400; i++)
+        {
+            var relPath = $"src/Generated{i:D4}.cs";
+            artifacts.Add(new WorkflowArtifactEntry("file-sha256", relPath, dummySha));
+            changedFiles.Add(new WorkflowChangedFile(relPath, "M", dummySha));
+        }
+
+        var run = new WorkflowRun
+        {
+            RunId = "wf-compact-cap",
+            WorkflowId = WorkflowCatalog.PlanExecuteGateReviewId,
+            WorkflowName = "Compact Cap Test",
+            WorkspaceId = "ws-cap",
+            ProjectPath = _projectDir,
+            Objective = "Verify compact artifact capping",
+            Status = WorkflowRunStatuses.Completed,
+            CurrentStepId = "gate",
+            CreatedAtUtc = now,
+            UpdatedAtUtc = now,
+            CompletedAtUtc = now,
+            Steps =
+            [
+                new StepNode
+                {
+                    StepId = "gate",
+                    Title = "Gate",
+                    StepType = WorkflowStepTypes.Gate,
+                    Status = WorkflowStepStatuses.Passed,
+                    LatestCheckpoint = new StepCheckpoint
+                    {
+                        CheckpointId = "cp-gate",
+                        StepId = "gate",
+                        AttemptId = "att-gate",
+                        IdempotencyKey = "req-gate",
+                        InputSnapshot = new WorkflowStepInputSnapshot
+                        {
+                            Objective = "Verify compact artifact capping",
+                            EffectiveWorkingDirectory = _projectDir
+                        },
+                        Artifacts = artifacts,
+                        ChangedFiles = changedFiles,
+                        GatePassed = true,
+                        CreatedAtUtc = now
+                    }
+                }
+            ]
+        };
+
+        var compact = WorkflowCompactProjector.ProjectRun(run);
+        var gateSummary = Assert.Single(compact.Steps);
+        Assert.Equal(WorkflowCompactProjector.MaxCompactArtifactPaths, gateSummary.ArtifactPaths.Count);
+        Assert.Equal(1402, gateSummary.TotalArtifactCount);
+        Assert.Equal("workflow/gate/gate-bundle.json", gateSummary.ArtifactPaths[0]);
+        Assert.Equal("workflow/gate/changes.diff", gateSummary.ArtifactPaths[1]);
+
+        var compactJson = JsonSerializer.Serialize(compact, WorkbenchJson.Options);
+        var byteCount = Encoding.UTF8.GetByteCount(compactJson);
+        Assert.True(byteCount < 8 * 1024, $"Expected compact JSON < 8 KB, actual={byteCount} bytes.");
+    }
+
+    [Fact]
+    public async Task NonWorktreeWorkflow_WithPreExistingDirtyRepo_ExcludesUnchangedBaselineDirtyFiles_AndRetainsStepChanges()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        InitGitRepo(_projectDir);
+        File.WriteAllText(Path.Combine(_projectDir, "tracked-clean.cs"), "// initial\n");
+        File.WriteAllText(Path.Combine(_projectDir, "preexisting-modified.cs"), "// committed\n");
+        File.WriteAllText(Path.Combine(_projectDir, "preexisting-deleted.cs"), "// committed\n");
+        File.WriteAllText(Path.Combine(_projectDir, "preexisting-explicit-target.cs"), "// committed\n");
+        CommitAll(_projectDir, "initial");
+
+        // Pre-existing dirty & untracked files before workflow creation
+        File.WriteAllText(Path.Combine(_projectDir, "preexisting-modified.cs"), "// dirty before run\n");
+        File.Delete(Path.Combine(_projectDir, "preexisting-deleted.cs"));
+        File.WriteAllText(Path.Combine(_projectDir, "preexisting-untracked.txt"), "untracked before run\n");
+        File.WriteAllText(Path.Combine(_projectDir, "preexisting-explicit-target.cs"), "// dirty target before run\n");
+        File.WriteAllText(Path.Combine(_projectDir, "preexisting-re-edited.cs"), "// dirty before run, edited again in step\n");
+
+        var store = new FileWorkflowStore(_storageDir, () => [_projectDir]);
+        var runner = new WorkflowRunner(
+            store,
+            new WorkflowWorktreeManager(_storageDir),
+            new StubExecutor(req =>
+            {
+                if (req.Step.StepId == "edit")
+                {
+                    File.WriteAllText(Path.Combine(req.EffectiveWorkingDirectory, "tracked-clean.cs"), "// modified during step\n");
+                    File.WriteAllText(Path.Combine(req.EffectiveWorkingDirectory, "step-created.cs"), "// created during step\n");
+                    File.WriteAllText(Path.Combine(req.EffectiveWorkingDirectory, "preexisting-re-edited.cs"), "// modified again during step\n");
+                    return Task.FromResult(new WorkflowStepExecutionResult
+                    {
+                        Succeeded = true,
+                        Summary = "applied step edits"
+                    });
+                }
+
+                if (req.Step.StepId == "review")
+                {
+                    return Task.FromResult(new WorkflowStepExecutionResult
+                    {
+                        Succeeded = true,
+                        Summary = "review ok",
+                        ReviewDecision = "passed"
+                    });
+                }
+
+                return Task.FromResult(new WorkflowStepExecutionResult
+                {
+                    Succeeded = true,
+                    Summary = $"{req.Step.StepId} ok"
+                });
+            }));
+
+        var run = await runner.CreateRunAsync(new WorkflowCreateRequest
+        {
+            WorkflowId = WorkflowCatalog.UnitySafeChangeId,
+            WorkspaceId = "ws-dirty-baseline",
+            ProjectPath = _projectDir,
+            Objective = "验证非 worktree 工作流剔除未变更基线脏文件",
+            TargetFiles = ["preexisting-explicit-target.cs"],
+            AutoStart = true
+        }, cts.Token);
+
+        Assert.Equal(WorkflowRunStatuses.Completed, run.Status);
+        Assert.NotNull(run.BaselineDirtyHashes);
+        Assert.Contains("preexisting-modified.cs", run.BaselineDirtyHashes!.Keys);
+        Assert.Contains("preexisting-untracked.txt", run.BaselineDirtyHashes.Keys);
+        Assert.Equal(string.Empty, run.BaselineDirtyHashes["preexisting-deleted.cs"]);
+        Assert.DoesNotContain(run.BaselineDirtyHashes.Keys, k => k.StartsWith(".bdtool/", StringComparison.OrdinalIgnoreCase));
+
+        var editStep = run.Steps.Single(s => s.StepId == "edit");
+        var gateStep = run.Steps.Single(s => s.StepId == "compile-verify-gate");
+        var compact = WorkflowCompactProjector.ProjectRun(run);
+        var editCompact = compact.Steps.Single(s => s.StepId == "edit");
+        var gateCompact = compact.Steps.Single(s => s.StepId == "compile-verify-gate");
+
+        foreach (var expected in new[] { "tracked-clean.cs", "step-created.cs", "preexisting-re-edited.cs", "preexisting-explicit-target.cs" })
+        {
+            Assert.Contains(editStep.LatestCheckpoint!.ChangedFiles, f => f.Path == expected);
+            Assert.Contains(gateStep.LatestCheckpoint!.ChangedFiles, f => f.Path == expected);
+            Assert.Contains(expected, editCompact.ArtifactPaths);
+            Assert.Contains(expected, gateCompact.ArtifactPaths);
+        }
+
+        foreach (var excluded in new[] { "preexisting-modified.cs", "preexisting-deleted.cs", "preexisting-untracked.txt" })
+        {
+            Assert.DoesNotContain(editStep.LatestCheckpoint!.ChangedFiles, f => f.Path == excluded);
+            Assert.DoesNotContain(gateStep.LatestCheckpoint!.ChangedFiles, f => f.Path == excluded);
+            Assert.DoesNotContain(excluded, editCompact.ArtifactPaths);
+            Assert.DoesNotContain(excluded, gateCompact.ArtifactPaths);
+        }
+    }
+
+    private static void InitGitRepo(string dir)
+    {
+        RunGit(dir, "init");
+        RunGit(dir, "config", "user.name", "Test User");
+        RunGit(dir, "config", "user.email", "test@local");
+    }
+
+    private static void CommitAll(string dir, string message)
+    {
+        RunGit(dir, "add", "-A");
+        RunGit(dir, "commit", "-m", message);
+    }
+
+    private static void RunGit(string dir, params string[] args)
+    {
+        var start = new ProcessStartInfo("git")
+        {
+            WorkingDirectory = dir,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        foreach (var arg in args)
+        {
+            start.ArgumentList.Add(arg);
+        }
+
+        using var proc = Process.Start(start)!;
+        proc.WaitForExit();
+        if (proc.ExitCode != 0)
+        {
+            var err = proc.StandardError.ReadToEnd();
+            throw new InvalidOperationException($"git {string.Join(' ', args)} failed: {err}");
+        }
     }
 
     private WorkbenchLoopbackGateway CreateTestGateway(

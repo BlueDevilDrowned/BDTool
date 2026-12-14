@@ -636,7 +636,7 @@ public sealed class OpenCodeAcpAdapter
             cancellationToken).ConfigureAwait(false);
     }
 
-    private static JsonArray BuildMcpServersNode(
+    internal static JsonArray BuildMcpServersNode(
         string mcpDll,
         string projectPath,
         string providerId,
@@ -656,6 +656,15 @@ public sealed class OpenCodeAcpAdapter
             env.Add(new JsonObject { ["name"] = WorkbenchSubagentChannel.PortVariable, ["value"] = bridge.Port.ToString(System.Globalization.CultureInfo.InvariantCulture) });
             env.Add(new JsonObject { ["name"] = WorkbenchSubagentChannel.KeyFileVariable, ["value"] = bridge.KeyFile });
             env.Add(new JsonObject { ["name"] = WorkbenchSubagentChannel.WorkflowToolsVariable, ["value"] = bridge.WorkflowToolsEnabled ? "1" : "0" });
+            if (DirectLlmAgentRunner.HasScopedSubagentBridge)
+            {
+                env.Add(new JsonObject { ["name"] = "BDTOOL_HOST_SUBAGENTS", ["value"] = "1" });
+                env.Add(new JsonObject { ["name"] = "BDTOOL_SUBAGENT_TOOLS", ["value"] = "1" });
+            }
+            else
+            {
+                env.Add(new JsonObject { ["name"] = "BDTOOL_SUBAGENT_TOOLS", ["value"] = "0" });
+            }
         }
 
         return

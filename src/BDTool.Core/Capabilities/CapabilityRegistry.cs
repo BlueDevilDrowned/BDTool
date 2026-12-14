@@ -54,12 +54,18 @@ public sealed class CapabilityRegistry : ICapabilityRegistry
     }
 
     private static bool Matches(CapabilityDescriptor descriptor, CapabilityQuery query) =>
-        Matches(descriptor.Domain, query.Domain)
+        MatchesDomain(descriptor, query.Domain)
         && Matches(descriptor.Task, query.Task)
         && Matches(descriptor.Status, query.Status)
         && (string.IsNullOrWhiteSpace(query.ProviderId)
             || descriptor.Bindings.Any(binding =>
                 string.Equals(binding.ProviderId, query.ProviderId.Trim(), StringComparison.OrdinalIgnoreCase)));
+
+    private static bool MatchesDomain(CapabilityDescriptor descriptor, string domain) =>
+        Matches(descriptor.Domain, domain)
+        || (!string.IsNullOrWhiteSpace(domain)
+            && string.Equals(domain.Trim(), "workflow", StringComparison.OrdinalIgnoreCase)
+            && descriptor.Id.StartsWith("workflow.", StringComparison.OrdinalIgnoreCase));
 
     private static bool Matches(string actual, string expected) =>
         string.IsNullOrWhiteSpace(expected)

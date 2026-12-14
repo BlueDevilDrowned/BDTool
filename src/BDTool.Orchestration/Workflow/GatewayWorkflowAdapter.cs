@@ -26,6 +26,7 @@ internal static class WorkflowHostBridge
                     .Select(w => w.RootPath)
                     .Where(p => !string.IsNullOrWhiteSpace(p))
                     .ToArray());
+            store.MirrorMissingProjectRuns();
             var worktrees = new WorkflowWorktreeManager(storageRoot);
             var executor = new HostSeatWorkflowStepExecutor(h);
             return new WorkflowRunner(

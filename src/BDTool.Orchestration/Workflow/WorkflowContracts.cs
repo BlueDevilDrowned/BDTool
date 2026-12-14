@@ -138,6 +138,8 @@ public sealed record WorkflowRun
     public bool AutoMerge { get; init; }
     public List<string> TargetFiles { get; init; } = [];
     public List<WorkflowGateCheckSpecOverride> CustomGateChecks { get; init; } = [];
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyDictionary<string, string>? BaselineDirtyHashes { get; init; }
     public List<StepNode> Steps { get; init; } = [];
     public Dictionary<string, WorkflowRequestReceipt> RequestReceipts { get; init; } = new(StringComparer.Ordinal);
     public DateTimeOffset CreatedAtUtc { get; init; }
@@ -409,7 +411,8 @@ public sealed record WorkflowCompactStepSummary(
     int AttemptCount,
     string? ConclusionSummary,
     IReadOnlyList<string> ArtifactPaths,
-    string? ErrorSummary);
+    string? ErrorSummary,
+    int TotalArtifactCount = 0);
 
 /// <summary>工作流精简运行摘要（用于 compact=true 视图）。</summary>
 public sealed record WorkflowCompactRunSummary(
@@ -427,6 +430,7 @@ public sealed record WorkflowCompactRunSummary(
 /// <summary>将完整 WorkflowRun 投影为低载荷 compact 摘要的工具类。</summary>
 public static class WorkflowCompactProjector
 {
+    public const int MaxCompactArtifactPaths = 20;
     private const int MaxSummaryLength = 320;
 
     public static WorkflowCompactRunSummary ProjectRun(WorkflowRun run)
@@ -455,24 +459,37 @@ public static class WorkflowCompactProjector
             ?? step.LatestCheckpoint?.ApprovalStatus;
         var error = lastAttempt?.ErrorMessage ?? step.LastFeedback;
 
-        var artifactPaths = new List<string>();
+        var artifactPaths = new List<string>(MaxCompactArtifactPaths);
         var seenPaths = new HashSet<string>(StringComparer.Ordinal);
         if (step.LatestCheckpoint is { } cp)
         {
+            void TryAddPath(string? path)
+            {
+                if (!string.IsNullOrWhiteSpace(path) && seenPaths.Add(path) && artifactPaths.Count < MaxCompactArtifactPaths)
+                {
+                    artifactPaths.Add(path);
+                }
+            }
+
             foreach (var artifact in cp.Artifacts)
             {
-                if (!string.IsNullOrWhiteSpace(artifact.Path) && seenPaths.Add(artifact.Path))
+                if (!string.Equals(artifact.Kind, "file-sha256", StringComparison.Ordinal))
                 {
-                    artifactPaths.Add(artifact.Path);
+                    TryAddPath(artifact.Path);
+                }
+            }
+
+            foreach (var artifact in cp.Artifacts)
+            {
+                if (string.Equals(artifact.Kind, "file-sha256", StringComparison.Ordinal))
+                {
+                    TryAddPath(artifact.Path);
                 }
             }
 
             foreach (var changed in cp.ChangedFiles)
             {
-                if (!string.IsNullOrWhiteSpace(changed.Path) && seenPaths.Add(changed.Path))
-                {
-                    artifactPaths.Add(changed.Path);
-                }
+                TryAddPath(changed.Path);
             }
         }
 
@@ -487,7 +504,8 @@ public static class WorkflowCompactProjector
             AttemptCount: step.Attempts.Count,
             ConclusionSummary: Truncate(conclusion, MaxSummaryLength),
             ArtifactPaths: artifactPaths,
-            ErrorSummary: Truncate(error, MaxSummaryLength));
+            ErrorSummary: Truncate(error, MaxSummaryLength),
+            TotalArtifactCount: seenPaths.Count);
     }
 
     private static string? Truncate(string? value, int maxLength)

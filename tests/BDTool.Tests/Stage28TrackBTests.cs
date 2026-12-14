@@ -336,6 +336,49 @@ public sealed class Stage28TrackBTests : IDisposable
         Assert.False(editor.IsPlaying);
     }
 
+    [Fact]
+    public async Task CapabilitiesList_WorkflowDomainFilter_ReturnsWorkflowCapabilities()
+    {
+        var registry = CapabilityRegistryFactory.Create(Array.Empty<ProviderDescriptor>());
+        var capHandler = new CapabilitiesListHandler(registry);
+        var ctx = new SimpleContext(
+            new LocalWorkspaceKernel(_project.ProjectPath),
+            new StubPlayModeEditorKernel(_project.ProjectPath, ValidPngBytes),
+            new FileArtifactStore(_project.ProjectPath),
+            new StubCapInspector());
+
+        var result = Assert.IsType<OperationResult<CapabilityListData>>(
+            await capHandler.ExecuteAsync(new OperationRequest
+            {
+                OperationId = "capabilities.list",
+                ProjectPath = _project.ProjectPath,
+                InputJson = """{"domain":"workflow"}"""
+            }, ctx, CancellationToken.None));
+
+        Assert.Equal(OperationStatus.Completed, result.Status);
+        Assert.NotEmpty(result.Data.Capabilities);
+        Assert.Contains(result.Data.Capabilities, c => c.Id == "workflow.safe-edit-prefab");
+        Assert.Contains(result.Data.Capabilities, c => c.Id == "workflow.verify-playmode");
+        Assert.Contains(result.Data.Capabilities, c => c.Id == "workflow.modify-component");
+        Assert.Contains(result.Data.Capabilities, c => c.Id == "workflow.validate-build");
+        Assert.All(result.Data.Capabilities, c =>
+            Assert.True(
+                string.Equals(c.Domain, "workflow", StringComparison.OrdinalIgnoreCase)
+                || c.Id.StartsWith("workflow.", StringComparison.OrdinalIgnoreCase)));
+
+        var upperResult = Assert.IsType<OperationResult<CapabilityListData>>(
+            await capHandler.ExecuteAsync(new OperationRequest
+            {
+                OperationId = "capabilities.list",
+                ProjectPath = _project.ProjectPath,
+                InputJson = """{"domain":"Workflow"}"""
+            }, ctx, CancellationToken.None));
+
+        Assert.Equal(
+            result.Data.Capabilities.Select(c => c.Id),
+            upperResult.Data.Capabilities.Select(c => c.Id));
+    }
+
     private sealed class SimpleContext(
         IWorkspaceKernel workspace,
         IEditorKernel editor,

@@ -10,12 +10,15 @@ using BDTool.Contracts.Workbench;
 using BDTool.Contracts.Workspace;
 using BDTool.Core.Workbench;
 using BDTool.Core.Workspace;
+using BDTool.Mcp;
 using BDTool.Orchestration.Plugins;
 using BDTool.Orchestration.Plugins.BuiltIn;
 using BDTool.Orchestration.Workbench;
 using BDTool.Orchestration.Workflow;
 using BDTool.Provider.Local;
 using BDTool.Tests.Support;
+using ModelContextProtocol.Client;
+using ModelContextProtocol.Protocol;
 using ActivityContext = BDTool.Contracts.Gateway.ActivityContext;
 
 namespace BDTool.Tests;
@@ -287,11 +290,236 @@ public sealed class Stage41Priority3ParityTests : IDisposable
         Assert.NotNull(data.Collaboration);
         Assert.False(data.Collaboration!.HostSubagentDispatchSupported);
         Assert.Contains("single-coordinator-sequential", data.Collaboration.Guidance, StringComparison.Ordinal);
-        Assert.Contains(".bdtool/state/workflows/", data.Collaboration.Guidance, StringComparison.Ordinal);
+        Assert.Contains("subagent__*", data.Collaboration.Guidance, StringComparison.Ordinal);
+        Assert.Contains("workflow__*", data.Collaboration.Guidance, StringComparison.Ordinal);
+        Assert.DoesNotContain(".bdtool/state/workflows/", data.Collaboration.Guidance, StringComparison.Ordinal);
+
+        // Once a workflow run exists under <project>/.bdtool/state/workflows/, Guidance notes the local state path.
+        var projectWorkflowDir = FileWorkflowStore.GetProjectWorkflowsDirectory(_projectDir);
+        Directory.CreateDirectory(projectWorkflowDir);
+        File.WriteAllText(Path.Combine(projectWorkflowDir, "wf-probe.json"), "{}");
+        var resWithRun = await runtime.Gateway.ExecuteAsync(new OperationRequest
+        {
+            OperationId = "project.context",
+            ProjectPath = _projectDir,
+            InputJson = "{}"
+        }, new ActivityContext { ActivityId = "act-p3b", TraceId = "tr-p3b", Source = "test" }, CancellationToken.None);
+        var dataWithRun = Assert.IsType<OperationResult<ProjectContextData>>(resWithRun).Data;
+        Assert.Contains(".bdtool/state/workflows/", dataWithRun.Collaboration!.Guidance, StringComparison.Ordinal);
 
         var cardPrompt = DirectLlmAgentRunner.BuildTaskCardPrompt("Edit file", "{\"goal\":\"x\"}");
         Assert.Contains("workspace__apply", cardPrompt, StringComparison.Ordinal);
         Assert.Contains("workspace.patch-batch is coordinator-only", cardPrompt, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AppDataOnlyWorkflowRuns_AreDiscoveredByOfflineMcp_AndMirroredToProjectState()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var appDataWorkbenchDir = Path.Combine(_dataDir, "workbench");
+        var appDataWorkflowsDir = Path.Combine(appDataWorkbenchDir, "workflows");
+        Directory.CreateDirectory(appDataWorkflowsDir);
+
+        var now = DateTimeOffset.UtcNow;
+        var legacyRun = new WorkflowRun
+        {
+            SchemaVersion = 1,
+            RunId = "wf-legacy-appdata-01",
+            WorkflowId = WorkflowCatalog.ReadonlyExploreApproveId,
+            WorkflowName = "Readonly Explore + Approve",
+            WorkspaceId = "ws-legacy",
+            ProjectPath = _projectDir,
+            SeatId = "seat-legacy",
+            Objective = "Pre-1.11.3 AppData-only workflow run",
+            Status = WorkflowRunStatuses.PausedForHuman,
+            CurrentStepId = "approve",
+            CreatedAtUtc = now.AddMinutes(-5),
+            UpdatedAtUtc = now.AddMinutes(-1),
+            Steps =
+            [
+                new StepNode
+                {
+                    StepId = "approve",
+                    Title = "Approve",
+                    StepType = WorkflowStepTypes.Approve,
+                    Status = WorkflowStepStatuses.WaitingApproval
+                }
+            ]
+        };
+        await File.WriteAllTextAsync(
+            Path.Combine(appDataWorkflowsDir, legacyRun.RunId + ".json"),
+            JsonSerializer.Serialize(legacyRun, WorkbenchJson.Options),
+            cts.Token);
+
+        var projectMirrorPath = FileWorkflowStore.GetProjectRunFilePath(_projectDir, legacyRun.RunId);
+        Assert.False(File.Exists(projectMirrorPath));
+        Assert.False(FileWorkflowStore.HasProjectWorkflowRuns(_projectDir));
+        Assert.True(FileWorkflowStore.HasAnyWorkflowRunsForProject(_projectDir, appDataWorkbenchDir));
+
+        // 1. Direct McpWorkbenchSubagents discovery + offline workflow__list / workflow__status
+        var subagents = McpWorkbenchSubagents.FromEnvironment(_projectDir, appDataWorkbenchDir);
+        Assert.NotNull(subagents);
+        Assert.False(subagents!.HasSubagentTools);
+        Assert.True(subagents.HasWorkflowTools);
+
+        var listResult = await subagents.InvokeAsync(
+            new CallToolRequestParams { Name = DirectLlmAgentRunner.WorkflowListToolName },
+            cts.Token);
+        Assert.NotEqual(true, listResult.IsError);
+        var listNode = JsonNode.Parse(Assert.IsType<TextContentBlock>(Assert.Single(listResult.Content)).Text)!;
+        Assert.Equal("offline_disk_fallback", listNode["channelState"]!.GetValue<string>());
+        Assert.Contains(legacyRun.RunId, listNode["runs"]!.ToJsonString(), StringComparison.Ordinal);
+
+        var statusResult = await subagents.InvokeAsync(
+            new CallToolRequestParams
+            {
+                Name = DirectLlmAgentRunner.WorkflowStatusToolName,
+                Arguments = new Dictionary<string, JsonElement>
+                {
+                    ["runId"] = JsonSerializer.SerializeToElement(legacyRun.RunId)
+                }
+            },
+            cts.Token);
+        Assert.NotEqual(true, statusResult.IsError);
+        var statusNode = JsonNode.Parse(Assert.IsType<TextContentBlock>(Assert.Single(statusResult.Content)).Text)!;
+        Assert.Equal("offline_disk_fallback", statusNode["channelState"]!.GetValue<string>());
+        Assert.Equal(legacyRun.RunId, statusNode["run"]!["runId"]!.GetValue<string>());
+
+        // 2. Standalone bdtool-mcp (without BDTOOL_WORKBENCH_STORAGE, falling back via BDTOOL_DATA_DIR -> workbench)
+        var transport = new StdioClientTransport(new StdioClientTransportOptions
+        {
+            Command = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet",
+            Arguments = [Path.Combine(AppContext.BaseDirectory, "bdtool-mcp.dll"), "--project", _projectDir],
+            WorkingDirectory = _projectDir,
+            EnvironmentVariables = new Dictionary<string, string?>
+            {
+                ["BDTOOL_DATA_DIR"] = _dataDir,
+                ["BDTOOL_WORKBENCH_STORAGE"] = ""
+            }
+        });
+        await using var client = await McpClient.CreateAsync(transport, cancellationToken: cts.Token);
+        var tools = (await client.ListToolsAsync(cancellationToken: cts.Token)).Select(t => t.Name).ToList();
+        Assert.Contains("workflow__list", tools);
+        Assert.Contains("workflow__status", tools);
+        Assert.DoesNotContain("subagent__dispatch", tools);
+
+        var mcpList = await client.CallToolAsync("workflow__list", new Dictionary<string, object?>(), cancellationToken: cts.Token);
+        Assert.NotEqual(true, mcpList.IsError);
+        var mcpListNode = JsonNode.Parse(Assert.IsType<TextContentBlock>(Assert.Single(mcpList.Content)).Text)!;
+        Assert.Contains(legacyRun.RunId, mcpListNode["runs"]!.ToJsonString(), StringComparison.Ordinal);
+
+        // 3. MirrorMissingProjectRuns mirrors AppData-only run into <project>/.bdtool/state/workflows/ idempotently
+        var store = new FileWorkflowStore(appDataWorkbenchDir, () => [_projectDir]);
+        var mirroredCount = store.MirrorMissingProjectRuns();
+        Assert.Equal(1, mirroredCount);
+        Assert.True(File.Exists(projectMirrorPath));
+        Assert.Equal(0, store.MirrorMissingProjectRuns());
+
+        // Newer AppData run updates older project mirror
+        var newerRun = legacyRun with { UpdatedAtUtc = now, Objective = "Updated AppData objective" };
+        await File.WriteAllTextAsync(
+            Path.Combine(appDataWorkflowsDir, legacyRun.RunId + ".json"),
+            JsonSerializer.Serialize(newerRun, WorkbenchJson.Options),
+            cts.Token);
+        Assert.Equal(1, store.MirrorMissingProjectRuns());
+        var reloadedMirror = await FileWorkflowStore.GetFromDirectoryAsync(
+            FileWorkflowStore.GetProjectWorkflowsDirectory(_projectDir),
+            legacyRun.RunId,
+            cts.Token);
+        Assert.NotNull(reloadedMirror);
+        Assert.Equal("Updated AppData objective", reloadedMirror!.Objective);
+    }
+
+    [Fact]
+    public async Task ServerInstructionsAndSubagentToolFlags_DistinguishSubagentVsWorkflowCapabilities()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        // 1. BuildServerInstructions distinguishes HasSubagentTools vs HasWorkflowTools
+        var offlineWorkflowOnlyInstructions = McpServerHost.BuildServerInstructions(
+            _projectDir,
+            hasSubagentTools: false,
+            hasWorkflowTools: true);
+        Assert.Contains("workflow__catalog/list/status", offlineWorkflowOnlyInstructions, StringComparison.Ordinal);
+        Assert.DoesNotContain("subagent__dispatch", offlineWorkflowOnlyInstructions, StringComparison.Ordinal);
+
+        var offlineWorkflowToolSearchInstructions = McpServerHost.BuildServerInstructions(
+            _projectDir,
+            hasSubagentTools: false,
+            hasWorkflowTools: true,
+            toolSearch: true);
+        Assert.Contains("workflow__catalog/list/status", offlineWorkflowToolSearchInstructions, StringComparison.Ordinal);
+        Assert.Contains("operations.find", offlineWorkflowToolSearchInstructions, StringComparison.Ordinal);
+        Assert.DoesNotContain("subagent__dispatch", offlineWorkflowToolSearchInstructions, StringComparison.Ordinal);
+
+        var subagentOnlyInstructions = McpServerHost.BuildServerInstructions(
+            _projectDir,
+            hasSubagentTools: true,
+            hasWorkflowTools: false);
+        Assert.Contains("subagent__dispatch", subagentOnlyInstructions, StringComparison.Ordinal);
+
+        var bothInstructions = McpServerHost.BuildServerInstructions(
+            _projectDir,
+            hasSubagentTools: true,
+            hasWorkflowTools: true);
+        Assert.Contains("subagent__dispatch", bothInstructions, StringComparison.Ordinal);
+        Assert.Contains("workflow__", bothInstructions, StringComparison.Ordinal);
+
+        // 2. OpenCodeAcpAdapter.BuildMcpServersNode emits BDTOOL_SUBAGENT_TOOLS=0 when HasScopedSubagentBridge is false
+        await using var channel = new WorkbenchSubagentChannel(_projectDir, cts.Token, workflowToolsEnabled: true);
+        var noBridgeServers = OpenCodeAcpAdapter.BuildMcpServersNode("bdtool-mcp.dll", _projectDir, "akio", channel);
+        var envArray = noBridgeServers[0]!["env"]!.AsArray();
+        var envMap = envArray
+            .Select(n => (Name: n!["name"]!.GetValue<string>(), Value: n["value"]!.GetValue<string>()))
+            .ToDictionary(x => x.Name, x => x.Value, StringComparer.Ordinal);
+        Assert.Equal("0", envMap["BDTOOL_SUBAGENT_TOOLS"]);
+        Assert.Equal("1", envMap[WorkbenchSubagentChannel.WorkflowToolsVariable]);
+        Assert.False(envMap.ContainsKey("BDTOOL_HOST_SUBAGENTS"));
+
+        // 3. End-to-end stdio bdtool-mcp with BDTOOL_SUBAGENT_TOOLS=0 + BDTOOL_WORKFLOW_TOOLS=1 does not advertise subagent__dispatch
+        var workflowOnlyTransport = new StdioClientTransport(new StdioClientTransportOptions
+        {
+            Command = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet",
+            Arguments = [Path.Combine(AppContext.BaseDirectory, "bdtool-mcp.dll"), "--project", _projectDir],
+            WorkingDirectory = _projectDir,
+            EnvironmentVariables = new Dictionary<string, string?>
+            {
+                [WorkbenchSubagentChannel.PortVariable] = channel.Port.ToString(),
+                [WorkbenchSubagentChannel.KeyFileVariable] = channel.KeyFile,
+                [WorkbenchSubagentChannel.WorkflowToolsVariable] = "1",
+                ["BDTOOL_SUBAGENT_TOOLS"] = "0"
+            }
+        });
+        await using var workflowOnlyClient = await McpClient.CreateAsync(workflowOnlyTransport, cancellationToken: cts.Token);
+        var workflowOnlyTools = (await workflowOnlyClient.ListToolsAsync(cancellationToken: cts.Token)).Select(t => t.Name).ToList();
+        Assert.Contains("workflow__start", workflowOnlyTools);
+        Assert.DoesNotContain("subagent__dispatch", workflowOnlyTools);
+        Assert.Contains("workflow__catalog/list/status", workflowOnlyClient.ServerInstructions ?? string.Empty, StringComparison.Ordinal);
+        Assert.DoesNotContain("subagent__dispatch", workflowOnlyClient.ServerInstructions ?? string.Empty, StringComparison.Ordinal);
+
+        // 4. Live subagent channel synchronizes FormationWorkspaceScopeGuard host dispatch capabilities in McpServerHost
+        var liveSubagentTransport = new StdioClientTransport(new StdioClientTransportOptions
+        {
+            Command = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet",
+            Arguments = [Path.Combine(AppContext.BaseDirectory, "bdtool-mcp.dll"), "--project", _projectDir],
+            WorkingDirectory = _projectDir,
+            EnvironmentVariables = new Dictionary<string, string?>
+            {
+                [WorkbenchSubagentChannel.PortVariable] = channel.Port.ToString(),
+                [WorkbenchSubagentChannel.KeyFileVariable] = channel.KeyFile,
+                [WorkbenchSubagentChannel.WorkflowToolsVariable] = "1",
+                ["BDTOOL_SUBAGENT_TOOLS"] = "1"
+            }
+        });
+        await using var liveSubagentClient = await McpClient.CreateAsync(liveSubagentTransport, cancellationToken: cts.Token);
+        var liveTools = (await liveSubagentClient.ListToolsAsync(cancellationToken: cts.Token)).Select(t => t.Name).ToList();
+        Assert.Contains("subagent__dispatch", liveTools);
+        Assert.Contains("workflow__start", liveTools);
+
+        var ctxResult = await liveSubagentClient.CallToolAsync("project.context", new Dictionary<string, object?>(), cancellationToken: cts.Token);
+        Assert.NotEqual(true, ctxResult.IsError);
+        var ctxJson = JsonNode.Parse(Assert.IsType<TextContentBlock>(Assert.Single(ctxResult.Content)).Text)!;
+        Assert.True(ctxJson["data"]!["collaboration"]!["hostSubagentDispatchSupported"]!.GetValue<bool>());
     }
 
     private WorkbenchLoopbackGateway CreateTestGateway(
