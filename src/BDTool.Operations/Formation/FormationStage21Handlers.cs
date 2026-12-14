@@ -177,7 +177,7 @@ public sealed class FormationCreateHandler(
 
         try
         {
-            var gitStatus = await _git.GetStatusAsync(projectPath, includeUntracked: true, cancellationToken).ConfigureAwait(false);
+            var gitStatus = await _git.GetStatusAsync(projectPath, includeUntracked: true, includeStats: false, pathPrefix: null, maxFiles: null, cancellationToken).ConfigureAwait(false);
             if (!gitStatus.IsGitRepository)
             {
                 return (paths, hashes);

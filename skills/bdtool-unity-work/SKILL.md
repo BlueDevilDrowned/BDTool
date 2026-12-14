@@ -15,13 +15,15 @@ description: 用于用户明确要求通过 BDTool 检查或修改 Unity 项目�
 
 ## 4 阶段标准协作节奏（MCP / CLI 通用）
 
-1. **探查对齐**：`system.doctor` → `project.context`（核对 `capabilities.capabilityStatuses` 中 `available` 与 `unverified`，以及 `collaboration.recommendedHolders`）→ `workspace.list` / `workspace.search` / `workspace.read` + `git.status`
-2. **局部实现（推荐批量原子修改）**：
-   - 多脚本修改优先使用 **`workspace.patch-batch`**（一次读取多个文件指纹后统一 `dryRun: true` 预览 → `dryRun: false` 原子落盘，返回值前缀 `[DRY-RUN 未落盘]` / `[APPLIED 已落盘]`）；单文件用 `workspace.patch`。
+1. **探查对齐**：`system.doctor` → `project.context`（核对 `capabilities.capabilityStatuses` 中 `available` 与 `unverified`，以及 `collaboration.recommendedHolders`）→ `workspace.list` / `workspace.search`（`relativePath` 支持尾斜杠目录与单文件路径） / `workspace.read` + `git.status`（大变更集建议 `compact: true`、`pathPrefix` 与 `includeStats: false`）
+2. **局部实现（协调者 `workspace.patch-batch` vs 受限子代理 `workspace.apply`）**：
+   - 协调者多脚本修改优先使用 **`workspace.patch-batch`**（一次读取多个文件指纹后统一 `dryRun: true` 预览 → `dryRun: false` 原子落盘，返回值前缀 `[DRY-RUN 未落盘]` / `[APPLIED 已落盘]`）；单文件用 `workspace.patch`。
+   - 若通过 `subagent__dispatch` 派发带 `taskCard` 的受限子代理，其沙盒仅开放精确 `writeScope` 的 **`workspace.apply`**（不开放 `workspace.patch-batch`）。
    - 若存在活跃编队，`holderId` 取自 `recommendedHolders`；漏配 `writePaths` 时使用 `formation.seat-update` / `formation.task-update` 增量扩权。
    - Unity 场景/组件/资产编辑由协调者或单一验证席位串行使用对应 `unity.*` / `workflow.*`（写前先做 `dryRun: true` 与 `git.checkpoint`）。
-3. **编译与真实验证（推荐一键闭环）**：
-   - 代码修改后优先调用 **`workflow.verify-code-change`**（`{"clearConsole":true,"runTests":true,"testMode":"EditMode","diagnoseOnFailure":true}`），把 `console-clear` → `script.recompile` → 失败诊断 → `tests.run` 压缩为 1 次调用；必要时再调用 `unity.screenshot.capture` / `unity.runtime.interact` / `workflow.validate-build`。
+3. **编译与真实验证（`workflow.*` 单步闭环 vs `workflow__*` 多步骤状态机）**：
+   - 单步代码修改闭环优先调用 **`workflow.verify-code-change`**（`{"clearConsole":true,"runTests":true,"testMode":"EditMode","diagnoseOnFailure":true}`），把 `console-clear` → `script.recompile` → 失败诊断 → `tests.run` 压缩为 1 次调用；必要时再调用 `unity.screenshot.capture` / `unity.runtime.interact` / `workflow.validate-build`。
+   - 多步骤长周期编排（`plan → execute → gate → review → approve`）使用 **`workflow__start` + `workflow__wait` + `workflow__status(compact: true)`**（状态落盘于 `.bdtool/state/workflows/`，通道断开时只读查询可离线降级回读）。
 4. **断点续接与审查交付**：
    - 长任务跨轮中断前使用 **`formation.task-progress`** 记录检查点（下一轮先调用 `formation.status` 查看 `checkpoints[]` 与 `workspaceDirtySummary` 无损续接；编队超时可用 `formation.renew` 续期）。
    - 交付时汇总 `git.diff` + `Activity` / `Proof` / `activityIds` / `testJobIds` / `artifactPaths` → `formation.task-review`。

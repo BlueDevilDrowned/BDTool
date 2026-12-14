@@ -385,8 +385,8 @@ public sealed class ProjectContextHandler : IOperationHandler
         var editorWriteLockActive = IsEditorWriteLockActive(projectPath);
 
         var guidance = hostSubagentSupported
-            ? "宿主支持子智能体派发：可使用 formation.* 拆解任务并派发叶子席位，回填真实 agentId/sessionId；叶子写入需携带 holderId，Unity Editor 状态操作由协调者或单一验证席位串行执行。"
-            : "当前宿主未启用子智能体派发（fallbackMode=single-coordinator-sequential）：formation 席位仅代表逻辑角色分区（Logical Role Scope），无法为席位独立切换模型；请直接由单协调者按 4 阶段顺序推进，优先使用 workspace.patch-batch 与 workflow.verify-code-change，并用 formation.task-progress 持久化断点检查点。";
+            ? "宿主支持子智能体派发：可使用 formation.* 拆解任务并派发叶子席位（受限 taskCard 写子代理仅开放 workspace.apply，协调者可使用 workspace.patch-batch），回填真实 agentId/sessionId；多步骤工作流状态机请使用 workflow__*（如 workflow__start/wait/status），单步 Unity 编译测试闭环请使用 workflow.verify-code-change。"
+            : "当前宿主未启用子智能体派发（fallbackMode=single-coordinator-sequential）：formation 席位仅代表逻辑角色分区（Logical Role Scope），无法为席位独立切换模型；请直接由单协调者按 4 阶段顺序推进，优先使用 workspace.patch-batch 与单步闭环 workflow.verify-code-change，并用 formation.task-progress 持久化断点检查点；项目 .bdtool/state/workflows/ 中的已有工作流记录仍可通过 workflow__list / workflow__status 只读检查，不阻断只读核查。";
 
         return new ProjectCollaborationContext
         {

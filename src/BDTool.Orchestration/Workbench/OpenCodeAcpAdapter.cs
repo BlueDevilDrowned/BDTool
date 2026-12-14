@@ -1196,7 +1196,10 @@ public sealed class OpenCodeAcpAdapter
         }
         catch (InvalidOperationException ex)
         {
-            throw new InvalidOperationException($"OpenCode 无法应用模型 {model}：{ex.Message}", ex);
+            var hint = !model.Contains('/', StringComparison.Ordinal)
+                ? "（OpenCode 原生模型需为 provider/model 格式，或使用 agg::<profileId>::<modelId> 绑定已启用的 HTTP 模型配置）"
+                : string.Empty;
+            throw new InvalidOperationException($"OpenCode 无法应用模型 {model}：{ex.Message}{hint}", ex);
         }
     }
 

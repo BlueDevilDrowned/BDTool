@@ -157,11 +157,13 @@ internal sealed class McpOperationInvoker
         await TryAttachScreenshotImageAsync(parameters.Name, invocationId, result, content, cancellationToken)
             .ConfigureAwait(false);
 
+        var isError = result.Status != OperationStatus.Completed;
+        var includeStructuredContent = !isError || descriptor is null || !McpToolCatalog.IsExposed(descriptor);
         var response = new CallToolResult
         {
             Content = content,
-            StructuredContent = OperationResultJsonSerializer.SerializeToElement(result),
-            IsError = result.Status != OperationStatus.Completed,
+            StructuredContent = includeStructuredContent ? OperationResultJsonSerializer.SerializeToElement(result) : null,
+            IsError = isError,
             Meta = new JsonObject { ["bdtool/invocationId"] = invocationId }
         };
         if (readers is not null) onCandidate!(new(invocationId, readers.ReadSummary, readers.ReadAttachments));
@@ -224,7 +226,7 @@ internal sealed class McpOperationInvoker
         return new CallToolResult
         {
             Content = new List<ContentBlock> { new TextContentBlock { Text = OperationResultJsonSerializer.Serialize(denied) } },
-            StructuredContent = OperationResultJsonSerializer.SerializeToElement(denied),
+            StructuredContent = null,
             IsError = true,
             Meta = new JsonObject { ["bdtool/invocationId"] = invocationId }
         };
@@ -268,7 +270,7 @@ internal sealed class McpOperationInvoker
         }
     }
 
-    private static async Task RunProgressHeartbeatAsync(
+    internal static async Task RunProgressHeartbeatAsync(
         ProgressToken progressToken,
         string operationName,
         TimeSpan interval,

@@ -460,14 +460,14 @@ internal static class McpServerHost
         McpWorkbenchSubagents? subagents)
     {
         var parameters = request.Params ?? throw new ArgumentException("MCP 工具调用缺少参数。");
-        if (subagents?.Handles(parameters.Name) == true)
-        {
-            return await subagents.InvokeAsync(parameters, token).ConfigureAwait(false);
-        }
-
         Func<ProgressToken, ProgressNotificationValue, CancellationToken, Task>? onProgress = request.Server is null
             ? null
             : (progressToken, value, ct) => request.Server.NotifyProgressAsync(progressToken, value, cancellationToken: ct);
+        if (subagents?.Handles(parameters.Name) == true)
+        {
+            return await subagents.InvokeAsync(parameters, token, onProgress).ConfigureAwait(false);
+        }
+
         return await invoker.InvokeAsync(
                 parameters,
                 token,

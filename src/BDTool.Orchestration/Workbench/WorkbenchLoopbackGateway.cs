@@ -2537,19 +2537,33 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         var useOpenCodeProfile = false;
         if (IsOpenCodeSeat(seat))
         {
-            if (string.Equals(effectiveModel.Trim(), AgentWorkbenchService.OpenCodeBackendId, StringComparison.OrdinalIgnoreCase))
+            var trimmedEffectiveModel = effectiveModel?.Trim() ?? string.Empty;
+            if (string.IsNullOrEmpty(trimmedEffectiveModel)
+                || string.Equals(trimmedEffectiveModel, AgentWorkbenchService.OpenCodeBackendId, StringComparison.OrdinalIgnoreCase))
             {
                 resolvedProfileId = null;
                 resolvedModelId = null;
             }
-            else if (effectiveModel.StartsWith("agg::", StringComparison.Ordinal))
+            else if (trimmedEffectiveModel.StartsWith("agg::", StringComparison.Ordinal))
             {
-                useOpenCodeProfile = true;
-                (resolvedProfileId, resolvedModelId) = ResolveSeatModel(seat, effectiveModel, null);
+                (resolvedProfileId, resolvedModelId) = ResolveSeatModel(seat, trimmedEffectiveModel, null);
                 var selected = _modelProfiles.ListProfiles().FirstOrDefault(p => p.Id == resolvedProfileId);
                 if (!_plugins.Store.IsPluginEnabled(ModelHubPlugin.PluginId) || selected is null ||
+                    string.IsNullOrWhiteSpace(resolvedModelId) ||
                     !GetEffectiveEnabledModels(selected).Contains(resolvedModelId, StringComparer.Ordinal))
                     throw BadRequest("所选客户端模型已停用或配置不存在，请重新选择模型。");
+
+                if (selected.ProviderKind is ModelProviderKind.OpenAiCompatible
+                    or ModelProviderKind.OpenAiResponses
+                    or ModelProviderKind.Anthropic
+                    or ModelProviderKind.Gemini)
+                {
+                    useOpenCodeProfile = true;
+                }
+                else if (selected.ProviderKind != ModelProviderKind.OpenCodeCli)
+                {
+                    throw BadRequest($"OpenCode 席位不支持路由非 HTTP 模型配置（{selected.DisplayName} / {selected.ProviderKind}）。");
+                }
             }
             else if (!string.IsNullOrWhiteSpace(resolvedProfileId) && !string.IsNullOrWhiteSpace(resolvedModelId))
             {
@@ -2560,6 +2574,10 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                     or ModelProviderKind.Gemini })
                 {
                     useOpenCodeProfile = true;
+                }
+                else if (selected is not null && selected.ProviderKind != ModelProviderKind.OpenCodeCli)
+                {
+                    throw BadRequest($"OpenCode 席位不支持路由非 HTTP 模型配置（{selected.DisplayName} / {selected.ProviderKind}）。");
                 }
             }
         }

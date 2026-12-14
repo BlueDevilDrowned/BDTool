@@ -61,7 +61,7 @@ public sealed partial class DirectLlmAgentRunner
     }
 
     internal static string BuildTaskCardPrompt(string prompt, string card) =>
-        $"{prompt}\n\nTask card:\n{card}\n\nReturn only a JSON object with conclusion (string), evidence (array of criterion and evidence location strings), unverified and decisions (string arrays). Leave raw tool logs in this session. Distinguish execution from independent acceptance.";
+        $"{prompt}\n\nTask card:\n{card}\n\nUse only the scoped tools exposed to this taskCard (context__read / workspace__fingerprint for readScope, and workspace__apply for exact files in writeScope; workspace.patch-batch is coordinator-only). Return only a JSON object with conclusion (string), evidence (array of criterion and evidence location strings), unverified and decisions (string arrays). Leave raw tool logs in this session. Distinguish execution from independent acceptance.";
 
     private static void RestrictDispatchTools(JsonArray tools)
     {

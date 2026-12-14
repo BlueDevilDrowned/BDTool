@@ -705,6 +705,7 @@ public sealed class WorkbenchGitService
             WorkingDirectory = cwd,
             UseShellExecute = false,
             CreateNoWindow = true,
+            RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             StandardOutputEncoding = Encoding.UTF8,
@@ -740,6 +741,7 @@ public sealed class WorkbenchGitService
 
         cancellationToken.ThrowIfCancellationRequested();
         using var child = Process.Start(start) ?? throw new InvalidOperationException("无法启动 Git");
+        child.StandardInput.Close();
         var outputTask = argumentList.Contains("--patch", StringComparer.Ordinal)
             ? ReadDiffOutputAsync(child.StandardOutput)
             : child.StandardOutput.ReadToEndAsync();

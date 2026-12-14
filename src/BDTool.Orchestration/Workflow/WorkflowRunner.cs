@@ -32,6 +32,9 @@ public sealed class WorkflowRunner
     private readonly Action<string, object>? _eventPublisher;
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _runGates = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _activeRunTokens = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, RunSignal> _runSignals = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim _recoveryGate = new(1, 1);
+    private volatile bool _recovered;
 
     public WorkflowRunner(
         FileWorkflowStore store,
@@ -53,14 +56,214 @@ public sealed class WorkflowRunner
 
     public IReadOnlyList<WorkflowDefinition> ListCatalog() => WorkflowCatalog.ListAll();
 
-    public Task<WorkflowRun?> GetRunAsync(string runId, CancellationToken cancellationToken = default) =>
-        _store.GetAsync(runId, cancellationToken);
+    public async Task<WorkflowRun?> GetRunAsync(string runId, CancellationToken cancellationToken = default)
+    {
+        await EnsureRecoveredAsync(cancellationToken).ConfigureAwait(false);
+        return await _store.GetAsync(runId, cancellationToken).ConfigureAwait(false);
+    }
 
-    public Task<IReadOnlyList<WorkflowRun>> ListRunsAsync(
+    public async Task<IReadOnlyList<WorkflowRun>> ListRunsAsync(
         string? workspaceId = null,
         string? seatId = null,
-        CancellationToken cancellationToken = default) =>
-        _store.ListAsync(workspaceId, seatId, cancellationToken);
+        CancellationToken cancellationToken = default)
+    {
+        await EnsureRecoveredAsync(cancellationToken).ConfigureAwait(false);
+        return await _store.ListAsync(workspaceId, seatId, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 扫描持久化存储中遗留的 Running 状态（例如 Workbench 重启或异常中断未清理的僵尸任务），
+    /// 将其及执行中步骤收敛为 PausedForHuman 可续接状态。
+    /// </summary>
+    public async Task<int> RecoverInterruptedRunsAsync(CancellationToken cancellationToken = default)
+    {
+        var runs = await _store.ListAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+        var recoveredCount = 0;
+        var now = DateTimeOffset.UtcNow;
+        const string recoveryMessage = "宿主机重启或运行中断，工作流已从磁盘恢复为可续接状态（可调用 workflow__retry 重试当前步骤）。";
+
+        foreach (var candidate in runs)
+        {
+            if (candidate.Status != WorkflowRunStatuses.Running || _activeRunTokens.ContainsKey(candidate.RunId))
+            {
+                continue;
+            }
+
+            var gate = _runGates.GetOrAdd(candidate.RunId, static _ => new SemaphoreSlim(1, 1));
+            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                if (_activeRunTokens.ContainsKey(candidate.RunId))
+                {
+                    continue;
+                }
+
+                var current = await _store.GetAsync(candidate.RunId, cancellationToken).ConfigureAwait(false);
+                if (current is null || current.Status != WorkflowRunStatuses.Running)
+                {
+                    continue;
+                }
+
+                var hasRunningStep = current.Steps.Any(s => s.Status == WorkflowStepStatuses.Running);
+                var fallbackStepId = !hasRunningStep
+                    ? (current.CurrentStepId ?? current.Steps.FirstOrDefault(s => s.Status == WorkflowStepStatuses.Ready)?.StepId)
+                    : null;
+
+                var updated = await _store.MutateSyncAsync(candidate.RunId, r =>
+                {
+                    if (r.Status != WorkflowRunStatuses.Running)
+                    {
+                        return r;
+                    }
+
+                    string? pausedStepId = null;
+                    var updatedSteps = r.Steps.Select(s =>
+                    {
+                        var shouldPause = s.Status == WorkflowStepStatuses.Running
+                            || (!hasRunningStep && string.Equals(s.StepId, fallbackStepId, StringComparison.Ordinal) && s.Status != WorkflowStepStatuses.Passed);
+                        if (!shouldPause)
+                        {
+                            return s;
+                        }
+
+                        pausedStepId ??= s.StepId;
+                        var updatedAttempts = s.Attempts.Select(a =>
+                            a.Status == WorkflowAttemptStatuses.Running
+                                ? a with
+                                {
+                                    Status = WorkflowAttemptStatuses.Failed,
+                                    ErrorMessage = a.ErrorMessage ?? "宿主机重启或运行中断",
+                                    CompletedAtUtc = now
+                                }
+                                : a).ToList();
+
+                        return s with
+                        {
+                            Status = WorkflowStepStatuses.PausedForHuman,
+                            LastFeedback = recoveryMessage,
+                            Attempts = updatedAttempts,
+                            CompletedAtUtc = now
+                        };
+                    }).ToList();
+
+                    return r with
+                    {
+                        Status = WorkflowRunStatuses.PausedForHuman,
+                        CurrentStepId = pausedStepId ?? r.CurrentStepId,
+                        BlockedReason = recoveryMessage,
+                        Steps = updatedSteps,
+                        UpdatedAtUtc = now
+                    };
+                }, cancellationToken).ConfigureAwait(false);
+
+                recoveredCount++;
+                PublishWorkflowUpdated(updated);
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }
+
+        _recovered = true;
+        return recoveredCount;
+    }
+
+    public async Task<(WorkflowRun? Run, bool TimedOut, bool StepNotFound)> WaitForRunAsync(
+        string runId,
+        TimeSpan timeout,
+        string? waitForStepId = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(runId))
+        {
+            throw new ArgumentException("runId 不能为空。", nameof(runId));
+        }
+
+        await EnsureRecoveredAsync(cancellationToken).ConfigureAwait(false);
+        var normalizedRunId = runId.Trim();
+        var normalizedStepId = string.IsNullOrWhiteSpace(waitForStepId) ? null : waitForStepId.Trim();
+        var deadline = DateTimeOffset.UtcNow + timeout;
+
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var signal = _runSignals.GetOrAdd(normalizedRunId, static _ => new RunSignal());
+            var observedVersion = signal.Version;
+
+            var run = await _store.GetAsync(normalizedRunId, cancellationToken).ConfigureAwait(false);
+            if (run is null)
+            {
+                return (null, false, false);
+            }
+
+            if (IsWaitConditionMet(run, normalizedStepId, out var stepNotFound))
+            {
+                return (run, false, stepNotFound);
+            }
+
+            var remaining = deadline - DateTimeOffset.UtcNow;
+            if (remaining <= TimeSpan.Zero)
+            {
+                return (run, true, false);
+            }
+
+            var slice = remaining < TimeSpan.FromMilliseconds(500) ? remaining : TimeSpan.FromMilliseconds(500);
+            await signal.WaitAsync(observedVersion, slice, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async Task EnsureRecoveredAsync(CancellationToken cancellationToken)
+    {
+        if (_recovered)
+        {
+            return;
+        }
+
+        await _recoveryGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_recovered)
+            {
+                return;
+            }
+
+            await RecoverInterruptedRunsAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _recoveryGate.Release();
+        }
+    }
+
+    private static bool IsWaitConditionMet(WorkflowRun run, string? waitForStepId, out bool stepNotFound)
+    {
+        stepNotFound = false;
+        if (!string.IsNullOrWhiteSpace(waitForStepId))
+        {
+            var targetStep = run.Steps.FirstOrDefault(s => string.Equals(s.StepId, waitForStepId, StringComparison.Ordinal));
+            if (targetStep is null)
+            {
+                stepNotFound = true;
+                return true;
+            }
+
+            if (targetStep.Status is WorkflowStepStatuses.Passed
+                or WorkflowStepStatuses.Failed
+                or WorkflowStepStatuses.WaitingApproval
+                or WorkflowStepStatuses.PausedForHuman
+                or WorkflowStepStatuses.Cancelled
+                or WorkflowStepStatuses.Skipped)
+            {
+                return true;
+            }
+        }
+
+        return run.Status is WorkflowRunStatuses.Completed
+            or WorkflowRunStatuses.Failed
+            or WorkflowRunStatuses.Cancelled
+            or WorkflowRunStatuses.PausedForHuman;
+    }
 
     public async Task<WorkflowRun> CreateRunAsync(
         WorkflowCreateRequest request,
@@ -134,7 +337,7 @@ public sealed class WorkflowRunner
         };
 
         await _store.SaveAsync(run, cancellationToken).ConfigureAwait(false);
-        PublishEvent("workflow.updated", new { run });
+        PublishWorkflowUpdated(run);
 
         if (request.AutoStart)
         {
@@ -146,6 +349,7 @@ public sealed class WorkflowRunner
 
     public async Task<WorkflowRun> StartRunAsync(string runId, CancellationToken cancellationToken = default)
     {
+        await EnsureRecoveredAsync(cancellationToken).ConfigureAwait(false);
         var gate = _runGates.GetOrAdd(runId, static _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         using var runCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -171,7 +375,7 @@ public sealed class WorkflowRunner
                 BlockedReason = null,
                 UpdatedAtUtc = DateTimeOffset.UtcNow
             }, runCts.Token).ConfigureAwait(false);
-            PublishEvent("workflow.updated", new { run });
+            PublishWorkflowUpdated(run);
 
             return await AdvanceLoopAsync(runId, runCts.Token).ConfigureAwait(false);
         }
@@ -204,6 +408,7 @@ public sealed class WorkflowRunner
         var normalizedModel = string.IsNullOrWhiteSpace(model) ? null : model.Trim();
         var receiptKey = $"retry:{stepId}:{normalizedReqId}";
 
+        await EnsureRecoveredAsync(cancellationToken).ConfigureAwait(false);
         var gate = _runGates.GetOrAdd(runId, static _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         using var runCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -320,6 +525,7 @@ public sealed class WorkflowRunner
         var normalizedFeedback = string.IsNullOrWhiteSpace(feedback) ? null : feedback.Trim();
         var receiptKey = $"approve:{stepId}:{normalizedReqId}";
 
+        await EnsureRecoveredAsync(cancellationToken).ConfigureAwait(false);
         var gate = _runGates.GetOrAdd(runId, static _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -422,7 +628,7 @@ public sealed class WorkflowRunner
                 };
             }, cancellationToken).ConfigureAwait(false);
 
-            PublishEvent("workflow.updated", new { run });
+            PublishWorkflowUpdated(run);
             if (approved)
             {
                 return await AdvanceLoopAsync(runId, cancellationToken).ConfigureAwait(false);
@@ -450,6 +656,7 @@ public sealed class WorkflowRunner
         var normalizedReqId = requestId.Trim();
         var receiptKey = $"merge:{stepId}:{normalizedReqId}";
 
+        await EnsureRecoveredAsync(cancellationToken).ConfigureAwait(false);
         var gate = _runGates.GetOrAdd(runId, static _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -496,6 +703,7 @@ public sealed class WorkflowRunner
         string? reason = null,
         CancellationToken cancellationToken = default)
     {
+        await EnsureRecoveredAsync(cancellationToken).ConfigureAwait(false);
         if (_activeRunTokens.TryGetValue(runId, out var runningCts))
         {
             try { runningCts.Cancel(); } catch { }
@@ -536,7 +744,7 @@ public sealed class WorkflowRunner
                 };
             }, cancellationToken).ConfigureAwait(false);
 
-            PublishEvent("workflow.updated", new { run });
+            PublishWorkflowUpdated(run);
             return run;
         }
         finally
@@ -673,13 +881,15 @@ public sealed class WorkflowRunner
                     s.Status is WorkflowStepStatuses.WaitingApproval or WorkflowStepStatuses.PausedForHuman);
                 if (pausedStep is not null)
                 {
-                    return await _store.MutateSyncAsync(runId, r => r with
+                    run = await _store.MutateSyncAsync(runId, r => r with
                     {
                         Status = WorkflowRunStatuses.PausedForHuman,
                         CurrentStepId = pausedStep.StepId,
                         BlockedReason = r.BlockedReason ?? $"等待步骤 {pausedStep.Title} 人工处理",
                         UpdatedAtUtc = DateTimeOffset.UtcNow
                     }, cancellationToken).ConfigureAwait(false);
+                    PublishWorkflowUpdated(run);
+                    return run;
                 }
 
                 // If all steps are terminal Passed/Skipped, complete the run!
@@ -694,18 +904,20 @@ public sealed class WorkflowRunner
                         UpdatedAtUtc = now,
                         CompletedAtUtc = now
                     }, cancellationToken).ConfigureAwait(false);
-                    PublishEvent("workflow.updated", new { run });
+                    PublishWorkflowUpdated(run);
                     return run;
                 }
 
                 var failedStep = run.Steps.FirstOrDefault(s => s.Status == WorkflowStepStatuses.Failed);
-                return await _store.MutateSyncAsync(runId, r => r with
+                run = await _store.MutateSyncAsync(runId, r => r with
                 {
                     Status = WorkflowRunStatuses.Failed,
                     CurrentStepId = failedStep?.StepId,
                     BlockedReason = r.BlockedReason ?? failedStep?.LatestCheckpoint?.InputSnapshot.Feedback ?? "工作流无法继续推进",
                     UpdatedAtUtc = DateTimeOffset.UtcNow
                 }, cancellationToken).ConfigureAwait(false);
+                PublishWorkflowUpdated(run);
+                return run;
             }
 
             var attemptReqId = $"auto-{nextStep.StepId}-{nextStep.Attempts.Count + 1}-{Guid.NewGuid().ToString("N")[..6]}";
@@ -775,7 +987,7 @@ public sealed class WorkflowRunner
                     : s).ToList(),
                 UpdatedAtUtc = now
             }, cancellationToken).ConfigureAwait(false);
-            PublishEvent("workflow.updated", new { run });
+            PublishWorkflowUpdated(run);
             return run;
         }
 
@@ -804,7 +1016,7 @@ public sealed class WorkflowRunner
                         : s).ToList(),
                     UpdatedAtUtc = now
                 }, cancellationToken).ConfigureAwait(false);
-                PublishEvent("workflow.updated", new { run });
+                PublishWorkflowUpdated(run);
                 return run;
             }
 
@@ -884,14 +1096,27 @@ public sealed class WorkflowRunner
                     : s).ToList(),
                 UpdatedAtUtc = now
             }, cancellationToken).ConfigureAwait(false);
-            PublishEvent("workflow.updated", new { run });
+            PublishWorkflowUpdated(run);
             return run;
         }
 
         var selectedSeat = routing.SelectedSeat;
         var effectiveModel = overrideModel ?? step.AssignedModel ?? run.Model ?? selectedSeat?.Model;
+        var assignedSeatId = selectedSeat?.SeatId ?? step.AssignedSeatId ?? run.SeatId;
+        var initialAttempt = new StepAttempt
+        {
+            AttemptId = attemptId,
+            AttemptNumber = step.Attempts.Count + 1,
+            StepId = step.StepId,
+            SeatId = assignedSeatId,
+            Model = effectiveModel,
+            RequestId = requestId,
+            TriggerKind = triggerKind,
+            Status = WorkflowAttemptStatuses.Running,
+            StartedAtUtc = now
+        };
 
-        // Mark step as Running
+        // Mark step as Running and persist initial StepAttempt immediately before execution
         run = await _store.MutateSyncAsync(run.RunId, r => r with
         {
             CurrentStepId = step.StepId,
@@ -899,15 +1124,17 @@ public sealed class WorkflowRunner
                 ? s with
                 {
                     Status = WorkflowStepStatuses.Running,
-                    AssignedSeatId = selectedSeat?.SeatId ?? s.AssignedSeatId,
+                    AssignedSeatId = assignedSeatId,
+                    ExecutionSessionId = null,
                     AssignedModel = effectiveModel,
                     ActiveAttemptId = attemptId,
+                    Attempts = UpsertStepAttempt(s.Attempts, initialAttempt),
                     StartedAtUtc = s.StartedAtUtc ?? now
                 }
                 : s).ToList(),
             UpdatedAtUtc = now
         }, cancellationToken).ConfigureAwait(false);
-        PublishEvent("workflow.updated", new { run });
+        PublishWorkflowUpdated(run);
         step = FindStepOrThrow(run, step.StepId);
 
         // Acquire EditorExclusive mutex when required
@@ -1002,7 +1229,8 @@ public sealed class WorkflowRunner
                 TargetSeat = selectedSeat,
                 IsReadOnly = string.Equals(step.CapabilityIntent, WorkflowCapabilityIntents.ReadOnly, StringComparison.Ordinal),
                 FanOutDepth = 0,
-                PackedArtifacts = inputSnapshot.PackedArtifacts
+                PackedArtifacts = inputSnapshot.PackedArtifacts,
+                ReportExecutionSessionAsync = (execSessionId, ct) => BindStepExecutionSessionAsync(run.RunId, step.StepId, attemptId, execSessionId, ct)
             };
 
             WorkflowStepExecutionResult execResult;
@@ -1226,7 +1454,7 @@ public sealed class WorkflowRunner
                                 LastFeedback = feedback,
                                 ActiveAttemptId = attemptId,
                                 LatestCheckpoint = rejectCheckpoint,
-                                Attempts = [.. s.Attempts, rejectAttempt],
+                                Attempts = UpsertStepAttempt(s.Attempts, rejectAttempt),
                                 CompletedAtUtc = completedAt
                             };
                         }
@@ -1261,7 +1489,7 @@ public sealed class WorkflowRunner
                     };
                 }, cancellationToken).ConfigureAwait(false);
 
-                PublishEvent("workflow.updated", new { run });
+                PublishWorkflowUpdated(run);
                 return run;
             }
 
@@ -1318,14 +1546,14 @@ public sealed class WorkflowRunner
                         WorktreeDegradedReason = worktreeDegradedReason ?? s.WorktreeDegradedReason,
                         ActiveAttemptId = attemptId,
                         LatestCheckpoint = checkpoint,
-                        Attempts = [.. s.Attempts, attempt],
+                        Attempts = UpsertStepAttempt(s.Attempts, attempt),
                         CompletedAtUtc = completedAt
                     }
                     : s).ToList(),
                 UpdatedAtUtc = completedAt
             }, cancellationToken).ConfigureAwait(false);
 
-            PublishEvent("workflow.updated", new { run });
+            PublishWorkflowUpdated(run);
             return run;
         }
         finally
@@ -1569,14 +1797,14 @@ public sealed class WorkflowRunner
                     WorktreeDegradedReason = branches.FirstOrDefault(b => !string.IsNullOrWhiteSpace(b.WorktreeDegradedReason))?.WorktreeDegradedReason,
                     ActiveAttemptId = attemptId,
                     LatestCheckpoint = checkpoint,
-                    Attempts = [.. s.Attempts, attempt],
+                    Attempts = UpsertStepAttempt(s.Attempts, attempt),
                     CompletedAtUtc = completedAt
                 }
                 : s).ToList(),
             UpdatedAtUtc = completedAt
         }, cancellationToken).ConfigureAwait(false);
 
-        PublishEvent("workflow.updated", new { run });
+        PublishWorkflowUpdated(run);
         return run;
     }
 
@@ -1596,6 +1824,34 @@ public sealed class WorkflowRunner
         var attemptId = "att-" + Guid.NewGuid().ToString("N")[..10];
         var executeStep = FindUpstreamExecuteStep(run, gateStep);
         var inputSnapshot = BuildInputSnapshot(run, gateStep, null);
+
+        var initialAttempt = new StepAttempt
+        {
+            AttemptId = attemptId,
+            AttemptNumber = gateStep.Attempts.Count + 1,
+            StepId = gateStep.StepId,
+            SeatId = gateStep.AssignedSeatId ?? run.SeatId,
+            RequestId = requestId,
+            TriggerKind = triggerKind,
+            Status = WorkflowAttemptStatuses.Running,
+            StartedAtUtc = now
+        };
+        run = await _store.MutateSyncAsync(run.RunId, r => r with
+        {
+            CurrentStepId = gateStep.StepId,
+            Steps = r.Steps.Select(s => string.Equals(s.StepId, gateStep.StepId, StringComparison.Ordinal)
+                ? s with
+                {
+                    Status = WorkflowStepStatuses.Running,
+                    ActiveAttemptId = attemptId,
+                    Attempts = UpsertStepAttempt(s.Attempts, initialAttempt),
+                    StartedAtUtc = s.StartedAtUtc ?? now
+                }
+                : s).ToList(),
+            UpdatedAtUtc = now
+        }, cancellationToken).ConfigureAwait(false);
+        PublishWorkflowUpdated(run);
+        gateStep = FindStepOrThrow(run, gateStep.StepId);
 
         var checks = new List<WorkflowGateCheckResult>();
         var changedFiles = new List<WorkflowChangedFile>();
@@ -1828,7 +2084,7 @@ public sealed class WorkflowRunner
                             LastFeedback = failureSummary,
                             ActiveAttemptId = attemptId,
                             LatestCheckpoint = checkpoint,
-                            Attempts = [.. s.Attempts, attempt],
+                            Attempts = UpsertStepAttempt(s.Attempts, attempt),
                             StartedAtUtc = s.StartedAtUtc ?? now,
                             CompletedAtUtc = completedAt
                         };
@@ -1857,7 +2113,7 @@ public sealed class WorkflowRunner
                 };
             }, cancellationToken).ConfigureAwait(false);
 
-            PublishEvent("workflow.updated", new { run });
+            PublishWorkflowUpdated(run);
             return run;
         }
 
@@ -1870,7 +2126,7 @@ public sealed class WorkflowRunner
                     Status = WorkflowStepStatuses.Passed,
                     ActiveAttemptId = attemptId,
                     LatestCheckpoint = checkpoint,
-                    Attempts = [.. s.Attempts, attempt],
+                    Attempts = UpsertStepAttempt(s.Attempts, attempt),
                     StartedAtUtc = s.StartedAtUtc ?? now,
                     CompletedAtUtc = completedAt
                 }
@@ -1878,7 +2134,7 @@ public sealed class WorkflowRunner
             UpdatedAtUtc = completedAt
         }, cancellationToken).ConfigureAwait(false);
 
-        PublishEvent("workflow.updated", new { run });
+        PublishWorkflowUpdated(run);
         return run;
     }
 
@@ -1981,7 +2237,7 @@ public sealed class WorkflowRunner
                 UpdatedAtUtc = completedAt
             }, cancellationToken).ConfigureAwait(false);
 
-            PublishEvent("workflow.updated", new { run });
+            PublishWorkflowUpdated(run);
             return run;
         }
 
@@ -2057,7 +2313,7 @@ public sealed class WorkflowRunner
             };
         }, cancellationToken).ConfigureAwait(false);
 
-        PublishEvent("workflow.updated", new { run });
+        PublishWorkflowUpdated(run);
         return run;
     }
 
@@ -2134,14 +2390,14 @@ public sealed class WorkflowRunner
                     FanOutBranches = fanOutBranches ?? s.FanOutBranches,
                     ActiveAttemptId = attemptId,
                     LatestCheckpoint = checkpoint,
-                    Attempts = [.. s.Attempts, attempt],
+                    Attempts = UpsertStepAttempt(s.Attempts, attempt),
                     CompletedAtUtc = completedAt
                 }
                 : s).ToList(),
             UpdatedAtUtc = completedAt
         }, cancellationToken).ConfigureAwait(false);
 
-        PublishEvent("workflow.updated", new { run });
+        PublishWorkflowUpdated(run);
         return run;
     }
 
@@ -2406,6 +2662,86 @@ public sealed class WorkflowRunner
         }
     }
 
+    private async Task BindStepExecutionSessionAsync(
+        string runId,
+        string stepId,
+        string attemptId,
+        string executionSessionId,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(executionSessionId))
+        {
+            return;
+        }
+
+        var normalizedSessionId = executionSessionId.Trim();
+        var now = DateTimeOffset.UtcNow;
+        var updated = await _store.MutateSyncAsync(runId, r => r with
+        {
+            Steps = r.Steps.Select(s =>
+            {
+                if (!string.Equals(s.StepId, stepId, StringComparison.Ordinal))
+                {
+                    return s;
+                }
+
+                var updatedAttempts = s.Attempts.Select(a =>
+                    string.Equals(a.AttemptId, attemptId, StringComparison.Ordinal)
+                        ? a with { ExecutionSessionId = normalizedSessionId }
+                        : a).ToList();
+
+                return s with
+                {
+                    ExecutionSessionId = normalizedSessionId,
+                    Attempts = updatedAttempts
+                };
+            }).ToList(),
+            UpdatedAtUtc = now
+        }, cancellationToken).ConfigureAwait(false);
+
+        PublishWorkflowUpdated(updated);
+    }
+
+    private static List<StepAttempt> UpsertStepAttempt(IReadOnlyList<StepAttempt> existing, StepAttempt attempt)
+    {
+        var list = new List<StepAttempt>(existing.Count + 1);
+        var replaced = false;
+        foreach (var item in existing)
+        {
+            if (string.Equals(item.AttemptId, attempt.AttemptId, StringComparison.Ordinal))
+            {
+                list.Add(attempt with
+                {
+                    AttemptNumber = item.AttemptNumber,
+                    ExecutionSessionId = attempt.ExecutionSessionId ?? item.ExecutionSessionId,
+                    StartedAtUtc = item.StartedAtUtc
+                });
+                replaced = true;
+            }
+            else
+            {
+                list.Add(item);
+            }
+        }
+
+        if (!replaced)
+        {
+            list.Add(attempt with { AttemptNumber = existing.Count + 1 });
+        }
+
+        return list;
+    }
+
+    private void PublishWorkflowUpdated(WorkflowRun run)
+    {
+        if (_runSignals.TryGetValue(run.RunId, out var signal))
+        {
+            signal.Pulse();
+        }
+
+        PublishEvent("workflow.updated", new { run });
+    }
+
     private void PublishEvent(string type, object payload)
     {
         try
@@ -2415,5 +2751,52 @@ public sealed class WorkflowRunner
         catch
         {
         }
+    }
+
+    private sealed class RunSignal
+    {
+        private readonly object _gate = new();
+        private TaskCompletionSource<bool> _tcs = CreatePending();
+        private long _version;
+
+        public long Version => Volatile.Read(ref _version);
+
+        public void Pulse()
+        {
+            TaskCompletionSource<bool> toComplete;
+            lock (_gate)
+            {
+                Volatile.Write(ref _version, _version + 1);
+                toComplete = _tcs;
+                _tcs = CreatePending();
+            }
+
+            toComplete.TrySetResult(true);
+        }
+
+        public async Task WaitAsync(long expectedVersion, TimeSpan timeout, CancellationToken cancellationToken)
+        {
+            Task waitTask;
+            lock (_gate)
+            {
+                if (Volatile.Read(ref _version) != expectedVersion)
+                {
+                    return;
+                }
+
+                waitTask = _tcs.Task;
+            }
+
+            try
+            {
+                await waitTask.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+            }
+        }
+
+        private static TaskCompletionSource<bool> CreatePending() =>
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 }

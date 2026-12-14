@@ -20,7 +20,12 @@ internal static class WorkflowHostBridge
         return s_runners.GetValue(host, h =>
         {
             var storageRoot = h.WorkspaceStore.RootDirectory;
-            var store = new FileWorkflowStore(storageRoot);
+            var store = new FileWorkflowStore(
+                storageRoot,
+                projectRootsProvider: () => h.WorkspaceStore.ListWorkspaces()
+                    .Select(w => w.RootPath)
+                    .Where(p => !string.IsNullOrWhiteSpace(p))
+                    .ToArray());
             var worktrees = new WorkflowWorktreeManager(storageRoot);
             var executor = new HostSeatWorkflowStepExecutor(h);
             return new WorkflowRunner(
@@ -352,9 +357,20 @@ internal static class WorkflowHostBridge
             {
                 var filterSeat = string.IsNullOrWhiteSpace(req.SeatId) ? null : req.SeatId.Trim();
                 var runs = await runner.ListRunsAsync(effectiveWorkspaceId, filterSeat, callToken).ConfigureAwait(false);
+                if (req.Compact)
+                {
+                    return JsonSerializer.Serialize(new
+                    {
+                        status = "completed",
+                        compact = true,
+                        runs = runs.Select(WorkflowCompactProjector.ProjectRun).ToList()
+                    }, WorkbenchJson.Options);
+                }
+
                 return JsonSerializer.Serialize(new
                 {
                     status = "completed",
+                    compact = false,
                     runs
                 }, WorkbenchJson.Options);
             }
@@ -375,7 +391,44 @@ internal static class WorkflowHostBridge
                 return JsonSerializer.Serialize(new
                 {
                     status = "completed",
-                    run
+                    compact = req.Compact,
+                    run = req.Compact ? (object)WorkflowCompactProjector.ProjectRun(run) : run
+                }, WorkbenchJson.Options);
+            }
+
+            case DirectLlmAgentRunner.WorkflowWaitToolName:
+            {
+                if (string.IsNullOrWhiteSpace(req.RunId))
+                {
+                    return JsonSerializer.Serialize(new { status = "failed", error = "runId 不能为空" }, WorkbenchJson.Options);
+                }
+
+                var normalizedRunId = req.RunId.Trim();
+                var timeoutSeconds = Math.Clamp(req.TimeoutSeconds ?? 30, 1, 120);
+                var (run, timedOut, stepNotFound) = await runner.WaitForRunAsync(
+                    normalizedRunId,
+                    TimeSpan.FromSeconds(timeoutSeconds),
+                    req.WaitForStepId,
+                    callToken).ConfigureAwait(false);
+                if (run is null || (!string.IsNullOrWhiteSpace(effectiveWorkspaceId) && !string.Equals(run.WorkspaceId, effectiveWorkspaceId, StringComparison.Ordinal)))
+                {
+                    return JsonSerializer.Serialize(new { status = "not_found", error = $"未找到工作流运行实例：{req.RunId}" }, WorkbenchJson.Options);
+                }
+
+                if (stepNotFound)
+                {
+                    return JsonSerializer.Serialize(new { status = "not_found", error = $"未找到步骤：{req.WaitForStepId}" }, WorkbenchJson.Options);
+                }
+
+                return JsonSerializer.Serialize(new
+                {
+                    status = timedOut ? "running" : MapToolRunStatus(run.Status),
+                    timedOut,
+                    compact = req.Compact,
+                    runId = run.RunId,
+                    workflowId = run.WorkflowId,
+                    currentStepId = run.CurrentStepId,
+                    run = req.Compact ? (object)WorkflowCompactProjector.ProjectRun(run) : run
                 }, WorkbenchJson.Options);
             }
 
@@ -444,20 +497,22 @@ internal static class WorkflowHostBridge
                     return JsonSerializer.Serialize(new
                     {
                         status = "started",
+                        compact = req.Compact,
                         runId = run.RunId,
                         workflowId = run.WorkflowId,
                         currentStepId = run.CurrentStepId,
-                        run
+                        run = req.Compact ? (object)WorkflowCompactProjector.ProjectRun(run) : run
                     }, WorkbenchJson.Options);
                 }
 
                 return JsonSerializer.Serialize(new
                 {
                     status = MapToolRunStatus(run.Status),
+                    compact = req.Compact,
                     runId = run.RunId,
                     workflowId = run.WorkflowId,
                     currentStepId = run.CurrentStepId,
-                    run
+                    run = req.Compact ? (object)WorkflowCompactProjector.ProjectRun(run) : run
                 }, WorkbenchJson.Options);
             }
 
@@ -515,9 +570,10 @@ internal static class WorkflowHostBridge
                 return JsonSerializer.Serialize(new
                 {
                     status = MapToolRunStatus(retried.Status),
+                    compact = req.Compact,
                     runId = retried.RunId,
                     currentStepId = retried.CurrentStepId,
-                    run = retried
+                    run = req.Compact ? (object)WorkflowCompactProjector.ProjectRun(retried) : retried
                 }, WorkbenchJson.Options);
             }
 
@@ -538,8 +594,9 @@ internal static class WorkflowHostBridge
                 return JsonSerializer.Serialize(new
                 {
                     status = "cancelled",
+                    compact = req.Compact,
                     runId = cancelled.RunId,
-                    run = cancelled
+                    run = req.Compact ? (object)WorkflowCompactProjector.ProjectRun(cancelled) : cancelled
                 }, WorkbenchJson.Options);
             }
 
@@ -599,6 +656,11 @@ internal static class WorkflowHostBridge
                 backendId,
                 profileId,
                 request.IsReadOnly ? AgentPermissionMode.ReadOnly : AgentPermissionMode.AutoApprove);
+
+            if (request.ReportExecutionSessionAsync is not null)
+            {
+                await request.ReportExecutionSessionAsync(session.SessionId, cancellationToken).ConfigureAwait(false);
+            }
 
             var prompt = BuildStepPrompt(request);
             var turnId = "wf-turn-" + Guid.NewGuid().ToString("N")[..10];
@@ -740,26 +802,62 @@ internal static class WorkflowHostBridge
                         return (false, null, null, false, "所选客户端模型已停用或配置不存在，请重新选择模型。");
                     }
 
-                    var isClientHttp = selected.ProviderKind is ModelProviderKind.OpenAiCompatible
+                    if (selected.ProviderKind is ModelProviderKind.OpenAiCompatible
                         or ModelProviderKind.OpenAiResponses
                         or ModelProviderKind.Anthropic
-                        or ModelProviderKind.Gemini;
-                    return (true, selected.Id, modelId, isClientHttp, null);
+                        or ModelProviderKind.Gemini)
+                    {
+                        return (true, selected.Id, modelId, true, null);
+                    }
+
+                    if (selected.ProviderKind == ModelProviderKind.OpenCodeCli)
+                    {
+                        if (!OpenCodeModelCatalog.IsModelId(modelId))
+                        {
+                            return (false, null, null, false, $"OpenCode 席位要求原生模型为 provider/model 格式（当前：{modelId}）。");
+                        }
+
+                        return (true, selected.Id, modelId, false, null);
+                    }
+
+                    return (false, null, null, false, $"OpenCode 席位不支持路由非 HTTP 模型配置（{selected.DisplayName} / {selected.ProviderKind}）；请改用兼容席位或 HTTP 模型配置。");
                 }
 
                 if (selected is not null && !string.IsNullOrWhiteSpace(modelId))
                 {
-                    var isClientHttp = selected.ProviderKind is ModelProviderKind.OpenAiCompatible
+                    if (selected.ProviderKind is ModelProviderKind.OpenAiCompatible
                         or ModelProviderKind.OpenAiResponses
                         or ModelProviderKind.Anthropic
-                        or ModelProviderKind.Gemini;
-                    return (true, selected.Id, modelId, isClientHttp, null);
+                        or ModelProviderKind.Gemini)
+                    {
+                        return (true, selected.Id, modelId, true, null);
+                    }
+
+                    if (selected.ProviderKind == ModelProviderKind.OpenCodeCli)
+                    {
+                        return (true, selected.Id, modelId, false, null);
+                    }
+
+                    return (false, null, null, false, $"OpenCode 席位不支持路由非 HTTP 模型配置（{selected.DisplayName} / {selected.ProviderKind}）。");
                 }
 
                 return (true, null, trimmed, false, null);
             }
 
             var (resolvedProfileId, resolvedModelId) = host.ResolveModelSelection(trimmed, null);
+            if (!string.IsNullOrWhiteSpace(trimmed) && trimmed.StartsWith("agg::", StringComparison.Ordinal))
+            {
+                var aggProfile = !string.IsNullOrWhiteSpace(resolvedProfileId)
+                    ? host.ModelProfiles.ListProfiles().FirstOrDefault(p => string.Equals(p.Id, resolvedProfileId, StringComparison.Ordinal))
+                    : null;
+                if (aggProfile is null || string.IsNullOrWhiteSpace(resolvedModelId))
+                {
+                    return (false, null, null, false, "所选客户端模型配置不存在或模型 ID 无效，请重新选择模型。");
+                }
+
+                return (true, aggProfile.Id, resolvedModelId, false, null);
+            }
+
             if (string.IsNullOrWhiteSpace(resolvedProfileId))
             {
                 resolvedProfileId = host.ModelProfiles.GetActiveProfile()?.Id;

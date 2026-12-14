@@ -39,7 +39,7 @@ public sealed class WorkbenchSubagentChannel : IAsyncDisposable
             export default async () => {
               const key = createHmac('sha256', readFileSync(KEY_FILE)).update('bdtool-opencode-hook-v1').digest();
               return { 'tool.execute.before': async ({tool, sessionID}, {args}) => {
-                const match = /^(?:bdtool[-_]mcp)_((?:subagent__(?:dispatch|status|wait|cancel|list_seats|collapse_seat|review_evidence|inspect_review|finalize_review|register_handoff|inspect_handoff|review_handoff)|workflow__(?:catalog|list|status|start|retry|cancel)))$/.exec(tool);
+                const match = /^(?:bdtool[-_]mcp)_((?:subagent__(?:dispatch|status|wait|cancel|list_seats|collapse_seat|review_evidence|inspect_review|finalize_review|register_handoff|inspect_handoff|review_handoff)|workflow__(?:catalog|list|status|wait|start|retry|cancel)))$/.exec(tool);
                 if (!match) return;
                 delete args._bdtoolTurnProof;
                 const body = Buffer.from(JSON.stringify({session:sessionID, name:match[1], nonce:randomUUID(), args}));

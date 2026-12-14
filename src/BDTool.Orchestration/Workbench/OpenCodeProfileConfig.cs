@@ -10,6 +10,15 @@ internal static class OpenCodeProfileConfig
 {
     internal static string Apply(ProcessStartInfo start, ModelProfile profile, string model, string? key)
     {
+        if (!string.IsNullOrWhiteSpace(model) && model.StartsWith("agg::", StringComparison.Ordinal))
+        {
+            var parts = model.Split("::", 3, StringSplitOptions.None);
+            if (parts.Length == 3 && !string.IsNullOrWhiteSpace(parts[2]))
+            {
+                model = parts[2].Trim();
+            }
+        }
+
         var (package, endpoint, suffix) = profile.ProviderKind switch
         {
             ModelProviderKind.OpenAiCompatible => ("@ai-sdk/openai-compatible", DirectLlmAgentRunner.BuildOpenAiCompatibleEndpoint(profile.BaseUrl), "/chat/completions"),

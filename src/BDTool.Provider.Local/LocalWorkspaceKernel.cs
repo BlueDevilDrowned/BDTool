@@ -314,26 +314,35 @@ public sealed partial class LocalWorkspaceKernel : IWorkspaceKernel, IWorkspaceE
         WorkspaceWalkResult walk;
         try
         {
-            if (!string.IsNullOrWhiteSpace(request.RelativePath))
+            var trimmedRelativePath = request.RelativePath?.Trim().TrimEnd('/', '\\');
+            if (!string.IsNullOrWhiteSpace(trimmedRelativePath))
             {
-                var subLoc = ResolvePath(projectRoot, request.RelativePath);
-                if (!Directory.Exists(subLoc.AbsolutePath))
+                var subLoc = ResolvePath(projectRoot, trimmedRelativePath);
+                if (File.Exists(subLoc.AbsolutePath))
+                {
+                    walk = new WorkspaceWalkResult(
+                        [new WorkspaceWalkedFile(subLoc.AbsolutePath, subLoc.RelativePath)],
+                        skippedReparse: 0);
+                }
+                else if (Directory.Exists(subLoc.AbsolutePath))
+                {
+                    try
+                    {
+                        PathPolicy.EnsureNoReparsePoint(projectRoot, subLoc.AbsolutePath);
+                    }
+                    catch (PathPolicyException exception)
+                    {
+                        throw WorkspaceErrors.FromPathPolicy(exception, projectRoot, subLoc.RelativePath);
+                    }
+
+                    walk = WalkSearchSubdirectory(subLoc.AbsolutePath, subLoc.RelativePath, glob, cancellationToken);
+                }
+                else
                 {
                     throw WorkspaceErrors.NotFound(
-                        "目标目录不存在。",
+                        "目标文件或目录不存在。",
                         ("relativePath", subLoc.RelativePath));
                 }
-
-                try
-                {
-                    PathPolicy.EnsureNoReparsePoint(projectRoot, subLoc.AbsolutePath);
-                }
-                catch (PathPolicyException exception)
-                {
-                    throw WorkspaceErrors.FromPathPolicy(exception, projectRoot, subLoc.RelativePath);
-                }
-
-                walk = WalkSearchSubdirectory(subLoc.AbsolutePath, subLoc.RelativePath, glob, cancellationToken);
             }
             else
             {

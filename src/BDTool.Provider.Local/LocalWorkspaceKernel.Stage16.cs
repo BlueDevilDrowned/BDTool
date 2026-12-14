@@ -290,9 +290,10 @@ public sealed partial class LocalWorkspaceKernel
 
         var rootRel = string.Empty;
         var startDir = projectRoot;
-        if (!string.IsNullOrWhiteSpace(request.RelativePath))
+        var trimmedListPath = request.RelativePath?.Trim().TrimEnd('/', '\\');
+        if (!string.IsNullOrWhiteSpace(trimmedListPath))
         {
-            var loc = ResolvePath(projectRoot, request.RelativePath);
+            var loc = ResolvePath(projectRoot, trimmedListPath);
             if (!Directory.Exists(loc.AbsolutePath))
             {
                 throw WorkspaceErrors.NotFound("目标目录不存在。", ("relativePath", loc.RelativePath));

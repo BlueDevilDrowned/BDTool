@@ -7,12 +7,13 @@ namespace BDTool.Orchestration.Workbench;
 
 public sealed partial class DirectLlmAgentRunner
 {
-    internal const string WorkflowCatalogToolName = "workflow__catalog";
-    internal const string WorkflowListToolName = "workflow__list";
-    internal const string WorkflowStatusToolName = "workflow__status";
-    internal const string WorkflowStartToolName = "workflow__start";
-    internal const string WorkflowRetryToolName = "workflow__retry";
-    internal const string WorkflowCancelToolName = "workflow__cancel";
+    public const string WorkflowCatalogToolName = "workflow__catalog";
+    public const string WorkflowListToolName = "workflow__list";
+    public const string WorkflowStatusToolName = "workflow__status";
+    public const string WorkflowWaitToolName = "workflow__wait";
+    public const string WorkflowStartToolName = "workflow__start";
+    public const string WorkflowRetryToolName = "workflow__retry";
+    public const string WorkflowCancelToolName = "workflow__cancel";
 
     internal sealed record WorkflowToolRequest(
         string ToolName,
@@ -27,7 +28,10 @@ public sealed partial class DirectLlmAgentRunner
         IReadOnlyList<string>? TargetFiles = null,
         IReadOnlyList<WorkflowGateCheckSpecOverride>? GateChecks = null,
         bool AutoMerge = false,
-        bool Async = true);
+        bool Async = true,
+        int? TimeoutSeconds = null,
+        string? WaitForStepId = null,
+        bool Compact = true);
 
     private static readonly AsyncLocal<Func<WorkflowToolRequest, CancellationToken, Task<string>>?> s_ambientWorkflowHandler = new();
     private static readonly AsyncLocal<bool> s_inWorkflowStep = new();
@@ -51,10 +55,11 @@ public sealed partial class DirectLlmAgentRunner
         return new CallbackScope(() => s_inWorkflowStep.Value = previous);
     }
 
-    internal static bool IsWorkflowTool(string toolName) =>
+    public static bool IsWorkflowTool(string toolName) =>
         toolName is WorkflowCatalogToolName
             or WorkflowListToolName
             or WorkflowStatusToolName
+            or WorkflowWaitToolName
             or WorkflowStartToolName
             or WorkflowRetryToolName
             or WorkflowCancelToolName;
@@ -83,7 +88,8 @@ public sealed partial class DirectLlmAgentRunner
                 ["type"] = "object",
                 ["properties"] = new JsonObject
                 {
-                    ["seatId"] = new JsonObject { ["type"] = "string", ["description"] = "Optional seat ID filter within the current workspace." }
+                    ["seatId"] = new JsonObject { ["type"] = "string", ["description"] = "Optional seat ID filter within the current workspace." },
+                    ["compact"] = new JsonObject { ["type"] = "boolean", ["description"] = "Return compact run/step summary without full objective/inputSnapshot/attempts (default true)." }
                 }
             };
             if (includeAdditionalProperties) s["additionalProperties"] = false;
@@ -97,7 +103,26 @@ public sealed partial class DirectLlmAgentRunner
                 ["type"] = "object",
                 ["properties"] = new JsonObject
                 {
-                    ["runId"] = new JsonObject { ["type"] = "string", ["description"] = "Workflow run ID returned by workflow__start or workflow__list." }
+                    ["runId"] = new JsonObject { ["type"] = "string", ["description"] = "Workflow run ID returned by workflow__start or workflow__list." },
+                    ["compact"] = new JsonObject { ["type"] = "boolean", ["description"] = "Return compact run/step summary without full objective/inputSnapshot/attempts (default true)." }
+                },
+                ["required"] = new JsonArray { "runId" }
+            };
+            if (includeAdditionalProperties) s["additionalProperties"] = false;
+            return s;
+        }
+
+        JsonObject BuildWaitSchema()
+        {
+            var s = new JsonObject
+            {
+                ["type"] = "object",
+                ["properties"] = new JsonObject
+                {
+                    ["runId"] = new JsonObject { ["type"] = "string", ["description"] = "Workflow run ID to wait for." },
+                    ["timeoutSeconds"] = new JsonObject { ["type"] = "integer", ["description"] = "Max seconds to wait before returning current state with timedOut=true (default 30, range 1..120)." },
+                    ["waitForStepId"] = new JsonObject { ["type"] = "string", ["description"] = "Optional step ID to wait for completion/pause instead of full run completion." },
+                    ["compact"] = new JsonObject { ["type"] = "boolean", ["description"] = "Return compact run/step summary (default true)." }
                 },
                 ["required"] = new JsonArray { "runId" }
             };
@@ -149,6 +174,7 @@ public sealed partial class DirectLlmAgentRunner
                     },
                     ["autoMerge"] = new JsonObject { ["type"] = "boolean", ["description"] = "For parallel-code-worktree: auto-merge after Gate and Review pass (default false, waits for human merge)." },
                     ["async"] = new JsonObject { ["type"] = "boolean", ["description"] = "Start in background and return immediately with runId (default true)." },
+                    ["compact"] = new JsonObject { ["type"] = "boolean", ["description"] = "Return compact run/step summary (default true)." },
                     ["requestId"] = new JsonObject { ["type"] = "string", ["description"] = "Optional idempotency request ID." }
                 },
                 ["required"] = new JsonArray { "workflowId", "objective" }
@@ -168,7 +194,8 @@ public sealed partial class DirectLlmAgentRunner
                     ["stepId"] = new JsonObject { ["type"] = "string", ["description"] = "Failed or PausedForHuman step ID to retry." },
                     ["requestId"] = new JsonObject { ["type"] = "string", ["description"] = "Stable idempotency request ID for this retry attempt." },
                     ["model"] = new JsonObject { ["type"] = "string", ["description"] = "Optional model override for the retried step." },
-                    ["async"] = new JsonObject { ["type"] = "boolean", ["description"] = "Resume in background and return immediately (default true)." }
+                    ["async"] = new JsonObject { ["type"] = "boolean", ["description"] = "Resume in background and return immediately (default true)." },
+                    ["compact"] = new JsonObject { ["type"] = "boolean", ["description"] = "Return compact run/step summary (default true)." }
                 },
                 ["required"] = new JsonArray { "runId", "stepId", "requestId" }
             };
@@ -184,7 +211,8 @@ public sealed partial class DirectLlmAgentRunner
                 ["properties"] = new JsonObject
                 {
                     ["runId"] = new JsonObject { ["type"] = "string", ["description"] = "Workflow run ID to cancel." },
-                    ["reason"] = new JsonObject { ["type"] = "string", ["description"] = "Optional cancellation reason." }
+                    ["reason"] = new JsonObject { ["type"] = "string", ["description"] = "Optional cancellation reason." },
+                    ["compact"] = new JsonObject { ["type"] = "boolean", ["description"] = "Return compact run/step summary (default true)." }
                 },
                 ["required"] = new JsonArray { "runId" }
             };
@@ -194,12 +222,13 @@ public sealed partial class DirectLlmAgentRunner
 
         return
         [
-            (WorkflowCatalogToolName, "List available deterministic Stage 40 workflow templates and their step pipelines.", BuildEmptySchema()),
-            (WorkflowListToolName, "List deterministic workflow runs in the current workspace.", BuildListSchema()),
-            (WorkflowStatusToolName, "Get current status, step checkpoints, gate results, and diagnostics for a workflow run.", BuildStatusSchema()),
-            (WorkflowStartToolName, "Create and start a deterministic workflow run in the current workspace.", BuildStartSchema()),
-            (WorkflowRetryToolName, "Retry a Failed or PausedForHuman workflow step using an explicit idempotency requestId.", BuildRetrySchema()),
-            (WorkflowCancelToolName, "Cancel an active or paused workflow run and clean up any allocated worktrees.", BuildCancelSchema())
+            (WorkflowCatalogToolName, "List available multi-step deterministic Workbench workflow state-machine templates (distinct from single-step Unity operations like workflow.verify-code-change).", BuildEmptySchema()),
+            (WorkflowListToolName, "List multi-step Workbench workflow runs in the current workspace (compact summary by default; supports offline read-only fallback from .bdtool/state/workflows/).", BuildListSchema()),
+            (WorkflowStatusToolName, "Get current status, step checkpoints, gate results, and diagnostics for a multi-step Workbench workflow run (compact summary by default; supports offline read-only fallback from .bdtool/state/workflows/).", BuildStatusSchema()),
+            (WorkflowWaitToolName, "Wait for a background multi-step Workbench workflow run or specific step to finish, pause for human approval, or reach timeout without tight polling.", BuildWaitSchema()),
+            (WorkflowStartToolName, "Create and start a multi-step Workbench workflow run in the current workspace (use workflow.verify-code-change for single-step Unity compile/test verification).", BuildStartSchema()),
+            (WorkflowRetryToolName, "Retry a Failed or PausedForHuman multi-step Workbench workflow step using an explicit idempotency requestId.", BuildRetrySchema()),
+            (WorkflowCancelToolName, "Cancel an active or paused multi-step Workbench workflow run and clean up any allocated worktrees.", BuildCancelSchema())
         ];
     }
 
@@ -416,6 +445,13 @@ public sealed partial class DirectLlmAgentRunner
             var seatId = TryGetString(root, "seatId", out var seatVal) ? seatVal.Trim() : null;
             var autoMerge = root.TryGetProperty("autoMerge", out var amEl) && amEl.ValueKind == JsonValueKind.True;
             var isAsync = !root.TryGetProperty("async", out var asyncEl) || asyncEl.ValueKind != JsonValueKind.False;
+            var compact = !root.TryGetProperty("compact", out var compactEl) || compactEl.ValueKind != JsonValueKind.False;
+            int? timeoutSeconds = root.TryGetProperty("timeoutSeconds", out var tsEl)
+                && tsEl.ValueKind == JsonValueKind.Number
+                && tsEl.TryGetInt32(out var tsVal)
+                ? tsVal
+                : null;
+            var waitForStepId = TryGetString(root, "waitForStepId", out var wfsVal) ? wfsVal.Trim() : null;
 
             if (permissionMode == AgentPermissionMode.ReadOnly)
             {
@@ -473,7 +509,10 @@ public sealed partial class DirectLlmAgentRunner
                 TargetFiles: targetFiles,
                 GateChecks: gateChecks,
                 AutoMerge: autoMerge,
-                Async: isAsync);
+                Async: isAsync,
+                TimeoutSeconds: timeoutSeconds,
+                WaitForStepId: waitForStepId,
+                Compact: compact);
 
             var resultJson = await handler(req, cancellationToken).ConfigureAwait(false);
             var isError = false;

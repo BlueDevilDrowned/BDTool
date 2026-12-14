@@ -25,8 +25,30 @@ public sealed class CoreGitService : IGitWorkspaceService
     private static readonly Regex s_refRegex = new("^[A-Za-z0-9_./\\-~^@{}:]+$", RegexOptions.Compiled);
     private readonly Lazy<string?> _gitPath = new(ResolveGit);
 
-    public async Task<GitStatusData> GetStatusAsync(string projectPath, bool includeUntracked, CancellationToken cancellationToken)
+    private const int DefaultMaxStatusFiles = 5000;
+    private const int MaxUntrackedPreviewProbes = 200;
+
+    public Task<GitStatusData> GetStatusAsync(string projectPath, bool includeUntracked, CancellationToken cancellationToken) =>
+        GetStatusAsync(projectPath, includeUntracked, includeStats: true, pathPrefix: null, maxFiles: null, cancellationToken);
+
+    public async Task<GitStatusData> GetStatusAsync(
+        string projectPath,
+        bool includeUntracked,
+        bool includeStats,
+        string? pathPrefix,
+        int? maxFiles,
+        CancellationToken cancellationToken)
     {
+        string? normalizedPrefix = null;
+        if (!string.IsNullOrWhiteSpace(pathPrefix))
+        {
+            var trimmed = pathPrefix.Trim().TrimEnd('/', '\\');
+            if (trimmed.Length > 0)
+            {
+                normalizedPrefix = NormalizeRelativePath(trimmed);
+            }
+        }
+
         var root = await FindRootAsync(projectPath, cancellationToken).ConfigureAwait(false);
         if (root is null)
         {
@@ -34,17 +56,44 @@ public sealed class CoreGitService : IGitWorkspaceService
             {
                 IsGitRepository = false,
                 RootPath = projectPath,
+                IncludeStats = includeStats,
+                PathPrefix = normalizedPrefix,
                 Message = "当前工作区不是 Git 仓库。"
             };
         }
 
+        var effectiveLimit = maxFiles is > 0 ? Math.Min(maxFiles.Value, DefaultMaxStatusFiles) : DefaultMaxStatusFiles;
         var overrideList = await ReadFilterOverridesAsync(root, cancellationToken).ConfigureAwait(false);
         var untrackedArg = includeUntracked ? "--untracked-files=normal" : "--untracked-files=no";
-        var statusTask = RunAsync(root, cancellationToken, overrideList, null, "status", "--porcelain=v1", "-z", "-b", untrackedArg, "--find-renames", "--ignore-submodules=dirty");
+        var statusArgs = new List<string>
+        {
+            "status", "--porcelain=v1", "-z", "-b", untrackedArg,
+            includeStats ? "--find-renames" : "--no-renames",
+            "--ignore-submodules=dirty"
+        };
+        if (normalizedPrefix is not null)
+        {
+            statusArgs.Add("--");
+            statusArgs.Add(normalizedPrefix);
+        }
+
+        var statusTask = RunAsync(root, cancellationToken, overrideList, null, statusArgs.ToArray());
         var headTask = RunAsync(root, cancellationToken, [], null, "rev-parse", "--verify", "-q", "HEAD");
-        var indexTask = ReadStatsAsync(root, true, cancellationToken, overrideList);
-        var worktreeTask = ReadStatsAsync(root, false, cancellationToken, overrideList);
-        await Task.WhenAll(statusTask, headTask, indexTask, worktreeTask).ConfigureAwait(false);
+        Task<Dictionary<string, FileStat>>? indexTask = includeStats
+            ? ReadStatsAsync(root, true, cancellationToken, overrideList, normalizedPrefix)
+            : null;
+        Task<Dictionary<string, FileStat>>? worktreeTask = includeStats
+            ? ReadStatsAsync(root, false, cancellationToken, overrideList, normalizedPrefix)
+            : null;
+
+        if (indexTask is not null && worktreeTask is not null)
+        {
+            await Task.WhenAll(statusTask, headTask, indexTask, worktreeTask).ConfigureAwait(false);
+        }
+        else
+        {
+            await Task.WhenAll(statusTask, headTask).ConfigureAwait(false);
+        }
 
         var head = await headTask.ConfigureAwait(false);
         if (head.ExitCode is not (0 or 1))
@@ -61,9 +110,16 @@ public sealed class CoreGitService : IGitWorkspaceService
         }
 
         var branch = ReadBranch(records[0][3..]);
-        var indexStats = await indexTask.ConfigureAwait(false);
-        var worktreeStats = await worktreeTask.ConfigureAwait(false);
+        var indexStats = indexTask is not null
+            ? await indexTask.ConfigureAwait(false)
+            : new Dictionary<string, FileStat>(StringComparer.Ordinal);
+        var worktreeStats = worktreeTask is not null
+            ? await worktreeTask.ConfigureAwait(false)
+            : new Dictionary<string, FileStat>(StringComparer.Ordinal);
+
         var files = new List<GitStatusFileEntry>();
+        var totalFileCount = 0;
+        var previewProbes = 0;
         for (var i = 1; i < records.Length; i++)
         {
             var record = records[i];
@@ -72,32 +128,48 @@ public sealed class CoreGitService : IGitWorkspaceService
                 throw new InvalidDataException("Git status 文件记录无效。");
             }
 
+            totalFileCount++;
             var path = record[3..];
-            var untracked = record.StartsWith("??", StringComparison.Ordinal);
-            var index = indexStats.GetValueOrDefault(path);
-            var worktree = worktreeStats.GetValueOrDefault(path);
-            var binary = index.Binary || worktree.Binary;
-            if (untracked && !path.EndsWith('/') && SafeUntrackedPath(root, path) is { } fullPath)
+            if (files.Count < effectiveLimit)
             {
-                binary = (await ReadPreviewAsync(fullPath, cancellationToken).ConfigureAwait(false)).Binary;
-            }
+                var untracked = record.StartsWith("??", StringComparison.Ordinal);
+                var index = indexStats.GetValueOrDefault(path);
+                var worktree = worktreeStats.GetValueOrDefault(path);
+                var binary = index.Binary || worktree.Binary;
+                if (includeStats
+                    && untracked
+                    && previewProbes < MaxUntrackedPreviewProbes
+                    && !path.EndsWith('/')
+                    && SafeUntrackedPath(root, path) is { } fullPath)
+                {
+                    previewProbes++;
+                    binary = (await ReadPreviewAsync(fullPath, cancellationToken).ConfigureAwait(false)).Binary;
+                }
 
-            files.Add(new GitStatusFileEntry
-            {
-                Path = path,
-                IndexStatus = record[..1],
-                WorktreeStatus = record.Substring(1, 1),
-                Untracked = untracked,
-                Binary = binary,
-                Additions = index.Additions + worktree.Additions,
-                Deletions = index.Deletions + worktree.Deletions
-            });
+                files.Add(new GitStatusFileEntry
+                {
+                    Path = path,
+                    IndexStatus = record[..1],
+                    WorktreeStatus = record.Substring(1, 1),
+                    Untracked = untracked,
+                    Binary = binary,
+                    Additions = index.Additions + worktree.Additions,
+                    Deletions = index.Deletions + worktree.Deletions
+                });
+            }
 
             if (record[0] is 'R' or 'C' || record[1] is 'R' or 'C')
             {
                 i++;
             }
         }
+
+        var truncated = totalFileCount > files.Count;
+        var message = totalFileCount == 0
+            ? "工作树干净。"
+            : truncated
+                ? $"检测到 {totalFileCount} 个变更条目（已按上限仅返回前 {files.Count} 项，可通过 pathPrefix 或 maxFiles 进一步筛选）。"
+                : $"检测到 {totalFileCount} 个变更条目。";
 
         return new GitStatusData
         {
@@ -106,9 +178,13 @@ public sealed class CoreGitService : IGitWorkspaceService
             Branch = branch,
             HeadSha = headSha,
             IsEmptyRepo = headSha.Length == 0,
-            IsDirty = files.Count > 0,
+            IsDirty = totalFileCount > 0,
+            TotalFileCount = totalFileCount,
+            FilesTruncated = truncated,
+            IncludeStats = includeStats,
+            PathPrefix = normalizedPrefix,
             Files = files,
-            Message = files.Count == 0 ? "工作树干净。" : $"检测到 {files.Count} 个变更条目。"
+            Message = message
         };
     }
 
@@ -1024,6 +1100,7 @@ public sealed class CoreGitService : IGitWorkspaceService
             WorkingDirectory = cwd,
             UseShellExecute = false,
             CreateNoWindow = true,
+            RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             StandardOutputEncoding = Encoding.UTF8,
@@ -1066,6 +1143,7 @@ public sealed class CoreGitService : IGitWorkspaceService
 
         cancellationToken.ThrowIfCancellationRequested();
         using var child = Process.Start(start) ?? throw new InvalidOperationException("无法启动 Git。");
+        child.StandardInput.Close();
         var outputTask = child.StandardOutput.ReadToEndAsync();
         var errorTask = child.StandardError.ReadToEndAsync();
         try

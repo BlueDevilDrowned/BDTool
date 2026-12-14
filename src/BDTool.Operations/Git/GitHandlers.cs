@@ -17,7 +17,7 @@ namespace BDTool.Operations.Git;
 public sealed class GitStatusHandler(IGitWorkspaceService git) : IOperationHandler
 {
     public const string StableOperationId = CapabilityIds.GitStatus;
-    private static readonly string[] s_allowed = ["includeUntracked", "compact", "maxFiles"];
+    private static readonly string[] s_allowed = ["includeUntracked", "compact", "maxFiles", "includeStats", "pathPrefix"];
     private readonly IGitWorkspaceService _git = git ?? throw new ArgumentNullException(nameof(git));
 
     public string OperationId => StableOperationId;
@@ -29,6 +29,8 @@ public sealed class GitStatusHandler(IGitWorkspaceService git) : IOperationHandl
 
         bool includeUntracked;
         bool compact;
+        bool includeStats;
+        string? pathPrefix;
         int? maxFiles = null;
         try
         {
@@ -36,6 +38,10 @@ public sealed class GitStatusHandler(IGitWorkspaceService git) : IOperationHandl
             var root = doc.RootElement;
             includeUntracked = OperationInputParser.GetBoolean(root, "includeUntracked", true);
             compact = OperationInputParser.GetBoolean(root, "compact", false);
+            includeStats = root.TryGetProperty("includeStats", out var statsEl) && statsEl.ValueKind != JsonValueKind.Null
+                ? OperationInputParser.GetBoolean(root, "includeStats", !compact)
+                : !compact;
+            pathPrefix = OperationInputParser.GetNullableString(root, "pathPrefix");
             if (root.TryGetProperty("maxFiles", out var mfEl) && mfEl.ValueKind != JsonValueKind.Null)
             {
                 if (mfEl.ValueKind != JsonValueKind.Number || !mfEl.TryGetInt32(out var mf) || mf < 1 || mf > 5000)
@@ -52,10 +58,37 @@ public sealed class GitStatusHandler(IGitWorkspaceService git) : IOperationHandl
 
         try
         {
-            var data = await _git.GetStatusAsync(request.ProjectPath, includeUntracked, cancellationToken).ConfigureAwait(false);
-            data.TotalFileCount = data.Files.Count;
+            var effectiveLimit = maxFiles ?? (compact ? 30 : 5000);
+            var data = await _git.GetStatusAsync(
+                request.ProjectPath,
+                includeUntracked,
+                includeStats,
+                pathPrefix,
+                effectiveLimit,
+                cancellationToken).ConfigureAwait(false);
+
+            if (!string.IsNullOrWhiteSpace(pathPrefix) && string.IsNullOrWhiteSpace(data.PathPrefix))
+            {
+                var normalizedPrefix = pathPrefix.Trim().Replace('\\', '/').TrimEnd('/');
+                if (normalizedPrefix.Length > 0)
+                {
+                    data.Files = data.Files
+                        .Where(f => string.Equals(f.Path, normalizedPrefix, StringComparison.OrdinalIgnoreCase)
+                            || f.Path.StartsWith(normalizedPrefix + "/", StringComparison.OrdinalIgnoreCase))
+                        .ToList();
+                    data.PathPrefix = normalizedPrefix;
+                    data.IsDirty = data.Files.Count > 0;
+                    data.TotalFileCount = data.Files.Count;
+                }
+            }
+
+            if (data.TotalFileCount == 0 && data.Files.Count > 0)
+            {
+                data.TotalFileCount = data.Files.Count;
+            }
+
             data.Compact = compact;
-            var effectiveLimit = maxFiles ?? (compact ? 30 : int.MaxValue);
+            data.IncludeStats = includeStats;
             if (data.Files.Count > effectiveLimit)
             {
                 data.Files = data.Files.GetRange(0, effectiveLimit);

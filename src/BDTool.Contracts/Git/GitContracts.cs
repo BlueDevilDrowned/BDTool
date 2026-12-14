@@ -12,6 +12,14 @@ namespace BDTool.Contracts.Git
     public interface IGitWorkspaceService
     {
         Task<GitStatusData> GetStatusAsync(string projectPath, bool includeUntracked, CancellationToken cancellationToken);
+        Task<GitStatusData> GetStatusAsync(
+            string projectPath,
+            bool includeUntracked,
+            bool includeStats,
+            string? pathPrefix,
+            int? maxFiles,
+            CancellationToken cancellationToken) =>
+            GetStatusAsync(projectPath, includeUntracked, cancellationToken);
         Task<GitDiffData> GetDiffAsync(string projectPath, string? relativePath, bool staged, string? commitSha, string? baseCommitSha, int maxCharacters, CancellationToken cancellationToken);
         Task<GitGraphData> GetGraphAsync(string projectPath, int limit, bool allBranches, CancellationToken cancellationToken);
         Task<GitCommitInspectData> InspectCommitAsync(string projectPath, string sha, int maxCharacters, CancellationToken cancellationToken);
@@ -41,6 +49,8 @@ namespace BDTool.Contracts.Git
         public int TotalFileCount { get; set; }
         public bool FilesTruncated { get; set; }
         public bool Compact { get; set; }
+        public bool IncludeStats { get; set; } = true;
+        public string? PathPrefix { get; set; }
         public List<GitStatusFileEntry> Files { get; set; } = new List<GitStatusFileEntry>();
         public string Message { get; set; } = string.Empty;
     }

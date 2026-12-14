@@ -161,6 +161,7 @@ public sealed record StepNode
     public WorkflowGateSpec? GateSpec { get; init; }
     public string Status { get; init; } = WorkflowStepStatuses.Pending;
     public string? AssignedSeatId { get; init; }
+    public string? ExecutionSessionId { get; init; }
     public string? AssignedModel { get; init; }
     public string? WorktreePath { get; init; }
     public string? WorktreeBranch { get; init; }
@@ -185,6 +186,7 @@ public sealed record StepAttempt
     public int AttemptNumber { get; init; }
     public required string StepId { get; init; }
     public string? SeatId { get; init; }
+    public string? ExecutionSessionId { get; init; }
     public string? Model { get; init; }
     public required string RequestId { get; init; }
     public string TriggerKind { get; init; } = "auto";
@@ -353,6 +355,10 @@ public sealed record WorkflowStepExecutionRequest
     public int FanOutDepth { get; init; }
     public WorkflowFanOutBranch? FanOutBranch { get; init; }
     public IReadOnlyList<WorkflowArtifactEntry> PackedArtifacts { get; init; } = [];
+
+    /// <summary>执行器创建隔离执行会话后立即回调，用于持久化 ExecutionSessionId 与 UpdatedAtUtc。</summary>
+    [JsonIgnore]
+    public Func<string, CancellationToken, Task>? ReportExecutionSessionAsync { get; init; }
 }
 
 /// <summary>步骤执行结果。</summary>
@@ -389,4 +395,109 @@ public interface IWorkflowGateEvaluator
         StepNode? executeStep,
         string effectiveWorkingDirectory,
         CancellationToken cancellationToken);
+}
+
+/// <summary>工作流精简步骤摘要（用于 compact=true 视图，避免返回冗余快照与历史详情）。</summary>
+public sealed record WorkflowCompactStepSummary(
+    string StepId,
+    string Title,
+    string StepType,
+    string Status,
+    string? AssignedSeatId,
+    string? ExecutionSessionId,
+    string? AssignedModel,
+    int AttemptCount,
+    string? ConclusionSummary,
+    IReadOnlyList<string> ArtifactPaths,
+    string? ErrorSummary);
+
+/// <summary>工作流精简运行摘要（用于 compact=true 视图）。</summary>
+public sealed record WorkflowCompactRunSummary(
+    string RunId,
+    string WorkflowId,
+    string WorkflowName,
+    string Status,
+    string? CurrentStepId,
+    string? BlockedReason,
+    string? DispatcherSeatId,
+    DateTimeOffset UpdatedAtUtc,
+    DateTimeOffset? CompletedAtUtc,
+    IReadOnlyList<WorkflowCompactStepSummary> Steps);
+
+/// <summary>将完整 WorkflowRun 投影为低载荷 compact 摘要的工具类。</summary>
+public static class WorkflowCompactProjector
+{
+    private const int MaxSummaryLength = 320;
+
+    public static WorkflowCompactRunSummary ProjectRun(WorkflowRun run)
+    {
+        ArgumentNullException.ThrowIfNull(run);
+        var steps = run.Steps.Select(ProjectStep).ToList();
+        return new WorkflowCompactRunSummary(
+            RunId: run.RunId,
+            WorkflowId: run.WorkflowId,
+            WorkflowName: run.WorkflowName,
+            Status: run.Status,
+            CurrentStepId: run.CurrentStepId,
+            BlockedReason: Truncate(run.BlockedReason, MaxSummaryLength),
+            DispatcherSeatId: run.SeatId,
+            UpdatedAtUtc: run.UpdatedAtUtc,
+            CompletedAtUtc: run.CompletedAtUtc,
+            Steps: steps);
+    }
+
+    public static WorkflowCompactStepSummary ProjectStep(StepNode step)
+    {
+        ArgumentNullException.ThrowIfNull(step);
+        var lastAttempt = step.Attempts.LastOrDefault();
+        var conclusion = lastAttempt?.Summary
+            ?? step.LatestCheckpoint?.ReviewFeedback
+            ?? step.LatestCheckpoint?.ApprovalStatus;
+        var error = lastAttempt?.ErrorMessage ?? step.LastFeedback;
+
+        var artifactPaths = new List<string>();
+        var seenPaths = new HashSet<string>(StringComparer.Ordinal);
+        if (step.LatestCheckpoint is { } cp)
+        {
+            foreach (var artifact in cp.Artifacts)
+            {
+                if (!string.IsNullOrWhiteSpace(artifact.Path) && seenPaths.Add(artifact.Path))
+                {
+                    artifactPaths.Add(artifact.Path);
+                }
+            }
+
+            foreach (var changed in cp.ChangedFiles)
+            {
+                if (!string.IsNullOrWhiteSpace(changed.Path) && seenPaths.Add(changed.Path))
+                {
+                    artifactPaths.Add(changed.Path);
+                }
+            }
+        }
+
+        return new WorkflowCompactStepSummary(
+            StepId: step.StepId,
+            Title: step.Title,
+            StepType: step.StepType,
+            Status: step.Status,
+            AssignedSeatId: step.AssignedSeatId,
+            ExecutionSessionId: step.ExecutionSessionId ?? lastAttempt?.ExecutionSessionId,
+            AssignedModel: step.AssignedModel,
+            AttemptCount: step.Attempts.Count,
+            ConclusionSummary: Truncate(conclusion, MaxSummaryLength),
+            ArtifactPaths: artifactPaths,
+            ErrorSummary: Truncate(error, MaxSummaryLength));
+    }
+
+    private static string? Truncate(string? value, int maxLength)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+
+        var trimmed = value.Trim();
+        return trimmed.Length <= maxLength ? trimmed : trimmed[..maxLength] + "...";
+    }
 }

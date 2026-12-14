@@ -11,8 +11,9 @@ namespace BDTool.Orchestration.Workflow;
 public sealed class FileWorkflowStore
 {
     private readonly string _workflowsDirectory;
+    private readonly Func<IReadOnlyList<string>>? _projectRootsProvider;
 
-    public FileWorkflowStore(string storageRoot)
+    public FileWorkflowStore(string storageRoot, Func<IReadOnlyList<string>>? projectRootsProvider = null)
     {
         if (string.IsNullOrWhiteSpace(storageRoot))
         {
@@ -21,10 +22,46 @@ public sealed class FileWorkflowStore
 
         var fullRoot = Path.GetFullPath(storageRoot);
         _workflowsDirectory = Path.Combine(fullRoot, "workflows");
+        _projectRootsProvider = projectRootsProvider;
         Directory.CreateDirectory(_workflowsDirectory);
     }
 
     public string WorkflowsDirectory => _workflowsDirectory;
+
+    public static string GetProjectWorkflowsDirectory(string projectPath)
+    {
+        if (string.IsNullOrWhiteSpace(projectPath))
+        {
+            throw new ArgumentException("projectPath 不能为空。", nameof(projectPath));
+        }
+
+        return Path.Combine(Path.GetFullPath(projectPath), ".bdtool", "state", "workflows");
+    }
+
+    public static string GetProjectRunFilePath(string projectPath, string runId)
+    {
+        ValidateRunId(runId);
+        return Path.Combine(GetProjectWorkflowsDirectory(projectPath), runId + ".json");
+    }
+
+    public static bool HasProjectWorkflowRuns(string projectPath)
+    {
+        if (string.IsNullOrWhiteSpace(projectPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            var dir = GetProjectWorkflowsDirectory(projectPath);
+            return Directory.Exists(dir)
+                && Directory.EnumerateFiles(dir, "*.json", SearchOption.TopDirectoryOnly).Any();
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     public string GetRunFilePath(string runId)
     {
@@ -39,7 +76,33 @@ public sealed class FileWorkflowStore
             return null;
         }
 
-        var path = Path.Combine(_workflowsDirectory, runId + ".json");
+        var best = await GetFromDirectoryAsync(_workflowsDirectory, runId, cancellationToken).ConfigureAwait(false);
+        foreach (var projectDir in EnumerateProjectWorkflowsDirectories())
+        {
+            var candidate = await GetFromDirectoryAsync(projectDir, runId, cancellationToken).ConfigureAwait(false);
+            if (candidate is not null && (best is null || IsNewer(candidate, best)))
+            {
+                best = candidate;
+            }
+        }
+
+        return best;
+    }
+
+    public static async Task<WorkflowRun?> GetFromDirectoryAsync(
+        string workflowsDirectory,
+        string runId,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(workflowsDirectory)
+            || string.IsNullOrWhiteSpace(runId)
+            || !IsSafeRunId(runId)
+            || !Directory.Exists(workflowsDirectory))
+        {
+            return null;
+        }
+
+        var path = Path.Combine(workflowsDirectory, runId + ".json");
         if (!File.Exists(path))
         {
             return null;
@@ -54,12 +117,41 @@ public sealed class FileWorkflowStore
         string? seatId = null,
         CancellationToken cancellationToken = default)
     {
-        if (!Directory.Exists(_workflowsDirectory))
+        var merged = new Dictionary<string, WorkflowRun>(StringComparer.Ordinal);
+        foreach (var run in await ListFromDirectoryAsync(_workflowsDirectory, workspaceId, seatId, cancellationToken).ConfigureAwait(false))
+        {
+            merged[run.RunId] = run;
+        }
+
+        foreach (var projectDir in EnumerateProjectWorkflowsDirectories())
+        {
+            foreach (var run in await ListFromDirectoryAsync(projectDir, workspaceId, seatId, cancellationToken).ConfigureAwait(false))
+            {
+                if (!merged.TryGetValue(run.RunId, out var existing) || IsNewer(run, existing))
+                {
+                    merged[run.RunId] = run;
+                }
+            }
+        }
+
+        return merged.Values
+            .OrderByDescending(r => r.UpdatedAtUtc)
+            .ThenByDescending(r => r.CreatedAtUtc)
+            .ToList();
+    }
+
+    public static async Task<IReadOnlyList<WorkflowRun>> ListFromDirectoryAsync(
+        string workflowsDirectory,
+        string? workspaceId = null,
+        string? seatId = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(workflowsDirectory) || !Directory.Exists(workflowsDirectory))
         {
             return [];
         }
 
-        var files = Directory.EnumerateFiles(_workflowsDirectory, "*.json", SearchOption.TopDirectoryOnly)
+        var files = Directory.EnumerateFiles(workflowsDirectory, "*.json", SearchOption.TopDirectoryOnly)
             .OrderBy(Path.GetFileName, StringComparer.Ordinal)
             .ToArray();
 
@@ -106,8 +198,12 @@ public sealed class FileWorkflowStore
     {
         ArgumentNullException.ThrowIfNull(run);
         var path = GetRunFilePath(run.RunId);
-        using var fileLock = await KeyedFileLock.AcquireAsync(path, cancellationToken).ConfigureAwait(false);
-        await WriteLockedAsync(path, run, cancellationToken).ConfigureAwait(false);
+        using (var fileLock = await KeyedFileLock.AcquireAsync(path, cancellationToken).ConfigureAwait(false))
+        {
+            await WriteLockedAsync(path, run, cancellationToken).ConfigureAwait(false);
+        }
+
+        await MirrorToProjectAsync(run, path, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<WorkflowRun> MutateAsync(
@@ -117,16 +213,35 @@ public sealed class FileWorkflowStore
     {
         ArgumentNullException.ThrowIfNull(mutator);
         var path = GetRunFilePath(runId);
-        using var fileLock = await KeyedFileLock.AcquireAsync(path, cancellationToken).ConfigureAwait(false);
-        if (!File.Exists(path))
+        WorkflowRun updated;
+        using (var fileLock = await KeyedFileLock.AcquireAsync(path, cancellationToken).ConfigureAwait(false))
         {
-            throw new KeyNotFoundException($"工作流运行实例不存在：{runId}");
+            WorkflowRun? current = null;
+            if (File.Exists(path))
+            {
+                var json = await ReadSharedTextAsync(path, cancellationToken).ConfigureAwait(false);
+                current = Deserialize(path, json);
+            }
+
+            foreach (var projectDir in EnumerateProjectWorkflowsDirectories())
+            {
+                var candidate = await GetFromDirectoryAsync(projectDir, runId, cancellationToken).ConfigureAwait(false);
+                if (candidate is not null && (current is null || IsNewer(candidate, current)))
+                {
+                    current = candidate;
+                }
+            }
+
+            if (current is null)
+            {
+                throw new KeyNotFoundException($"工作流运行实例不存在：{runId}");
+            }
+
+            updated = await mutator(current).ConfigureAwait(false);
+            await WriteLockedAsync(path, updated, cancellationToken).ConfigureAwait(false);
         }
 
-        var json = await ReadSharedTextAsync(path, cancellationToken).ConfigureAwait(false);
-        var current = Deserialize(path, json);
-        var updated = await mutator(current).ConfigureAwait(false);
-        await WriteLockedAsync(path, updated, cancellationToken).ConfigureAwait(false);
+        await MirrorToProjectAsync(updated, path, cancellationToken).ConfigureAwait(false);
         return updated;
     }
 
@@ -141,6 +256,76 @@ public sealed class FileWorkflowStore
             current => Task.FromResult(mutator(current)),
             cancellationToken).ConfigureAwait(false);
     }
+
+    private IEnumerable<string> EnumerateProjectWorkflowsDirectories()
+    {
+        if (_projectRootsProvider is null)
+        {
+            yield break;
+        }
+
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var seen = new HashSet<string>(comparer)
+        {
+            Path.TrimEndingDirectorySeparator(Path.GetFullPath(_workflowsDirectory))
+        };
+
+        IReadOnlyList<string> roots;
+        try
+        {
+            roots = _projectRootsProvider();
+        }
+        catch
+        {
+            yield break;
+        }
+
+        foreach (var root in roots)
+        {
+            if (string.IsNullOrWhiteSpace(root))
+            {
+                continue;
+            }
+
+            string dir;
+            try
+            {
+                dir = Path.TrimEndingDirectorySeparator(GetProjectWorkflowsDirectory(root));
+            }
+            catch
+            {
+                continue;
+            }
+
+            if (seen.Add(dir) && Directory.Exists(dir))
+            {
+                yield return dir;
+            }
+        }
+    }
+
+    private static async Task MirrorToProjectAsync(WorkflowRun run, string primaryPath, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(run.ProjectPath) || !Directory.Exists(run.ProjectPath))
+        {
+            return;
+        }
+
+        var mirrorPath = GetProjectRunFilePath(run.ProjectPath, run.RunId);
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (string.Equals(Path.GetFullPath(mirrorPath), Path.GetFullPath(primaryPath), comparison))
+        {
+            return;
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(mirrorPath)!);
+        using var mirrorLock = await KeyedFileLock.AcquireAsync(mirrorPath, cancellationToken).ConfigureAwait(false);
+        await WriteLockedAsync(mirrorPath, run, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static bool IsNewer(WorkflowRun candidate, WorkflowRun current) =>
+        candidate.UpdatedAtUtc > current.UpdatedAtUtc
+        || (candidate.UpdatedAtUtc == current.UpdatedAtUtc && candidate.CreatedAtUtc > current.CreatedAtUtc);
 
     private static async Task WriteLockedAsync(string path, WorkflowRun run, CancellationToken cancellationToken)
     {

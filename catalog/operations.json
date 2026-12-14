@@ -974,10 +974,19 @@
                 "type": "object"
               },
               "workflowGuidance": {
-                "type": "object"
+                "type": [
+                  "object",
+                  "null"
+                ]
               },
               "collaboration": {
-                "type": "object"
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "authorizedExternalRoots": {
+                "type": "array"
               }
             }
           },
@@ -13970,6 +13979,14 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 5000
+          },
+          "includeStats": {
+            "type": "boolean",
+            "description": "是否统计每个变更文件的增删行数与二进制探测；compact=true 时默认 false，compact=false 时默认 true。"
+          },
+          "pathPrefix": {
+            "type": "string",
+            "description": "可选仓库相对路径前缀过滤（如 Assets/Scripts），仅统计该目录或文件下的变更。"
           }
         }
       },
@@ -14030,6 +14047,15 @@
               },
               "compact": {
                 "type": "boolean"
+              },
+              "includeStats": {
+                "type": "boolean"
+              },
+              "pathPrefix": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "message": {
                 "type": "string"

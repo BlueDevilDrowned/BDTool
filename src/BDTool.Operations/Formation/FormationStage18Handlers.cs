@@ -236,21 +236,23 @@ public sealed class FormationStatusHandler(
 
         try
         {
-            var gitRes = await _git.GetStatusAsync(projectPath, includeUntracked: true, cancellationToken).ConfigureAwait(false);
+            var gitRes = await _git.GetStatusAsync(projectPath, includeUntracked: true, includeStats: false, pathPrefix: null, maxFiles: null, cancellationToken).ConfigureAwait(false);
             if (!gitRes.IsGitRepository)
             {
                 return (0, string.Empty);
             }
 
-            var total = gitRes.Files.Count;
+            var total = gitRes.TotalFileCount > 0 ? gitRes.TotalFileCount : gitRes.Files.Count;
             if (total == 0)
             {
                 return (0, "工作区干净（无未提交变更）。");
             }
 
             var untracked = gitRes.Files.Count(f => f.Untracked);
-            var tracked = total - untracked;
-            return (total, $"工作区存在 {total} 项未提交变更（已跟踪={tracked}, 未跟踪={untracked}）。");
+            var tracked = gitRes.Files.Count - untracked;
+            return gitRes.FilesTruncated
+                ? (total, $"工作区存在 {total} 项未提交变更（已展示前 {gitRes.Files.Count} 项：已跟踪={tracked}, 未跟踪={untracked}）。")
+                : (total, $"工作区存在 {total} 项未提交变更（已跟踪={tracked}, 未跟踪={untracked}）。");
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -1320,7 +1322,7 @@ public sealed class FormationReviewBundleHandler(
 
         try
         {
-            var gitStatus = await _git.GetStatusAsync(request.ProjectPath, includeUntracked: true, cancellationToken).ConfigureAwait(false);
+            var gitStatus = await _git.GetStatusAsync(request.ProjectPath, includeUntracked: true, includeStats: false, pathPrefix: null, maxFiles: null, cancellationToken).ConfigureAwait(false);
             foreach (var f in gitStatus.Files)
             {
                 var normPath = f.Path.Replace('\\', '/');

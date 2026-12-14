@@ -555,6 +555,7 @@ public sealed class WorkflowWorktreeManager
             WorkingDirectory = cwd,
             UseShellExecute = false,
             CreateNoWindow = true,
+            RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             StandardOutputEncoding = Encoding.UTF8,
@@ -583,6 +584,7 @@ public sealed class WorkflowWorktreeManager
         }
 
         using var process = Process.Start(start) ?? throw new InvalidOperationException("无法启动 Git 进程。");
+        process.StandardInput.Close();
         var outputTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
         var errorTask = process.StandardError.ReadToEndAsync(cancellationToken);
         try
