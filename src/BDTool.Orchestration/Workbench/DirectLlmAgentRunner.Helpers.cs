@@ -825,6 +825,7 @@ public sealed partial class DirectLlmAgentRunner
         var i = 0;
         while (i < calls.Count)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (maxParallel > 1 && parallelEligible[i])
             {
                 var j = i + 1;
@@ -838,6 +839,7 @@ public sealed partial class DirectLlmAgentRunner
                     // 并发执行连续的只读工具调用并严格保持原始顺序与事件顺序
                     for (var k = i; k < j; k++)
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         var call = calls[k];
                         onEvent(new AgentStreamEvent
                         {
@@ -859,12 +861,15 @@ public sealed partial class DirectLlmAgentRunner
                     var tasks = new Task<GatewayToolExecutionResult>[j - i];
                     for (var offset = 0; offset < j - i; offset++)
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         var call = calls[i + offset];
                         tasks[offset] = Task.Run(async () =>
                         {
+                            cancellationToken.ThrowIfCancellationRequested();
                             await semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
                             try
                             {
+                                cancellationToken.ThrowIfCancellationRequested();
                                 return await ExecuteToolCoreAsync(
                                     session, request, traceId, agentId, request.ProjectPath,
                                     permissionMode, call.ToolName, call.ArgsJson, call.CallId,
@@ -897,6 +902,7 @@ public sealed partial class DirectLlmAgentRunner
                 }
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             var single = calls[i];
             results[i] = await ExecuteToolWithEventsAsync(
                 session, request, turnId, traceId, agentId, request.ProjectPath, permissionMode,

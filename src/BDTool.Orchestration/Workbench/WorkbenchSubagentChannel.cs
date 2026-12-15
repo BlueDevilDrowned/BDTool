@@ -106,8 +106,23 @@ public sealed class WorkbenchSubagentChannel : IAsyncDisposable
                 active.Add(ServeAsync(socket));
             }
         }
-        catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
-        finally { await Task.WhenAll(active); }
+        catch (Exception ex) when ((ex is OperationCanceledException or SocketException or ObjectDisposedException) && _stop.IsCancellationRequested) { }
+        finally
+        {
+            if (active.Count > 0)
+            {
+                var allActive = Task.WhenAll(active);
+                var completed = await Task.WhenAny(allActive, Task.Delay(TimeSpan.FromSeconds(1))).ConfigureAwait(false);
+                if (completed == allActive)
+                {
+                    try { await allActive.ConfigureAwait(false); } catch { }
+                }
+                else
+                {
+                    _ = allActive.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                }
+            }
+        }
     }
 
     private sealed record Call(string Project, string Session, string Name, JsonElement Arguments);
@@ -192,8 +207,30 @@ public sealed class WorkbenchSubagentChannel : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        await _stop.CancelAsync();
-        try { await _accept; }
-        finally { _listener.Stop(); _credential.Dispose(); _stop.Dispose(); CryptographicOperations.ZeroMemory(_key); File.Delete(_pluginPath); }
+        try { await _stop.CancelAsync().ConfigureAwait(false); } catch (ObjectDisposedException) { }
+        try { _listener.Stop(); } catch { }
+        try
+        {
+            var completed = await Task.WhenAny(_accept, Task.Delay(TimeSpan.FromSeconds(1))).ConfigureAwait(false);
+            if (completed == _accept)
+            {
+                await _accept.ConfigureAwait(false);
+            }
+            else
+            {
+                _ = _accept.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (SocketException) { }
+        catch (ObjectDisposedException) { }
+        finally
+        {
+            try { _listener.Stop(); } catch { }
+            try { _credential.Dispose(); } catch { }
+            try { _stop.Dispose(); } catch { }
+            CryptographicOperations.ZeroMemory(_key);
+            try { if (File.Exists(_pluginPath)) File.Delete(_pluginPath); } catch { }
+        }
     }
 }

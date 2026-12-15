@@ -108,7 +108,24 @@ public sealed class OpenCodeAcpAdapter
             ?? throw new InvalidOperationException("Failed to start opencode acp process.");
 
         var stderrBuffer = new StringBuilder();
-        var stderrTask = DrainStderrAsync(process.StandardError, stderrBuffer);
+        using var stderrCts = new CancellationTokenSource();
+        using var killWatchCts = new CancellationTokenSource();
+        var killWatchToken = killWatchCts.Token;
+        using var cancelKillReg = cancellationToken.Register(() =>
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(350, killWatchToken).ConfigureAwait(false);
+                    CliAgentLocator.TryKillProcessTree(process);
+                }
+                catch (Exception)
+                {
+                }
+            });
+        });
+        var stderrTask = DrainStderrAsync(process.StandardError, stderrBuffer, stderrCts.Token);
         var activeTools = new Dictionary<string, AgentToolCallRecord>(StringComparer.Ordinal);
         var finishedToolIds = new HashSet<string>(StringComparer.Ordinal);
         string? activeSessionId = null;
@@ -237,6 +254,7 @@ public sealed class OpenCodeAcpAdapter
                 var line = await process.StandardOutput.ReadLineAsync(cancellationToken).ConfigureAwait(false);
                 if (line is null)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     break;
                 }
 
@@ -339,7 +357,7 @@ public sealed class OpenCodeAcpAdapter
             if (!promptCompleted)
             {
                 await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
-                await stderrTask.ConfigureAwait(false);
+                await CliAgentLocator.WaitStderrBoundedAsync(stderrTask, stderrCts, TimeSpan.FromMilliseconds(500), cancellationToken).ConfigureAwait(false);
                 var err = ReadStderrTail(stderrBuffer);
                 throw new InvalidOperationException(
                     process.ExitCode != 0
@@ -353,21 +371,28 @@ public sealed class OpenCodeAcpAdapter
 
             if (string.IsNullOrWhiteSpace(assistantMessage.Content))
             {
-                await Task.WhenAny(stderrTask, Task.Delay(150, cancellationToken)).ConfigureAwait(false);
+                await CliAgentLocator.WaitStderrBoundedAsync(stderrTask, stderrCts, TimeSpan.FromMilliseconds(150), cancellationToken).ConfigureAwait(false);
                 var err = ReadStderrTail(stderrBuffer);
                 var reasonLabel = string.IsNullOrWhiteSpace(promptStopReason) ? "unknown" : promptStopReason;
                 var detail = string.IsNullOrEmpty(err) ? string.Empty : $"：{err}";
                 throw new InvalidOperationException($"OpenCode ACP 未返回有效回复（stopReason={reasonLabel}）{detail}");
             }
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException && cancellationToken.IsCancellationRequested)
         {
             await TrySendCancelAsync(process, activeSessionId).ConfigureAwait(false);
             CliAgentLocator.TryKillProcessTree(process);
-            throw;
+            if (ex is OperationCanceledException)
+            {
+                throw;
+            }
+
+            throw new OperationCanceledException("The operation was canceled.", ex, cancellationToken);
         }
         finally
         {
+            try { killWatchCts.Cancel(); } catch { }
+            try { stderrCts.Cancel(); } catch { }
             CliAgentLocator.TryKillProcessTree(process);
         }
     }
@@ -411,7 +436,24 @@ public sealed class OpenCodeAcpAdapter
             ?? throw new InvalidOperationException("Failed to start opencode acp process.");
 
         var stderrBuffer = new StringBuilder();
-        var stderrTask = DrainStderrAsync(process.StandardError, stderrBuffer);
+        using var stderrCts = new CancellationTokenSource();
+        using var killWatchCts = new CancellationTokenSource();
+        var killWatchToken = killWatchCts.Token;
+        using var cancelKillReg = cancellationToken.Register(() =>
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(350, killWatchToken).ConfigureAwait(false);
+                    CliAgentLocator.TryKillProcessTree(process);
+                }
+                catch (Exception)
+                {
+                }
+            });
+        });
+        var stderrTask = DrainStderrAsync(process.StandardError, stderrBuffer, stderrCts.Token);
         string? activeSessionId = null;
         var summaryBuffer = new StringBuilder();
 
@@ -487,6 +529,7 @@ public sealed class OpenCodeAcpAdapter
                 var line = await process.StandardOutput.ReadLineAsync(cancellationToken).ConfigureAwait(false);
                 if (line is null)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     break;
                 }
 
@@ -580,7 +623,7 @@ public sealed class OpenCodeAcpAdapter
             }
 
             await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
-            await stderrTask.ConfigureAwait(false);
+            await CliAgentLocator.WaitStderrBoundedAsync(stderrTask, stderrCts, TimeSpan.FromMilliseconds(500), cancellationToken).ConfigureAwait(false);
             var fallback = summaryBuffer.ToString().Trim();
             if (!string.IsNullOrWhiteSpace(fallback))
             {
@@ -598,14 +641,21 @@ public sealed class OpenCodeAcpAdapter
 
             return "已完成原生上下文压缩";
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException && cancellationToken.IsCancellationRequested)
         {
             await TrySendCancelAsync(process, activeSessionId).ConfigureAwait(false);
             CliAgentLocator.TryKillProcessTree(process);
-            throw;
+            if (ex is OperationCanceledException)
+            {
+                throw;
+            }
+
+            throw new OperationCanceledException("The operation was canceled.", ex, cancellationToken);
         }
         finally
         {
+            try { killWatchCts.Cancel(); } catch { }
+            try { stderrCts.Cancel(); } catch { }
             CliAgentLocator.TryKillProcessTree(process);
         }
     }
@@ -1232,6 +1282,7 @@ public sealed class OpenCodeAcpAdapter
             var line = await stdout.ReadLineAsync(cancellationToken).ConfigureAwait(false);
             if (line is null)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 throw new InvalidOperationException("opencode acp closed stdout unexpectedly.");
             }
 
@@ -1285,7 +1336,8 @@ public sealed class OpenCodeAcpAdapter
         {
             if (!process.HasExited && !string.IsNullOrWhiteSpace(activeSessionId))
             {
-                await SendJsonRpcAsync(
+                using var cancelWriteCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(400));
+                var writeTask = SendJsonRpcAsync(
                     process.StandardInput,
                     new JsonObject
                     {
@@ -1296,7 +1348,16 @@ public sealed class OpenCodeAcpAdapter
                             ["sessionId"] = activeSessionId
                         }
                     },
-                    CancellationToken.None).ConfigureAwait(false);
+                    cancelWriteCts.Token);
+                var completed = await Task.WhenAny(writeTask, Task.Delay(TimeSpan.FromMilliseconds(400))).ConfigureAwait(false);
+                if (completed == writeTask)
+                {
+                    await writeTask.ConfigureAwait(false);
+                }
+                else
+                {
+                    _ = writeTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                }
             }
         }
         catch (Exception)
@@ -1509,14 +1570,14 @@ public sealed class OpenCodeAcpAdapter
         }
     }
 
-    private static async Task DrainStderrAsync(StreamReader stderr, StringBuilder buffer)
+    private static async Task DrainStderrAsync(StreamReader stderr, StringBuilder buffer, CancellationToken cancellationToken)
     {
         const int maxBufferedChars = 8192;
         try
         {
-            while (true)
+            while (!cancellationToken.IsCancellationRequested)
             {
-                var line = await stderr.ReadLineAsync().ConfigureAwait(false);
+                var line = await stderr.ReadLineAsync(cancellationToken).ConfigureAwait(false);
                 if (line is null)
                 {
                     break;
@@ -1531,6 +1592,15 @@ public sealed class OpenCodeAcpAdapter
                     }
                 }
             }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (IOException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
         }
         catch (Exception)
         {

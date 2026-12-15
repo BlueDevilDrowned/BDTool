@@ -978,19 +978,29 @@ public sealed class ExternalMcpStdioBridge : IDisposable
                 req["params"] = @params;
             }
 
-            await _stdin.WriteLineAsync(req.ToJsonString().AsMemory(), cancellationToken).ConfigureAwait(false);
-            await _stdin.FlushAsync(cancellationToken).ConfigureAwait(false);
-
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeoutCts.CancelAfter(timeout);
 
             try
             {
+                var currentProcess = _process;
+                using var cancelKillReg = timeoutCts.Token.Register(static state =>
+                {
+                    if (state is Process p)
+                    {
+                        CliAgentLocator.TryKillProcessTree(p);
+                    }
+                }, currentProcess);
+
+                await _stdin.WriteLineAsync(req.ToJsonString().AsMemory(), timeoutCts.Token).ConfigureAwait(false);
+                await _stdin.FlushAsync(timeoutCts.Token).ConfigureAwait(false);
+
                 while (true)
                 {
                     var line = await ReadNextMessageLineAsync(_stdout, timeoutCts.Token).ConfigureAwait(false);
                     if (line is null)
                     {
+                        timeoutCts.Token.ThrowIfCancellationRequested();
                         throw new EndOfStreamException($"外部 MCP 服务器 '{_config.Name}' 在响应 '{method}' 前关闭了标准输出。");
                     }
 
@@ -1041,10 +1051,20 @@ public sealed class ExternalMcpStdioBridge : IDisposable
                     }
                 }
             }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException && cancellationToken.IsCancellationRequested)
             {
                 ResetProcess();
-                throw new TimeoutException($"外部 MCP 服务器 '{_config.Name}' 调用 '{method}' 超时（{timeout.TotalSeconds:0}s）。");
+                if (ex is OperationCanceledException)
+                {
+                    throw;
+                }
+
+                throw new OperationCanceledException("The operation was canceled.", ex, cancellationToken);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException && !cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
+            {
+                ResetProcess();
+                throw new TimeoutException($"外部 MCP 服务器 '{_config.Name}' 调用 '{method}' 超时（{timeout.TotalSeconds:0}s）。", ex);
             }
         }
 

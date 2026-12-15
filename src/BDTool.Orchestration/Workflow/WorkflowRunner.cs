@@ -798,7 +798,24 @@ public sealed class WorkflowRunner
         }
 
         var gate = _runGates.GetOrAdd(runId, static _ => new SemaphoreSlim(1, 1));
-        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var gateAcquired = false;
+        using (var gateTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+        {
+            gateTimeoutCts.CancelAfter(TimeSpan.FromMilliseconds(2000));
+            try
+            {
+                await gate.WaitAsync(gateTimeoutCts.Token).ConfigureAwait(false);
+                gateAcquired = true;
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                if (_activeRunTokens.TryGetValue(runId, out var stuckCts))
+                {
+                    try { stuckCts.Cancel(); } catch { }
+                }
+            }
+        }
+
         try
         {
             var run = await _store.GetAsync(runId, cancellationToken).ConfigureAwait(false)
@@ -809,15 +826,23 @@ public sealed class WorkflowRunner
                 return run;
             }
 
-            foreach (var step in run.Steps)
+            if (gateAcquired)
             {
-                await CleanupStepWorktreesAsync(run.ProjectPath, step, cancellationToken).ConfigureAwait(false);
+                foreach (var step in run.Steps)
+                {
+                    await CleanupStepWorktreesAsync(run.ProjectPath, step, cancellationToken).ConfigureAwait(false);
+                }
             }
 
             var now = DateTimeOffset.UtcNow;
             var cancelReason = string.IsNullOrWhiteSpace(reason) ? "用户已取消工作流" : reason.Trim();
             run = await _store.MutateSyncAsync(runId, r =>
             {
+                if (r.Status is WorkflowRunStatuses.Completed or WorkflowRunStatuses.Cancelled)
+                {
+                    return r;
+                }
+
                 var updatedSteps = r.Steps.Select(s =>
                     s.Status is WorkflowStepStatuses.Passed or WorkflowStepStatuses.Cancelled or WorkflowStepStatuses.Skipped
                         ? s
@@ -837,7 +862,10 @@ public sealed class WorkflowRunner
         }
         finally
         {
-            gate.Release();
+            if (gateAcquired)
+            {
+                gate.Release();
+            }
         }
     }
 

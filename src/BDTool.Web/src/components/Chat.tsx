@@ -1,6 +1,6 @@
 import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useStore } from 'zustand'
-import { ArrowDown, ArrowUp, Brain, Check, ChevronDown, CircleAlert, CircleCheck, ClipboardPaste, Copy, Eraser, FilePlus2, FolderPlus, GitFork, Inbox, KeyRound, LoaderCircle, Monitor, Paperclip, Pencil, Quote, RotateCcw, Sparkles, Square, TerminalSquare, Undo2, Wrench, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, Brain, Check, ChevronDown, CircleAlert, CircleCheck, ClipboardPaste, Copy, Eraser, FilePlus2, FolderPlus, GitFork, Inbox, KeyRound, LoaderCircle, Monitor, Paperclip, Pencil, Play, Quote, RotateCcw, Sparkles, Square, TerminalSquare, Undo2, Wrench, X } from 'lucide-react'
 import type { WorkbenchAgentTarget, WorkbenchApprovalDecision, WorkbenchCommandReceipt, WorkbenchPermissionMode, WorkbenchSeatSession, WorkbenchSendMessageRequest, WorkbenchSessionInboxItem, WorkbenchTranscriptItem } from '../types/workbench'
 import type { ComposerDraft, Workbench } from '../store/workbenchStore'
 import { formationMemberForSeat } from '../store/workbenchStore'
@@ -208,7 +208,8 @@ export const TranscriptRow = memo(function TranscriptRow({ item, workbench, targ
       return <UserMessage item={item} workbench={workbench} actions={!!userActions} resend={resend} />
     case 'assistantMessage': {
       const text = item.text
-      return <article className={`message-assistant ${item.status === 'streaming' ? 'streaming' : ''}`}
+      const aborted = item.status === 'cancelled' || item.status === 'failed'
+      return <article className={`message-assistant ${item.status === 'streaming' ? 'streaming' : ''} ${aborted ? `message-assistant-${item.status}` : ''}`}
         onContextMenu={(event) => openContextMenu(event, [
           { id: 'copy-reply', label: '复制回复原文', icon: <Copy size={13} />, disabled: !text, onSelect: () => { void copyText(text).catch(() => {}) } },
           {
@@ -221,6 +222,8 @@ export const TranscriptRow = memo(function TranscriptRow({ item, workbench, targ
         ])}><header className="message-meta">
         <AgentMark target={target} /><strong>{target?.displayName ?? speaker ?? 'Agent'}</strong><time dateTime={item.updatedAt}>{formattedTime(item.updatedAt)}</time>
         {item.status === 'streaming' && <span className="activity-dot" aria-label={status} />}
+        {item.status === 'cancelled' && <span className="assistant-status-badge event-cancelled">已停止</span>}
+        {item.status === 'failed' && <span className="assistant-status-badge event-error">已中断</span>}
       </header><TypewriterMarkdown text={text} streaming={item.status === 'streaming'} enabled={!!typewriter} reveal={!!reveal} />
         {copyReply && (
           <div className="assistant-message-actions">
@@ -318,13 +321,43 @@ function isFailedReceipt(receipt: WorkbenchCommandReceipt) {
   return receipt.state === 'failed' || receipt.state === 'deliveryUnknown'
 }
 
-function Receipt({ receipt, routeSeatId, workbench, online }: {
+async function executeResumeTurn(
+  workbench: Workbench,
+  seat: WorkbenchSeatSession,
+  target: WorkbenchAgentTarget | undefined,
+  options: { turnId?: string; model?: string; thinking?: string; permissionMode?: WorkbenchPermissionMode },
+) {
+  const payload = {
+    ...(options.turnId ? { turnId: options.turnId } : {}),
+    ...(target?.capabilities.supportsModelSelection && options.model ? { model: options.model } : {}),
+    ...(target && (target.capabilities.supportsThinking || seat.thinking) && options.thinking ? { thinking: options.thinking } : {}),
+    ...(target?.capabilities.supportsPermissionMode && options.permissionMode ? { permissionMode: options.permissionMode } : {}),
+  }
+  if (typeof workbench.resumeTurn === 'function' && (!workbench.api || typeof workbench.api.resume === 'function')) {
+    await workbench.resumeTurn(seat.id, payload)
+  } else if (typeof workbench.api?.resume === 'function') {
+    const res = await workbench.api.resume(seat.id, { clientRequestId: crypto.randomUUID(), ...payload })
+    if (res?.seat && res?.receipt && typeof workbench.reconcileSend === 'function') {
+      workbench.reconcileSend(res.seat, res.receipt)
+    }
+  } else {
+    workbench.outgoing.submit(seat.id, {
+      clientRequestId: crypto.randomUUID(),
+      prompt: '请从上次中断处继续完成剩余任务。',
+      ...payload,
+    }, target?.capabilities.supportsSteer === true)
+  }
+}
+
+function Receipt({ receipt, routeSeatId, workbench, online, canResume, resuming, onResume }: {
   receipt: WorkbenchCommandReceipt; routeSeatId: string; workbench: Workbench; online: boolean
+  canResume?: boolean; resuming?: boolean; onResume?: () => void
 }) {
   const [waiting, setWaiting] = useState(false)
   const [error, setError] = useState('')
   const errorState = isFailedReceipt(receipt)
   const needsResolve = receipt.state === 'deliveryUnknown'
+  const showResume = (receipt.state === 'cancelled' || receipt.state === 'failed') && !!canResume && !!onResume
   const foreignOrigin = receipt.seatId && receipt.seatId !== routeSeatId
 
   async function resolve(state: 'completed' | 'failed' | 'cancelled') {
@@ -352,7 +385,7 @@ function Receipt({ receipt, routeSeatId, workbench, online }: {
     }
   }
 
-  return <div className={`receipt ${errorState ? 'event-error' : ''} ${needsResolve ? 'receipt-resolve' : ''}`} role={errorState ? 'status' : undefined}>
+  return <div className={`receipt ${errorState ? 'event-error' : ''} ${receipt.state === 'cancelled' ? 'receipt-cancelled' : ''} ${needsResolve ? 'receipt-resolve' : ''}`} role={errorState ? 'status' : undefined}>
     <div className="receipt-line">
       {errorState ? <CircleAlert size={13} /> : receipt.state === 'completed' ? <CircleCheck size={13} /> : <TerminalSquare size={13} />}
       <span className={errorState ? 'receipt-badge' : undefined}>命令{receiptLabels[receipt.state]}</span>
@@ -360,15 +393,23 @@ function Receipt({ receipt, routeSeatId, workbench, online }: {
       {needsResolve && foreignOrigin && <code className="receipt-id">来源席 {receipt.seatId}</code>}
       {receipt.errorMessage && <span>{receipt.errorMessage}</span>}
     </div>
-    {needsResolve && <div className="receipt-actions">
-      <button type="button" className="secondary-button receipt-action-button" disabled={waiting || !online}
-        onClick={() => void resolve('completed')}>核对已完成</button>
-      <button type="button" className="secondary-button receipt-action-button" disabled={waiting || !online}
-        onClick={() => void resolve('failed')}>核对失败</button>
-      <button type="button" className="secondary-button receipt-action-button" disabled={waiting || !online}
-        onClick={() => void resolve('cancelled')}>核对已取消</button>
-      <button type="button" className="secondary-button receipt-action-button" disabled={waiting || !online}
-        onClick={() => void refreshStatus()}>刷新送达状态</button>
+    {(needsResolve || showResume) && <div className="receipt-actions">
+      {needsResolve && <>
+        <button type="button" className="secondary-button receipt-action-button" disabled={waiting || !online}
+          onClick={() => void resolve('completed')}>核对已完成</button>
+        <button type="button" className="secondary-button receipt-action-button" disabled={waiting || !online}
+          onClick={() => void resolve('failed')}>核对失败</button>
+        <button type="button" className="secondary-button receipt-action-button" disabled={waiting || !online}
+          onClick={() => void resolve('cancelled')}>核对已取消</button>
+        <button type="button" className="secondary-button receipt-action-button" disabled={waiting || !online}
+          onClick={() => void refreshStatus()}>刷新送达状态</button>
+      </>}
+      {showResume && (
+        <button type="button" className="secondary-button receipt-action-button resume-button" disabled={waiting || !!resuming || !online}
+          onClick={onResume}>
+          <Play size={12} /> {resuming ? '正在恢复…' : '恢复继续'}
+        </button>
+      )}
     </div>}
     {error && <ErrorLine>{error}</ErrorLine>}
   </div>
@@ -487,7 +528,7 @@ function ProcessSteps({ entries, collapse, active, startedAt, workbench, target,
 }
 
 type TurnProps = { entries: TimelineEntry[]; seatId: string; workbench: Workbench; target?: WorkbenchAgentTarget; online: boolean
-  collapse: boolean; typewriter: boolean; active: boolean; revealThrough: number; historical: boolean; editableItemId?: string; detachProcess?: boolean; defaultRestoreGitCheckpoint?: boolean; onRegenerate?: (prompt: string) => void; onFork?: (turnId: string) => Promise<void> | void; onRevert?: (turnId: string, restoreGitCheckpoint: boolean) => Promise<void> | void }
+  collapse: boolean; typewriter: boolean; active: boolean; revealThrough: number; historical: boolean; editableItemId?: string; detachProcess?: boolean; defaultRestoreGitCheckpoint?: boolean; canResume?: boolean; resuming?: boolean; onResume?: (turnId?: string) => Promise<void> | void; onRegenerate?: (prompt: string) => void; onFork?: (turnId: string) => Promise<void> | void; onRevert?: (turnId: string, restoreGitCheckpoint: boolean) => Promise<void> | void }
 
 function turnProcess(entries: TimelineEntry[]) {
   const answer = finalResponse(entries)
@@ -496,7 +537,7 @@ function turnProcess(entries: TimelineEntry[]) {
   return { answer, process }
 }
 
-const TimelineTurn = memo(function TimelineTurn({ entries, seatId, workbench, target, online, collapse, typewriter, active, revealThrough, historical, editableItemId, detachProcess, defaultRestoreGitCheckpoint = false, onRegenerate, onFork, onRevert }: TurnProps) {
+const TimelineTurn = memo(function TimelineTurn({ entries, seatId, workbench, target, online, collapse, typewriter, active, revealThrough, historical, editableItemId, detachProcess, defaultRestoreGitCheckpoint = false, canResume, resuming, onResume, onRegenerate, onFork, onRevert }: TurnProps) {
   const outputContext = useContext(ChatOutputContext)
   const { answer, process } = turnProcess(entries)
   const processEntries = new Set(process)
@@ -538,7 +579,9 @@ const TimelineTurn = memo(function TimelineTurn({ entries, seatId, workbench, ta
             defaultRestoreGitCheckpoint={defaultRestoreGitCheckpoint}
             userActions resend={item.itemId === editableItemId ? (text) => workbench.outgoing.resendStoppedMessage(seatId, item.itemId, text) : undefined} />}
           {receipts.map((receipt) => <Receipt key={`${receipt.seatId}:${receipt.clientRequestId}`}
-            receipt={receipt} routeSeatId={seatId} workbench={workbench} online={online} />)}
+            receipt={receipt} routeSeatId={seatId} workbench={workbench} online={online}
+            canResume={canResume} resuming={resuming}
+            onResume={onResume ? () => void onResume(receipt.turnId || item.turnId || undefined) : undefined} />)}
         </div>)
       if (entry === processAnchor && (generated.length || capturedImages.length)) rows.push(<div className="timeline-entry generated-outputs" key="generated">
         {generated.map(({ item }) => <OutputMedia key={item.itemId} kind="image" itemId={item.itemId} label="生成的图片" />)}
@@ -557,7 +600,7 @@ const TimelineTurn = memo(function TimelineTurn({ entries, seatId, workbench, ta
 }, (left, right) =>
   left.workbench === right.workbench && left.seatId === right.seatId && left.target === right.target && left.online === right.online &&
   left.collapse === right.collapse && left.typewriter === right.typewriter && left.active === right.active && left.historical === right.historical &&
-  left.editableItemId === right.editableItemId && left.detachProcess === right.detachProcess && left.defaultRestoreGitCheckpoint === right.defaultRestoreGitCheckpoint && left.onRegenerate === right.onRegenerate &&
+  left.editableItemId === right.editableItemId && left.detachProcess === right.detachProcess && left.defaultRestoreGitCheckpoint === right.defaultRestoreGitCheckpoint && left.canResume === right.canResume && left.resuming === right.resuming && left.onResume === right.onResume && left.onRegenerate === right.onRegenerate &&
   left.onFork === right.onFork && left.onRevert === right.onRevert &&
   left.entries.length === right.entries.length && left.entries.every(({ item, receipts }, index) => {
     const next = right.entries[index]
@@ -609,10 +652,40 @@ export const Chat = memo(function Chat({ workbench, seat, title, target, transcr
     () => ({ seatId: seat.id, workspaceId: seat.workspaceId, api: workbench.api, openOutput: onOpenOutput }),
     [seat.id, seat.workspaceId, workbench.api, onOpenOutput],
   )
-  const seatRunning = seat.running || observedRunning || !!activeTurn
+  const seatRunning = seat.running || observedRunning || !!activeTurn || !!pendingReceipt(receipts)
+  const readOnlySeat = seat.archived || seat.nativeFormationSeat || seat.owner === 'relay' ||
+    (seat.owner === 'formation' && !seat.formationMemberId) || observedRunning
   const canRegenerate = !seatRunning && online && !seat.archived && !seat.nativeFormationSeat && seat.owner !== 'relay'
   const canFork = online && !seat.archived && !seat.nativeFormationSeat && seat.owner !== 'relay'
   const canRevert = canRegenerate
+  const canResume = !seatRunning && online && !readOnlySeat && !deliveryIsLocked(transcript) && !pendingFollowUpQuestion(transcript)
+  const [resuming, setResuming] = useState(false)
+  useEffect(() => { setResuming(false) }, [seat.id])
+  const handleResume = useCallback(async (turnId?: string) => {
+    if (!canResume || resuming) return
+    setResuming(true)
+    workbench.editDraft(seat.id, (d) => ({ ...d, error: '' }))
+    try {
+      const state = workbench.store.getState()
+      const currentDraft = state.drafts[seat.id] ?? emptyDraft
+      const savedModel = baseModelSelection(target, seat.model || '')
+      const resolvedModel = currentDraft.model ?? savedModel.model
+      const thinkingList = allowedThinking(target, resolvedModel)
+      const selectedThinking = currentDraft.thinking ?? (thinkingList.includes(seat.thinking) ? seat.thinking : savedModel.thinking)
+      const resolvedThinking = thinkingList.includes(selectedThinking) ? selectedThinking : ''
+      const resolvedPermission = currentDraft.permissionMode ?? seat.permissionMode ?? state.legacyPermissions[seat.id] ?? defaultPermissionMode
+      await executeResumeTurn(workbench, seat, target, {
+        turnId,
+        model: resolvedModel,
+        thinking: resolvedThinking,
+        permissionMode: resolvedPermission,
+      })
+    } catch (failure) {
+      workbench.editDraft(seat.id, (d) => ({ ...d, error: errorText(failure) }))
+    } finally {
+      setResuming(false)
+    }
+  }, [canResume, resuming, workbench, seat, target, defaultPermissionMode])
   const handleFork = useCallback(async (turnId: string) => {
     if (!online || seat.archived) return
     if (typeof workbench.forkSeat === 'function') {
@@ -788,10 +861,15 @@ export const Chat = memo(function Chat({ workbench, seat, title, target, transcr
           editableItemId={entries.some(({ item }) => item.itemId === editableItemId) ? editableItemId : undefined}
           historical={index < turns.length - 1 && !entries.some(({ item }) => inProgress(item))} detachProcess={detachProcess && index === turns.length - 1}
           defaultRestoreGitCheckpoint={isGitRepository}
+          canResume={canResume}
+          resuming={resuming}
+          onResume={canResume ? handleResume : undefined}
           onRegenerate={canRegenerate ? handleRegenerate : undefined}
           onFork={canFork ? handleFork : undefined}
           onRevert={canRevert ? handleRevert : undefined} />)}
-        {unboundFailures.map((receipt) => <Receipt key={`${receipt.seatId}:${receipt.clientRequestId}`} receipt={receipt} routeSeatId={seat.id} workbench={workbench} online={online} />)}
+        {unboundFailures.map((receipt) => <Receipt key={`${receipt.seatId}:${receipt.clientRequestId}`} receipt={receipt} routeSeatId={seat.id} workbench={workbench} online={online}
+          canResume={canResume} resuming={resuming}
+          onResume={canResume ? () => void handleResume(receipt.turnId || undefined) : undefined} />)}
         {!!plan?.steps.length && <PlanCard key={plan.turnId} steps={plan.steps} title="计划" live={!!activeTurn} />}
         {detachProcess && lastTurn && lastProcess && <div className="plan-activity">
           <ProcessSteps key={`activity:${activeTurn}`} entries={lastProcess.process} collapse={collapseSteps} active startedAt={lastTurn[0].item.updatedAt}
@@ -995,20 +1073,136 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
     }
   }
 
+  const [stopping, setStopping] = useState(false)
+  const [forceReady, setForceReady] = useState(false)
+  const forceStopTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const [resuming, setResuming] = useState(false)
+  const [dismissedResumeKey, setDismissedResumeKey] = useState('')
+
+  useEffect(() => {
+    if (!active) {
+      setStopping(false)
+      setForceReady(false)
+      if (forceStopTimer.current) {
+        clearTimeout(forceStopTimer.current)
+        forceStopTimer.current = undefined
+      }
+    }
+  }, [active, seat.id])
+
+  useEffect(() => {
+    setStopping(false)
+    setForceReady(false)
+    setResuming(false)
+    setDismissedResumeKey('')
+    if (forceStopTimer.current) {
+      clearTimeout(forceStopTimer.current)
+      forceStopTimer.current = undefined
+    }
+  }, [seat.id])
+
+  useEffect(() => () => {
+    if (forceStopTimer.current) clearTimeout(forceStopTimer.current)
+  }, [])
+
   useEffect(() => {
     if (!seat.running || !online || typeof workbench.api?.listInbox !== 'function') return
     void workbench.listInbox?.(seat.id).catch(() => {})
   }, [workbench, seat.id, seat.running, online])
 
-  async function cancel() {
-    if (workbench.store.getState().drafts[seat.id]?.busy || !online) return
+  async function cancel(force = false) {
+    if (!online || readOnly || !target?.capabilities.supportsCancel) return
+    if (!force && (stopping || workbench.store.getState().drafts[seat.id]?.busy)) return
+    setStopping(true)
+    if (force) {
+      if (forceStopTimer.current) {
+        clearTimeout(forceStopTimer.current)
+        forceStopTimer.current = undefined
+      }
+    } else {
+      setForceReady(false)
+      if (forceStopTimer.current) clearTimeout(forceStopTimer.current)
+      forceStopTimer.current = setTimeout(() => {
+        forceStopTimer.current = undefined
+        setForceReady(true)
+      }, 1_500)
+    }
     edit({ busy: true, error: '' })
     try {
-      await workbench.api.cancel(seat.id)
+      if (typeof workbench.cancelTurn === 'function') {
+        await workbench.cancelTurn(seat.id, { force })
+      } else if (force) {
+        await workbench.api.cancel(seat.id, { force: true })
+      } else {
+        await workbench.api.cancel(seat.id)
+      }
+    } catch (failure) {
+      edit({ error: errorText(failure) })
+      if (!force) {
+        setForceReady(true)
+        if (forceStopTimer.current) {
+          clearTimeout(forceStopTimer.current)
+          forceStopTimer.current = undefined
+        }
+      }
+    } finally {
+      edit({ busy: false })
+    }
+  }
+
+  const latestTerminalReceipt = useMemo(() => {
+    for (let i = transcript.receipts.length - 1; i >= 0; i--) {
+      const entry = transcript.receipts[i]
+      if (entry.state === 'completed' || entry.state === 'failed' || entry.state === 'cancelled') return entry
+    }
+    return undefined
+  }, [transcript.receipts])
+
+  const latestTurnCancelled = useMemo(() => {
+    if (latestTerminalReceipt) {
+      if (latestTerminalReceipt.state !== 'cancelled') return undefined
+      const lastItem = transcript.items.at(-1)
+      if (lastItem && lastItem.kind === 'assistantMessage' && lastItem.status === 'completed' &&
+          latestTerminalReceipt.turnId && lastItem.turnId && lastItem.turnId !== latestTerminalReceipt.turnId) {
+        return undefined
+      }
+      const key = latestTerminalReceipt.turnId || latestTerminalReceipt.clientRequestId
+      return { key, turnId: latestTerminalReceipt.turnId || undefined }
+    }
+    const lastItem = transcript.items.at(-1)
+    if (!lastItem) return undefined
+    const lastTurnItems = lastItem.turnId
+      ? transcript.items.filter((entry) => entry.turnId === lastItem.turnId)
+      : [lastItem]
+    if (lastTurnItems.some((entry) => entry.status === 'cancelled')) {
+      const key = lastItem.turnId || lastItem.itemId
+      return { key, turnId: lastItem.turnId || undefined }
+    }
+    return undefined
+  }, [latestTerminalReceipt, transcript.items])
+
+  const canResume = !active && !readOnly && online && !deliveryLocked && !questionPending
+  const showResumeBanner = canResume && !!latestTurnCancelled && dismissedResumeKey !== latestTurnCancelled.key
+  const supportsSteer = target?.capabilities.supportsSteer === true
+  const steerActive = active && followUpMode === 'steer' && supportsSteer
+  const canUpdateFollowUpMode = typeof workbench.updatePreferences === 'function'
+  const sendTitle = steerActive ? '发送引导' : active ? '加入待发送队列' : '发送'
+
+  async function handleResume(turnId?: string) {
+    if (!canResume || resuming) return
+    setResuming(true)
+    edit({ error: '' })
+    try {
+      await executeResumeTurn(workbench, seat, target, {
+        turnId,
+        model,
+        thinking,
+        permissionMode,
+      })
     } catch (failure) {
       edit({ error: errorText(failure) })
     } finally {
-      edit({ busy: false })
+      setResuming(false)
     }
   }
 
@@ -1060,7 +1254,36 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
   return <div className="composer-region">
     {outgoing.sending && <p className="composer-sending" role="status"><LoaderCircle className="spin" size={13} />正在发送…</p>}
     {receipt && !isFailedReceipt(receipt) &&
-      !transcript.items.some((item) => item.turnId && item.turnId === receipt.turnId) && <Receipt receipt={receipt} routeSeatId={seat.id} workbench={workbench} online={online} />}
+      !transcript.items.some((item) => item.turnId && item.turnId === receipt.turnId) &&
+      <Receipt receipt={receipt} routeSeatId={seat.id} workbench={workbench} online={online}
+        canResume={canResume} resuming={resuming}
+        onResume={canResume ? () => void handleResume(receipt.turnId || undefined) : undefined} />}
+    {showResumeBanner && latestTurnCancelled && (
+      <div className="resume-stopped-banner" role="status">
+        <span className="resume-stopped-text">
+          <CircleAlert size={13} />
+          <span>上次执行已中止</span>
+        </span>
+        <div className="resume-stopped-actions">
+          <button
+            type="button"
+            className="secondary-button receipt-action-button resume-button"
+            disabled={resuming}
+            onClick={() => void handleResume(latestTurnCancelled.turnId)}
+          >
+            <Play size={12} /> {resuming ? '正在恢复…' : '恢复继续'}
+          </button>
+          <button
+            type="button"
+            className="text-button resume-dismiss-button"
+            disabled={resuming}
+            onClick={() => setDismissedResumeKey(latestTurnCancelled.key)}
+          >
+            忽略
+          </button>
+        </div>
+      </div>
+    )}
     {active && target?.capabilities.supportsSteer && followUpMode === 'steer' && !readOnly &&
       <p className="queue-info">本轮权限 · {seat.permissionMode ? permissionLabels[seat.permissionMode] : '等待席位确认'}
         {permissionMode !== seat.permissionMode && ' · 所选权限将在下一轮生效'}</p>}
@@ -1158,9 +1381,45 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
       <ErrorLine>{draft.imageError}</ErrorLine>
       <ErrorLine>{draft.contextError}</ErrorLine>
       <SlashTemplateMenu open={slash.open} matches={slash.matches} activeIndex={slash.activeIndex} onSelect={slash.select} />
+      {active && !readOnly && (
+        <div className="composer-running-bar">
+          <span className="composer-running-status">
+            <span className="activity-dot" aria-hidden="true" />
+            <span>{steerActive ? '运行中 · 引导模式' : '运行中 · 排队模式'}</span>
+          </span>
+          {canUpdateFollowUpMode ? (
+            <div className="composer-mode-switch" role="group" aria-label="运行中消息模式">
+              <button
+                type="button"
+                className={`composer-mode-pill ${followUpMode === 'steer' ? 'active' : ''}`}
+                aria-pressed={followUpMode === 'steer'}
+                onClick={() => workbench.updatePreferences({ followUpMode: 'steer' })}
+                title={supportsSteer ? '发送消息将直接引导当前运行中的任务' : '当前 Agent 不支持运行中引导，消息将排入下一轮'}
+              >
+                引导当前任务
+              </button>
+              <button
+                type="button"
+                className={`composer-mode-pill ${followUpMode === 'queue' ? 'active' : ''}`}
+                aria-pressed={followUpMode === 'queue'}
+                onClick={() => workbench.updatePreferences({ followUpMode: 'queue' })}
+                title="发送消息将排入队列，等待本轮结束后自动发送"
+              >
+                排入下一轮
+              </button>
+            </div>
+          ) : (
+            <span className="composer-mode-pill readonly">
+              {steerActive ? '引导当前任务' : '排入下一轮'}
+            </span>
+          )}
+        </div>
+      )}
       <textarea ref={input} rows={1} value={draft.prompt} readOnly={readOnly} aria-label="消息内容"
         placeholder={observing ? '此席位正在原生 Agent 中执行' : readOnly ? '此席位由编队或联调控制' :
-          !online ? '等待网关连接…' : questionPending ? '请先回答或跳过 Agent 的提问' : '给 Agent 发消息…'} onChange={(event) => edit({ prompt: event.target.value })}
+          !online ? '等待网关连接…' : questionPending ? '请先回答或跳过 Agent 的提问' :
+            active ? (steerActive ? '运行中 · 输入引导消息，直接注入或引导当前执行…' : '运行中 · 输入后续消息，本轮结束后自动发送…') :
+              '给 Agent 发消息…'} onChange={(event) => edit({ prompt: event.target.value })}
         onContextMenu={(event) => openContextMenu(event, [
           {
             id: 'chat-paste', label: '从剪贴板粘贴', icon: <ClipboardPaste size={13} />, disabled: readOnly,
@@ -1265,9 +1524,34 @@ const Composer = memo(function Composer({ workbench, seat, target, transcript, o
             <button type="button" className="secondary-button composer-inbox-button" disabled={!canEnqueueInbox}
               onClick={() => void handleEnqueueInbox()}>加入后台 Inbox</button>
           )}
-          {active && <IconButton className="send-button stop-button" label="停止" disabled={cancelling || !online || readOnly || !target?.capabilities.supportsCancel}
-            onClick={() => void cancel()}><Square size={14} fill="currentColor" /></IconButton>}
-          <button type="submit" className="icon-button send-button" aria-label="发送" title="发送" disabled={!canSend}><ArrowUp size={18} /></button>
+          {active && (forceReady ? (
+            <button
+              type="button"
+              className="stop-pill-button stop-button-force"
+              aria-label="强制停止"
+              title="再次点击强制终止当前轮次并恢复席位空闲"
+              disabled={!online || readOnly || !target?.capabilities.supportsCancel}
+              onClick={() => void cancel(true)}
+            >
+              <Square size={12} fill="currentColor" />
+              <span>强制停止</span>
+            </button>
+          ) : stopping ? (
+            <button
+              type="button"
+              className="stop-pill-button stop-button-stopping"
+              aria-label="正在停止…"
+              title="正在停止当前轮次…"
+              disabled
+            >
+              <LoaderCircle size={13} className="spin" />
+              <span>正在停止…</span>
+            </button>
+          ) : (
+            <IconButton className="send-button stop-button" label="停止" disabled={cancelling || !online || readOnly || !target?.capabilities.supportsCancel}
+              onClick={() => void cancel(false)}><Square size={14} fill="currentColor" /></IconButton>
+          ))}
+          <button type="submit" className="icon-button send-button" aria-label="发送" title={sendTitle} disabled={!canSend}><ArrowUp size={18} /></button>
         </div>
       </div>
     </form>

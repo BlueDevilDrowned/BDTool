@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -205,6 +206,10 @@ namespace BDTool.Contracts.Workbench
         public string ReplyLanguage { get; set; } = "zh-CN";
         public string WorkbenchStorageRoot { get; set; } = string.Empty;
         public List<ToolPermissionRule> PermissionRules { get; set; } = new List<ToolPermissionRule>();
+
+        /// <summary>运行器在多轮工具循环间隙拉取用户中途引导消息的回调（非持久化）。</summary>
+        [JsonIgnore]
+        public Func<IReadOnlyList<string>>? DrainSteeringMessages { get; init; }
     }
 
     /// <summary>内建多后端 AI 对话工作台服务。</summary>

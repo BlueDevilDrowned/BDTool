@@ -2,9 +2,9 @@ import { createStore } from 'zustand/vanilla'
 import { conversationIndex } from './conversations'
 import { WORKBENCH_PROTOCOL_VERSION } from '../types/workbench'
 import type {
-  WorkbenchApprovalDecision, WorkbenchBootstrapResponse, WorkbenchCommandReceipt, WorkbenchEventEnvelope, WorkbenchFormationsResponse, WorkbenchHistoryResponse,
-  WorkbenchImageAttachment, WorkbenchThreadGroup, WorkbenchWorkspace,
-  WorkbenchSeatSession, WorkbenchSendMessageRequest, WorkbenchServerWsMessage,
+  WorkbenchApprovalDecision, WorkbenchBootstrapResponse, WorkbenchCancelResponse, WorkbenchCommandReceipt, WorkbenchEventEnvelope, WorkbenchFormationsResponse, WorkbenchHistoryResponse,
+  WorkbenchImageAttachment, WorkbenchResumeTurnRequest, WorkbenchThreadGroup, WorkbenchWorkspace,
+  WorkbenchSeatSession, WorkbenchSendMessageRequest, WorkbenchSendMessageResponse, WorkbenchServerWsMessage,
   WorkbenchSeatNoticeMessage, WorkbenchSeatUpdateRequest,
   WorkbenchPermissionMode, WorkbenchPreferences, WorkbenchContextAttachment,
   WorkbenchSessionInboxItem, WorkbenchToolPermissionRule, WorkbenchFormationProposal, WorkbenchResolveFormationProposalRequest,
@@ -928,7 +928,7 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
   const outgoing = createOutgoing(store, api, ({ seat, receipt }) => reconcileSend(seat, receipt), receiveSnapshot)
 
   return {
-    store, api, settings, outgoing, refresh, refreshFormations, syncFormationView, reportError, selectWorkspace, selectSeat, setPreferences, checkPreferences, editDraft, addImages, addContextFiles, addContextFolders, addDroppedEntries, linkSeatPaths, unlinkSeatContext, archiveGroup, renameEntry, deleteEntry,
+    store, api, settings, outgoing, refresh, refreshFormations, syncFormationView, reportError, selectWorkspace, selectSeat, setPreferences, updatePreferences: setPreferences, checkPreferences, editDraft, addImages, addContextFiles, addContextFolders, addDroppedEntries, linkSeatPaths, unlinkSeatContext, archiveGroup, renameEntry, deleteEntry,
     markSeatRead, markAllNotificationsRead, dismissToast, dismissNotification,
     async updateSeat(seatId: string, patch: WorkbenchSeatUpdateRequest) {
       const updated = await api.updateSeat(seatId, patch)
@@ -1007,6 +1007,67 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
         const draft = state.drafts[seatId]
         return draft?.error ? { drafts: { ...state.drafts, [seatId]: { ...draft, error: '' } } } : state
       })
+    },
+    async cancelTurn(seatId: string, options?: { force?: boolean; clientRequestId?: string }): Promise<WorkbenchCancelResponse | void> {
+      const response = options?.force || options?.clientRequestId
+        ? await api.cancel(seatId, options)
+        : await api.cancel(seatId)
+      if (response?.seat) {
+        const nextSeat = response.seat
+        store.setState((state) => ({
+          seats: state.seats.map((existing) => existing.id === nextSeat.id
+            ? {
+                ...existing,
+                ...nextSeat,
+                running: nextSeat.running,
+                activeTurnId: nextSeat.running ? nextSeat.activeTurnId ?? existing.activeTurnId ?? null : null,
+                lastSeq: Math.max(existing.lastSeq, nextSeat.lastSeq ?? 0),
+              }
+            : existing),
+        }))
+      }
+      if ((response?.cancelled || response?.forced || !response?.seat || response.seat.running) &&
+          typeof api.history === 'function' && store.getState().connection === 'online') {
+        void api.history(seatId)
+          .then((snapshot) => {
+            if (snapshot?.seat?.id) receiveSnapshot(snapshot)
+          })
+          .catch(() => {})
+      }
+      return response
+    },
+    async resumeTurn(seatId: string, options?: WorkbenchResumeTurnRequest): Promise<WorkbenchSendMessageResponse | undefined> {
+      if (typeof api.resume !== 'function') return undefined
+      const response = await api.resume(seatId, {
+        ...options,
+        clientRequestId: options?.clientRequestId ?? crypto.randomUUID(),
+      })
+      if (response?.seat) {
+        const nextSeat = response.seat
+        store.setState((state) => ({
+          seats: state.seats.map((existing) => existing.id === nextSeat.id
+            ? { ...existing, ...nextSeat, lastSeq: Math.max(existing.lastSeq, nextSeat.lastSeq ?? 0) }
+            : existing),
+        }))
+      }
+      if (response?.receipt) {
+        updateTranscript(seatId, (transcript) => ({
+          ...transcript,
+          receipts: upsertReceipt(transcript.receipts, response.receipt),
+        }))
+      }
+      store.setState((state) => {
+        const draft = state.drafts[seatId]
+        return draft?.error ? { drafts: { ...state.drafts, [seatId]: { ...draft, error: '' } } } : state
+      })
+      if (typeof api.history === 'function' && store.getState().connection === 'online') {
+        void api.history(seatId)
+          .then((snapshot) => {
+            if (snapshot?.seat?.id) receiveSnapshot(snapshot)
+          })
+          .catch(() => {})
+      }
+      return response
     },
     attachTerminal(terminalId: string, onMessage: (message: TerminalMessage) => void, onAttach: () => void) {
       terminalChannels.set(terminalId, { onMessage, onAttach })

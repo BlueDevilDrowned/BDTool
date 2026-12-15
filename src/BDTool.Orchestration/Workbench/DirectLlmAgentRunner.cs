@@ -254,6 +254,10 @@ public sealed partial class DirectLlmAgentRunner
         {
             throw;
         }
+        catch (Exception ex) when (cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException("Turn cancelled.", ex, cancellationToken);
+        }
         catch (ProviderOverload ex)
         {
             if (assistantMessage.TurnEvidence is { } evidence)
@@ -320,6 +324,7 @@ public sealed partial class DirectLlmAgentRunner
 
         for (var round = 0; round <= _maxToolRounds; round++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var allowTools = round < _maxToolRounds;
             if (!allowTools)
             {
@@ -517,6 +522,26 @@ public sealed partial class DirectLlmAgentRunner
                     stopReason: finishReason,
                     providerLabel: "OpenAI",
                     progress: progress);
+                if (allowTools && TryInjectSteeringMessages(
+                    request,
+                    session,
+                    messages,
+                    "openai_chat",
+                    onEvent,
+                    () =>
+                    {
+                        if (roundText.Length > 0)
+                        {
+                            messages.Add(new JsonObject
+                            {
+                                ["role"] = "assistant",
+                                ["content"] = roundText.ToString()
+                            });
+                        }
+                    }))
+                {
+                    continue;
+                }
                 break;
             }
 
@@ -577,6 +602,8 @@ public sealed partial class DirectLlmAgentRunner
                     ["content"] = resultContent
                 });
             }
+
+            TryInjectSteeringMessages(request, session, messages, "openai_chat", onEvent);
         }
     }
 
@@ -615,6 +642,7 @@ public sealed partial class DirectLlmAgentRunner
 
         for (var round = 0; round <= _maxToolRounds; round++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var allowTools = round < _maxToolRounds;
             if (!allowTools)
             {
@@ -923,6 +951,26 @@ public sealed partial class DirectLlmAgentRunner
                     stopReason: stopReason,
                     providerLabel: "OpenAI Responses",
                     progress: progress);
+                if (allowTools && TryInjectSteeringMessages(
+                    request,
+                    session,
+                    inputItems,
+                    "openai_responses",
+                    onEvent,
+                    () =>
+                    {
+                        if (roundText.Length > 0)
+                        {
+                            inputItems.Add(new JsonObject
+                            {
+                                ["role"] = "assistant",
+                                ["content"] = roundText.ToString()
+                            });
+                        }
+                    }))
+                {
+                    continue;
+                }
                 break;
             }
 
@@ -959,6 +1007,8 @@ public sealed partial class DirectLlmAgentRunner
                     ["output"] = execResult.ResultJson
                 });
             }
+
+            TryInjectSteeringMessages(request, session, inputItems, "openai_responses", onEvent);
         }
     }
 
@@ -997,6 +1047,7 @@ public sealed partial class DirectLlmAgentRunner
 
         for (var round = 0; round <= _maxToolRounds; round++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var allowTools = round < _maxToolRounds;
             if (!allowTools)
             {
@@ -1247,6 +1298,33 @@ public sealed partial class DirectLlmAgentRunner
                     stopReason: stopReason,
                     providerLabel: "Anthropic",
                     progress: progress);
+                if (allowTools && TryInjectSteeringMessages(
+                    request,
+                    session,
+                    messages,
+                    "anthropic",
+                    onEvent,
+                    () =>
+                    {
+                        if (roundText.Length > 0)
+                        {
+                            messages.Add(new JsonObject
+                            {
+                                ["role"] = "assistant",
+                                ["content"] = new JsonArray
+                                {
+                                    new JsonObject
+                                    {
+                                        ["type"] = "text",
+                                        ["text"] = roundText.ToString()
+                                    }
+                                }
+                            });
+                        }
+                    }))
+                {
+                    continue;
+                }
                 break;
             }
 
@@ -1307,6 +1385,8 @@ public sealed partial class DirectLlmAgentRunner
                 ["role"] = "user",
                 ["content"] = toolResultBlocks
             });
+
+            TryInjectSteeringMessages(request, session, messages, "anthropic", onEvent);
         }
     }
 
@@ -1345,6 +1425,7 @@ public sealed partial class DirectLlmAgentRunner
 
         for (var round = 0; round <= _maxToolRounds; round++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var allowTools = round < _maxToolRounds;
             if (!allowTools)
             {
@@ -1548,6 +1629,29 @@ public sealed partial class DirectLlmAgentRunner
                     stopReason: finishReason,
                     providerLabel: "Gemini",
                     progress: progress);
+                if (allowTools && TryInjectSteeringMessages(
+                    request,
+                    session,
+                    contents,
+                    "gemini",
+                    onEvent,
+                    () =>
+                    {
+                        if (roundText.Length > 0)
+                        {
+                            contents.Add(new JsonObject
+                            {
+                                ["role"] = "model",
+                                ["parts"] = new JsonArray
+                                {
+                                    new JsonObject { ["text"] = roundText.ToString() }
+                                }
+                            });
+                        }
+                    }))
+                {
+                    continue;
+                }
                 break;
             }
 
@@ -1595,6 +1699,8 @@ public sealed partial class DirectLlmAgentRunner
                 ["role"] = "user",
                 ["parts"] = userResponseParts
             });
+
+            TryInjectSteeringMessages(request, session, contents, "gemini", onEvent);
         }
     }
 
@@ -1732,7 +1838,7 @@ public sealed partial class DirectLlmAgentRunner
                 }
             }
 
-            return ExecuteScopedContextTool(session, request, toolName, argumentsJson, callId);
+            return ExecuteScopedContextTool(session, request, toolName, argumentsJson, callId, cancellationToken);
         }
 
         if (IsScopedSkillTool(toolName))
@@ -2700,21 +2806,55 @@ public sealed partial class DirectLlmAgentRunner
                     ? request.Attachments
                     : Array.Empty<AgentAttachmentInput>() as IReadOnlyList<AgentAttachmentInput>);
 
+            var role = string.Equals(msg.Role, "assistant", StringComparison.OrdinalIgnoreCase)
+                ? "assistant"
+                : "user";
+
+            if (role == "assistant")
+            {
+                var isCancelled = string.Equals(msg.ErrorMessage, "Turn cancelled.", StringComparison.OrdinalIgnoreCase);
+                if (string.IsNullOrWhiteSpace(msg.Content))
+                {
+                    if (!string.IsNullOrWhiteSpace(msg.ErrorMessage) || msg.ToolCalls.Count > 0)
+                    {
+                        var summaryParts = new List<string>();
+                        if (msg.ToolCalls.Count > 0)
+                        {
+                            var toolNames = msg.ToolCalls
+                                .Select(t => t.ToolName)
+                                .Where(n => !string.IsNullOrWhiteSpace(n))
+                                .Distinct(StringComparer.Ordinal)
+                                .Take(6)
+                                .ToList();
+                            if (toolNames.Count > 0)
+                            {
+                                summaryParts.Add($"[已执行工具: {string.Join(", ", toolNames)}]");
+                            }
+                        }
+
+                        summaryParts.Add(isCancelled ? "[上一轮输出已被用户中止]" : "[上一轮输出异常中断]");
+                        list.Add(("assistant", string.Join(" ", summaryParts), Array.Empty<AgentAttachmentInput>()));
+                    }
+                    continue;
+                }
+
+                var assistantText = isCancelled
+                    ? msg.Content + "\n[注：此回复在中途被用户中止]"
+                    : msg.Content;
+                list.Add(("assistant", assistantText, Array.Empty<AgentAttachmentInput>()));
+                continue;
+            }
+
             if (string.IsNullOrWhiteSpace(msg.Content) && msgAttachments.Count == 0)
             {
                 continue;
             }
 
-            var role = string.Equals(msg.Role, "assistant", StringComparison.OrdinalIgnoreCase)
-                ? "assistant"
-                : "user";
-            var images = role == "user"
-                ? msgAttachments.Where(a => string.Equals(a.Kind, "image", StringComparison.OrdinalIgnoreCase)).ToList()
-                : [];
-            var text = role == "user"
-                ? BuildUserTextWithAttachments(msg.Content, msgAttachments)
-                : msg.Content;
-            list.Add((role, text, images));
+            var images = msgAttachments
+                .Where(a => string.Equals(a.Kind, "image", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            var text = BuildUserTextWithAttachments(msg.Content, msgAttachments);
+            list.Add(("user", text, images));
         }
 
         if (list.Count == 0
@@ -2723,6 +2863,36 @@ public sealed partial class DirectLlmAgentRunner
         {
             var images = request.Attachments.Where(a => string.Equals(a.Kind, "image", StringComparison.OrdinalIgnoreCase)).ToList();
             list.Add(("user", BuildUserTextWithAttachments(request.Prompt, request.Attachments), images));
+        }
+
+        // Coalesce any adjacent "user" turns so Anthropic/Gemini never receive consecutive user roles.
+        if (list.Count > 1)
+        {
+            var coalesced = new List<(string Role, string Text, IReadOnlyList<AgentAttachmentInput> Images)>(list.Count);
+            foreach (var entry in list)
+            {
+                if (coalesced.Count > 0
+                    && string.Equals(coalesced[^1].Role, "user", StringComparison.Ordinal)
+                    && string.Equals(entry.Role, "user", StringComparison.Ordinal))
+                {
+                    var prev = coalesced[^1];
+                    var mergedText = string.IsNullOrWhiteSpace(prev.Text)
+                        ? entry.Text
+                        : (string.IsNullOrWhiteSpace(entry.Text) ? prev.Text : prev.Text + "\n\n" + entry.Text);
+                    var mergedImages = prev.Images.Count == 0
+                        ? entry.Images
+                        : (entry.Images.Count == 0
+                            ? prev.Images
+                            : prev.Images.Concat(entry.Images).ToList());
+                    coalesced[^1] = ("user", mergedText, mergedImages);
+                }
+                else
+                {
+                    coalesced.Add(entry);
+                }
+            }
+
+            list = coalesced;
         }
 
         const int maxRetainedImageTurns = 3;
@@ -3426,8 +3596,10 @@ public sealed partial class DirectLlmAgentRunner
         AgentTurnRequest request,
         string toolName,
         string argumentsJson,
-        string callId)
+        string callId,
+        CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var record = new AgentToolCallRecord
         {
             CallId = string.IsNullOrWhiteSpace(callId) ? Guid.NewGuid().ToString("N")[..12] : callId,
@@ -3440,6 +3612,7 @@ public sealed partial class DirectLlmAgentRunner
         var allowedRoots = CollectAllowedContextRoots(session, request);
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             using var doc = JsonDocument.Parse(record.ArgumentsJson);
             var root = doc.RootElement;
             string payload;
@@ -3461,7 +3634,7 @@ public sealed partial class DirectLlmAgentRunner
                         {
                             throw new FileNotFoundException("目录不存在或不在已连接上下文范围内：" + targetDir);
                         }
-                        var items = EnumerateScopedFiles(targetDir, maxEntries).ToArray();
+                        var items = EnumerateScopedFiles(targetDir, maxEntries, cancellationToken).ToArray();
                         payload = JsonSerializer.Serialize(new { status = "completed", data = new { path = targetDir, count = items.Length, entries = items } });
                         break;
                     }
@@ -3478,6 +3651,7 @@ public sealed partial class DirectLlmAgentRunner
                         {
                             throw new FileNotFoundException("文件不存在或不在已连接上下文范围内：" + targetFile);
                         }
+                        cancellationToken.ThrowIfCancellationRequested();
                         var allLines = File.ReadAllLines(targetFile);
                         var startIdx = Math.Min(startLine - 1, allLines.Length);
                         var count = Math.Max(0, Math.Min(endLine, allLines.Length) - startIdx);
@@ -3513,12 +3687,14 @@ public sealed partial class DirectLlmAgentRunner
                         var hits = new List<object>();
                         foreach (var r in rootsToSearch)
                         {
+                            cancellationToken.ThrowIfCancellationRequested();
                             if (hits.Count >= maxResults) break;
                             var files = File.Exists(r)
                                 ? [r]
-                                : Directory.Exists(r) ? EnumerateScopedFiles(r, 400).Select(rel => Path.Combine(r, rel)) : Array.Empty<string>();
+                                : Directory.Exists(r) ? EnumerateScopedFiles(r, 400, cancellationToken).Select(rel => Path.Combine(r, rel)) : Array.Empty<string>();
                             foreach (var file in files)
                             {
+                                cancellationToken.ThrowIfCancellationRequested();
                                 if (hits.Count >= maxResults) break;
                                 try
                                 {
@@ -3526,11 +3702,16 @@ public sealed partial class DirectLlmAgentRunner
                                     var lines = File.ReadAllLines(file);
                                     for (var i = 0; i < lines.Length && hits.Count < maxResults; i++)
                                     {
+                                        if ((i & 63) == 0) cancellationToken.ThrowIfCancellationRequested();
                                         if (lines[i].Contains(query, StringComparison.OrdinalIgnoreCase))
                                         {
                                             hits.Add(new { path = file, line = i + 1, text = lines[i].Length > 240 ? lines[i][..240] : lines[i] });
                                         }
                                     }
+                                }
+                                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                                {
+                                    throw;
                                 }
                                 catch
                                 {
@@ -3548,6 +3729,10 @@ public sealed partial class DirectLlmAgentRunner
             record.Status = "completed";
             record.ResultSummary = payload.Length > 500 ? payload[..500] : payload;
             return new GatewayToolExecutionResult { ToolCall = record, ResultJson = payload, IsError = false };
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -3632,7 +3817,7 @@ public sealed partial class DirectLlmAgentRunner
         throw new UnauthorizedAccessException("路径不在当前对话已连接的文件/文件夹或工作目录范围内：" + trimmed);
     }
 
-    private static IEnumerable<string> EnumerateScopedFiles(string rootDir, int maxEntries)
+    private static IEnumerable<string> EnumerateScopedFiles(string rootDir, int maxEntries, CancellationToken cancellationToken = default)
     {
         var ignored = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -3643,12 +3828,14 @@ public sealed partial class DirectLlmAgentRunner
         var count = 0;
         while (queue.Count > 0 && count < maxEntries)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var current = queue.Dequeue();
             IEnumerable<string> dirs;
             try { dirs = Directory.EnumerateDirectories(current).OrderBy(d => d, StringComparer.OrdinalIgnoreCase); }
             catch { continue; }
             foreach (var d in dirs)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (!ignored.Contains(Path.GetFileName(d))) queue.Enqueue(d);
             }
             IEnumerable<string> files;
@@ -3656,6 +3843,7 @@ public sealed partial class DirectLlmAgentRunner
             catch { continue; }
             foreach (var f in files)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (count >= maxEntries) yield break;
                 count++;
                 yield return Path.GetRelativePath(rootDir, f).Replace('\\', '/');
@@ -3804,7 +3992,65 @@ public sealed partial class DirectLlmAgentRunner
             $"{providerLabel} 返回了空响应（未包含正文或工具调用）。");
     }
 
-    private static void AppendToolLimitSummaryMessage(JsonArray messages, string providerFormat)
+    private static bool TryInjectSteeringMessages(
+        AgentTurnRequest request,
+        AgentSessionRecord session,
+        JsonArray messages,
+        string providerFormat,
+        Action<AgentStreamEvent> onEvent,
+        Action? appendAssistantBeforeSteer = null)
+    {
+        var drained = request.DrainSteeringMessages?.Invoke();
+        if (drained is null || drained.Count == 0)
+        {
+            return false;
+        }
+
+        var valid = drained
+            .Where(m => !string.IsNullOrWhiteSpace(m))
+            .Select(m => m.Trim())
+            .ToList();
+        if (valid.Count == 0)
+        {
+            return false;
+        }
+
+        appendAssistantBeforeSteer?.Invoke();
+
+        var now = DateTimeOffset.UtcNow;
+        foreach (var msg in valid)
+        {
+            session.Messages.Add(new AgentMessageRecord
+            {
+                TurnId = request.TurnId,
+                MessageId = "msg-" + Guid.NewGuid().ToString("N")[..12],
+                Role = "user",
+                Content = msg,
+                TimestampUtc = now,
+                BackendId = session.BackendId,
+                ProfileId = session.ProfileId,
+                ModelId = request.ModelId
+            });
+        }
+
+        var combined = string.Join("\n\n", valid);
+        AppendUserTextMessage(messages, providerFormat, combined);
+
+        onEvent(new AgentStreamEvent
+        {
+            SessionId = session.SessionId,
+            TurnId = request.TurnId ?? string.Empty,
+            Kind = AgentStreamEventKind.Status,
+            Text = $"已注入 {valid.Count} 条用户中途引导，继续执行下一轮。"
+        });
+
+        return true;
+    }
+
+    private static void AppendToolLimitSummaryMessage(JsonArray messages, string providerFormat) =>
+        AppendUserTextMessage(messages, providerFormat, ToolLimitSummaryInstruction);
+
+    private static void AppendUserTextMessage(JsonArray messages, string providerFormat, string text)
     {
         if (messages.Count > 0
             && messages[^1] is JsonObject lastObj
@@ -3814,7 +4060,7 @@ public sealed partial class DirectLlmAgentRunner
                 && lastObj.TryGetPropertyValue("parts", out var partsNode)
                 && partsNode is JsonArray partsArr)
             {
-                partsArr.Add(new JsonObject { ["text"] = ToolLimitSummaryInstruction });
+                partsArr.Add(new JsonObject { ["text"] = text });
                 return;
             }
 
@@ -3825,7 +4071,7 @@ public sealed partial class DirectLlmAgentRunner
                     contentArr.Add(new JsonObject
                     {
                         ["type"] = providerFormat == "openai_responses" ? "input_text" : "text",
-                        ["text"] = ToolLimitSummaryInstruction
+                        ["text"] = text
                     });
                     return;
                 }
@@ -3833,8 +4079,8 @@ public sealed partial class DirectLlmAgentRunner
                 if (contentNode is JsonValue val && val.TryGetValue<string>(out var existingText))
                 {
                     lastObj["content"] = string.IsNullOrWhiteSpace(existingText)
-                        ? ToolLimitSummaryInstruction
-                        : existingText + "\n\n" + ToolLimitSummaryInstruction;
+                        ? text
+                        : existingText + "\n\n" + text;
                     return;
                 }
             }
@@ -3845,7 +4091,7 @@ public sealed partial class DirectLlmAgentRunner
             messages.Add(new JsonObject
             {
                 ["role"] = "user",
-                ["parts"] = new JsonArray { new JsonObject { ["text"] = ToolLimitSummaryInstruction } }
+                ["parts"] = new JsonArray { new JsonObject { ["text"] = text } }
             });
             return;
         }
@@ -3853,7 +4099,7 @@ public sealed partial class DirectLlmAgentRunner
         messages.Add(new JsonObject
         {
             ["role"] = "user",
-            ["content"] = ToolLimitSummaryInstruction
+            ["content"] = text
         });
     }
 

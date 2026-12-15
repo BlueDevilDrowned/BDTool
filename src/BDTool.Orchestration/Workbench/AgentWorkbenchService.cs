@@ -440,7 +440,7 @@ public sealed class AgentWorkbenchService : IAgentWorkbenchService
 
             return session;
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (Exception ex) when (cancellationToken.IsCancellationRequested)
         {
             assistantMessage.ErrorMessage = "Turn cancelled.";
             FinishMessage();
@@ -464,7 +464,12 @@ public sealed class AgentWorkbenchService : IAgentWorkbenchService
                 ErrorMessage = "Turn cancelled."
             });
 
-            throw;
+            if (ex is OperationCanceledException)
+            {
+                throw;
+            }
+
+            throw new OperationCanceledException("Turn cancelled.", ex, cancellationToken);
         }
         catch (Exception ex)
         {

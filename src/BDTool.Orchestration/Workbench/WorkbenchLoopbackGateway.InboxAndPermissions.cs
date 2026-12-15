@@ -185,21 +185,30 @@ public sealed partial class WorkbenchLoopbackGateway
             return false;
         }
 
+        try
+        {
+            _ = StartTurnLocked(
+                seat,
+                nextItem.ClientRequestId,
+                nextItem.Prompt,
+                attachmentIds: [],
+                contextIds: [],
+                requestedModel: null,
+                explicitProfileId: null,
+                thinking: null,
+                permissionWire: null);
+        }
+        catch
+        {
+            // Preserve the queued inbox prompt if starting the turn fails before launch.
+            _store.EnqueueInbox(seatId, nextItem);
+            throw;
+        }
+
         var remaining = _store.ListInbox(seatId);
         var events = new List<WorkbenchEventEnvelopeDto>();
         AppendInboxUpdatedLocked(seatId, remaining, events);
         PublishEvents(events);
-
-        _ = StartTurnLocked(
-            seat,
-            nextItem.ClientRequestId,
-            nextItem.Prompt,
-            attachmentIds: [],
-            contextIds: [],
-            requestedModel: null,
-            explicitProfileId: null,
-            thinking: null,
-            permissionWire: null);
         return true;
     }
 

@@ -27,7 +27,7 @@ import type {
   WorkbenchSearchMessagesResponse, WorkbenchCompactSeatResponse,
   WorkbenchToolPermissionRule, WorkbenchSessionInboxItem, WorkbenchShadowPatch,
   WorkbenchRolePreset, WorkbenchFormationProposal, WorkbenchResolveFormationProposalRequest,
-  WorkbenchSubagentPreflightResult,
+  WorkbenchSubagentPreflightResult, WorkbenchCancelResponse, WorkbenchResumeTurnRequest,
 } from '../types/workbench'
 
 export const DEFAULT_ROLE_PRESETS: WorkbenchRolePreset[] = [
@@ -260,7 +260,17 @@ export function createApi(token: string | (() => string)) {
       request<WorkbenchSendMessageResponse>(`${seat(value)}/subagents/${id(subagentId)}/messages`, 'POST', body),
     send: (value: string, body: WorkbenchSendMessageRequest) => request<WorkbenchSendMessageResponse>(`${seat(value)}/messages`, 'POST', body),
     steer: (value: string, body: WorkbenchSteerRequest & { expectedTurnId: string }) => request<WorkbenchSteerResponse>(`${seat(value)}/steer`, 'POST', body),
-    cancel: (value: string, clientRequestId?: string) => request<void>(`${seat(value)}/cancel`, 'POST', { clientRequestId }),
+    cancel: (value: string, options?: string | { clientRequestId?: string; force?: boolean }) => {
+      const body = typeof options === 'string'
+        ? { clientRequestId: options }
+        : { clientRequestId: options?.clientRequestId, force: options?.force }
+      const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+        ? AbortSignal.timeout(8_000)
+        : undefined
+      return request<WorkbenchCancelResponse | void>(`${seat(value)}/cancel`, 'POST', body, true, signal)
+    },
+    resume: (value: string, body: WorkbenchResumeTurnRequest = {}) =>
+      request<WorkbenchSendMessageResponse & { resumedFromTurnId?: string }>(`${seat(value)}/resume`, 'POST', body),
     resolveReceipt: (value: string, clientRequestId: string, state: 'completed' | 'failed' | 'cancelled', originSeatId?: string, errorMessage?: string) =>
       request<WorkbenchCommandReceipt>(`${seat(value)}/receipts/${id(clientRequestId)}/resolve`, 'POST', { state, originSeatId, errorMessage }),
     decide: (value: string, approvalId: string, decision: WorkbenchApprovalDecision) =>

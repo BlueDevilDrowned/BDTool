@@ -1055,6 +1055,21 @@ export interface WorkbenchSteerRequest {
 
 export type WorkbenchSteerResponse = WorkbenchSendMessageResponse;
 
+export interface WorkbenchCancelResponse {
+  cancelled?: boolean;
+  forced?: boolean;
+  seat?: WorkbenchSeatSession;
+}
+
+export interface WorkbenchResumeTurnRequest {
+  clientRequestId?: string;
+  turnId?: string;
+  prompt?: string;
+  model?: string;
+  thinking?: string;
+  permissionMode?: WorkbenchPermissionMode;
+}
+
 export type WorkbenchClientWsMessage =
   | { type: "subscribe"; seatId: string; afterSeq: number }
   | { type: "unsubscribe"; seatId: string }

@@ -246,12 +246,79 @@ public static class CliAgentLocator
     {
         try
         {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-            }
+            process.StandardInput.Close();
         }
         catch (Exception)
+        {
+        }
+
+        var hasExited = false;
+        try
+        {
+            hasExited = process.HasExited;
+        }
+        catch (Exception)
+        {
+            hasExited = false;
+        }
+
+        if (hasExited)
+        {
+            return;
+        }
+
+        try
+        {
+            process.Kill(entireProcessTree: true);
+        }
+        catch (InvalidOperationException)
+        {
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+        }
+        catch (Exception)
+        {
+        }
+    }
+
+    internal static async Task WaitStderrBoundedAsync(
+        Task stderrTask,
+        CancellationTokenSource stderrCts,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        var effectiveTimeout = timeout ?? TimeSpan.FromMilliseconds(500);
+        try
+        {
+            using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var delayTask = Task.Delay(effectiveTimeout, delayCts.Token);
+            var completed = await Task.WhenAny(stderrTask, delayTask).ConfigureAwait(false);
+            if (completed == stderrTask)
+            {
+                delayCts.Cancel();
+                await stderrTask.ConfigureAwait(false);
+                return;
+            }
+
+            try
+            {
+                stderrCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            await Task.WhenAny(stderrTask, Task.Delay(50)).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            try { stderrCts.Cancel(); } catch { }
+        }
+        catch (IOException)
+        {
+        }
+        catch (ObjectDisposedException)
         {
         }
     }
@@ -446,7 +513,24 @@ public sealed class CodexAppServerAdapter
             ?? throw new InvalidOperationException("Failed to start codex app-server process.");
 
         var stderrBuffer = new StringBuilder();
-        var stderrTask = DrainStderrAsync(process.StandardError, stderrBuffer);
+        using var stderrCts = new CancellationTokenSource();
+        using var killWatchCts = new CancellationTokenSource();
+        var killWatchToken = killWatchCts.Token;
+        using var cancelKillReg = cancellationToken.Register(() =>
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(350, killWatchToken).ConfigureAwait(false);
+                    CliAgentLocator.TryKillProcessTree(process);
+                }
+                catch (Exception)
+                {
+                }
+            });
+        });
+        var stderrTask = DrainStderrAsync(process.StandardError, stderrBuffer, stderrCts.Token);
         var activeTurnId = string.Empty;
         var pendingItems = new Dictionary<string, AgentToolCallRecord>(StringComparer.Ordinal);
 
@@ -563,6 +647,7 @@ public sealed class CodexAppServerAdapter
                 var line = await process.StandardOutput.ReadLineAsync(cancellationToken).ConfigureAwait(false);
                 if (line is null)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     break;
                 }
 
@@ -722,23 +807,29 @@ public sealed class CodexAppServerAdapter
             }
 
             await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
-            await stderrTask.ConfigureAwait(false);
+            await CliAgentLocator.WaitStderrBoundedAsync(stderrTask, stderrCts, TimeSpan.FromMilliseconds(500), cancellationToken).ConfigureAwait(false);
             if (process.ExitCode != 0 && string.IsNullOrWhiteSpace(assistantMessage.Content))
             {
-                var err = stderrBuffer.ToString().Trim();
+                string err;
+                lock (stderrBuffer)
+                {
+                    err = stderrBuffer.ToString().Trim();
+                }
+
                 throw new InvalidOperationException(
                     string.IsNullOrEmpty(err)
                         ? $"codex app-server exited with code {process.ExitCode}."
                         : err);
             }
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException && cancellationToken.IsCancellationRequested)
         {
             try
             {
                 if (!process.HasExited && !string.IsNullOrWhiteSpace(session.ExternalThreadId))
                 {
-                    await SendJsonRpcAsync(
+                    using var cancelWriteCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(400));
+                    var writeTask = SendJsonRpcAsync(
                         process.StandardInput,
                         new JsonObject
                         {
@@ -751,7 +842,16 @@ public sealed class CodexAppServerAdapter
                                 ["turnId"] = activeTurnId
                             }
                         },
-                        CancellationToken.None).ConfigureAwait(false);
+                        cancelWriteCts.Token);
+                    var completed = await Task.WhenAny(writeTask, Task.Delay(TimeSpan.FromMilliseconds(400))).ConfigureAwait(false);
+                    if (completed == writeTask)
+                    {
+                        await writeTask.ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        _ = writeTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                    }
                 }
             }
             catch (Exception)
@@ -759,10 +859,17 @@ public sealed class CodexAppServerAdapter
             }
 
             CliAgentLocator.TryKillProcessTree(process);
-            throw;
+            if (ex is OperationCanceledException)
+            {
+                throw;
+            }
+
+            throw new OperationCanceledException("The operation was canceled.", ex, cancellationToken);
         }
         finally
         {
+            try { killWatchCts.Cancel(); } catch { }
+            try { stderrCts.Cancel(); } catch { }
             CliAgentLocator.TryKillProcessTree(process);
         }
     }
@@ -778,6 +885,7 @@ public sealed class CodexAppServerAdapter
             var line = await stdout.ReadLineAsync(cancellationToken).ConfigureAwait(false);
             if (line is null)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 throw new InvalidOperationException("codex app-server closed stdout unexpectedly.");
             }
 
@@ -1084,23 +1192,35 @@ public sealed class CodexAppServerAdapter
         return GetString(errProp, "message") ?? errProp.GetRawText();
     }
 
-    private static async Task DrainStderrAsync(StreamReader stderr, StringBuilder buffer)
+    private static async Task DrainStderrAsync(StreamReader stderr, StringBuilder buffer, CancellationToken cancellationToken)
     {
         try
         {
-            while (true)
+            while (!cancellationToken.IsCancellationRequested)
             {
-                var line = await stderr.ReadLineAsync().ConfigureAwait(false);
+                var line = await stderr.ReadLineAsync(cancellationToken).ConfigureAwait(false);
                 if (line is null)
                 {
                     break;
                 }
 
-                if (buffer.Length < 4096)
+                lock (buffer)
                 {
-                    buffer.AppendLine(line);
+                    if (buffer.Length < 4096)
+                    {
+                        buffer.AppendLine(line);
+                    }
                 }
             }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (IOException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
         }
         catch (Exception)
         {
@@ -1174,6 +1294,7 @@ public sealed class ClaudeStreamJsonAdapter
             .ConfigureAwait(false);
 
         Process? process = null;
+        using var stderrCts = new CancellationTokenSource();
         try
         {
             var prompt = CliAgentLocator.BuildPromptWithAssets(request);
@@ -1219,8 +1340,13 @@ public sealed class ClaudeStreamJsonAdapter
                 ?? throw new InvalidOperationException("Failed to start claude CLI process.");
             process.StandardInput.Close();
 
+            using var cancelKillReg = cancellationToken.Register(static state =>
+            {
+                CliAgentLocator.TryKillProcessTree((Process)state!);
+            }, process);
+
             var stderrBuffer = new StringBuilder();
-            var stderrTask = DrainStderrAsync(process.StandardError, stderrBuffer);
+            var stderrTask = DrainStderrAsync(process.StandardError, stderrBuffer, stderrCts.Token);
             var streamedTextCount = 0;
             var streamedReasoningCount = 0;
             var activeTools = new Dictionary<string, AgentToolCallRecord>(StringComparer.Ordinal);
@@ -1231,6 +1357,7 @@ public sealed class ClaudeStreamJsonAdapter
                 var line = await process.StandardOutput.ReadLineAsync(cancellationToken).ConfigureAwait(false);
                 if (line is null)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     break;
                 }
 
@@ -1434,18 +1561,28 @@ public sealed class ClaudeStreamJsonAdapter
             }
 
             await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
-            await stderrTask.ConfigureAwait(false);
+            await CliAgentLocator.WaitStderrBoundedAsync(stderrTask, stderrCts, TimeSpan.FromMilliseconds(500), cancellationToken).ConfigureAwait(false);
             if (process.ExitCode != 0 && string.IsNullOrEmpty(assistantMessage.Content))
             {
-                var err = stderrBuffer.ToString().Trim();
+                string err;
+                lock (stderrBuffer)
+                {
+                    err = stderrBuffer.ToString().Trim();
+                }
+
                 throw new InvalidOperationException(
                     string.IsNullOrEmpty(err)
                         ? $"claude exited with code {process.ExitCode}."
                         : err);
             }
         }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException && cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException("The operation was canceled.", ex, cancellationToken);
+        }
         finally
         {
+            try { stderrCts.Cancel(); } catch { }
             if (process is not null)
             {
                 CliAgentLocator.TryKillProcessTree(process);
@@ -1648,23 +1785,35 @@ public sealed class ClaudeStreamJsonAdapter
         return null;
     }
 
-    private static async Task DrainStderrAsync(StreamReader stderr, StringBuilder buffer)
+    private static async Task DrainStderrAsync(StreamReader stderr, StringBuilder buffer, CancellationToken cancellationToken)
     {
         try
         {
-            while (true)
+            while (!cancellationToken.IsCancellationRequested)
             {
-                var line = await stderr.ReadLineAsync().ConfigureAwait(false);
+                var line = await stderr.ReadLineAsync(cancellationToken).ConfigureAwait(false);
                 if (line is null)
                 {
                     break;
                 }
 
-                if (buffer.Length < 4096)
+                lock (buffer)
                 {
-                    buffer.AppendLine(line);
+                    if (buffer.Length < 4096)
+                    {
+                        buffer.AppendLine(line);
+                    }
                 }
             }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (IOException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
         }
         catch (Exception)
         {
@@ -1749,7 +1898,12 @@ public sealed class GenericAcpAdapter
             ?? throw new InvalidOperationException("Failed to start custom ACP CLI process.");
 
         var stderrBuffer = new StringBuilder();
-        var stderrTask = DrainStderrAsync(process.StandardError, stderrBuffer);
+        using var stderrCts = new CancellationTokenSource();
+        using var cancelKillReg = cancellationToken.Register(static state =>
+        {
+            CliAgentLocator.TryKillProcessTree((Process)state!);
+        }, process);
+        var stderrTask = DrainStderrAsync(process.StandardError, stderrBuffer, stderrCts.Token);
 
         try
         {
@@ -1774,6 +1928,7 @@ public sealed class GenericAcpAdapter
                 var line = await process.StandardOutput.ReadLineAsync(cancellationToken).ConfigureAwait(false);
                 if (line is null)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     break;
                 }
 
@@ -1934,18 +2089,28 @@ public sealed class GenericAcpAdapter
             }
 
             await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
-            await stderrTask.ConfigureAwait(false);
+            await CliAgentLocator.WaitStderrBoundedAsync(stderrTask, stderrCts, TimeSpan.FromMilliseconds(500), cancellationToken).ConfigureAwait(false);
             if (process.ExitCode != 0 && string.IsNullOrEmpty(assistantMessage.Content))
             {
-                var err = stderrBuffer.ToString().Trim();
+                string err;
+                lock (stderrBuffer)
+                {
+                    err = stderrBuffer.ToString().Trim();
+                }
+
                 throw new InvalidOperationException(
                     string.IsNullOrEmpty(err)
                         ? $"Custom ACP CLI exited with code {process.ExitCode}."
                         : err);
             }
         }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException && cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException("The operation was canceled.", ex, cancellationToken);
+        }
         finally
         {
+            try { stderrCts.Cancel(); } catch { }
             CliAgentLocator.TryKillProcessTree(process);
         }
     }
@@ -2005,23 +2170,35 @@ public sealed class GenericAcpAdapter
         return null;
     }
 
-    private static async Task DrainStderrAsync(StreamReader stderr, StringBuilder buffer)
+    private static async Task DrainStderrAsync(StreamReader stderr, StringBuilder buffer, CancellationToken cancellationToken)
     {
         try
         {
-            while (true)
+            while (!cancellationToken.IsCancellationRequested)
             {
-                var line = await stderr.ReadLineAsync().ConfigureAwait(false);
+                var line = await stderr.ReadLineAsync(cancellationToken).ConfigureAwait(false);
                 if (line is null)
                 {
                     break;
                 }
 
-                if (buffer.Length < 4096)
+                lock (buffer)
                 {
-                    buffer.AppendLine(line);
+                    if (buffer.Length < 4096)
+                    {
+                        buffer.AppendLine(line);
+                    }
                 }
             }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (IOException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
         }
         catch (Exception)
         {

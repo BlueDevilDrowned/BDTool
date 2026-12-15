@@ -891,12 +891,18 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
 
             case ["seats", var seatId, "steer"] when method == "POST":
                 var steerBody = await ReadBodyAsync(context.Request, cancellationToken).ConfigureAwait(false);
-                result = QueueMessage(seatId, steerBody);
+                result = await SteerActiveTurnAsync(seatId, steerBody, cancellationToken).ConfigureAwait(false);
                 break;
 
             case ["seats", var seatId, "cancel"] when method == "POST":
-                CancelActiveTurn(seatId);
-                result = null;
+                var cancelBody = await ReadBodyAsync(context.Request, cancellationToken, optional: true).ConfigureAwait(false);
+                result = await CancelActiveTurnAsync(seatId, cancelBody, cancellationToken).ConfigureAwait(false);
+                break;
+
+            case ["seats", var seatId, "resume"] when method == "POST":
+                var resumeBody = await ReadBodyAsync(context.Request, cancellationToken, optional: true).ConfigureAwait(false);
+                result = ResumeSeatTurn(seatId, resumeBody);
+                status = 202;
                 break;
 
             case ["seats", var seatId, "approvals", var approvalId] when method == "POST":
@@ -1178,7 +1184,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                     SupportsArchive: true,
                     SupportsDelete: true,
                     SupportsImages: isDirect || isOpenCode || backend.Id is AgentWorkbenchService.CodexBackendId or AgentWorkbenchService.ClaudeBackendId,
-                    SupportsSteer: false,
+                    SupportsSteer: isDirect || isOpenCode || backend.Id is AgentWorkbenchService.CodexBackendId or AgentWorkbenchService.ClaudeBackendId,
                     SupportsPermissionMode: true,
                     SupportsContextUsage: isDirect || isOpenCode,
                     SupportsNativeCompaction: isOpenCode),
@@ -2498,7 +2504,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 return (new { queued = true, inboxItem, items = inboxList, seat = WithActiveTurn(seat) }, null, string.Empty);
             }
 
-            return StartTurnLocked(
+            var started = StartTurnLocked(
                 seat,
                 clientRequestId,
                 prompt,
@@ -2509,10 +2515,11 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 thinking,
                 permissionWire,
                 rolePresetId, reservedTurnId);
+            return (started.Response, started.Completion, started.TurnId);
         }
     }
 
-    private (object Response, Task? Completion, string TurnId) StartTurnLocked(
+    private (object Response, WorkbenchCommandReceiptDto Receipt, WorkbenchSeatSessionDto Seat, Task? Completion, string TurnId) StartTurnLocked(
         WorkbenchSeatSessionDto seat,
         string clientRequestId,
         string prompt,
@@ -2522,7 +2529,8 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         string? explicitProfileId,
         string? thinking,
         string? permissionWire,
-        string? rolePresetId = null, string? reservedTurnId = null)
+        string? rolePresetId = null, string? reservedTurnId = null,
+        bool skipUserTranscriptItem = false)
     {
         var seatId = seat.Id;
         CheckHandoffRequestKeyLocked(seatId, clientRequestId, reservedTurnId);
@@ -2737,36 +2745,6 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             }
         }
 
-        var events = new List<WorkbenchEventEnvelopeDto>();
-        var receipt = AppendReceiptLocked(seatId, clientRequestId, turnId, "accepted", string.Empty, events);
-        AppendItemLocked(new WorkbenchTranscriptItemDto(
-            userItemId,
-            seatId,
-            turnId,
-            "userMessage",
-            "completed",
-            prompt,
-            null,
-            null,
-            0,
-            DateTimeOffset.UtcNow,
-            Attachments: imageDtos.Count > 0 ? imageDtos : null,
-            ContextAttachments: messageContextDtos.Count > 0 ? messageContextDtos : null), "item.upsert", events);
-
-        var runningSeat = AppendSeatLocked(seat with
-        {
-            Running = true,
-            ActiveTurnId = turnId,
-            Model = effectiveModel ?? string.Empty,
-            Thinking = effectiveThinking,
-            PermissionMode = effectivePermission,
-            RolePresetId = effectiveRolePresetId
-        }, events);
-
-        var turn = new ActiveTurn(turnId, clientRequestId, _lifetime.Token);
-        _activeTurns[seatId] = turn;
-        PublishEvents(events);
-
         var backendId = WorkbenchWorkspaceStore.MapWireToBackend(seat.Provider, seat.InstanceId);
         var activeProviderId = _workspaceProviders.GetValueOrDefault(workspace.Id, _options.InitialProviderId);
         var effectiveProjectPath = !string.IsNullOrWhiteSpace(seat.WorkingDirectory) && Directory.Exists(seat.WorkingDirectory)
@@ -2785,33 +2763,97 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             && !string.IsNullOrWhiteSpace(effectiveProjectPath)
             && File.Exists(Path.Combine(effectiveProjectPath, ".mcp.json"));
         var permissionRules = MergePermissionRules(seat.Id);
-            var preferences = _store.ReadPreferences();
-            var turnRequest = new AgentTurnRequest
-            {
-                TurnId = turnId,
-                SessionId = seat.Id,
-                ProjectPath = effectiveProjectPath,
-                Prompt = prompt,
-                BackendId = backendId,
-                ProfileId = resolvedProfileId ?? _modelProfiles.GetActiveProfile()?.Id ?? string.Empty,
-                UseOpenCodeClientProfile = useOpenCodeProfile,
-                ModelId = resolvedModelId ?? string.Empty,
-                PermissionMode = WorkbenchWorkspaceStore.MapWireToPermission(effectivePermission),
-                Attachments = turnAttachments,
-                LinkedPaths = distinctLinkedPaths,
-                IsGeneralWorkspace = isGeneral,
-                ActiveProviderId = activeProviderId,
-                EnableExternalMcpTools = hasProjectMcpJson,
-                RolePresetId = effectiveRolePresetId ?? string.Empty,
-                PermissionRules = permissionRules,
-                PersonalServerInstructions = preferences.ServerInstructions,
-                ReplyLanguage = preferences.ReplyLanguage,
-                WorkbenchStorageRoot = _store.RootDirectory
-            };
-        turn.PermissionRules = permissionRules;
+        var preferences = _store.ReadPreferences();
+        var turn = new ActiveTurn(turnId, clientRequestId, _lifetime.Token)
+        {
+            PermissionRules = permissionRules
+        };
+        var turnRequest = new AgentTurnRequest
+        {
+            TurnId = turnId,
+            SessionId = seat.Id,
+            ProjectPath = effectiveProjectPath,
+            Prompt = prompt,
+            BackendId = backendId,
+            ProfileId = resolvedProfileId ?? _modelProfiles.GetActiveProfile()?.Id ?? string.Empty,
+            UseOpenCodeClientProfile = useOpenCodeProfile,
+            ModelId = resolvedModelId ?? string.Empty,
+            PermissionMode = WorkbenchWorkspaceStore.MapWireToPermission(effectivePermission),
+            Attachments = turnAttachments,
+            LinkedPaths = distinctLinkedPaths,
+            IsGeneralWorkspace = isGeneral,
+            ActiveProviderId = activeProviderId,
+            EnableExternalMcpTools = hasProjectMcpJson,
+            RolePresetId = effectiveRolePresetId ?? string.Empty,
+            PermissionRules = permissionRules,
+            PersonalServerInstructions = preferences.ServerInstructions,
+            ReplyLanguage = preferences.ReplyLanguage,
+            WorkbenchStorageRoot = _store.RootDirectory,
+            DrainSteeringMessages = () => DrainTurnSteeringMessages(turn)
+        };
 
-        turn.Completion = Task.Run(() => ExecuteTurnAsync(seatId, turn, turnRequest, taskScope));
-        return (new { receipt, seat = WithActiveTurn(runningSeat) }, turn.Completion, turnId);
+        var events = new List<WorkbenchEventEnvelopeDto>();
+        WorkbenchCommandReceiptDto receipt;
+        WorkbenchSeatSessionDto runningSeat;
+        _activeTurns[seatId] = turn;
+        try
+        {
+            receipt = AppendReceiptLocked(seatId, clientRequestId, turnId, "accepted", string.Empty, events);
+            if (!skipUserTranscriptItem)
+            {
+                AppendItemLocked(new WorkbenchTranscriptItemDto(
+                    userItemId,
+                    seatId,
+                    turnId,
+                    "userMessage",
+                    "completed",
+                    prompt,
+                    null,
+                    null,
+                    0,
+                    DateTimeOffset.UtcNow,
+                    Attachments: imageDtos.Count > 0 ? imageDtos : null,
+                    ContextAttachments: messageContextDtos.Count > 0 ? messageContextDtos : null), "item.upsert", events);
+            }
+
+            runningSeat = AppendSeatLocked(seat with
+            {
+                Running = true,
+                ActiveTurnId = turnId,
+                Model = effectiveModel ?? string.Empty,
+                Thinking = effectiveThinking,
+                PermissionMode = effectivePermission,
+                RolePresetId = effectiveRolePresetId
+            }, events);
+
+            turn.Completion = Task.Run(() => ExecuteTurnAsync(seatId, turn, turnRequest, taskScope));
+            PublishEvents(events);
+        }
+        catch
+        {
+            if (_activeTurns.GetValueOrDefault(seatId) == turn)
+            {
+                _activeTurns.Remove(seatId);
+            }
+            try
+            {
+                var currentSeat = _store.FindSeat(seatId);
+                if (currentSeat is { Running: true } || !string.IsNullOrWhiteSpace(currentSeat?.ActiveTurnId))
+                {
+                    var rollbackEvents = new List<WorkbenchEventEnvelopeDto>();
+                    AppendSeatLocked(currentSeat! with { Running = false, ActiveTurnId = null }, rollbackEvents);
+                    PublishEvents(rollbackEvents);
+                }
+            }
+            catch
+            {
+            }
+            turn.Dispose();
+            throw;
+        }
+
+        var seatWithActive = WithActiveTurn(runningSeat);
+        return (new { receipt, seat = seatWithActive }, receipt, seatWithActive, turn.Completion, turnId);
     }
 
     private static List<string> ReadOptionalStringArray(JsonElement body, string propertyName)
@@ -2999,7 +3041,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                     FormationProposalRecord? autoCreateProposal = null;
                     lock (_seatGate)
                     {
-                        if (_disposed) return;
+                        if (_disposed || !ReferenceEquals(_activeTurns.GetValueOrDefault(seatId), turn)) return;
                         var events = new List<WorkbenchEventEnvelopeDto>();
                         switch (streamEvent.Kind)
                         {
@@ -3136,6 +3178,12 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 (toolCall, ct) => RequestApprovalAsync(seatId, turn.TurnId, toolCall, ct),
                 turn.Token).ConfigureAwait(false);
 
+            if (turn.Token.IsCancellationRequested)
+            {
+                CompleteTurn(seatId, turn, "cancelled", "已取消当前轮次");
+                return;
+            }
+
             var lastAssistant = sessionResult?.Messages.LastOrDefault(m =>
                 string.Equals(m.Role, "assistant", StringComparison.OrdinalIgnoreCase));
             if (!string.IsNullOrWhiteSpace(lastAssistant?.ErrorMessage))
@@ -3151,7 +3199,10 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 {
                     lock (_seatGate)
                     {
-                        ObjectDisposedException.ThrowIf(_disposed, this);
+                        if (_disposed || !ReferenceEquals(_activeTurns.GetValueOrDefault(seatId), turn))
+                        {
+                            return;
+                        }
                         var events = new List<WorkbenchEventEnvelopeDto>();
                         AppendItemLocked(new WorkbenchTranscriptItemDto(
                             assistantItemId,
@@ -3180,9 +3231,17 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         {
             CompleteTurn(seatId, turn, "cancelled", "已取消当前轮次");
         }
+        catch (Exception) when (turn.Token.IsCancellationRequested)
+        {
+            CompleteTurn(seatId, turn, "cancelled", "已取消当前轮次");
+        }
         catch (Exception error)
         {
             CompleteTurn(seatId, turn, "failed", error.Message);
+        }
+        finally
+        {
+            CompleteTurn(seatId, turn, "failed", "本轮执行异常退出。");
         }
     }
 
@@ -3290,85 +3349,575 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
     }
 
     private void CompleteTurn(string seatId, ActiveTurn turn, string terminalState, string errorMessage, string? failureCode = null,
+        int? upstreamHttpStatus = null, string? upstreamStage = null) =>
+        TryCompleteTurn(seatId, turn, terminalState, errorMessage, failureCode, upstreamHttpStatus, upstreamStage);
+
+    private bool TryCompleteTurn(string seatId, ActiveTurn turn, string terminalState, string errorMessage, string? failureCode = null,
         int? upstreamHttpStatus = null, string? upstreamStage = null)
     {
-        lock (_seatGate)
+        if (!turn.TryMarkCompleted())
         {
-            if (_disposed && (_batchHandoffs.ContainsKey(turn.ClientRequestId) || _batchHandoffs.Values.Any(b => b.ConfirmedTurnId == turn.TurnId) ||
-                _subagentDispatches.ContainsKey(turn.ClientRequestId) || turn.ClientRequestId.StartsWith("wait-", StringComparison.Ordinal)))
-            {
-                turn.Dispose();
-                return;
-            }
-            if (_activeTurns.GetValueOrDefault(seatId) == turn)
-            {
-                _activeTurns.Remove(seatId);
-            }
-
-            var events = new List<WorkbenchEventEnvelopeDto>();
-            var itemStatus = terminalState == "completed" ? "completed" : (terminalState == "cancelled" ? "cancelled" : "failed");
-            foreach (var item in _store.ListItems(seatId).Where(i => i.TurnId == turn.TurnId && i.Status is "streaming" or "running" or "pending"))
-            {
-                AppendItemLocked(item with { Status = itemStatus }, "item.upsert", events);
-            }
-
-            var effectiveError = terminalState == "failed" && string.IsNullOrWhiteSpace(errorMessage)
-                ? "本轮执行异常中断。"
-                : errorMessage;
-
-            if (terminalState == "failed")
-            {
-                AppendItemLocked(new WorkbenchTranscriptItemDto(
-                    turn.TurnId + ":error",
-                    seatId,
-                    turn.TurnId,
-                    "systemNotice",
-                    "failed",
-                    effectiveError,
-                    null,
-                    null,
-                    0,
-                    DateTimeOffset.UtcNow), "item.upsert", events);
-            }
-
-            AppendReceiptLocked(seatId, turn.ClientRequestId, turn.TurnId, terminalState, effectiveError, events, failureCode, upstreamHttpStatus, upstreamStage);
-            if (_subagentDispatches.TryGetValue(turn.ClientRequestId, out var dispatch))
-                ReconcileSubagentLocked(dispatch);
-            var seat = _store.FindSeat(seatId);
-            if (seat is not null)
-            {
-                AppendSeatLocked(seat with { Running = false, ActiveTurnId = null }, events);
-            }
-
-            var eventType = terminalState switch
-            {
-                "completed" => "turn.completed",
-                "cancelled" => "turn.cancelled",
-                _ => "turn.failed"
-            };
-            events.Add(_store.AppendEvent(seatId, turn.TurnId, string.Empty, eventType, (_, _) =>
-                WorkbenchJson.ToElement(new { state = terminalState, errorMessage = effectiveError, failureCode })));
-            PublishEvents(events);
-
-            if (string.Equals(terminalState, "completed", StringComparison.Ordinal))
-            {
-                TryDrainNextInboxLocked(seatId);
-            }
-            ResumeSubagentWaitsLocked();
+            return false;
         }
 
-        turn.Dispose();
+        try
+        {
+            lock (_seatGate)
+            {
+                if (_disposed && (_batchHandoffs.ContainsKey(turn.ClientRequestId) || _batchHandoffs.Values.Any(b => b.ConfirmedTurnId == turn.TurnId) ||
+                    _subagentDispatches.ContainsKey(turn.ClientRequestId) || turn.ClientRequestId.StartsWith("wait-", StringComparison.Ordinal)))
+                {
+                    return true;
+                }
+
+                if (_activeTurns.GetValueOrDefault(seatId) == turn)
+                {
+                    _activeTurns.Remove(seatId);
+                }
+
+                var events = new List<WorkbenchEventEnvelopeDto>();
+                var itemStatus = terminalState == "completed" ? "completed" : (terminalState == "cancelled" ? "cancelled" : "failed");
+                try
+                {
+                    foreach (var item in _store.ListItems(seatId).Where(i => i.TurnId == turn.TurnId && i.Status is "streaming" or "running" or "pending"))
+                    {
+                        AppendItemLocked(item with { Status = itemStatus }, "item.upsert", events);
+                    }
+                }
+                catch
+                {
+                }
+
+                var effectiveError = terminalState == "failed" && string.IsNullOrWhiteSpace(errorMessage)
+                    ? "本轮执行异常中断。"
+                    : errorMessage;
+
+                try
+                {
+                    if (terminalState == "failed")
+                    {
+                        AppendItemLocked(new WorkbenchTranscriptItemDto(
+                            turn.TurnId + ":error",
+                            seatId,
+                            turn.TurnId,
+                            "systemNotice",
+                            "failed",
+                            effectiveError,
+                            null,
+                            null,
+                            0,
+                            DateTimeOffset.UtcNow), "item.upsert", events);
+                    }
+
+                    AppendReceiptLocked(seatId, turn.ClientRequestId, turn.TurnId, terminalState, effectiveError, events, failureCode, upstreamHttpStatus, upstreamStage);
+                }
+                catch
+                {
+                }
+
+                try
+                {
+                    if (_subagentDispatches.TryGetValue(turn.ClientRequestId, out var dispatch))
+                        ReconcileSubagentLocked(dispatch);
+                }
+                catch
+                {
+                }
+
+                var seat = _store.FindSeat(seatId);
+                if (seat is not null)
+                {
+                    AppendSeatLocked(seat with { Running = false, ActiveTurnId = null }, events);
+                }
+
+                var eventType = terminalState switch
+                {
+                    "completed" => "turn.completed",
+                    "cancelled" => "turn.cancelled",
+                    _ => "turn.failed"
+                };
+                try
+                {
+                    events.Add(_store.AppendEvent(seatId, turn.TurnId, string.Empty, eventType, (_, _) =>
+                        WorkbenchJson.ToElement(new { state = terminalState, errorMessage = effectiveError, failureCode })));
+                }
+                catch
+                {
+                }
+
+                PublishEvents(events);
+
+                try
+                {
+                    var startedFollowUp = false;
+                    if (!_disposed && !_lifetime.IsCancellationRequested && !_activeTurns.ContainsKey(seatId))
+                    {
+                        var latestSeat = _store.FindSeat(seatId);
+                        if (latestSeat is not null && turn.PendingInterruptSteer is { } steerTurn)
+                        {
+                            turn.PendingInterruptSteer = null;
+                            var contRequestId = "steer-cont-" + steerTurn.ClientRequestId;
+                            _ = StartTurnLocked(
+                                latestSeat,
+                                contRequestId,
+                                steerTurn.Prompt,
+                                steerTurn.AttachmentIds,
+                                steerTurn.ContextIds,
+                                requestedModel: null,
+                                explicitProfileId: null,
+                                thinking: null,
+                                permissionWire: null);
+                            startedFollowUp = true;
+                        }
+                        else if (latestSeat is not null
+                            && string.Equals(terminalState, "completed", StringComparison.Ordinal)
+                            && !turn.SteeringQueue.IsEmpty)
+                        {
+                            var undrained = new List<SteeringMessage>();
+                            while (turn.SteeringQueue.TryDequeue(out var sm))
+                            {
+                                undrained.Add(sm);
+                            }
+
+                            if (undrained.Count > 0)
+                            {
+                                var combinedPrompt = string.Join("\n\n", undrained
+                                    .Select(m => m.Prompt)
+                                    .Where(p => !string.IsNullOrWhiteSpace(p)));
+                                var combinedAtts = undrained.SelectMany(m => m.AttachmentIds).Distinct(StringComparer.Ordinal).ToList();
+                                var combinedCtxs = undrained.SelectMany(m => m.ContextIds).Distinct(StringComparer.Ordinal).ToList();
+                                if (!string.IsNullOrWhiteSpace(combinedPrompt) || combinedAtts.Count > 0 || combinedCtxs.Count > 0)
+                                {
+                                    var contRequestId = "steer-tail-" + undrained[^1].ClientRequestId;
+                                    _ = StartTurnLocked(
+                                        latestSeat,
+                                        contRequestId,
+                                        combinedPrompt,
+                                        combinedAtts,
+                                        combinedCtxs,
+                                        requestedModel: null,
+                                        explicitProfileId: null,
+                                        thinking: null,
+                                        permissionWire: null,
+                                        skipUserTranscriptItem: true);
+                                    startedFollowUp = true;
+                                }
+                            }
+                        }
+                    }
+
+                    if (!startedFollowUp && string.Equals(terminalState, "completed", StringComparison.Ordinal))
+                    {
+                        TryDrainNextInboxLocked(seatId);
+                    }
+                }
+                catch
+                {
+                }
+
+                try
+                {
+                    ResumeSubagentWaitsLocked();
+                }
+                catch
+                {
+                }
+            }
+        }
+        finally
+        {
+            turn.Dispose();
+        }
+
+        return true;
     }
 
-    private void CancelActiveTurn(string seatId)
+    private async Task<object> CancelActiveTurnAsync(string seatId, JsonElement body, CancellationToken cancellationToken)
     {
+        var force = OptionalBool(body, "force") ?? false;
+        ActiveTurn? turn;
+        WorkbenchSeatSessionDto seat;
         lock (_seatGate)
         {
-            if (_activeTurns.TryGetValue(seatId, out var turn))
+            seat = RequireSeat(seatId);
+            _activeTurns.TryGetValue(seatId, out turn);
+        }
+
+        if (turn is not null)
+        {
+            try
             {
                 turn.Cancel();
             }
+            catch
+            {
+            }
+
+            var waitMs = force ? 250 : 1500;
+            var completionTask = turn.Completion;
+            var completedInTime = completionTask.IsCompleted;
+            if (!completedInTime)
+            {
+                try
+                {
+                    var winner = await Task.WhenAny(completionTask, Task.Delay(waitMs, _lifetime.Token)).ConfigureAwait(false);
+                    completedInTime = winner == completionTask;
+                }
+                catch (OperationCanceledException)
+                {
+                    completedInTime = completionTask.IsCompleted;
+                }
+            }
+
+            var forced = false;
+            if (!completedInTime)
+            {
+                forced = TryCompleteTurn(
+                    seatId,
+                    turn,
+                    "cancelled",
+                    force ? "已强制中止当前轮次" : "中止超时，已强制终止当前轮次");
+            }
+
+            WorkbenchSeatSessionDto latestSeat;
+            lock (_seatGate)
+            {
+                latestSeat = WithActiveTurn(_store.FindSeat(seatId) ?? seat);
+            }
+
+            return new { cancelled = true, forced, seat = latestSeat };
         }
+
+        // No live active turn: recover any stale running state persisted in store.
+        lock (_seatGate)
+        {
+            seat = RequireSeat(seatId);
+            var staleItems = _store.ListItems(seatId)
+                .Where(i => i.Status is "streaming" or "running" or "pending")
+                .ToList();
+            var staleReceipts = _store.ListReceipts(seatId)
+                .Where(r => r.State is "accepted" or "active" or "queued")
+                .ToList();
+
+            var cancelled = false;
+            if (seat.Running
+                || !string.IsNullOrWhiteSpace(seat.ActiveTurnId)
+                || staleItems.Count > 0
+                || staleReceipts.Count > 0)
+            {
+                var events = new List<WorkbenchEventEnvelopeDto>();
+                var staleTurnId = !string.IsNullOrWhiteSpace(seat.ActiveTurnId)
+                    ? seat.ActiveTurnId!
+                    : (staleReceipts.LastOrDefault(r => !string.IsNullOrWhiteSpace(r.TurnId))?.TurnId
+                        ?? staleItems.LastOrDefault(i => !string.IsNullOrWhiteSpace(i.TurnId))?.TurnId
+                        ?? string.Empty);
+
+                foreach (var item in staleItems)
+                {
+                    AppendItemLocked(item with { Status = "cancelled" }, "item.upsert", events);
+                }
+
+                foreach (var receipt in staleReceipts)
+                {
+                    AppendReceiptLocked(seatId, receipt.ClientRequestId, receipt.TurnId, "cancelled", "已清理残留运行状态", events);
+                }
+
+                seat = AppendSeatLocked(seat with { Running = false, ActiveTurnId = null }, events);
+                events.Add(_store.AppendEvent(seatId, staleTurnId, string.Empty, "turn.cancelled", (_, _) =>
+                    WorkbenchJson.ToElement(new { state = "cancelled", errorMessage = "已清理残留运行状态", staleRecovered = true })));
+                PublishEvents(events);
+                cancelled = true;
+            }
+
+            return new { cancelled, forced = false, seat = WithActiveTurn(seat) };
+        }
+    }
+
+    private Task<object> SteerActiveTurnAsync(string seatId, JsonElement body, CancellationToken cancellationToken)
+    {
+        var clientRequestId = OptionalText(body, "clientRequestId")?.Trim();
+        if (string.IsNullOrWhiteSpace(clientRequestId))
+        {
+            clientRequestId = "steer-" + Guid.NewGuid().ToString("N")[..12];
+        }
+
+        var prompt = OptionalText(body, "prompt") ?? string.Empty;
+        var attachmentIds = ReadOptionalStringArray(body, "attachmentIds");
+        var contextIds = ReadOptionalStringArray(body, "contextIds");
+        var expectedTurnId = OptionalText(body, "expectedTurnId")?.Trim();
+
+        if (string.IsNullOrWhiteSpace(prompt) && attachmentIds.Count == 0 && contextIds.Count == 0)
+        {
+            throw BadRequest("引导内容或附件不能同时为空");
+        }
+
+        ActiveTurn? turnToInterrupt = null;
+        object response;
+
+        lock (_seatGate)
+        {
+            var seat = RequireSeat(seatId);
+            CheckHandoffRequestKeyLocked(seatId, clientRequestId);
+
+            var backendId = WorkbenchWorkspaceStore.MapWireToBackend(seat.Provider, seat.InstanceId);
+            var isDirect = string.Equals(backendId, AgentWorkbenchService.DirectModelBackendId, StringComparison.OrdinalIgnoreCase);
+
+            if (_store.FindReceipt(seatId, clientRequestId) is { } existingReceipt)
+            {
+                return Task.FromResult<object>(new
+                {
+                    receipt = existingReceipt,
+                    seat = WithActiveTurn(seat),
+                    mode = isDirect ? "mid_turn_steer" : "interrupt_steer"
+                });
+            }
+
+            if (!_activeTurns.TryGetValue(seatId, out var activeTurn))
+            {
+                throw new ApiError(409, "seat_not_running", "当前席位已结束运行，请作为新轮发送。");
+            }
+
+            if (!string.IsNullOrWhiteSpace(expectedTurnId)
+                && !string.Equals(activeTurn.TurnId, expectedTurnId, StringComparison.Ordinal))
+            {
+                throw new ApiError(409, "steer_turn_mismatch", "当前运行轮次已切换，引导待确认。");
+            }
+
+            var imageDtos = new List<WorkbenchImageAttachmentDto>();
+            var messageContextDtos = new List<WorkbenchContextAttachmentDto>();
+            var attachmentNotes = new List<string>();
+
+            foreach (var attId in attachmentIds)
+            {
+                if (_store.TryGetAttachment(attId, out var meta, out var filePath))
+                {
+                    imageDtos.Add(meta);
+                    attachmentNotes.Add($"- [Image] {meta.FileName} (path: {filePath})");
+                }
+            }
+
+            var seenCtx = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var ctxId in contextIds)
+            {
+                if (!seenCtx.Add(ctxId)) continue;
+                if (_store.TryGetContext(ctxId, out var ctxMeta, out var ctxPath, out var ctxFullText))
+                {
+                    messageContextDtos.Add(ctxMeta);
+                    var label = ctxMeta.Kind == "folder" ? "[Folder]" : "[File]";
+                    var preview = ctxFullText is { Length: > 0 } && ctxFullText.Length <= 8000
+                        ? ctxFullText
+                        : ctxMeta.PreviewText;
+                    attachmentNotes.Add(string.IsNullOrWhiteSpace(preview)
+                        ? $"- {label} {ctxMeta.Name} (path: {ctxPath})"
+                        : $"- {label} {ctxMeta.Name} (path: {ctxPath})\n{preview}");
+                }
+            }
+
+            if (isDirect)
+            {
+                var formattedPrompt = BuildSteeringPromptWithAttachments(prompt, attachmentNotes);
+                activeTurn.SteeringQueue.Enqueue(new SteeringMessage(clientRequestId, formattedPrompt, attachmentIds, contextIds));
+
+                var events = new List<WorkbenchEventEnvelopeDto>();
+                AppendItemLocked(new WorkbenchTranscriptItemDto(
+                    "user:" + clientRequestId,
+                    seatId,
+                    activeTurn.TurnId,
+                    "userMessage",
+                    "completed",
+                    prompt,
+                    null,
+                    null,
+                    0,
+                    DateTimeOffset.UtcNow,
+                    Attachments: imageDtos.Count > 0 ? imageDtos : null,
+                    ContextAttachments: messageContextDtos.Count > 0 ? messageContextDtos : null), "item.upsert", events);
+                var receipt = AppendReceiptLocked(seatId, clientRequestId, activeTurn.TurnId, "completed", string.Empty, events);
+                PublishEvents(events);
+
+                return Task.FromResult<object>(new
+                {
+                    receipt,
+                    seat = WithActiveTurn(seat),
+                    mode = "mid_turn_steer"
+                });
+            }
+
+            activeTurn.PendingInterruptSteer = new PendingSteerTurn(clientRequestId, prompt, attachmentIds, contextIds);
+            var cliEvents = new List<WorkbenchEventEnvelopeDto>();
+            var cliReceipt = AppendReceiptLocked(seatId, clientRequestId, activeTurn.TurnId, "completed", string.Empty, cliEvents);
+            PublishEvents(cliEvents);
+
+            turnToInterrupt = activeTurn;
+            response = new
+            {
+                receipt = cliReceipt,
+                seat = WithActiveTurn(seat),
+                mode = "interrupt_steer"
+            };
+        }
+
+        if (turnToInterrupt is not null)
+        {
+            try
+            {
+                turnToInterrupt.Cancel();
+            }
+            catch
+            {
+            }
+
+            var capturedTurn = turnToInterrupt;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    var winner = await Task.WhenAny(capturedTurn.Completion, Task.Delay(2500, _lifetime.Token)).ConfigureAwait(false);
+                    if (winner != capturedTurn.Completion && !_disposed)
+                    {
+                        TryCompleteTurn(seatId, capturedTurn, "cancelled", "引导中断超时，已强制切换至引导轮次");
+                    }
+                }
+                catch
+                {
+                }
+            });
+        }
+
+        return Task.FromResult(response);
+    }
+
+    private object ResumeSeatTurn(string seatId, JsonElement body)
+    {
+        const string defaultContinuationPrompt = "继续上一轮被中止的任务：请基于已完成步骤和现有上下文继续推进，不要重复已完成的工作。";
+
+        var clientRequestId = OptionalText(body, "clientRequestId")?.Trim();
+        if (string.IsNullOrWhiteSpace(clientRequestId))
+        {
+            clientRequestId = "resume-" + Guid.NewGuid().ToString("N")[..12];
+        }
+
+        var requestedTurnId = OptionalText(body, "turnId")?.Trim();
+        var explicitPrompt = OptionalText(body, "prompt")?.Trim();
+        var requestedModel = OptionalText(body, "model");
+        var explicitProfileId = OptionalText(body, "profileId");
+        var thinking = OptionalText(body, "thinking");
+        var permissionWire = OptionalText(body, "permissionMode");
+
+        lock (_seatGate)
+        {
+            var seat = RequireSeat(seatId);
+            CheckHandoffRequestKeyLocked(seatId, clientRequestId);
+
+            if (_store.FindReceipt(seatId, clientRequestId) is { } existingReceipt)
+            {
+                return new
+                {
+                    receipt = existingReceipt,
+                    seat = WithActiveTurn(seat),
+                    resumedFromTurnId = requestedTurnId ?? string.Empty
+                };
+            }
+
+            if (_activeTurns.ContainsKey(seatId))
+            {
+                throw Conflict("当前席位仍在运行中，无法继续上一轮");
+            }
+
+            var items = _store.ListItems(seatId);
+            var receipts = _store.ListReceipts(seatId);
+            var resumedFromTurnId = !string.IsNullOrWhiteSpace(requestedTurnId)
+                ? requestedTurnId!
+                : (receipts.LastOrDefault(r => !string.IsNullOrWhiteSpace(r.TurnId) && r.State is "cancelled" or "failed")?.TurnId
+                    ?? items.LastOrDefault(i => !string.IsNullOrWhiteSpace(i.TurnId) && i.Status is "cancelled" or "failed")?.TurnId
+                    ?? receipts.LastOrDefault(r => !string.IsNullOrWhiteSpace(r.TurnId))?.TurnId
+                    ?? string.Empty);
+
+            string prompt;
+            if (!string.IsNullOrWhiteSpace(explicitPrompt))
+            {
+                prompt = explicitPrompt!;
+            }
+            else if (!string.IsNullOrWhiteSpace(resumedFromTurnId))
+            {
+                var turnItems = items
+                    .Where(i => string.Equals(i.TurnId, resumedFromTurnId, StringComparison.Ordinal))
+                    .ToList();
+                var hasAssistantText = turnItems.Any(i =>
+                    string.Equals(i.Kind, "assistantMessage", StringComparison.Ordinal)
+                    && !string.IsNullOrWhiteSpace(i.Text));
+                var hasToolCalls = turnItems.Any(i =>
+                    string.Equals(i.Kind, "toolCall", StringComparison.Ordinal));
+
+                if (hasAssistantText || hasToolCalls)
+                {
+                    prompt = defaultContinuationPrompt;
+                }
+                else
+                {
+                    var originalUserPrompt = turnItems
+                        .FirstOrDefault(i => string.Equals(i.Kind, "userMessage", StringComparison.Ordinal) && !string.IsNullOrWhiteSpace(i.Text))
+                        ?.Text;
+                    prompt = !string.IsNullOrWhiteSpace(originalUserPrompt)
+                        ? originalUserPrompt!
+                        : defaultContinuationPrompt;
+                }
+            }
+            else
+            {
+                prompt = defaultContinuationPrompt;
+            }
+
+            var started = StartTurnLocked(
+                seat,
+                clientRequestId,
+                prompt,
+                attachmentIds: [],
+                contextIds: [],
+                requestedModel,
+                explicitProfileId,
+                thinking,
+                permissionWire);
+
+            return new
+            {
+                receipt = started.Receipt,
+                seat = started.Seat,
+                resumedFromTurnId
+            };
+        }
+    }
+
+    private static IReadOnlyList<string> DrainTurnSteeringMessages(ActiveTurn turn)
+    {
+        if (turn.SteeringQueue.IsEmpty)
+        {
+            return Array.Empty<string>();
+        }
+
+        var drained = new List<string>();
+        while (turn.SteeringQueue.TryDequeue(out var msg))
+        {
+            if (!string.IsNullOrWhiteSpace(msg.Prompt))
+            {
+                drained.Add(msg.Prompt);
+            }
+        }
+
+        return drained;
+    }
+
+    private static string BuildSteeringPromptWithAttachments(string prompt, List<string> attachmentNotes)
+    {
+        var baseText = string.IsNullOrWhiteSpace(prompt)
+            ? (attachmentNotes.Count > 0 ? "请结合以下附带内容调整当前执行：" : string.Empty)
+            : prompt.Trim();
+        if (attachmentNotes.Count == 0)
+        {
+            return baseText;
+        }
+
+        return baseText + "\n\n[Steering Attachments]\n" + string.Join("\n", attachmentNotes);
     }
 
     private WorkbenchCommandReceiptDto ResolveReceipt(string seatId, string clientRequestId, string state, string? errorMessage)
@@ -4567,16 +5116,70 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         public string Code { get; } = code;
     }
 
-    private sealed class ActiveTurn(string turnId, string clientRequestId, CancellationToken hostToken) : IDisposable
+    private sealed record SteeringMessage(
+        string ClientRequestId,
+        string Prompt,
+        List<string> AttachmentIds,
+        List<string> ContextIds);
+
+    private sealed record PendingSteerTurn(
+        string ClientRequestId,
+        string Prompt,
+        List<string> AttachmentIds,
+        List<string> ContextIds);
+
+    private sealed class ActiveTurn : IDisposable
     {
-        private readonly CancellationTokenSource _cts = CancellationTokenSource.CreateLinkedTokenSource(hostToken);
-        public string TurnId { get; } = turnId;
-        public string ClientRequestId { get; } = clientRequestId;
-        public CancellationToken Token => _cts.Token;
+        private readonly CancellationTokenSource _cts;
+        private int _completed;
+        private int _disposed;
+
+        public ActiveTurn(string turnId, string clientRequestId, CancellationToken hostToken)
+        {
+            TurnId = turnId;
+            ClientRequestId = clientRequestId;
+            _cts = CancellationTokenSource.CreateLinkedTokenSource(hostToken);
+            Token = _cts.Token;
+        }
+
+        public string TurnId { get; }
+        public string ClientRequestId { get; }
+        public CancellationToken Token { get; }
         public Task Completion { get; set; } = Task.CompletedTask;
         public List<ToolPermissionRule>? PermissionRules { get; set; }
-        public void Cancel() => _cts.Cancel();
-        public void Dispose() => _cts.Dispose();
+        public ConcurrentQueue<SteeringMessage> SteeringQueue { get; } = new();
+        public PendingSteerTurn? PendingInterruptSteer { get; set; }
+        public bool TryMarkCompleted() => Interlocked.Exchange(ref _completed, 1) == 0;
+
+        public void Cancel()
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            try
+            {
+                _cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                try
+                {
+                    _cts.Dispose();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        }
     }
 
     private sealed class Peer(WebSocket socket, CancellationToken hostToken) : IDisposable
