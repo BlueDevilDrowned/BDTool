@@ -100,16 +100,24 @@ public sealed class Stage43SteeringAndResumeTests : IDisposable
         await gateway.StartAsync();
         using var http = CreateClient(gateway);
 
-        // Verify bootstrap exposes SupportsSteer = true for direct-model, opencode, codex, claude.
+        // Verify bootstrap exposes granular SupportsSteer / SteerMode per backend.
         var bootstrap = await http.GetFromJsonAsync<JsonElement>("/api/v1/bootstrap", token);
         var targets = bootstrap.GetProperty("targets").EnumerateArray().ToList();
         foreach (var target in targets)
         {
             var instanceId = target.GetProperty("instanceId").GetString() ?? string.Empty;
-            if (instanceId is "direct-model" or "opencode" or "codex-cli" or "claude-cli")
+            var caps = target.GetProperty("capabilities");
+            if (instanceId == "direct-model")
             {
-                Assert.True(target.GetProperty("capabilities").GetProperty("supportsSteer").GetBoolean(),
+                Assert.True(caps.GetProperty("supportsSteer").GetBoolean(),
                     $"Expected supportsSteer=true for {instanceId}");
+                Assert.Equal("native", caps.GetProperty("steerMode").GetString());
+            }
+            else if (instanceId is "opencode" or "codex-cli" or "claude-cli")
+            {
+                Assert.False(caps.GetProperty("supportsSteer").GetBoolean(),
+                    $"Expected supportsSteer=false for {instanceId}");
+                Assert.Equal("interrupt", caps.GetProperty("steerMode").GetString());
             }
         }
 
@@ -380,14 +388,20 @@ public sealed class Stage43SteeringAndResumeTests : IDisposable
             }
         }
 
-        // Verify transcript and persisted session.Messages both contain the steering guidance
+        // Verify transcript and persisted session.Messages both contain the steering guidance,
+        // and the post-steer assistant reply is a new segment item ({turnId}:assistant:1) chronologically AFTER user:steer-guid-1.
         var history = await http.GetFromJsonAsync<JsonElement>($"/api/v1/seats/{seatId}/history", token);
-        Assert.Contains(history.GetProperty("items").EnumerateArray(),
-            i => i.GetProperty("itemId").GetString() == "user:steer-guid-1"
-                 && i.GetProperty("text").GetString() == "优先检查 Player.cs 的血量定义");
-        Assert.Contains(history.GetProperty("items").EnumerateArray(),
-            i => i.GetProperty("kind").GetString() == "assistantMessage"
-                 && (i.GetProperty("text").GetString() ?? "").Contains("已按中途引导优先检查 Player.cs", StringComparison.Ordinal));
+        var historyItems = history.GetProperty("items").EnumerateArray().ToList();
+        var steerUserIdx = historyItems.FindIndex(i =>
+            i.GetProperty("itemId").GetString() == "user:steer-guid-1"
+            && i.GetProperty("text").GetString() == "优先检查 Player.cs 的血量定义");
+        var postSteerAssistantIdx = historyItems.FindIndex(i =>
+            i.GetProperty("itemId").GetString() == $"{activeTurnId}:assistant:1"
+            && i.GetProperty("kind").GetString() == "assistantMessage"
+            && (i.GetProperty("text").GetString() ?? "").Contains("已按中途引导优先检查 Player.cs", StringComparison.Ordinal));
+        Assert.True(steerUserIdx >= 0, "Expected user:steer-guid-1 in transcript.");
+        Assert.True(postSteerAssistantIdx > steerUserIdx,
+            $"Expected post-steer assistant item '{activeTurnId}:assistant:1' chronologically after 'user:steer-guid-1' (steerIdx={steerUserIdx}, assistantIdx={postSteerAssistantIdx}).");
 
         var savedSession = new AgentSessionStore().Load(_projectDir, seatId);
         Assert.NotNull(savedSession);
@@ -497,6 +511,116 @@ public sealed class Stage43SteeringAndResumeTests : IDisposable
             Assert.Contains("第一版回答。", decodedText, StringComparison.Ordinal);
             Assert.Contains("顺便补充一句英语总结", decodedText, StringComparison.Ordinal);
         }
+    }
+
+    [Fact]
+    public async Task Stage44_DirectModel_MidTurnSteer_ClosesPreSteerAssistantAndRotatesPostSteerSegment()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var token = timeout.Token;
+
+        var runtime = BDToolComposition.Create(new BDToolCompositionOptions
+        {
+            ProjectPath = _projectDir,
+            DataRoot = _dataDir,
+            EditorProvider = "akio",
+            CatalogPath = RepoPaths.CatalogFile
+        });
+        var profiles = new FileModelProfileStore(_dataDir);
+        var profile = profiles.SaveProfile(new ModelProfileSaveRequest
+        {
+            DisplayName = "SteerSegmentModel",
+            ModelId = "segment-model",
+            BaseUrl = "https://mock.local/v1",
+            ProviderKind = ModelProviderKind.OpenAiCompatible,
+            ApiKey = "mock-key",
+            EnabledModels = ["segment-model"],
+            SetActive = true
+        });
+
+        var releaseRound1Tail = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callCount = 0;
+
+        var service = new AgentWorkbenchService(
+            profiles,
+            runtime.Catalog,
+            runtime.Gateway,
+            sessionStore: new AgentSessionStore(),
+            httpMessageHandler: new StubHttpMessageHandler((_, _) =>
+            {
+                var currentCall = Interlocked.Increment(ref callCount);
+                if (currentCall == 1)
+                {
+                    return Task.FromResult(GatedSseResponse(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"引导前的初步分析\"}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" +
+                        "data: [DONE]\n\n",
+                        releaseRound1Tail.Task));
+                }
+
+                return Task.FromResult(SseResponse(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"引导后的新方向回复\"}}]}\n\n" +
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" +
+                    "data: [DONE]\n\n"));
+            }));
+
+        using var gateway = CreateTestGateway(runtime, profiles, service);
+        await gateway.StartAsync();
+        using var http = CreateClient(gateway);
+
+        var wsId = await CreateWorkspaceAsync(http, token);
+        var modelKey = WorkbenchLoopbackGateway.BuildAggregatedModelKey(profile.Id, profile.ModelId);
+        var seatId = await CreateGroupSeatAsync(http, wsId, "SegmentSteerSeat", modelKey, token);
+
+        using var startResp = await http.PostAsJsonAsync($"/api/v1/seats/{seatId}/messages", new
+        {
+            clientRequestId = "req-seg-1",
+            prompt = "先分析模块"
+        }, token);
+        Assert.Equal(HttpStatusCode.Accepted, startResp.StatusCode);
+        var turnId = (await startResp.Content.ReadFromJsonAsync<JsonElement>(token))
+            .GetProperty("receipt").GetProperty("turnId").GetString()!;
+
+        // Wait until pre-steer assistant text is actively streaming in transcript
+        var sawPreSteerStreaming = await WaitForConditionAsync(async () =>
+        {
+            var hist = await http.GetFromJsonAsync<JsonElement>($"/api/v1/seats/{seatId}/history", token);
+            return hist.GetProperty("items").EnumerateArray().Any(i =>
+                i.GetProperty("itemId").GetString() == $"{turnId}:assistant"
+                && i.GetProperty("status").GetString() == "streaming"
+                && (i.GetProperty("text").GetString() ?? "").Contains("引导前的初步分析", StringComparison.Ordinal));
+        }, TimeSpan.FromSeconds(5), token);
+        Assert.True(sawPreSteerStreaming, "Expected pre-steer streaming assistant item before steering.");
+
+        // Inject mid-turn steering guidance
+        using var steerResp = await http.PostAsJsonAsync($"/api/v1/seats/{seatId}/steer", new
+        {
+            clientRequestId = "steer-seg-1",
+            prompt = "转向检查血量逻辑",
+            expectedTurnId = turnId
+        }, token);
+        Assert.Equal(HttpStatusCode.OK, steerResp.StatusCode);
+
+        // Immediately after /steer, pre-steer assistant item must be closed ("completed") above user:steer-seg-1
+        var midHist = await http.GetFromJsonAsync<JsonElement>($"/api/v1/seats/{seatId}/history", token);
+        var midPreAssistant = midHist.GetProperty("items").EnumerateArray()
+            .First(i => i.GetProperty("itemId").GetString() == $"{turnId}:assistant");
+        Assert.Equal("completed", midPreAssistant.GetProperty("status").GetString());
+
+        releaseRound1Tail.TrySetResult();
+        await WaitForSeatIdleAsync(http, seatId, token);
+
+        var finalHist = await http.GetFromJsonAsync<JsonElement>($"/api/v1/seats/{seatId}/history", token);
+        var items = finalHist.GetProperty("items").EnumerateArray().ToList();
+        var preIdx = items.FindIndex(i => i.GetProperty("itemId").GetString() == $"{turnId}:assistant");
+        var steerIdx = items.FindIndex(i => i.GetProperty("itemId").GetString() == "user:steer-seg-1");
+        var postIdx = items.FindIndex(i => i.GetProperty("itemId").GetString() == $"{turnId}:assistant:1");
+
+        Assert.True(preIdx >= 0 && steerIdx > preIdx && postIdx > steerIdx,
+            $"Expected chronological order pre({preIdx}) < steer({steerIdx}) < post({postIdx}).");
+        Assert.Equal("引导前的初步分析", items[preIdx].GetProperty("text").GetString());
+        Assert.Equal("转向检查血量逻辑", items[steerIdx].GetProperty("text").GetString());
+        Assert.Equal("引导后的新方向回复", items[postIdx].GetProperty("text").GetString());
     }
 
     [Fact]
@@ -651,11 +775,26 @@ public sealed class Stage43SteeringAndResumeTests : IDisposable
         var started = await WaitForConditionAsync(() => File.Exists(prompt1Marker), TimeSpan.FromSeconds(10), token);
         Assert.True(started, "Mock OpenCode did not reach session/prompt #1 in time.");
 
-        // Issue interrupt steer
+        // Calling /steer on OpenCode WITHOUT forceInterrupt: true must fail with 409 steer_not_supported without killing the active turn!
+        using var rejectedSteerResp = await http.PostAsJsonAsync($"/api/v1/seats/{seatId}/steer", new
+        {
+            clientRequestId = "oc-steer-rejected",
+            prompt = "不应意外中断"
+        }, token);
+        Assert.Equal(HttpStatusCode.Conflict, rejectedSteerResp.StatusCode);
+        var rejectedJson = await rejectedSteerResp.Content.ReadFromJsonAsync<JsonElement>(token);
+        Assert.Equal("steer_not_supported", rejectedJson.GetProperty("code").GetString());
+
+        var histWhileRunning = await http.GetFromJsonAsync<JsonElement>($"/api/v1/seats/{seatId}/history", token);
+        Assert.True(histWhileRunning.GetProperty("seat").GetProperty("running").GetBoolean(),
+            "Rejected steer without forceInterrupt must not kill the active CLI turn.");
+
+        // Issue explicit interrupt steer with forceInterrupt = true
         using var steerResp = await http.PostAsJsonAsync($"/api/v1/seats/{seatId}/steer", new
         {
             clientRequestId = "oc-steer-1",
-            prompt = "改用方案 B 继续"
+            prompt = "改用方案 B 继续",
+            forceInterrupt = true
         }, token);
         Assert.Equal(HttpStatusCode.OK, steerResp.StatusCode);
         var steerJson = await steerResp.Content.ReadFromJsonAsync<JsonElement>(token);
@@ -663,16 +802,38 @@ public sealed class Stage43SteeringAndResumeTests : IDisposable
         Assert.Equal("completed", steerJson.GetProperty("receipt").GetProperty("state").GetString());
 
         // Wait until the resumed steer continuation turn finishes and outputs the steered reply
+        JsonElement finalHist = default;
         var gotSteeredReply = await WaitForConditionAsync(async () =>
         {
-            var hist = await http.GetFromJsonAsync<JsonElement>($"/api/v1/seats/{seatId}/history", token);
-            var isRunning = hist.GetProperty("seat").GetProperty("running").GetBoolean();
-            var hasReply = hist.GetProperty("items").EnumerateArray().Any(i =>
+            finalHist = await http.GetFromJsonAsync<JsonElement>($"/api/v1/seats/{seatId}/history", token);
+            var isRunning = finalHist.GetProperty("seat").GetProperty("running").GetBoolean();
+            var hasReply = finalHist.GetProperty("items").EnumerateArray().Any(i =>
                 i.GetProperty("kind").GetString() == "assistantMessage"
                 && (i.GetProperty("text").GetString() ?? "").Contains("已按引导继续：改用方案 B 继续", StringComparison.Ordinal));
             return !isRunning && hasReply;
         }, TimeSpan.FromSeconds(15), token);
         Assert.True(gotSteeredReply, "OpenCode interrupt-steer continuation did not complete with expected reply.");
+
+        // Verify the continuation turn wrote userMessage with exact itemId == "user:oc-steer-1" (NOT "user:steer-cont-oc-steer-1")
+        // and chronologically BEFORE the steered assistant reply!
+        var finalItems = finalHist.GetProperty("items").EnumerateArray().ToList();
+        var steeredUserIdx = finalItems.FindIndex(i =>
+            i.GetProperty("itemId").GetString() == "user:oc-steer-1"
+            && i.GetProperty("kind").GetString() == "userMessage"
+            && i.GetProperty("text").GetString() == "改用方案 B 继续");
+        var steeredReplyIdx = finalItems.FindIndex(i =>
+            i.GetProperty("kind").GetString() == "assistantMessage"
+            && (i.GetProperty("text").GetString() ?? "").Contains("已按引导继续：改用方案 B 继续", StringComparison.Ordinal));
+        Assert.True(steeredUserIdx >= 0, "Expected exact userItemId 'user:oc-steer-1' in transcript.");
+        Assert.DoesNotContain(finalItems, i => i.GetProperty("itemId").GetString() == "user:steer-cont-oc-steer-1");
+        Assert.True(steeredReplyIdx > steeredUserIdx,
+            $"Expected steered reply after user:oc-steer-1 (userIdx={steeredUserIdx}, replyIdx={steeredReplyIdx}).");
+
+        // Verify the interrupted original turn receipt records the intentional steer reason
+        var cancelledTurn1Receipt = finalHist.GetProperty("receipts").EnumerateArray()
+            .FirstOrDefault(r => r.GetProperty("clientRequestId").GetString() == "oc-turn-1");
+        Assert.Equal("cancelled", cancelledTurn1Receipt.GetProperty("state").GetString());
+        Assert.Contains("已按引导请求中断", cancelledTurn1Receipt.GetProperty("errorMessage").GetString() ?? string.Empty, StringComparison.Ordinal);
 
         var logLines = File.ReadAllLines(logFile);
         Assert.Contains("new:ses_oc_steer_43", logLines);
@@ -1055,6 +1216,57 @@ public sealed class Stage43SteeringAndResumeTests : IDisposable
             Headers = { ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("text/event-stream") }
         }
     };
+
+    private static HttpResponseMessage GatedSseResponse(string firstChunk, string secondChunk, Task releaseGate) => new(HttpStatusCode.OK)
+    {
+        Content = new StreamContent(new GatedTwoChunkStream(Encoding.UTF8.GetBytes(firstChunk), Encoding.UTF8.GetBytes(secondChunk), releaseGate))
+        {
+            Headers = { ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("text/event-stream") }
+        }
+    };
+
+    private sealed class GatedTwoChunkStream(byte[] firstChunk, byte[] secondChunk, Task releaseGate) : Stream
+    {
+        private int _stage;
+        private int _offset;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_stage == 0)
+            {
+                if (_offset < firstChunk.Length)
+                {
+                    var toCopy = Math.Min(buffer.Length, firstChunk.Length - _offset);
+                    firstChunk.AsMemory(_offset, toCopy).CopyTo(buffer);
+                    _offset += toCopy;
+                    return toCopy;
+                }
+                _stage = 1;
+                _offset = 0;
+                await releaseGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            if (_stage == 1 && _offset < secondChunk.Length)
+            {
+                var toCopy = Math.Min(buffer.Length, secondChunk.Length - _offset);
+                secondChunk.AsMemory(_offset, toCopy).CopyTo(buffer);
+                _offset += toCopy;
+                return toCopy;
+            }
+
+            return 0;
+        }
+    }
 
     private sealed class HangingAfterChunkStream(byte[] firstChunk) : Stream
     {

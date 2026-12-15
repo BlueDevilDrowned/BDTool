@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { FormEvent } from 'react'
 import { useStore } from 'zustand'
 import {
@@ -55,6 +55,8 @@ export function WorkflowDialog({
   const formations = useStore(workbench.store, (state) => state.formations)
   const groups = useStore(workbench.store, (state) => state.groups)
   const seats = useStore(workbench.store, (state) => state.seats)
+  const workflowRunsById = useStore(workbench.store, (state) => state.workflowRunsById)
+  const workflowRevision = useStore(workbench.store, (state) => state.workflowRevision ?? 0)
   const [mode, setMode] = useState<WorkflowDialogMode>(initialMode ?? (initialEditRunId ? 'existing' : 'workflow'))
   const [project, setProject] = useState(workspaceId || workspaces[0]?.id || '')
   const pendingKey = `bdtool.formation.pending:${project}`
@@ -94,6 +96,27 @@ export function WorkflowDialog({
     ? [{ runId: group.formationRunId, title: group.title }] : [])
   const workspaceSeats = seats.filter((s) => !s.archived && (!project || s.workspaceId === project))
   const selectedCatalog = catalog.find((item) => item.id === selectedWorkflowId) ?? catalog[0]
+  const mergedWorkflowRuns = useMemo(() => {
+    const ts = (run: WorkflowRun) => {
+      const raw = run.updatedAtUtc ?? run.updatedAt ?? run.createdAtUtc ?? run.createdAt
+      if (!raw) return 0
+      const parsed = Date.parse(raw)
+      return Number.isFinite(parsed) ? parsed : 0
+    }
+    const byId = new Map<string, WorkflowRun>()
+    for (const run of workflowRuns) {
+      if (run?.runId) byId.set(run.runId, run)
+    }
+    for (const run of Object.values(workflowRunsById ?? {})) {
+      if (!run?.runId) continue
+      if (project && run.workspaceId && run.workspaceId !== project) continue
+      const existing = byId.get(run.runId)
+      if (!existing || ts(run) >= ts(existing)) {
+        byId.set(run.runId, run)
+      }
+    }
+    return [...byId.values()].sort((a, b) => ts(b) - ts(a))
+  }, [workflowRuns, workflowRunsById, workflowRevision, project])
 
   useEffect(() => {
     let live = true
@@ -218,6 +241,7 @@ export function WorkflowDialog({
       if (rawRun) {
         const run = normalizeWorkflowRun(rawRun)
         setWorkflowRuns((prev) => [run, ...prev.filter((item) => item.runId !== run.runId)])
+        workbench.upsertWorkflowRun?.(run)
         if (run.seatId) workbench.selectSeat(run.seatId)
       }
       setWorkflowObjective('')
@@ -366,9 +390,9 @@ export function WorkflowDialog({
                 <RefreshCw size={13} className={runsLoading ? 'spin' : undefined} />刷新
               </button>
             </div>
-            {runsLoading && !workflowRuns.length && <p className="muted" role="status">正在读取工作流流水线…</p>}
-            {!runsLoading && !workflowRuns.length && <p className="muted">当前工作区暂无工作流实例</p>}
-            {workflowRuns.map((run) => (
+            {runsLoading && !mergedWorkflowRuns.length && <p className="muted" role="status">正在读取工作流流水线…</p>}
+            {!runsLoading && !mergedWorkflowRuns.length && <p className="muted">当前工作区暂无工作流实例</p>}
+            {mergedWorkflowRuns.map((run) => (
               <WorkflowPipeline
                 key={run.runId}
                 workbench={workbench}
@@ -376,7 +400,9 @@ export function WorkflowDialog({
                 onUpdated={(updated) => {
                   if (updated) {
                     const normalized = normalizeWorkflowRun(updated)
-                    setWorkflowRuns((prev) => prev.map((r) => (r.runId === normalized.runId ? normalized : r)))
+                    setWorkflowRuns((prev) => prev.some((r) => r.runId === normalized.runId)
+                      ? prev.map((r) => (r.runId === normalized.runId ? normalized : r))
+                      : [normalized, ...prev])
                   } else {
                     void loadWorkflowRuns()
                   }

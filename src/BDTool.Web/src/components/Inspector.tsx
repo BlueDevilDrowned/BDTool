@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useId, useState } from 'react'
+import { memo, useCallback, useEffect, useId, useMemo, useState } from 'react'
 import { useStore } from 'zustand'
 import { PanelRightClose, Pencil, RefreshCw } from 'lucide-react'
 import type {
@@ -385,12 +385,21 @@ function ShadowPatchesPanel({ workbench, workspaceId, active, revision }: {
   )
 }
 
+function workflowRunRecencyMs(run: WorkflowRun): number {
+  const raw = run.updatedAtUtc ?? run.updatedAt ?? run.createdAtUtc ?? run.createdAt
+  if (!raw) return 0
+  const parsed = Date.parse(raw)
+  return Number.isFinite(parsed) ? parsed : 0
+}
+
 function WorkflowTracePanel({ workbench, seatId, workspaceId, active, revision }: {
   workbench: Workbench; seatId: string; workspaceId: string; active: boolean; revision: number
 }) {
   const [runs, setRuns] = useState<WorkflowRun[]>([])
   const [loading, setLoading] = useState(false)
   const [refreshTick, setRefreshTick] = useState(0)
+  const workflowRunsById = useStore(workbench.store, (state) => state.workflowRunsById)
+  const workflowRevision = useStore(workbench.store, (state) => state.workflowRevision ?? 0)
   const supported = typeof workbench.api?.listWorkflows === 'function'
 
   const load = useCallback(async () => {
@@ -412,28 +421,49 @@ function WorkflowTracePanel({ workbench, seatId, workspaceId, active, revision }
     void load()
   }, [load, revision, refreshTick, supported, active, seatId, workspaceId])
 
-  if (!supported || !runs.length) return null
+  const mergedRuns = useMemo(() => {
+    const byId = new Map<string, WorkflowRun>()
+    for (const run of runs) {
+      if (run?.runId) byId.set(run.runId, run)
+    }
+    for (const run of Object.values(workflowRunsById ?? {})) {
+      if (!run?.runId) continue
+      const matchesSeat = !seatId || !run.seatId || run.seatId === seatId
+      const matchesWorkspace = !workspaceId || !run.workspaceId || run.workspaceId === workspaceId
+      if (!matchesSeat || !matchesWorkspace) continue
+      const existing = byId.get(run.runId)
+      if (!existing || workflowRunRecencyMs(run) >= workflowRunRecencyMs(existing)) {
+        byId.set(run.runId, run)
+      }
+    }
+    return [...byId.values()].sort((a, b) => workflowRunRecencyMs(b) - workflowRunRecencyMs(a))
+  }, [runs, workflowRunsById, workflowRevision, seatId, workspaceId])
+
+  if (!supported && !mergedRuns.length) return null
+  if (!mergedRuns.length) return null
 
   return (
     <section className="inspector-card" aria-label="工作流步骤追溯">
       <header className="inspector-section-header">
         <h3>工作流步骤追溯</h3>
         <div className="bdtool-actions">
-          <span className="count">{runs.length}</span>
+          <span className="count">{mergedRuns.length}</span>
           <IconButton label="刷新工作流追溯" disabled={loading || !active} onClick={() => setRefreshTick((v) => v + 1)}>
             <RefreshCw size={13} className={loading ? 'spin' : undefined} />
           </IconButton>
         </div>
       </header>
       <div className="bdtool-stack">
-        {runs.map((run) => (
+        {mergedRuns.map((run) => (
           <WorkflowPipeline
             key={run.runId}
             workbench={workbench}
             run={run}
             onUpdated={(updated) => {
               if (updated) {
-                setRuns((prev) => prev.map((entry) => (entry.runId === updated.runId ? updated : entry)))
+                setRuns((prev) => prev.some((entry) => entry.runId === updated.runId)
+                  ? prev.map((entry) => (entry.runId === updated.runId ? updated : entry))
+                  : [updated, ...prev])
               } else {
                 setRefreshTick((v) => v + 1)
               }

@@ -1935,6 +1935,26 @@ button.agent-identity:hover, button.agent-identity[aria-expanded="true"] { backg
   background: var(--panel);
   cursor: default;
 }
+.composer-running-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.composer-interrupt-steer-button {
+  min-height: 24px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  border-color: color-mix(in srgb, var(--warn) 48%, var(--line-strong));
+  color: var(--warn-ink);
+  font-size: 11px;
+  font-weight: 560;
+  white-space: nowrap;
+}
+.composer-interrupt-steer-button:hover:not(:disabled) {
+  border-color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 14%, var(--surface));
+}
 .resume-stopped-banner {
   display: flex;
   align-items: center;
@@ -1995,4 +2015,244 @@ button.agent-identity:hover, button.agent-identity[aria-expanded="true"] { backg
   border-color: color-mix(in srgb, var(--danger) 42%, var(--line));
   background: color-mix(in srgb, var(--danger) 12%, var(--panel));
   color: var(--danger-ink);
+}
+
+/* Stage 44: 对话内活动工作流进度条与步骤实时遥测 */
+.chat-workflow-banner {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 14px;
+  border-bottom: 1px solid color-mix(in srgb, var(--running) 34%, var(--line));
+  background: color-mix(in srgb, var(--running) 7%, var(--panel));
+  font-size: 12px;
+  min-width: 0;
+}
+.chat-workflow-banner-main {
+  display: grid;
+  gap: 4px;
+  flex: 1 1 260px;
+  min-width: 0;
+}
+.chat-workflow-banner-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.chat-workflow-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 620;
+}
+.chat-workflow-status-pill.state-running {
+  color: var(--running-ink);
+  border-color: color-mix(in srgb, var(--running) 45%, var(--line));
+  background: color-mix(in srgb, var(--running) 12%, var(--surface));
+}
+.chat-workflow-status-pill.state-paused,
+.chat-workflow-status-pill.state-waiting_gate {
+  color: var(--warn-ink);
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--line));
+  background: color-mix(in srgb, var(--warn) 12%, var(--surface));
+}
+.chat-workflow-name {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--text);
+  max-width: 240px;
+}
+.chat-workflow-scope-tag {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 560;
+}
+.chat-workflow-scope-tag.is-workspace {
+  border-color: color-mix(in srgb, var(--brand) 38%, var(--line));
+  color: var(--text);
+}
+.chat-workflow-step {
+  color: var(--muted);
+  font-size: 11.5px;
+  max-width: 220px;
+}
+.chat-workflow-progress {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--text);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+.chat-workflow-extra-pill {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--brand) 14%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--brand) 35%, var(--line));
+  color: var(--text);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.chat-workflow-telemetry {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.chat-workflow-telemetry-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text);
+  max-width: 420px;
+}
+.chat-workflow-telemetry-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+}
+.chat-workflow-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.chat-workflow-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 26px;
+  padding: 2px 9px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.chat-workflow-action-btn.is-stop {
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--line));
+  color: var(--danger-ink);
+}
+.chat-workflow-action-btn.is-stop:hover:not(:disabled) {
+  border-color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, var(--surface));
+}
+
+.workflow-head-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  padding: 1px 8px;
+  font-size: 11px;
+}
+.workflow-head-stop-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--danger-ink);
+  font-size: 11px;
+}
+.workflow-step-telemetry {
+  display: grid;
+  gap: 5px;
+  padding: 6px 8px;
+  border: 1px solid color-mix(in srgb, var(--running) 26%, var(--line));
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--running) 5%, var(--surface));
+}
+.workflow-telemetry-action {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0;
+  font-size: 11.5px;
+  font-weight: 560;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.workflow-telemetry-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.workflow-telemetry-meta .worker-ext-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.workflow-telemetry-ops {
+  font-size: 11px;
+  color: var(--muted);
+}
+.workflow-telemetry-ops summary {
+  cursor: pointer;
+  user-select: none;
+  font-weight: 560;
+}
+.workflow-telemetry-ops-list {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 3px;
+}
+.workflow-telemetry-ops-list li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text);
+}
+.workflow-op-status {
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  font-size: 10px;
+  color: var(--muted);
+}
+.workflow-op-status.status-completed,
+.workflow-op-status.status-ok,
+.workflow-op-status.status-succeeded {
+  color: var(--success-ink);
+}
+.workflow-op-status.status-failed,
+.workflow-op-status.status-error {
+  color: var(--danger-ink);
+}
+.workflow-op-status.status-running {
+  color: var(--running-ink);
 }

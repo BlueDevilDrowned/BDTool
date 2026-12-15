@@ -16,6 +16,10 @@ public sealed class WorkbenchBackendOptions
     public string? McpAssemblyPath { get; set; }
     public string? CustomCliCommandOverride { get; set; }
     public string? CustomCliArgsOverride { get; set; }
+    public TimeSpan CliHandshakeTimeout { get; init; } = TimeSpan.FromSeconds(60);
+    public TimeSpan CliFirstActivityTimeout { get; init; } = TimeSpan.FromSeconds(120);
+    public TimeSpan CliStreamIdleTimeout { get; init; } = TimeSpan.FromSeconds(300);
+    public TimeSpan CliExitWaitTimeout { get; init; } = TimeSpan.FromSeconds(5);
 }
 
 /// <summary>外部 CLI Agent 可执行与 BDTool MCP 装配辅助。</summary>
@@ -68,10 +72,10 @@ public static class CliAgentLocator
             var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
             var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            candidates.Add(Path.Combine(appData, "npm", "codex.cmd"));
             candidates.Add(Path.Combine(appData, "npm", "codex.exe"));
             candidates.Add(Path.Combine(userProfile, ".local", "bin", "codex.exe"));
             candidates.Add(Path.Combine(localAppData, "Programs", "codex", "codex.exe"));
+            candidates.Add(Path.Combine(appData, "npm", "codex.cmd"));
         }
         else
         {
@@ -91,10 +95,10 @@ public static class CliAgentLocator
         {
             var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
             var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            candidates.Add(Path.Combine(appData, "npm", "claude.cmd"));
             candidates.Add(Path.Combine(appData, "npm", "claude.exe"));
             candidates.Add(Path.Combine(userProfile, ".local", "bin", "claude.exe"));
             candidates.Add(Path.Combine(userProfile, ".claude", "local", "claude.exe"));
+            candidates.Add(Path.Combine(appData, "npm", "claude.cmd"));
         }
         else
         {
@@ -162,9 +166,12 @@ public static class CliAgentLocator
             && (executablePath.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase)
                 || executablePath.EndsWith(".bat", StringComparison.OrdinalIgnoreCase)))
         {
+            var argString = string.Join(" ", arguments.Select(QuoteWindowsArg));
+            var invocation = string.IsNullOrEmpty(argString)
+                ? QuoteWindowsArg(executablePath)
+                : QuoteWindowsArg(executablePath) + " " + argString;
             startInfo.FileName = "cmd.exe";
-            startInfo.Arguments = "/d /s /c \"" + QuoteWindowsArg(executablePath) + " "
-                + string.Join(" ", arguments.Select(QuoteWindowsArg)) + "\"";
+            startInfo.Arguments = "/d /s /c \"chcp 65001 >nul & " + invocation + "\"";
         }
         else
         {
@@ -280,6 +287,184 @@ public static class CliAgentLocator
         catch (Exception)
         {
         }
+    }
+
+    internal static async Task<string?> ReadLineWithTimeoutAsync(
+        StreamReader reader,
+        TimeSpan timeout,
+        CancellationToken cancellationToken,
+        string stageLabel)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (timeout <= TimeSpan.Zero || timeout == Timeout.InfiniteTimeSpan)
+        {
+            return await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        linkedCts.CancelAfter(timeout);
+        var readTask = reader.ReadLineAsync(linkedCts.Token).AsTask();
+        try
+        {
+            return await readTask.WaitAsync(linkedCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            _ = readTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            throw new TimeoutException(
+                $"CLI 阶段 '{stageLabel}' 超时（>{FormatTimeout(timeout)} 无响应），已终止等待。");
+        }
+    }
+
+    internal static async Task<bool> WaitForExitWithTimeoutAsync(
+        Process process,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        if (process.HasExited)
+        {
+            return true;
+        }
+
+        if (timeout <= TimeSpan.Zero || timeout == Timeout.InfiniteTimeSpan)
+        {
+            await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+
+        using var exitCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        exitCts.CancelAfter(timeout);
+        try
+        {
+            await process.WaitForExitAsync(exitCts.Token).ConfigureAwait(false);
+            return true;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            TryKillProcessTree(process);
+            return false;
+        }
+    }
+
+    internal static TimeSpan ComputeIdleTimeout(TimeSpan baseIdleTimeout, bool hasRunningTools)
+    {
+        if (baseIdleTimeout <= TimeSpan.Zero || baseIdleTimeout == Timeout.InfiniteTimeSpan)
+        {
+            return baseIdleTimeout;
+        }
+
+        if (!hasRunningTools)
+        {
+            return baseIdleTimeout;
+        }
+
+        var minActiveToolIdle = TimeSpan.FromMinutes(8);
+        return baseIdleTimeout >= minActiveToolIdle ? baseIdleTimeout : minActiveToolIdle;
+    }
+
+    public static string ExtractStderrErrorTail(StringBuilder buffer, int maxChars = 600)
+    {
+        if (buffer is null || maxChars <= 0)
+        {
+            return string.Empty;
+        }
+
+        string raw;
+        lock (buffer)
+        {
+            raw = buffer.ToString();
+        }
+
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return string.Empty;
+        }
+
+        var kept = new List<string>();
+        foreach (var rawLine in raw.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None))
+        {
+            var trimmed = rawLine.Trim();
+            if (trimmed.Length == 0 || IsRoutineStderrInfoLine(trimmed))
+            {
+                continue;
+            }
+
+            kept.Add(trimmed);
+        }
+
+        if (kept.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        var joined = string.Join(Environment.NewLine, kept);
+        if (joined.Length <= maxChars)
+        {
+            return joined;
+        }
+
+        if (maxChars <= 3)
+        {
+            return joined[^maxChars..];
+        }
+
+        return "..." + joined[^(maxChars - 3)..];
+    }
+
+    private static bool IsRoutineStderrInfoLine(string trimmed)
+    {
+        if (trimmed.Contains("level=ERROR", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Contains("level=WARN", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Contains("level=FATAL", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (trimmed.Contains("level=INFO", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Contains("level=DEBUG", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Contains("level=TRACE", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Contains("level=\"info\"", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Contains("level=\"debug\"", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Contains("level=\"trace\"", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (trimmed.StartsWith("INFO ", StringComparison.Ordinal)
+            || trimmed.StartsWith("INFO\t", StringComparison.Ordinal)
+            || trimmed.StartsWith("DEBUG ", StringComparison.Ordinal)
+            || trimmed.StartsWith("DEBUG\t", StringComparison.Ordinal)
+            || trimmed.StartsWith("TRACE ", StringComparison.Ordinal)
+            || trimmed.StartsWith("TRACE\t", StringComparison.Ordinal)
+            || trimmed.StartsWith("[INFO]", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("[DEBUG]", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("[TRACE]", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (trimmed.StartsWith("{", StringComparison.Ordinal)
+            && (trimmed.Contains("\"level\":\"info\"", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Contains("\"level\": \"info\"", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Contains("\"level\":\"debug\"", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Contains("\"level\": \"debug\"", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Contains("\"level\":\"trace\"", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Contains("\"level\": \"trace\"", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static string FormatTimeout(TimeSpan timeout)
+    {
+        if (timeout.TotalSeconds < 1)
+        {
+            return $"{Math.Max(1, (int)Math.Round(timeout.TotalMilliseconds))}ms";
+        }
+
+        return $"{timeout.TotalSeconds:0.#}s";
     }
 
     internal static async Task WaitStderrBoundedAsync(
@@ -438,11 +623,16 @@ public sealed class CodexAppServerAdapter
 {
     private readonly string? _executablePathOverride;
     private readonly string? _mcpAssemblyPathOverride;
+    private readonly WorkbenchBackendOptions _backendOptions;
 
-    public CodexAppServerAdapter(string? executablePathOverride = null, string? mcpAssemblyPathOverride = null)
+    public CodexAppServerAdapter(
+        string? executablePathOverride = null,
+        string? mcpAssemblyPathOverride = null,
+        WorkbenchBackendOptions? backendOptions = null)
     {
         _executablePathOverride = executablePathOverride;
         _mcpAssemblyPathOverride = mcpAssemblyPathOverride;
+        _backendOptions = backendOptions ?? new WorkbenchBackendOptions();
     }
 
     public string? ResolveExecutablePath() => CliAgentLocator.FindCodexExecutable(_executablePathOverride);
@@ -554,7 +744,9 @@ public sealed class CodexAppServerAdapter
                 },
                 cancellationToken).ConfigureAwait(false);
 
-            await WaitForResponseAsync(process.StandardOutput, 1, cancellationToken).ConfigureAwait(false);
+            using (await WaitForResponseAsync(process.StandardOutput, 1, _backendOptions.CliHandshakeTimeout, cancellationToken, "codex initialize").ConfigureAwait(false))
+            {
+            }
 
             await SendJsonRpcAsync(
                 process.StandardInput,
@@ -591,7 +783,7 @@ public sealed class CodexAppServerAdapter
                 },
                 cancellationToken).ConfigureAwait(false);
 
-            using (var threadResponse = await WaitForResponseAsync(process.StandardOutput, 2, cancellationToken).ConfigureAwait(false))
+            using (var threadResponse = await WaitForResponseAsync(process.StandardOutput, 2, _backendOptions.CliHandshakeTimeout, cancellationToken, $"codex {threadMethod}").ConfigureAwait(false))
             {
                 if (threadResponse.RootElement.TryGetProperty("result", out var result))
                 {
@@ -641,10 +833,19 @@ public sealed class CodexAppServerAdapter
                 },
                 cancellationToken).ConfigureAwait(false);
 
+            var receivedActivity = false;
             while (true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var line = await process.StandardOutput.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+                var hasRunningTools = pendingItems.Values.Any(i => string.Equals(i.Status, "running", StringComparison.OrdinalIgnoreCase));
+                var readTimeout = receivedActivity
+                    ? CliAgentLocator.ComputeIdleTimeout(_backendOptions.CliStreamIdleTimeout, hasRunningTools)
+                    : _backendOptions.CliFirstActivityTimeout;
+                var line = await CliAgentLocator.ReadLineWithTimeoutAsync(
+                    process.StandardOutput,
+                    readTimeout,
+                    cancellationToken,
+                    receivedActivity ? "codex app-server stream-idle" : "codex app-server first-activity").ConfigureAwait(false);
                 if (line is null)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -665,6 +866,8 @@ public sealed class CodexAppServerAdapter
                 {
                     continue;
                 }
+
+                receivedActivity = true;
 
                 using (doc)
                 {
@@ -806,9 +1009,9 @@ public sealed class CodexAppServerAdapter
                 }
             }
 
-            await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+            var exited = await CliAgentLocator.WaitForExitWithTimeoutAsync(process, _backendOptions.CliExitWaitTimeout, cancellationToken).ConfigureAwait(false);
             await CliAgentLocator.WaitStderrBoundedAsync(stderrTask, stderrCts, TimeSpan.FromMilliseconds(500), cancellationToken).ConfigureAwait(false);
-            if (process.ExitCode != 0 && string.IsNullOrWhiteSpace(assistantMessage.Content))
+            if (exited && process.HasExited && process.ExitCode != 0 && string.IsNullOrWhiteSpace(assistantMessage.Content))
             {
                 string err;
                 lock (stderrBuffer)
@@ -821,6 +1024,11 @@ public sealed class CodexAppServerAdapter
                         ? $"codex app-server exited with code {process.ExitCode}."
                         : err);
             }
+        }
+        catch (TimeoutException)
+        {
+            CliAgentLocator.TryKillProcessTree(process);
+            throw;
         }
         catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException && cancellationToken.IsCancellationRequested)
         {
@@ -877,12 +1085,22 @@ public sealed class CodexAppServerAdapter
     private static async Task<JsonDocument> WaitForResponseAsync(
         StreamReader stdout,
         int expectedId,
-        CancellationToken cancellationToken)
+        TimeSpan timeout,
+        CancellationToken cancellationToken,
+        string stageLabel)
     {
+        var hasTimeout = timeout > TimeSpan.Zero && timeout != Timeout.InfiniteTimeSpan;
+        var deadline = hasTimeout ? DateTimeOffset.UtcNow + timeout : DateTimeOffset.MaxValue;
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var line = await stdout.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+            var remaining = hasTimeout ? deadline - DateTimeOffset.UtcNow : Timeout.InfiniteTimeSpan;
+            if (hasTimeout && remaining <= TimeSpan.Zero)
+            {
+                throw new TimeoutException($"CLI 阶段 '{stageLabel}' 超时（无响应），已终止等待。");
+            }
+
+            var line = await CliAgentLocator.ReadLineWithTimeoutAsync(stdout, remaining, cancellationToken, stageLabel).ConfigureAwait(false);
             if (line is null)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -1236,11 +1454,16 @@ public sealed class ClaudeStreamJsonAdapter
 {
     private readonly string? _executablePathOverride;
     private readonly string? _mcpAssemblyPathOverride;
+    private readonly WorkbenchBackendOptions _backendOptions;
 
-    public ClaudeStreamJsonAdapter(string? executablePathOverride = null, string? mcpAssemblyPathOverride = null)
+    public ClaudeStreamJsonAdapter(
+        string? executablePathOverride = null,
+        string? mcpAssemblyPathOverride = null,
+        WorkbenchBackendOptions? backendOptions = null)
     {
         _executablePathOverride = executablePathOverride;
         _mcpAssemblyPathOverride = mcpAssemblyPathOverride;
+        _backendOptions = backendOptions ?? new WorkbenchBackendOptions();
     }
 
     public string? ResolveExecutablePath() => CliAgentLocator.FindClaudeExecutable(_executablePathOverride);
@@ -1350,11 +1573,20 @@ public sealed class ClaudeStreamJsonAdapter
             var streamedTextCount = 0;
             var streamedReasoningCount = 0;
             var activeTools = new Dictionary<string, AgentToolCallRecord>(StringComparer.Ordinal);
+            var receivedActivity = false;
 
             while (true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var line = await process.StandardOutput.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+                var hasRunningTools = activeTools.Values.Any(t => string.Equals(t.Status, "running", StringComparison.OrdinalIgnoreCase));
+                var readTimeout = receivedActivity
+                    ? CliAgentLocator.ComputeIdleTimeout(_backendOptions.CliStreamIdleTimeout, hasRunningTools)
+                    : _backendOptions.CliFirstActivityTimeout;
+                var line = await CliAgentLocator.ReadLineWithTimeoutAsync(
+                    process.StandardOutput,
+                    readTimeout,
+                    cancellationToken,
+                    receivedActivity ? "claude stream-idle" : "claude first-activity").ConfigureAwait(false);
                 if (line is null)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -1375,6 +1607,8 @@ public sealed class ClaudeStreamJsonAdapter
                 {
                     continue;
                 }
+
+                receivedActivity = true;
 
                 using (doc)
                 {
@@ -1560,9 +1794,9 @@ public sealed class ClaudeStreamJsonAdapter
                 }
             }
 
-            await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+            var exited = await CliAgentLocator.WaitForExitWithTimeoutAsync(process, _backendOptions.CliExitWaitTimeout, cancellationToken).ConfigureAwait(false);
             await CliAgentLocator.WaitStderrBoundedAsync(stderrTask, stderrCts, TimeSpan.FromMilliseconds(500), cancellationToken).ConfigureAwait(false);
-            if (process.ExitCode != 0 && string.IsNullOrEmpty(assistantMessage.Content))
+            if (exited && process.HasExited && process.ExitCode != 0 && string.IsNullOrEmpty(assistantMessage.Content))
             {
                 string err;
                 lock (stderrBuffer)
@@ -1575,6 +1809,15 @@ public sealed class ClaudeStreamJsonAdapter
                         ? $"claude exited with code {process.ExitCode}."
                         : err);
             }
+        }
+        catch (TimeoutException)
+        {
+            if (process is not null)
+            {
+                CliAgentLocator.TryKillProcessTree(process);
+            }
+
+            throw;
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException && cancellationToken.IsCancellationRequested)
         {
@@ -1830,15 +2073,18 @@ public sealed class GenericAcpAdapter
     private readonly string? _commandOverride;
     private readonly string? _argsOverride;
     private readonly string? _mcpAssemblyPathOverride;
+    private readonly WorkbenchBackendOptions _backendOptions;
 
     public GenericAcpAdapter(
         string? commandOverride = null,
         string? argsOverride = null,
-        string? mcpAssemblyPathOverride = null)
+        string? mcpAssemblyPathOverride = null,
+        WorkbenchBackendOptions? backendOptions = null)
     {
         _commandOverride = commandOverride;
         _argsOverride = argsOverride;
         _mcpAssemblyPathOverride = mcpAssemblyPathOverride;
+        _backendOptions = backendOptions ?? new WorkbenchBackendOptions();
     }
 
     public string? ResolveCommand(ModelProfile? profile)
@@ -1922,10 +2168,19 @@ public sealed class GenericAcpAdapter
             await process.StandardInput.FlushAsync(cancellationToken).ConfigureAwait(false);
             process.StandardInput.Close();
 
+            var receivedActivity = false;
+            var runningToolIds = new HashSet<string>(StringComparer.Ordinal);
             while (true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var line = await process.StandardOutput.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+                var readTimeout = receivedActivity
+                    ? CliAgentLocator.ComputeIdleTimeout(_backendOptions.CliStreamIdleTimeout, runningToolIds.Count > 0)
+                    : _backendOptions.CliFirstActivityTimeout;
+                var line = await CliAgentLocator.ReadLineWithTimeoutAsync(
+                    process.StandardOutput,
+                    readTimeout,
+                    cancellationToken,
+                    receivedActivity ? "acp-custom stream-idle" : "acp-custom first-activity").ConfigureAwait(false);
                 if (line is null)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -1936,6 +2191,8 @@ public sealed class GenericAcpAdapter
                 {
                     continue;
                 }
+
+                receivedActivity = true;
 
                 if (TryParseJsonLine(line, out var doc))
                 {
@@ -1990,9 +2247,11 @@ public sealed class GenericAcpAdapter
                                 case "tool_call_started":
                                 case "tool_use":
                                     {
+                                        var callId = GetString(root, "callId") ?? GetString(root, "id") ?? Guid.NewGuid().ToString("N")[..12];
+                                        runningToolIds.Add(callId);
                                         var record = new AgentToolCallRecord
                                         {
-                                            CallId = GetString(root, "callId") ?? GetString(root, "id") ?? Guid.NewGuid().ToString("N")[..12],
+                                            CallId = callId,
                                             ToolName = GetString(root, "toolName") ?? GetString(root, "name") ?? "tool",
                                             ArgumentsJson = GetString(root, "argumentsJson") ?? "{}",
                                             Status = "running",
@@ -2011,9 +2270,11 @@ public sealed class GenericAcpAdapter
                                 case "tool_call_finished":
                                 case "tool_result":
                                     {
+                                        var callId = GetString(root, "callId") ?? GetString(root, "id") ?? string.Empty;
+                                        runningToolIds.Remove(callId);
                                         var record = new AgentToolCallRecord
                                         {
-                                            CallId = GetString(root, "callId") ?? GetString(root, "id") ?? string.Empty,
+                                            CallId = callId,
                                             ToolName = GetString(root, "toolName") ?? GetString(root, "name") ?? "tool",
                                             Status = GetString(root, "status") ?? "completed",
                                             ResultSummary = GetString(root, "resultSummary") ?? GetString(root, "content") ?? string.Empty
@@ -2088,9 +2349,9 @@ public sealed class GenericAcpAdapter
                 EmitText(session.SessionId, turnId, assistantMessage, plainDelta, onEvent);
             }
 
-            await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+            var exited = await CliAgentLocator.WaitForExitWithTimeoutAsync(process, _backendOptions.CliExitWaitTimeout, cancellationToken).ConfigureAwait(false);
             await CliAgentLocator.WaitStderrBoundedAsync(stderrTask, stderrCts, TimeSpan.FromMilliseconds(500), cancellationToken).ConfigureAwait(false);
-            if (process.ExitCode != 0 && string.IsNullOrEmpty(assistantMessage.Content))
+            if (exited && process.HasExited && process.ExitCode != 0 && string.IsNullOrEmpty(assistantMessage.Content))
             {
                 string err;
                 lock (stderrBuffer)
@@ -2103,6 +2364,11 @@ public sealed class GenericAcpAdapter
                         ? $"Custom ACP CLI exited with code {process.ExitCode}."
                         : err);
             }
+        }
+        catch (TimeoutException)
+        {
+            CliAgentLocator.TryKillProcessTree(process);
+            throw;
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException && cancellationToken.IsCancellationRequested)
         {

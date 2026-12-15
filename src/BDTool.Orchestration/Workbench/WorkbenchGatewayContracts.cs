@@ -145,7 +145,8 @@ public sealed record WorkbenchProviderCapabilitiesDto(
     bool SupportsSteer = false,
     bool SupportsPermissionMode = true,
     bool SupportsContextUsage = false,
-    bool SupportsNativeCompaction = false);
+    bool SupportsNativeCompaction = false,
+    string SteerMode = "none");
 
 public sealed record WorkbenchAgentTargetDto(
     string Key,

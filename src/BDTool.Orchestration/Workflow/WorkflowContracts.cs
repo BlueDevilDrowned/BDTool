@@ -149,6 +149,31 @@ public sealed record WorkflowRun
     public DateTimeOffset? CompletedAtUtc { get; init; }
 }
 
+/// <summary>步骤运行期间最近一次工具调用记录。</summary>
+public sealed record WorkflowRecentOperation(
+    string ToolName,
+    string Status,
+    DateTimeOffset TimestampUtc,
+    int? DurationMs = null);
+
+/// <summary>步骤执行期间的实时进度心跳上报。</summary>
+public sealed record WorkflowStepActivityUpdate(
+    DateTimeOffset LastActivityAtUtc,
+    string? CurrentAction,
+    string? LastToolCall,
+    int ToolCallCount,
+    IReadOnlyList<WorkflowRecentOperation>? RecentOperations = null,
+    IReadOnlyList<string>? ModifiedFiles = null);
+
+/// <summary>工作流无损暂停并交还主对话的结果。</summary>
+public sealed record WorkflowHandoffResult(
+    WorkflowRun Run,
+    string? PausedStepId,
+    IReadOnlyList<string> ModifiedFiles,
+    IReadOnlyList<WorkflowRecentOperation> RecentOperations,
+    Dictionary<string, string> UpstreamSummaries,
+    string? PartialOutput);
+
 /// <summary>运行时步骤节点状态。</summary>
 public sealed record StepNode
 {
@@ -181,6 +206,17 @@ public sealed record StepNode
     public List<WorkflowFanOutBranch> FanOutBranches { get; init; } = [];
     public DateTimeOffset? StartedAtUtc { get; init; }
     public DateTimeOffset? CompletedAtUtc { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? LastActivityAtUtc { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? CurrentAction { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LastToolCall { get; init; }
+    public int ToolCallCount { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<WorkflowRecentOperation>? RecentOperations { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string>? ModifiedFiles { get; init; }
 }
 
 /// <summary>单步执行尝试记录。</summary>
@@ -364,6 +400,10 @@ public sealed record WorkflowStepExecutionRequest
     /// <summary>执行器创建隔离执行会话后立即回调，用于持久化 ExecutionSessionId 与 UpdatedAtUtc。</summary>
     [JsonIgnore]
     public Func<string, CancellationToken, Task>? ReportExecutionSessionAsync { get; init; }
+
+    /// <summary>执行器在步骤执行期间上报实时进度心跳、最近工具操作与已修改文件列表。</summary>
+    [JsonIgnore]
+    public Func<WorkflowStepActivityUpdate, CancellationToken, Task>? ReportStepActivityAsync { get; init; }
 }
 
 /// <summary>步骤执行结果。</summary>
@@ -415,7 +455,13 @@ public sealed record WorkflowCompactStepSummary(
     string? ConclusionSummary,
     IReadOnlyList<string> ArtifactPaths,
     string? ErrorSummary,
-    int TotalArtifactCount = 0);
+    int TotalArtifactCount = 0,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? LastActivityAtUtc = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? CurrentAction = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? LastToolCall = null,
+    int ToolCallCount = 0,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<WorkflowRecentOperation>? RecentOperations = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? ModifiedFiles = null);
 
 /// <summary>工作流精简运行摘要（用于 compact=true 视图）。</summary>
 public sealed record WorkflowCompactRunSummary(
@@ -508,7 +554,13 @@ public static class WorkflowCompactProjector
             ConclusionSummary: Truncate(conclusion, MaxSummaryLength),
             ArtifactPaths: artifactPaths,
             ErrorSummary: Truncate(error, MaxSummaryLength),
-            TotalArtifactCount: seenPaths.Count);
+            TotalArtifactCount: seenPaths.Count,
+            LastActivityAtUtc: step.LastActivityAtUtc,
+            CurrentAction: Truncate(step.CurrentAction, 160),
+            LastToolCall: step.LastToolCall,
+            ToolCallCount: step.ToolCallCount,
+            RecentOperations: step.RecentOperations,
+            ModifiedFiles: step.ModifiedFiles);
     }
 
     private static string? Truncate(string? value, int maxLength)

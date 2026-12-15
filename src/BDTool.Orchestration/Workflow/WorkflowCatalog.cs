@@ -1,15 +1,67 @@
 namespace BDTool.Orchestration.Workflow;
 
-/// <summary>内置工作流目录：提供 4 条用户可选的确定性编排工作流。</summary>
+/// <summary>内置工作流目录：提供 5 条用户可选的确定性编排工作流。</summary>
 public static class WorkflowCatalog
 {
     public const string PlanExecuteGateReviewId = "plan-execute-gate-review";
+    public const string ExecuteGateReviewId = "execute-gate-review";
     public const string UnitySafeChangeId = "unity-safe-change";
     public const string ReadonlyExploreApproveId = "readonly-explore-approve";
     public const string ParallelCodeWorktreeId = "parallel-code-worktree";
 
     private static readonly IReadOnlyList<WorkflowDefinition> s_definitions =
     [
+        new WorkflowDefinition
+        {
+            WorkflowId = ExecuteGateReviewId,
+            Name = "Execute -> Gate -> Review",
+            Description = "已有明确方案时跳过重复规划，直接执行代码改动，经零 LLM 确定性 Gate 校验 Diff 与 SHA-256 后进入只读 Review。",
+            Category = "code",
+            Version = "1.0.0",
+            MaxFanOutDepth = 1,
+            Steps =
+            [
+                new WorkflowStepDefinition
+                {
+                    StepId = "execute",
+                    Title = "Execute",
+                    StepType = WorkflowStepTypes.Execute,
+                    DependsOn = [],
+                    CapabilityIntent = WorkflowCapabilityIntents.CodeWrite,
+                    IsolationMode = WorkflowIsolationModes.SharedReadOnly,
+                    MaxRetries = 2,
+                    Description = "按已有方案在具备 workspace.apply 能力的席位或工作目录中直接执行代码变更。"
+                },
+                new WorkflowStepDefinition
+                {
+                    StepId = "gate",
+                    Title = "Gate",
+                    StepType = WorkflowStepTypes.Gate,
+                    DependsOn = ["execute"],
+                    CapabilityIntent = WorkflowCapabilityIntents.ReadOnly,
+                    IsolationMode = WorkflowIsolationModes.SharedReadOnly,
+                    MaxRetries = 1,
+                    Description = "零 LLM 确定性门禁：采集 Git Diff、文件 SHA-256 指纹并执行配置的校验检查。",
+                    GateSpec = new WorkflowGateSpec
+                    {
+                        ComputeFileHashes = true,
+                        CollectGitDiff = true
+                    }
+                },
+                new WorkflowStepDefinition
+                {
+                    StepId = "review",
+                    Title = "Review",
+                    StepType = WorkflowStepTypes.Review,
+                    DependsOn = ["gate"],
+                    CapabilityIntent = WorkflowCapabilityIntents.ReadOnly,
+                    IsolationMode = WorkflowIsolationModes.SharedReadOnly,
+                    MaxRetries = 2,
+                    RolePresetId = "code-reviewer",
+                    Description = "基于 Gate 打包的客观产物执行只读代码审查；驳回时带意见自动返工，达 maxRetries 转人工介入。"
+                }
+            ]
+        },
         new WorkflowDefinition
         {
             WorkflowId = PlanExecuteGateReviewId,

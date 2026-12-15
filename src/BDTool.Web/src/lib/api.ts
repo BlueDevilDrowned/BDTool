@@ -188,8 +188,12 @@ export function createApi(token: string | (() => string)) {
       const res = await request<WorkflowRun & { run?: WorkflowRun }>(`/workflows/${id(runId)}/steps/${id(stepId)}/merge`, 'POST', body)
       return (res?.run ?? res) as WorkflowRun
     },
-    cancelWorkflow: async (runId: string) => {
-      const res = await request<WorkflowRun & { run?: WorkflowRun }>(`/workflows/${id(runId)}/cancel`, 'POST', {})
+    cancelWorkflow: async (runId: string, reason?: string) => {
+      const res = await request<WorkflowRun & { run?: WorkflowRun }>(`/workflows/${id(runId)}/cancel`, 'POST', reason ? { reason } : {})
+      return (res?.run ?? res) as WorkflowRun
+    },
+    handoffWorkflow: async (runId: string, reason?: string) => {
+      const res = await request<WorkflowRun & { run?: WorkflowRun }>(`/workflows/${id(runId)}/handoff`, 'POST', reason ? { reason } : {})
       return (res?.run ?? res) as WorkflowRun
     },
     workflowStepDiff: (runId: string, stepId: string) =>
@@ -259,7 +263,7 @@ export function createApi(token: string | (() => string)) {
     sendSubagentMessage: (value: string, subagentId: string, body: WorkbenchSendMessageRequest) =>
       request<WorkbenchSendMessageResponse>(`${seat(value)}/subagents/${id(subagentId)}/messages`, 'POST', body),
     send: (value: string, body: WorkbenchSendMessageRequest) => request<WorkbenchSendMessageResponse>(`${seat(value)}/messages`, 'POST', body),
-    steer: (value: string, body: WorkbenchSteerRequest & { expectedTurnId: string }) => request<WorkbenchSteerResponse>(`${seat(value)}/steer`, 'POST', body),
+    steer: (value: string, body: WorkbenchSteerRequest & { forceInterrupt?: boolean }) => request<WorkbenchSteerResponse>(`${seat(value)}/steer`, 'POST', body),
     cancel: (value: string, options?: string | { clientRequestId?: string; force?: boolean }) => {
       const body = typeof options === 'string'
         ? { clientRequestId: options }

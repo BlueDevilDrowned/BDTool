@@ -479,7 +479,7 @@ function WorkbenchApp({ workbench }: { workbench: Workbench }) {
       <div className="workspace-body">
         <div className="conversation-column">
           {seat ? <Chat key={seat.id} workbench={workbench} seat={seat} title={seatTitle || seat.title} target={target} transcript={transcript} online={online}
-            collapseSteps={preferences.collapseStepsByDefault} typewriter={preferences.typewriterStreaming} defaultPermissionMode={preferences.defaultPermissionMode} onOpenOutput={openOutputPreview} /> :
+            collapseSteps={preferences.collapseStepsByDefault} typewriter={preferences.typewriterStreaming} defaultPermissionMode={preferences.defaultPermissionMode} onOpenOutput={openOutputPreview} onOpenWorkflows={() => openInspectorTab('subagents')} /> :
             bootstrapReady && targets.length ? <HomeComposer key={workspace?.id ?? 'general'} workbench={workbench} workspace={workspace} workspaces={workspaces} targets={targets}
               permissionMode={preferences.defaultPermissionMode} online={online} more={() => setModal({ type: 'session' })} addWorkspace={() => void addWorkspace()} /> :
             <div className="home-empty">

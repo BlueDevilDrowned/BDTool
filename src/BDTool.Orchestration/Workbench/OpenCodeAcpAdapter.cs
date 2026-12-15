@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using BDTool.Contracts.Workbench;
 using BDTool.Core.Settings;
 
@@ -15,13 +16,21 @@ namespace BDTool.Orchestration.Workbench;
 public sealed class OpenCodeAcpAdapter
 {
     private const int AcpProtocolVersion = 1;
+    private static readonly Regex MutatingPermissionWordRegex = new(
+        @"\b(edit|write|bash|delete|remove|execute|shell|patch|apply|rm|mv|move)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
     private readonly string? _executablePathOverride;
     private readonly string? _mcpAssemblyPathOverride;
+    private readonly WorkbenchBackendOptions _backendOptions;
 
-    public OpenCodeAcpAdapter(string? executablePathOverride = null, string? mcpAssemblyPathOverride = null)
+    public OpenCodeAcpAdapter(
+        string? executablePathOverride = null,
+        string? mcpAssemblyPathOverride = null,
+        WorkbenchBackendOptions? backendOptions = null)
     {
         _executablePathOverride = executablePathOverride;
         _mcpAssemblyPathOverride = mcpAssemblyPathOverride;
+        _backendOptions = backendOptions ?? new WorkbenchBackendOptions();
     }
 
     public string? ResolveExecutablePath()
@@ -32,11 +41,11 @@ public sealed class OpenCodeAcpAdapter
             var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
             var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            candidates.Add(Path.Combine(appData, "npm", "opencode.cmd"));
             candidates.Add(Path.Combine(appData, "npm", "opencode.exe"));
             candidates.Add(Path.Combine(userProfile, ".local", "bin", "opencode.exe"));
             candidates.Add(Path.Combine(userProfile, ".opencode", "bin", "opencode.exe"));
             candidates.Add(Path.Combine(localAppData, "Programs", "opencode", "opencode.exe"));
+            candidates.Add(Path.Combine(appData, "npm", "opencode.cmd"));
         }
         else
         {
@@ -96,6 +105,8 @@ public sealed class OpenCodeAcpAdapter
             startInfo.Environment["OPENCODE_API_KEY"] = apiKey;
         }
 
+        ApplyPermissionConfig(startInfo, request.PermissionMode);
+
         var workflowToolsEnabled = request.WorkflowPluginEnabled && DirectLlmAgentRunner.HasScopedWorkflowSupport;
         await using var bridge = (DirectLlmAgentRunner.HasScopedSubagentBridge || workflowToolsEnabled)
             && !string.IsNullOrWhiteSpace(session.ProjectPath)
@@ -136,7 +147,7 @@ public sealed class OpenCodeAcpAdapter
             var nextId = 1;
             var initId = nextId++;
             await SendInitializeAsync(process.StandardInput, initId, cancellationToken).ConfigureAwait(false);
-            using (await WaitForResponseAsync(process.StandardOutput, initId, cancellationToken, "initialize").ConfigureAwait(false))
+            using (await WaitForResponseAsync(process.StandardOutput, initId, _backendOptions.CliHandshakeTimeout, cancellationToken, "initialize").ConfigureAwait(false))
             {
             }
 
@@ -163,7 +174,7 @@ public sealed class OpenCodeAcpAdapter
 
                 try
                 {
-                    using var resumeDoc = await WaitForResponseAsync(process.StandardOutput, resumeId, cancellationToken)
+                    using var resumeDoc = await WaitForResponseAsync(process.StandardOutput, resumeId, _backendOptions.CliHandshakeTimeout, cancellationToken, "session/resume")
                         .ConfigureAwait(false);
                     if (resumeDoc.RootElement.TryGetProperty("result", out var resumeRes))
                     {
@@ -201,7 +212,7 @@ public sealed class OpenCodeAcpAdapter
                     },
                     cancellationToken).ConfigureAwait(false);
 
-                using var newDoc = await WaitForResponseAsync(process.StandardOutput, newSessionId, cancellationToken)
+                using var newDoc = await WaitForResponseAsync(process.StandardOutput, newSessionId, _backendOptions.CliHandshakeTimeout, cancellationToken, "session/new")
                     .ConfigureAwait(false);
                 if (newDoc.RootElement.TryGetProperty("result", out var newRes))
                 {
@@ -223,142 +234,36 @@ public sealed class OpenCodeAcpAdapter
                 nextId++, activeSessionId, sessionOptions, requestedModel, cancellationToken).ConfigureAwait(false);
 
             var promptText = CliAgentLocator.BuildPromptWithAssets(request);
-            var promptId = nextId++;
-            await SendJsonRpcAsync(
-                process.StandardInput,
-                new JsonObject
-                {
-                    ["jsonrpc"] = "2.0",
-                    ["id"] = promptId,
-                    ["method"] = "session/prompt",
-                    ["params"] = new JsonObject
-                    {
-                        ["sessionId"] = activeSessionId,
-                        ["prompt"] = new JsonArray
-                        {
-                            new JsonObject
-                            {
-                                ["type"] = "text",
-                                ["text"] = promptText
-                            }
-                        }
-                    }
-                },
+            var outcome = await ExecutePromptLoopAsync(
+                process,
+                session,
+                request,
+                assistantMessage,
+                turnId,
+                activeSessionId,
+                nextId++,
+                promptText,
+                activeTools,
+                finishedToolIds,
+                onEvent,
+                approveMutatingToolAsync,
+                _backendOptions.CliFirstActivityTimeout,
+                _backendOptions.CliStreamIdleTimeout,
                 cancellationToken).ConfigureAwait(false);
 
-            var promptCompleted = false;
-            string? promptStopReason = null;
-            while (!promptCompleted)
+            if (!outcome.Completed)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var line = await process.StandardOutput.ReadLineAsync(cancellationToken).ConfigureAwait(false);
-                if (line is null)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    break;
-                }
-
-                if (string.IsNullOrWhiteSpace(line))
-                {
-                    continue;
-                }
-
-                JsonDocument doc;
-                try
-                {
-                    doc = JsonDocument.Parse(line);
-                }
-                catch (JsonException)
-                {
-                    continue;
-                }
-
-                using (doc)
-                {
-                    var root = doc.RootElement;
-                    var hasId = root.TryGetProperty("id", out var idProp)
-                        && idProp.ValueKind != JsonValueKind.Null
-                        && idProp.ValueKind != JsonValueKind.Undefined;
-                    var hasMethod = root.TryGetProperty("method", out var methodProp)
-                        && methodProp.ValueKind == JsonValueKind.String;
-
-                    if (hasId && !hasMethod)
-                    {
-                        if (idProp.ValueKind == JsonValueKind.Number
-                            && idProp.TryGetInt32(out var respId)
-                            && respId == promptId)
-                        {
-                            if (root.TryGetProperty("error", out var errProp) && errProp.ValueKind != JsonValueKind.Null)
-                            {
-                                throw new InvalidOperationException(ExtractJsonRpcError(errProp));
-                            }
-
-                            if (root.TryGetProperty("result", out var resultEl) && resultEl.ValueKind == JsonValueKind.Object)
-                            {
-                                if (resultEl.TryGetProperty("error", out var resultErr) && resultErr.ValueKind != JsonValueKind.Null)
-                                {
-                                    throw new InvalidOperationException(ExtractJsonRpcError(resultErr));
-                                }
-
-                                promptStopReason = GetString(resultEl, "stopReason")
-                                    ?? GetString(resultEl, "stop_reason");
-                                ApplyPromptResultUsage(session, turnId, assistantMessage, resultEl, onEvent);
-                            }
-
-                            promptCompleted = true;
-                        }
-
-                        continue;
-                    }
-
-                    if (!hasMethod)
-                    {
-                        continue;
-                    }
-
-                    var method = methodProp.GetString() ?? string.Empty;
-                    root.TryGetProperty("params", out var @params);
-
-                    if (hasId)
-                    {
-                        if (string.Equals(method, "session/request_permission", StringComparison.Ordinal))
-                        {
-                            await HandlePermissionRequestAsync(
-                                process.StandardInput,
-                                idProp,
-                                @params,
-                                request.PermissionMode,
-                                approveMutatingToolAsync,
-                                cancellationToken).ConfigureAwait(false);
-                        }
-                        else
-                        {
-                            await SendMethodNotFoundAsync(process.StandardInput, idProp, method, cancellationToken)
-                                .ConfigureAwait(false);
-                        }
-
-                        continue;
-                    }
-
-                    if (string.Equals(method, "session/update", StringComparison.Ordinal))
-                    {
-                        HandleSessionUpdate(
-                            session.SessionId,
-                            turnId,
-                            @params,
-                            assistantMessage,
-                            activeTools,
-                            finishedToolIds,
-                            onEvent);
-                    }
-                }
-            }
-
-            if (!promptCompleted)
-            {
-                await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+                var exited = await CliAgentLocator.WaitForExitWithTimeoutAsync(process, _backendOptions.CliExitWaitTimeout, cancellationToken).ConfigureAwait(false);
                 await CliAgentLocator.WaitStderrBoundedAsync(stderrTask, stderrCts, TimeSpan.FromMilliseconds(500), cancellationToken).ConfigureAwait(false);
                 var err = ReadStderrTail(stderrBuffer);
+                if (!exited)
+                {
+                    throw new TimeoutException(
+                        string.IsNullOrEmpty(err)
+                            ? "opencode acp 在完成本轮响应前关闭输出且未在规定时间内退出。"
+                            : $"opencode acp 在完成本轮响应前关闭输出且未在规定时间内退出：{err}");
+                }
+
                 throw new InvalidOperationException(
                     process.ExitCode != 0
                         ? (string.IsNullOrEmpty(err)
@@ -369,14 +274,65 @@ public sealed class OpenCodeAcpAdapter
                             : $"opencode acp 在完成本轮响应前提前结束：{err}"));
             }
 
+            if (string.IsNullOrWhiteSpace(assistantMessage.Content)
+                && string.Equals(outcome.StopReason, "end_turn", StringComparison.OrdinalIgnoreCase)
+                && (assistantMessage.ToolCalls.Count > 0 || activeTools.Count > 0 || !string.IsNullOrWhiteSpace(assistantMessage.ReasoningContent))
+                && !process.HasExited
+                && !cancellationToken.IsCancellationRequested)
+            {
+                var wrapUpPrompt = BuildWrapUpPrompt(request.ReplyLanguage);
+                using var wrapUpCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                wrapUpCts.CancelAfter(TimeSpan.FromSeconds(45));
+                try
+                {
+                    var wrapUpOutcome = await ExecutePromptLoopAsync(
+                        process,
+                        session,
+                        request,
+                        assistantMessage,
+                        turnId,
+                        activeSessionId,
+                        nextId++,
+                        wrapUpPrompt,
+                        activeTools,
+                        finishedToolIds,
+                        onEvent,
+                        approveMutatingToolAsync,
+                        TimeSpan.FromSeconds(45),
+                        TimeSpan.FromSeconds(45),
+                        wrapUpCts.Token).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(wrapUpOutcome.StopReason))
+                    {
+                        outcome = wrapUpOutcome;
+                    }
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                }
+                catch (TimeoutException) when (!cancellationToken.IsCancellationRequested)
+                {
+                }
+                catch (InvalidOperationException) when (!cancellationToken.IsCancellationRequested)
+                {
+                }
+                catch (IOException) when (!cancellationToken.IsCancellationRequested)
+                {
+                }
+            }
+
             if (string.IsNullOrWhiteSpace(assistantMessage.Content))
             {
                 await CliAgentLocator.WaitStderrBoundedAsync(stderrTask, stderrCts, TimeSpan.FromMilliseconds(150), cancellationToken).ConfigureAwait(false);
                 var err = ReadStderrTail(stderrBuffer);
-                var reasonLabel = string.IsNullOrWhiteSpace(promptStopReason) ? "unknown" : promptStopReason;
+                var reasonLabel = string.IsNullOrWhiteSpace(outcome.StopReason) ? "unknown" : outcome.StopReason;
                 var detail = string.IsNullOrEmpty(err) ? string.Empty : $"：{err}";
                 throw new InvalidOperationException($"OpenCode ACP 未返回有效回复（stopReason={reasonLabel}）{detail}");
             }
+        }
+        catch (TimeoutException)
+        {
+            CliAgentLocator.TryKillProcessTree(process);
+            throw;
         }
         catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException && cancellationToken.IsCancellationRequested)
         {
@@ -395,6 +351,215 @@ public sealed class OpenCodeAcpAdapter
             try { stderrCts.Cancel(); } catch { }
             CliAgentLocator.TryKillProcessTree(process);
         }
+    }
+
+    private readonly record struct PromptTurnOutcome(bool Completed, string? StopReason);
+
+    private static async Task<PromptTurnOutcome> ExecutePromptLoopAsync(
+        Process process,
+        AgentSessionRecord session,
+        AgentTurnRequest request,
+        AgentMessageRecord assistantMessage,
+        string turnId,
+        string activeSessionId,
+        int promptId,
+        string promptText,
+        Dictionary<string, AgentToolCallRecord> activeTools,
+        HashSet<string> finishedToolIds,
+        Action<AgentStreamEvent> onEvent,
+        Func<AgentToolCallRecord, CancellationToken, Task<bool>>? approveMutatingToolAsync,
+        TimeSpan firstActivityTimeout,
+        TimeSpan streamIdleTimeout,
+        CancellationToken cancellationToken)
+    {
+        await SendJsonRpcAsync(
+            process.StandardInput,
+            new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = promptId,
+                ["method"] = "session/prompt",
+                ["params"] = new JsonObject
+                {
+                    ["sessionId"] = activeSessionId,
+                    ["prompt"] = new JsonArray
+                    {
+                        new JsonObject
+                        {
+                            ["type"] = "text",
+                            ["text"] = promptText
+                        }
+                    }
+                }
+            },
+            cancellationToken).ConfigureAwait(false);
+
+        var promptCompleted = false;
+        string? promptStopReason = null;
+        var receivedActivity = false;
+        while (!promptCompleted)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var hasRunningTools = activeTools.Values.Any(t => string.Equals(t.Status, "running", StringComparison.OrdinalIgnoreCase));
+            var readTimeout = receivedActivity
+                ? CliAgentLocator.ComputeIdleTimeout(streamIdleTimeout, hasRunningTools)
+                : firstActivityTimeout;
+            var line = await CliAgentLocator.ReadLineWithTimeoutAsync(
+                process.StandardOutput,
+                readTimeout,
+                cancellationToken,
+                receivedActivity ? "opencode acp stream-idle" : "opencode acp first-activity").ConfigureAwait(false);
+            if (line is null)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                break;
+            }
+
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                continue;
+            }
+
+            JsonDocument doc;
+            try
+            {
+                doc = JsonDocument.Parse(line);
+            }
+            catch (JsonException)
+            {
+                continue;
+            }
+
+            receivedActivity = true;
+
+            using (doc)
+            {
+                var root = doc.RootElement;
+                var hasId = root.TryGetProperty("id", out var idProp)
+                    && idProp.ValueKind != JsonValueKind.Null
+                    && idProp.ValueKind != JsonValueKind.Undefined;
+                var hasMethod = root.TryGetProperty("method", out var methodProp)
+                    && methodProp.ValueKind == JsonValueKind.String;
+
+                if (hasId && !hasMethod)
+                {
+                    if (idProp.ValueKind == JsonValueKind.Number
+                        && idProp.TryGetInt32(out var respId)
+                        && respId == promptId)
+                    {
+                        if (root.TryGetProperty("error", out var errProp) && errProp.ValueKind != JsonValueKind.Null)
+                        {
+                            throw new InvalidOperationException(ExtractJsonRpcError(errProp));
+                        }
+
+                        if (root.TryGetProperty("result", out var resultEl) && resultEl.ValueKind == JsonValueKind.Object)
+                        {
+                            if (resultEl.TryGetProperty("error", out var resultErr) && resultErr.ValueKind != JsonValueKind.Null)
+                            {
+                                throw new InvalidOperationException(ExtractJsonRpcError(resultErr));
+                            }
+
+                            promptStopReason = GetString(resultEl, "stopReason")
+                                ?? GetString(resultEl, "stop_reason");
+                            ApplyPromptResultUsage(session, turnId, assistantMessage, resultEl, onEvent);
+                        }
+
+                        promptCompleted = true;
+                    }
+
+                    continue;
+                }
+
+                if (!hasMethod)
+                {
+                    continue;
+                }
+
+                var method = methodProp.GetString() ?? string.Empty;
+                root.TryGetProperty("params", out var @params);
+
+                if (hasId)
+                {
+                    if (string.Equals(method, "session/request_permission", StringComparison.Ordinal))
+                    {
+                        await HandlePermissionRequestAsync(
+                            process.StandardInput,
+                            idProp,
+                            @params,
+                            request.PermissionMode,
+                            approveMutatingToolAsync,
+                            cancellationToken).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await SendMethodNotFoundAsync(process.StandardInput, idProp, method, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+
+                    continue;
+                }
+
+                if (string.Equals(method, "session/update", StringComparison.Ordinal))
+                {
+                    HandleSessionUpdate(
+                        session.SessionId,
+                        turnId,
+                        @params,
+                        assistantMessage,
+                        activeTools,
+                        finishedToolIds,
+                        onEvent);
+                }
+            }
+        }
+
+        return new PromptTurnOutcome(promptCompleted, promptStopReason);
+    }
+
+    private static string BuildWrapUpPrompt(string? replyLanguage)
+    {
+        const string basePrompt = "你已完成前置工具步骤，请不要再调用工具，直接输出简明的最终结论与关键证据摘要。";
+        var directive = ReplyLanguagePolicy.BuildDirective(replyLanguage);
+        return string.IsNullOrWhiteSpace(directive)
+            ? basePrompt
+            : $"{basePrompt}\n\n{directive}";
+    }
+
+    internal static void ApplyPermissionConfig(ProcessStartInfo startInfo, AgentPermissionMode permissionMode)
+    {
+        startInfo.Environment.TryGetValue("OPENCODE_CONFIG_CONTENT", out var inherited);
+        JsonObject config;
+        try
+        {
+            config = string.IsNullOrWhiteSpace(inherited)
+                ? new JsonObject()
+                : JsonNode.Parse(inherited) as JsonObject ?? new JsonObject();
+        }
+        catch (JsonException)
+        {
+            config = new JsonObject();
+        }
+
+        var permission = config["permission"] as JsonObject ?? new JsonObject();
+        config["permission"] = permission;
+
+        permission["external_directory"] = "allow";
+        switch (permissionMode)
+        {
+            case AgentPermissionMode.ReadOnly:
+                permission["edit"] = "deny";
+                permission["bash"] = "deny";
+                break;
+            case AgentPermissionMode.AutoApprove:
+                permission["edit"] = "allow";
+                permission["bash"] = "allow";
+                break;
+            case AgentPermissionMode.ConfirmWrites:
+            default:
+                break;
+        }
+
+        startInfo.Environment["OPENCODE_CONFIG_CONTENT"] = config.ToJsonString();
     }
 
     /// <summary>
@@ -462,7 +627,7 @@ public sealed class OpenCodeAcpAdapter
             var nextId = 1;
             var initId = nextId++;
             await SendInitializeAsync(process.StandardInput, initId, cancellationToken).ConfigureAwait(false);
-            using (await WaitForResponseAsync(process.StandardOutput, initId, cancellationToken, "initialize").ConfigureAwait(false))
+            using (await WaitForResponseAsync(process.StandardOutput, initId, _backendOptions.CliHandshakeTimeout, cancellationToken, "initialize").ConfigureAwait(false))
             {
             }
 
@@ -483,7 +648,7 @@ public sealed class OpenCodeAcpAdapter
                 },
                 cancellationToken).ConfigureAwait(false);
 
-            using (var resumeDoc = await WaitForResponseAsync(process.StandardOutput, resumeId, cancellationToken)
+            using (var resumeDoc = await WaitForResponseAsync(process.StandardOutput, resumeId, _backendOptions.CliHandshakeTimeout, cancellationToken, "session/resume")
                 .ConfigureAwait(false))
             {
                 if (resumeDoc.RootElement.TryGetProperty("result", out var resumeRes))
@@ -523,10 +688,15 @@ public sealed class OpenCodeAcpAdapter
                 },
                 cancellationToken).ConfigureAwait(false);
 
+            var receivedCompactActivity = false;
             while (true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var line = await process.StandardOutput.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+                var line = await CliAgentLocator.ReadLineWithTimeoutAsync(
+                    process.StandardOutput,
+                    receivedCompactActivity ? _backendOptions.CliStreamIdleTimeout : _backendOptions.CliFirstActivityTimeout,
+                    cancellationToken,
+                    receivedCompactActivity ? "opencode acp compact stream-idle" : "opencode acp compact first-activity").ConfigureAwait(false);
                 if (line is null)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -547,6 +717,8 @@ public sealed class OpenCodeAcpAdapter
                 {
                     continue;
                 }
+
+                receivedCompactActivity = true;
 
                 using (doc)
                 {
@@ -589,7 +761,8 @@ public sealed class OpenCodeAcpAdapter
                     {
                         if (string.Equals(method, "session/request_permission", StringComparison.Ordinal))
                         {
-                            await SendPermissionResponseAsync(process.StandardInput, idProp, approved: false, optionId: null, cancellationToken)
+                            var rejectOptionId = SelectRejectOptionId(@params);
+                            await SendPermissionResponseAsync(process.StandardInput, idProp, approved: false, optionId: rejectOptionId, cancellationToken)
                                 .ConfigureAwait(false);
                         }
                         else
@@ -622,7 +795,7 @@ public sealed class OpenCodeAcpAdapter
                 }
             }
 
-            await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+            var exited = await CliAgentLocator.WaitForExitWithTimeoutAsync(process, _backendOptions.CliExitWaitTimeout, cancellationToken).ConfigureAwait(false);
             await CliAgentLocator.WaitStderrBoundedAsync(stderrTask, stderrCts, TimeSpan.FromMilliseconds(500), cancellationToken).ConfigureAwait(false);
             var fallback = summaryBuffer.ToString().Trim();
             if (!string.IsNullOrWhiteSpace(fallback))
@@ -630,7 +803,7 @@ public sealed class OpenCodeAcpAdapter
                 return fallback;
             }
 
-            if (process.ExitCode != 0)
+            if (exited && process.HasExited && process.ExitCode != 0)
             {
                 var err = ReadStderrTail(stderrBuffer);
                 throw new InvalidOperationException(
@@ -640,6 +813,11 @@ public sealed class OpenCodeAcpAdapter
             }
 
             return "已完成原生上下文压缩";
+        }
+        catch (TimeoutException)
+        {
+            CliAgentLocator.TryKillProcessTree(process);
+            throw;
         }
         catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException && cancellationToken.IsCancellationRequested)
         {
@@ -1071,7 +1249,7 @@ public sealed class OpenCodeAcpAdapter
         bool approved;
         if (permissionMode == AgentPermissionMode.ReadOnly)
         {
-            approved = false;
+            approved = IsReadOnlyPermissionRequest(@params);
         }
         else if (permissionMode == AgentPermissionMode.AutoApprove)
         {
@@ -1079,7 +1257,7 @@ public sealed class OpenCodeAcpAdapter
         }
         else if (approveMutatingToolAsync is null)
         {
-            approved = false;
+            approved = IsReadOnlyPermissionRequest(@params);
         }
         else
         {
@@ -1106,14 +1284,140 @@ public sealed class OpenCodeAcpAdapter
                 ToolName = toolName,
                 ArgumentsJson = argsJson,
                 Status = "running",
-                IsMutating = true
+                IsMutating = !IsReadOnlyPermissionRequest(@params)
             };
             approved = await approveMutatingToolAsync(record, cancellationToken).ConfigureAwait(false);
         }
 
-        var selectedOptionId = approved ? SelectAllowOptionId(@params) : null;
+        var selectedOptionId = approved
+            ? SelectAllowOptionId(@params)
+            : SelectRejectOptionId(@params);
         await SendPermissionResponseAsync(stdin, requestIdElement, approved, selectedOptionId, cancellationToken)
             .ConfigureAwait(false);
+    }
+
+    internal static bool IsReadOnlyPermissionRequest(JsonElement @params)
+    {
+        if (@params.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        var toolCallEl = @params.TryGetProperty("toolCall", out var tc) && tc.ValueKind == JsonValueKind.Object
+            ? tc
+            : @params;
+
+        var kind = GetString(toolCallEl, "kind") ?? GetString(@params, "kind");
+        if (!string.IsNullOrWhiteSpace(kind))
+        {
+            if (IsMutatingAcpToolKind(kind))
+            {
+                return false;
+            }
+
+            if (IsReadOnlyAcpToolKind(kind)
+                || string.Equals(kind, "list", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(kind, "glob", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(kind, "grep", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        var hasRawInput = toolCallEl.TryGetProperty("rawInput", out var rawIn) && rawIn.ValueKind == JsonValueKind.Object;
+        if (hasRawInput && HasMutatingRawInput(rawIn))
+        {
+            return false;
+        }
+
+        var permission = GetString(@params, "permission")
+            ?? GetString(toolCallEl, "permission")
+            ?? (hasRawInput ? GetString(rawIn, "permission") : null)
+            ?? string.Empty;
+        if (!string.IsNullOrWhiteSpace(permission))
+        {
+            if (IsMutatingAcpToolKind(permission) || MutatingPermissionWordRegex.IsMatch(permission))
+            {
+                return false;
+            }
+
+            if (string.Equals(permission, "external_directory", StringComparison.OrdinalIgnoreCase)
+                || IsReadOnlyAcpToolKind(permission)
+                || string.Equals(permission, "list", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(permission, "glob", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(permission, "grep", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        var title = GetString(toolCallEl, "title")
+            ?? GetString(toolCallEl, "name")
+            ?? GetString(@params, "title")
+            ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            return false;
+        }
+
+        if (MutatingPermissionWordRegex.IsMatch(title))
+        {
+            return false;
+        }
+
+        if (title.Contains("external_directory", StringComparison.OrdinalIgnoreCase)
+            || title.Contains("external directory", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return StartsWithReadOnlyToolPrefix(title);
+    }
+
+    private static bool IsMutatingAcpToolKind(string? kind) =>
+        string.Equals(kind, "edit", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(kind, "write", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(kind, "execute", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(kind, "bash", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(kind, "delete", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(kind, "move", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(kind, "patch", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(kind, "shell", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(kind, "command", StringComparison.OrdinalIgnoreCase);
+
+    private static bool HasMutatingRawInput(JsonElement rawIn) =>
+        rawIn.TryGetProperty("command", out _)
+        || rawIn.TryGetProperty("oldString", out _)
+        || rawIn.TryGetProperty("newString", out _)
+        || rawIn.TryGetProperty("old_string", out _)
+        || rawIn.TryGetProperty("new_string", out _)
+        || rawIn.TryGetProperty("patch", out _)
+        || rawIn.TryGetProperty("edits", out _);
+
+    private static bool StartsWithReadOnlyToolPrefix(string title)
+    {
+        var trimmed = title.TrimStart();
+        string[] prefixes = ["read", "search", "list", "glob", "grep", "ls", "view", "inspect", "fetch"];
+        foreach (var prefix in prefixes)
+        {
+            if (!trimmed.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (trimmed.Length == prefix.Length)
+            {
+                return true;
+            }
+
+            var next = trimmed[prefix.Length];
+            if (!char.IsLetterOrDigit(next))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static async Task SendPermissionResponseAsync(
@@ -1124,7 +1428,7 @@ public sealed class OpenCodeAcpAdapter
         CancellationToken cancellationToken)
     {
         JsonObject outcomeNode;
-        if (approved && !string.IsNullOrWhiteSpace(optionId))
+        if (!string.IsNullOrWhiteSpace(optionId) && !cancellationToken.IsCancellationRequested)
         {
             outcomeNode = new JsonObject
             {
@@ -1150,6 +1454,49 @@ public sealed class OpenCodeAcpAdapter
             }
         };
         await SendJsonRpcAsync(stdin, responseNode, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static string? SelectRejectOptionId(JsonElement @params)
+    {
+        if (@params.ValueKind != JsonValueKind.Object
+            || !@params.TryGetProperty("options", out var optionsEl)
+            || optionsEl.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        string? fallbackRejectKind = null;
+        string? fallbackRejectId = null;
+        foreach (var opt in optionsEl.EnumerateArray())
+        {
+            if (opt.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            var optId = GetString(opt, "optionId") ?? GetString(opt, "id");
+            if (string.IsNullOrWhiteSpace(optId))
+            {
+                continue;
+            }
+
+            var kind = GetString(opt, "kind") ?? string.Empty;
+            if (string.Equals(kind, "reject_once", StringComparison.OrdinalIgnoreCase))
+            {
+                return optId;
+            }
+
+            if (kind.StartsWith("reject", StringComparison.OrdinalIgnoreCase))
+            {
+                fallbackRejectKind ??= optId;
+            }
+            else if (optId.Contains("reject", StringComparison.OrdinalIgnoreCase))
+            {
+                fallbackRejectId ??= optId;
+            }
+        }
+
+        return fallbackRejectKind ?? fallbackRejectId;
     }
 
     private static string? SelectAllowOptionId(JsonElement @params)
@@ -1243,13 +1590,13 @@ public sealed class OpenCodeAcpAdapter
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(15));
-            using var response = await WaitForResponseAsync(stdout, id, timeout.Token).ConfigureAwait(false);
+            using var response = await WaitForResponseAsync(stdout, id, TimeSpan.FromSeconds(15), timeout.Token, "session/set_model").ConfigureAwait(false);
             if (!response.RootElement.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Object
                 || (configId is not null && GetString(FindModelOption(result), "currentValue") != model))
                 throw new InvalidOperationException("ACP 未确认所选模型。");
             return model;
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (Exception ex) when ((ex is OperationCanceledException or TimeoutException) && !cancellationToken.IsCancellationRequested)
         {
             throw new InvalidOperationException($"OpenCode 未在限定时间内确认模型 {model}。");
         }
@@ -1273,13 +1620,23 @@ public sealed class OpenCodeAcpAdapter
     private static async Task<JsonDocument> WaitForResponseAsync(
         StreamReader stdout,
         int expectedId,
+        TimeSpan timeout,
         CancellationToken cancellationToken,
         string? method = null)
     {
+        var stageLabel = string.IsNullOrWhiteSpace(method) ? "opencode acp handshake" : $"opencode acp {method}";
+        var hasTimeout = timeout > TimeSpan.Zero && timeout != Timeout.InfiniteTimeSpan;
+        var deadline = hasTimeout ? DateTimeOffset.UtcNow + timeout : DateTimeOffset.MaxValue;
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var line = await stdout.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+            var remaining = hasTimeout ? deadline - DateTimeOffset.UtcNow : Timeout.InfiniteTimeSpan;
+            if (hasTimeout && remaining <= TimeSpan.Zero)
+            {
+                throw new TimeoutException($"CLI 阶段 '{stageLabel}' 超时（无响应），已终止等待。");
+            }
+
+            var line = await CliAgentLocator.ReadLineWithTimeoutAsync(stdout, remaining, cancellationToken, stageLabel).ConfigureAwait(false);
             if (line is null)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -1564,10 +1921,7 @@ public sealed class OpenCodeAcpAdapter
 
     private static string ReadStderrTail(StringBuilder buffer)
     {
-        lock (buffer)
-        {
-            return buffer.ToString().Trim();
-        }
+        return CliAgentLocator.ExtractStderrErrorTail(buffer);
     }
 
     private static async Task DrainStderrAsync(StreamReader stderr, StringBuilder buffer, CancellationToken cancellationToken)

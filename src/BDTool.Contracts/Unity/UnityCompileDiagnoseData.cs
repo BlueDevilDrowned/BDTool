@@ -43,6 +43,11 @@ namespace BDTool.Contracts.Unity
         public string BuildCommandRan { get; set; } = string.Empty;
         public int? ExitCode { get; set; }
         public List<UnityCompileDiagnosticItem> Diagnostics { get; set; } = new List<UnityCompileDiagnosticItem>();
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+#endif
+        public List<string>? UntrackedAssetScripts { get; set; }
         public string Summary { get; set; } = string.Empty;
     }
 

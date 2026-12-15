@@ -47,9 +47,17 @@ export interface WorkflowGateSummary {
   comment?: string | null
 }
 
+export interface WorkflowRecentOperation {
+  toolName: string
+  status: string
+  timestampUtc: string
+  durationMs?: number | null
+}
+
 export interface WorkflowStepNode {
   stepId: string
   name: string
+  title?: string
   kind?: 'plan' | 'execute' | 'gate' | 'review' | 'merge' | string
   order?: number
   status: WorkflowStepStatus
@@ -71,6 +79,12 @@ export interface WorkflowStepNode {
   startedAt?: string | null
   completedAt?: string | null
   updatedAt?: string | null
+  lastActivityAtUtc?: string | null
+  currentAction?: string | null
+  lastToolCall?: string | null
+  toolCallCount?: number
+  recentOperations?: WorkflowRecentOperation[]
+  modifiedFiles?: string[]
 }
 
 export interface WorkflowRun {
@@ -87,6 +101,8 @@ export interface WorkflowRun {
   steps: WorkflowStepNode[]
   createdAt?: string
   updatedAt?: string
+  createdAtUtc?: string
+  updatedAtUtc?: string
 }
 
 export interface WorkflowCatalogResponse {

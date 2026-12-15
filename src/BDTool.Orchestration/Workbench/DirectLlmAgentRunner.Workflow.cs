@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using BDTool.Contracts.Workbench;
@@ -14,6 +15,7 @@ public sealed partial class DirectLlmAgentRunner
     public const string WorkflowStartToolName = "workflow__start";
     public const string WorkflowRetryToolName = "workflow__retry";
     public const string WorkflowCancelToolName = "workflow__cancel";
+    public const string WorkflowHandoffToolName = "workflow__handoff";
 
     internal sealed record WorkflowToolRequest(
         string ToolName,
@@ -32,7 +34,8 @@ public sealed partial class DirectLlmAgentRunner
         int? TimeoutSeconds = null,
         string? WaitForStepId = null,
         bool Compact = true,
-        IReadOnlyDictionary<string, string>? StepModels = null);
+        IReadOnlyDictionary<string, string>? StepModels = null,
+        bool NotifyOnCompletion = false);
 
     private static readonly AsyncLocal<Func<WorkflowToolRequest, CancellationToken, Task<string>>?> s_ambientWorkflowHandler = new();
     private static readonly AsyncLocal<bool> s_inWorkflowStep = new();
@@ -63,10 +66,11 @@ public sealed partial class DirectLlmAgentRunner
             or WorkflowWaitToolName
             or WorkflowStartToolName
             or WorkflowRetryToolName
-            or WorkflowCancelToolName;
+            or WorkflowCancelToolName
+            or WorkflowHandoffToolName;
 
     private static bool IsMutatingWorkflowTool(string toolName) =>
-        toolName is WorkflowStartToolName or WorkflowRetryToolName or WorkflowCancelToolName;
+        toolName is WorkflowStartToolName or WorkflowRetryToolName or WorkflowCancelToolName or WorkflowHandoffToolName;
 
     public static IReadOnlyList<(string Name, string Description, JsonObject Schema)> GetWorkflowToolSchemas(
         bool includeAdditionalProperties = true)
@@ -123,6 +127,7 @@ public sealed partial class DirectLlmAgentRunner
                     ["runId"] = new JsonObject { ["type"] = "string", ["description"] = "Workflow run ID to wait for." },
                     ["timeoutSeconds"] = new JsonObject { ["type"] = "integer", ["description"] = "Max seconds to wait before returning current state with timedOut=true (default 30, range 1..300)." },
                     ["waitForStepId"] = new JsonObject { ["type"] = "string", ["description"] = "Optional step ID to wait for completion/pause instead of full run completion." },
+                    ["notifyOnCompletion"] = new JsonObject { ["type"] = "boolean", ["description"] = "Register an asynchronous completion wait and return immediately; the caller seat will be woken automatically when the workflow/step finishes or pauses (default false)." },
                     ["compact"] = new JsonObject { ["type"] = "boolean", ["description"] = "Return compact run/step summary (default true)." }
                 },
                 ["required"] = new JsonArray { "runId" }
@@ -174,7 +179,7 @@ public sealed partial class DirectLlmAgentRunner
                     ["workflowId"] = new JsonObject
                     {
                         ["type"] = "string",
-                        ["description"] = "Workflow template ID from workflow__catalog (e.g. plan-execute-gate-review, unity-safe-change, readonly-explore-approve, parallel-code-worktree)."
+                        ["description"] = "Workflow template ID from workflow__catalog (e.g. execute-gate-review, plan-execute-gate-review, unity-safe-change, readonly-explore-approve, parallel-code-worktree). Prefer execute-gate-review when a concrete plan already exists."
                     },
                     ["objective"] = new JsonObject { ["type"] = "string", ["description"] = "Clear engineering goal and acceptance criteria for the workflow run." },
                     ["model"] = new JsonObject { ["type"] = "string", ["description"] = "Optional model selection key or ID override (e.g. agg::<profileId>::<modelId> or provider/model)." },
@@ -239,15 +244,33 @@ public sealed partial class DirectLlmAgentRunner
             return s;
         }
 
+        JsonObject BuildHandoffSchema()
+        {
+            var s = new JsonObject
+            {
+                ["type"] = "object",
+                ["properties"] = new JsonObject
+                {
+                    ["runId"] = new JsonObject { ["type"] = "string", ["description"] = "Workflow run ID to pause non-destructively and hand back to the main conversation." },
+                    ["reason"] = new JsonObject { ["type"] = "string", ["description"] = "Optional handoff reason (defaults to main conversation takeover)." },
+                    ["compact"] = new JsonObject { ["type"] = "boolean", ["description"] = "Return compact run/step summary alongside handoff package (default true)." }
+                },
+                ["required"] = new JsonArray { "runId" }
+            };
+            if (includeAdditionalProperties) s["additionalProperties"] = false;
+            return s;
+        }
+
         return
         [
             (WorkflowCatalogToolName, "List available multi-step deterministic Workbench workflow state-machine templates (distinct from single-step Unity operations like workflow.verify-code-change).", BuildEmptySchema()),
             (WorkflowListToolName, "List multi-step Workbench workflow runs in the current workspace (compact summary by default; supports offline read-only fallback from .bdtool/state/workflows/).", BuildListSchema()),
-            (WorkflowStatusToolName, "Get current status, step checkpoints, gate results, and diagnostics for a multi-step Workbench workflow run (compact summary by default; supports offline read-only fallback from .bdtool/state/workflows/).", BuildStatusSchema()),
-            (WorkflowWaitToolName, "Wait for a background multi-step Workbench workflow run or specific step to finish, pause for human approval, or reach timeout without tight polling.", BuildWaitSchema()),
-            (WorkflowStartToolName, "Create and start a multi-step Workbench workflow run in the current workspace (use workflow.verify-code-change for single-step Unity compile/test verification).", BuildStartSchema()),
+            (WorkflowStatusToolName, "Get current status, live step progress telemetry, checkpoints, gate results, and diagnostics for a multi-step Workbench workflow run (compact summary by default; supports offline read-only fallback from .bdtool/state/workflows/).", BuildStatusSchema()),
+            (WorkflowWaitToolName, "Wait for a background multi-step Workbench workflow run or specific step to finish, pause for human approval, or reach timeout without tight polling (set notifyOnCompletion=true to return immediately and wake this seat automatically on completion).", BuildWaitSchema()),
+            (WorkflowStartToolName, "Create and start a multi-step Workbench workflow run in the current workspace (prefer execute-gate-review when a concrete plan already exists; use workflow.verify-code-change for single-step Unity compile/test verification).", BuildStartSchema()),
             (WorkflowRetryToolName, "Retry a Failed or PausedForHuman multi-step Workbench workflow step using an explicit idempotency requestId.", BuildRetrySchema()),
-            (WorkflowCancelToolName, "Cancel an active or paused multi-step Workbench workflow run and clean up any allocated worktrees.", BuildCancelSchema())
+            (WorkflowCancelToolName, "Cancel an active or paused multi-step Workbench workflow run and clean up any allocated worktrees.", BuildCancelSchema()),
+            (WorkflowHandoffToolName, "Non-destructively pause a running multi-step Workbench workflow run into PausedForHuman and return a structured handoff package (modifiedFiles, recentOperations, upstreamSummaries, partialOutput) so the main conversation can take over without losing work.", BuildHandoffSchema())
         ];
     }
 
@@ -465,11 +488,8 @@ public sealed partial class DirectLlmAgentRunner
             var autoMerge = root.TryGetProperty("autoMerge", out var amEl) && amEl.ValueKind == JsonValueKind.True;
             var isAsync = !root.TryGetProperty("async", out var asyncEl) || asyncEl.ValueKind != JsonValueKind.False;
             var compact = !root.TryGetProperty("compact", out var compactEl) || compactEl.ValueKind != JsonValueKind.False;
-            int? timeoutSeconds = root.TryGetProperty("timeoutSeconds", out var tsEl)
-                && tsEl.ValueKind == JsonValueKind.Number
-                && tsEl.TryGetInt32(out var tsVal)
-                ? tsVal
-                : null;
+            var notifyOnCompletion = root.TryGetProperty("notifyOnCompletion", out var nocEl) && nocEl.ValueKind == JsonValueKind.True;
+            var timeoutSeconds = TryParseFlexibleTimeoutSeconds(root);
             var waitForStepId = TryGetString(root, "waitForStepId", out var wfsVal) ? wfsVal.Trim() : null;
 
             if (permissionMode == AgentPermissionMode.ReadOnly)
@@ -480,7 +500,7 @@ public sealed partial class DirectLlmAgentRunner
                     throw new UnauthorizedAccessException($"只读模式仅允许启动只读探索工作流（{WorkflowCatalog.ReadonlyExploreApproveId}）。");
                 }
 
-                if (toolName is WorkflowRetryToolName or WorkflowCancelToolName)
+                if (toolName is WorkflowRetryToolName or WorkflowCancelToolName or WorkflowHandoffToolName)
                 {
                     throw new UnauthorizedAccessException($"只读模式禁止执行 {toolName}。");
                 }
@@ -567,7 +587,8 @@ public sealed partial class DirectLlmAgentRunner
                 TimeoutSeconds: timeoutSeconds,
                 WaitForStepId: waitForStepId,
                 Compact: compact,
-                StepModels: stepModels);
+                StepModels: stepModels,
+                NotifyOnCompletion: notifyOnCompletion);
 
             var resultJson = await handler(req, cancellationToken).ConfigureAwait(false);
             var isError = false;
@@ -614,5 +635,45 @@ public sealed partial class DirectLlmAgentRunner
                 ResultJson = JsonSerializer.Serialize(new { status = "failed", error = record.ResultSummary })
             };
         }
+    }
+
+    private static int? TryParseFlexibleTimeoutSeconds(JsonElement root)
+    {
+        if (!root.TryGetProperty("timeoutSeconds", out var tsEl)
+            && !root.TryGetProperty("timeout_seconds", out tsEl))
+        {
+            return null;
+        }
+
+        if (tsEl.ValueKind == JsonValueKind.Number)
+        {
+            if (tsEl.TryGetInt32(out var intVal))
+            {
+                return intVal;
+            }
+
+            if (tsEl.TryGetDouble(out var dblVal) && double.IsFinite(dblVal))
+            {
+                return (int)Math.Round(Math.Clamp(dblVal, int.MinValue, int.MaxValue));
+            }
+        }
+        else if (tsEl.ValueKind == JsonValueKind.String)
+        {
+            var raw = tsEl.GetString()?.Trim();
+            if (!string.IsNullOrWhiteSpace(raw))
+            {
+                if (int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedInt))
+                {
+                    return parsedInt;
+                }
+
+                if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedDouble) && double.IsFinite(parsedDouble))
+                {
+                    return (int)Math.Round(Math.Clamp(parsedDouble, int.MinValue, int.MaxValue));
+                }
+            }
+        }
+
+        return null;
     }
 }

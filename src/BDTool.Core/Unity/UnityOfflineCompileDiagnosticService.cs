@@ -1,6 +1,8 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Security;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using BDTool.Contracts;
@@ -20,9 +22,16 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
 {
     private const int DefaultMaxDiagnostics = 50;
     private const int MaxDiagnosticsLimit = 500;
+    private const int MaxUntrackedAssetScripts = 100;
     private const int MaxTailLines = 8000;
     private const long MaxTailReadBytes = 2 * 1024 * 1024;
     private static readonly TimeSpan BuildTimeout = TimeSpan.FromSeconds(30);
+    private static readonly StringComparer PathComparer = OperatingSystem.IsWindows()
+        ? StringComparer.OrdinalIgnoreCase
+        : StringComparer.Ordinal;
+    private static readonly StringComparison PathComparison = OperatingSystem.IsWindows()
+        ? StringComparison.OrdinalIgnoreCase
+        : StringComparison.Ordinal;
 
     private static readonly Regex DiagnosticWithLocationRegex = new(
         @"^(?<file>.+?)\((?<line>\d+)(?:,(?<col>\d+)(?:,\d+,\d+)?)?\)\s*:\s*(?<severity>error|warning|错误|警告)\s+(?<code>[A-Za-z]+\d+)\s*:\s*(?<msg>.+?)(?:\s+\[[^\]]+\.csproj\])?\s*$",
@@ -354,27 +363,48 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
         int maxDiagnostics,
         CancellationToken cancellationToken)
     {
+        var allTargetCsprojs = ResolveTargetCsprojs(projectRoot, targetPath);
+        var untrackedInfo = DiscoverUntrackedAssetScripts(projectRoot, allTargetCsprojs);
+
         if (!targetPath.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
         {
-            var single = await DiagnoseSingleDotnetTargetAsync(projectRoot, targetPath, maxDiagnostics, cancellationToken)
+            var single = await DiagnoseSingleDotnetTargetAsync(
+                    projectRoot,
+                    targetPath,
+                    maxDiagnostics,
+                    untrackedInfo,
+                    cancellationToken)
                 .ConfigureAwait(false);
+            ApplyUntrackedAssetScriptsMetadata(single.Result, untrackedInfo);
             return single.Result;
         }
 
-        var csprojTargets = ResolveTargetCsprojs(projectRoot, targetPath);
+        var csprojTargets = allTargetCsprojs;
         if (csprojTargets.Count <= 1)
         {
-            var single = await DiagnoseSingleDotnetTargetAsync(projectRoot, targetPath, maxDiagnostics, cancellationToken)
+            var single = await DiagnoseSingleDotnetTargetAsync(
+                    projectRoot,
+                    targetPath,
+                    maxDiagnostics,
+                    untrackedInfo,
+                    cancellationToken)
                 .ConfigureAwait(false);
+            ApplyUntrackedAssetScriptsMetadata(single.Result, untrackedInfo);
             return single.Result;
         }
 
-        var first = await DiagnoseSingleDotnetTargetAsync(projectRoot, csprojTargets[0], maxDiagnostics, cancellationToken)
+        var first = await DiagnoseSingleDotnetTargetAsync(
+                projectRoot,
+                csprojTargets[0],
+                maxDiagnostics,
+                untrackedInfo,
+                cancellationToken)
             .ConfigureAwait(false);
         if (first.UsedCscFallback
             || first.Result.Status != OperationStatus.Completed
             || first.Result.Data is null)
         {
+            ApplyUntrackedAssetScriptsMetadata(first.Result, untrackedInfo);
             return first.Result;
         }
 
@@ -437,7 +467,12 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
 
         for (var i = 1; i < csprojTargets.Count; i++)
         {
-            var next = await DiagnoseSingleDotnetTargetAsync(projectRoot, csprojTargets[i], maxDiagnostics, cancellationToken)
+            var next = await DiagnoseSingleDotnetTargetAsync(
+                    projectRoot,
+                    csprojTargets[i],
+                    maxDiagnostics,
+                    untrackedInfo,
+                    cancellationToken)
                 .ConfigureAwait(false);
             if (next.Result.Status != OperationStatus.Completed || next.Result.Data is null)
             {
@@ -455,7 +490,7 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
                 ? $"离线 dotnet build（多工程 {csprojTargets.Count} 个 .csproj）编译通过（警告={totalWarnings}）。"
                 : $"离线 dotnet build（多工程 {csprojTargets.Count} 个 .csproj）退出码={exitCode}，未解析到标准 CS 诊断（警告={totalWarnings}）。";
 
-        return new OperationResult<UnityCompileDiagnoseData>
+        var multiResult = new OperationResult<UnityCompileDiagnoseData>
         {
             Status = OperationStatus.Completed,
             Data = new UnityCompileDiagnoseData
@@ -471,6 +506,8 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
                 Summary = summary
             }
         };
+        ApplyUntrackedAssetScriptsMetadata(multiResult, untrackedInfo);
+        return multiResult;
     }
 
     private sealed record SingleDotnetTargetOutcome(
@@ -481,106 +518,151 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
         string projectRoot,
         string targetPath,
         int maxDiagnostics,
+        UntrackedAssetScriptsInfo untrackedInfo,
         CancellationToken cancellationToken)
     {
         var targetFileName = Path.GetFileName(targetPath);
         var commandDisplay = $"dotnet build \"{targetFileName}\" --no-restore --nologo -v q";
 
-        var firstRun = await RunDotnetCommandAsync(
-            projectRoot,
-            ["build", targetPath, "--no-restore", "--nologo", "-v", "q"],
-            cancellationToken).ConfigureAwait(false);
-        if (firstRun.ErrorResult is not null)
+        string? tempTargetsPath = null;
+        if (untrackedInfo.MappedByCsproj.Count > 0)
         {
-            if (firstRun.ErrorResult.Data is not null)
-            {
-                firstRun.ErrorResult.Data.BuildCommandRan = commandDisplay;
-            }
-
-            return new SingleDotnetTargetOutcome(firstRun.ErrorResult, false);
+            tempTargetsPath = Path.Combine(
+                Path.GetTempPath(),
+                $"bdtool-untracked-{Guid.NewGuid():N}.targets");
+            var targetsXml = BuildUntrackedTargetsXml(untrackedInfo.MappedByCsproj);
+            await File.WriteAllTextAsync(tempTargetsPath, targetsXml, Encoding.UTF8, cancellationToken)
+                .ConfigureAwait(false);
         }
 
-        var combinedText = firstRun.Stdout + "\n" + firstRun.Stderr;
-        var combinedLines = SplitLines(firstRun.Stdout).Concat(SplitLines(firstRun.Stderr)).ToList();
-        var diagnostics = ParseDiagnostics(combinedLines, projectRoot, "dotnet", maxDiagnostics, out var errorCount, out var warningCount);
-        var exitCode = firstRun.ExitCode;
-
-        // Unity 生成的 .csproj 默认缺少 Temp/obj/*/project.assets.json；
-        // 注意 NETSDK1004 本身会被 ParseDiagnostics 计入 errorCount，因此只要存在 NETSDK1004 或仅有恢复类错误，就必须走 restore + csc 兜底。
-        var hasOnlyRestoreOrMsbuildErrors = diagnostics.Count > 0
-            && diagnostics.All(d =>
-                d.Code.StartsWith("NETSDK", StringComparison.OrdinalIgnoreCase)
-                || d.Code.StartsWith("MSB", StringComparison.OrdinalIgnoreCase)
-                || d.Code.StartsWith("NU", StringComparison.OrdinalIgnoreCase));
-        var needsRestoreFallback = exitCode != 0
-            && (combinedText.Contains("NETSDK1004", StringComparison.OrdinalIgnoreCase)
-                || errorCount == 0
-                || hasOnlyRestoreOrMsbuildErrors);
-
-        if (needsRestoreFallback)
+        try
         {
-            var restoreRun = await RunDotnetCommandAsync(
+            List<string> CreateBuildArguments()
+            {
+                var args = new List<string> { "build", targetPath, "--no-restore", "--nologo", "-v", "q" };
+                if (!string.IsNullOrWhiteSpace(tempTargetsPath))
+                {
+                    args.Add("-p:CustomAfterMicrosoftCommonTargets=" + tempTargetsPath);
+                }
+
+                return args;
+            }
+
+            var firstRun = await RunDotnetCommandAsync(
                 projectRoot,
-                ["restore", targetPath, "--nologo", "-v", "q", "--ignore-failed-sources"],
+                CreateBuildArguments(),
                 cancellationToken).ConfigureAwait(false);
-
-            if (restoreRun.ExitCode == 0)
+            if (firstRun.ErrorResult is not null)
             {
-                var retryRun = await RunDotnetCommandAsync(
-                    projectRoot,
-                    ["build", targetPath, "--no-restore", "--nologo", "-v", "q"],
-                    cancellationToken).ConfigureAwait(false);
-                if (retryRun.ErrorResult is null)
+                if (firstRun.ErrorResult.Data is not null)
                 {
-                    commandDisplay = $"dotnet restore --ignore-failed-sources && dotnet build \"{targetFileName}\" --no-restore --nologo -v q";
-                    exitCode = retryRun.ExitCode;
-                    combinedLines = SplitLines(retryRun.Stdout).Concat(SplitLines(retryRun.Stderr)).ToList();
-                    diagnostics = ParseDiagnostics(combinedLines, projectRoot, "dotnet", maxDiagnostics, out errorCount, out warningCount);
+                    firstRun.ErrorResult.Data.BuildCommandRan = commandDisplay;
+                }
+
+                return new SingleDotnetTargetOutcome(firstRun.ErrorResult, false);
+            }
+
+            var combinedText = firstRun.Stdout + "\n" + firstRun.Stderr;
+            var combinedLines = SplitLines(firstRun.Stdout).Concat(SplitLines(firstRun.Stderr)).ToList();
+            var diagnostics = ParseDiagnostics(combinedLines, projectRoot, "dotnet", maxDiagnostics, out var errorCount, out var warningCount);
+            var exitCode = firstRun.ExitCode;
+
+            // Unity 生成的 .csproj 默认缺少 Temp/obj/*/project.assets.json；
+            // 注意 NETSDK1004 本身会被 ParseDiagnostics 计入 errorCount，因此只要存在 NETSDK1004 或仅有恢复类错误，就必须走 restore + csc 兜底。
+            var hasOnlyRestoreOrMsbuildErrors = diagnostics.Count > 0
+                && diagnostics.All(d =>
+                    d.Code.StartsWith("NETSDK", StringComparison.OrdinalIgnoreCase)
+                    || d.Code.StartsWith("MSB", StringComparison.OrdinalIgnoreCase)
+                    || d.Code.StartsWith("NU", StringComparison.OrdinalIgnoreCase));
+            var needsRestoreFallback = exitCode != 0
+                && (combinedText.Contains("NETSDK1004", StringComparison.OrdinalIgnoreCase)
+                    || errorCount == 0
+                    || hasOnlyRestoreOrMsbuildErrors);
+
+            if (needsRestoreFallback)
+            {
+                var restoreRun = await RunDotnetCommandAsync(
+                    projectRoot,
+                    ["restore", targetPath, "--nologo", "-v", "q", "--ignore-failed-sources"],
+                    cancellationToken).ConfigureAwait(false);
+
+                if (restoreRun.ExitCode == 0)
+                {
+                    var retryRun = await RunDotnetCommandAsync(
+                        projectRoot,
+                        CreateBuildArguments(),
+                        cancellationToken).ConfigureAwait(false);
+                    if (retryRun.ErrorResult is null)
+                    {
+                        commandDisplay = $"dotnet restore --ignore-failed-sources && dotnet build \"{targetFileName}\" --no-restore --nologo -v q";
+                        exitCode = retryRun.ExitCode;
+                        combinedLines = SplitLines(retryRun.Stdout).Concat(SplitLines(retryRun.Stderr)).ToList();
+                        diagnostics = ParseDiagnostics(combinedLines, projectRoot, "dotnet", maxDiagnostics, out errorCount, out warningCount);
+                    }
+                }
+
+                var stillNeedsCscFallback = exitCode != 0
+                    && (errorCount == 0
+                        || diagnostics.All(d =>
+                            d.Code.StartsWith("NETSDK", StringComparison.OrdinalIgnoreCase)
+                            || d.Code.StartsWith("MSB", StringComparison.OrdinalIgnoreCase)
+                            || d.Code.StartsWith("NU", StringComparison.OrdinalIgnoreCase)));
+                if (stillNeedsCscFallback)
+                {
+                    var cscFallback = await TryDiagnoseViaDirectCscAsync(
+                            projectRoot,
+                            targetPath,
+                            maxDiagnostics,
+                            untrackedInfo,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                    if (cscFallback is not null)
+                    {
+                        return new SingleDotnetTargetOutcome(cscFallback, true);
+                    }
                 }
             }
 
-            var stillNeedsCscFallback = exitCode != 0
-                && (errorCount == 0
-                    || diagnostics.All(d =>
-                        d.Code.StartsWith("NETSDK", StringComparison.OrdinalIgnoreCase)
-                        || d.Code.StartsWith("MSB", StringComparison.OrdinalIgnoreCase)
-                        || d.Code.StartsWith("NU", StringComparison.OrdinalIgnoreCase)));
-            if (stillNeedsCscFallback)
-            {
-                var cscFallback = await TryDiagnoseViaDirectCscAsync(projectRoot, targetPath, maxDiagnostics, cancellationToken)
-                    .ConfigureAwait(false);
-                if (cscFallback is not null)
+            var hasErrors = errorCount > 0 || exitCode != 0;
+            var summary = errorCount > 0
+                ? $"离线 dotnet build 检测到 {errorCount} 个编译错误、{warningCount} 个警告（退出码={exitCode}，返回 {diagnostics.Count} 条明细）。"
+                : exitCode == 0
+                    ? $"离线 dotnet build 编译通过（警告={warningCount}）。"
+                    : $"离线 dotnet build 退出码={exitCode}，未解析到标准 CS 诊断（警告={warningCount}）。";
+
+            return new SingleDotnetTargetOutcome(
+                new OperationResult<UnityCompileDiagnoseData>
                 {
-                    return new SingleDotnetTargetOutcome(cscFallback, true);
+                    Status = OperationStatus.Completed,
+                    Data = new UnityCompileDiagnoseData
+                    {
+                        ProjectPath = projectRoot,
+                        ModeUsed = "dotnet",
+                        HasErrors = hasErrors,
+                        ErrorCount = errorCount,
+                        WarningCount = warningCount,
+                        BuildCommandRan = commandDisplay,
+                        ExitCode = exitCode,
+                        Diagnostics = diagnostics,
+                        Summary = summary
+                    }
+                },
+                false);
+        }
+        finally
+        {
+            if (!string.IsNullOrWhiteSpace(tempTargetsPath))
+            {
+                try
+                {
+                    File.Delete(tempTargetsPath);
+                }
+                catch
+                {
+                    // ignore best-effort temp targets cleanup errors
                 }
             }
         }
-
-        var hasErrors = errorCount > 0 || exitCode != 0;
-        var summary = errorCount > 0
-            ? $"离线 dotnet build 检测到 {errorCount} 个编译错误、{warningCount} 个警告（退出码={exitCode}，返回 {diagnostics.Count} 条明细）。"
-            : exitCode == 0
-                ? $"离线 dotnet build 编译通过（警告={warningCount}）。"
-                : $"离线 dotnet build 退出码={exitCode}，未解析到标准 CS 诊断（警告={warningCount}）。";
-
-        return new SingleDotnetTargetOutcome(
-            new OperationResult<UnityCompileDiagnoseData>
-            {
-                Status = OperationStatus.Completed,
-                Data = new UnityCompileDiagnoseData
-                {
-                    ProjectPath = projectRoot,
-                    ModeUsed = "dotnet",
-                    HasErrors = hasErrors,
-                    ErrorCount = errorCount,
-                    WarningCount = warningCount,
-                    BuildCommandRan = commandDisplay,
-                    ExitCode = exitCode,
-                    Diagnostics = diagnostics,
-                    Summary = summary
-                }
-            },
-            false);
     }
 
     private sealed record DotnetRunOutcome(int ExitCode, string Stdout, string Stderr, OperationResult<UnityCompileDiagnoseData>? ErrorResult);
@@ -660,6 +742,7 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
         string projectRoot,
         string targetPath,
         int maxDiagnostics,
+        UntrackedAssetScriptsInfo untrackedInfo,
         CancellationToken cancellationToken)
     {
         var rootProjects = ResolveTargetCsprojs(projectRoot, targetPath);
@@ -712,6 +795,7 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
                     cscDllPath,
                     tempDir,
                     builtProjectOutputs,
+                    untrackedInfo,
                     maxDiagnostics,
                     cancellationToken).ConfigureAwait(false);
                 if (outcome is null)
@@ -784,6 +868,7 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
         string cscDllPath,
         string tempDir,
         Dictionary<string, string> builtProjectOutputs,
+        UntrackedAssetScriptsInfo untrackedInfo,
         int maxDiagnostics,
         CancellationToken cancellationToken)
     {
@@ -799,6 +884,21 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
 
         var csprojDir = Path.GetDirectoryName(csprojPath) ?? projectRoot;
         var compileFiles = ResolveCompileFiles(csproj, csprojDir, projectRoot);
+        var normalizedCsprojPath = Path.GetFullPath(csprojPath);
+        if (untrackedInfo.MappedByCsproj.TryGetValue(normalizedCsprojPath, out var injectedFiles) && injectedFiles.Count > 0)
+        {
+            var existingSet = new HashSet<string>(compileFiles, PathComparer);
+            foreach (var injected in injectedFiles)
+            {
+                if (existingSet.Add(injected))
+                {
+                    compileFiles.Add(injected);
+                }
+            }
+
+            compileFiles.Sort(PathComparer);
+        }
+
         if (compileFiles.Count == 0)
         {
             return null;
@@ -1176,6 +1276,397 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
         }
 
         return results;
+    }
+
+    private sealed record UntrackedAssetScriptsInfo(
+        List<string> AllUntrackedRelativePaths,
+        Dictionary<string, List<string>> MappedByCsproj,
+        List<string> UnmappedRelativePaths)
+    {
+        public static readonly UntrackedAssetScriptsInfo Empty = new(
+            new List<string>(),
+            new Dictionary<string, List<string>>(PathComparer),
+            new List<string>());
+
+        public int MappedCount => MappedByCsproj.Values.Sum(list => list.Count);
+    }
+
+    private static UntrackedAssetScriptsInfo DiscoverUntrackedAssetScripts(
+        string projectRoot,
+        IReadOnlyList<string> targetCsprojs)
+    {
+        if (targetCsprojs.Count == 0)
+        {
+            return UntrackedAssetScriptsInfo.Empty;
+        }
+
+        var assetsDir = Path.Combine(projectRoot, "Assets");
+        if (!Directory.Exists(assetsDir))
+        {
+            return UntrackedAssetScriptsInfo.Empty;
+        }
+
+        var fullAssetsDir = Path.GetFullPath(assetsDir);
+        var allCsprojs = new List<string>();
+        var seenCsprojs = new HashSet<string>(PathComparer);
+        foreach (var rootProj in targetCsprojs)
+        {
+            foreach (var p in ResolveProjectGraph(projectRoot, rootProj))
+            {
+                var fullProj = Path.GetFullPath(p);
+                if (seenCsprojs.Add(fullProj))
+                {
+                    allCsprojs.Add(fullProj);
+                }
+            }
+        }
+
+        if (allCsprojs.Count == 0)
+        {
+            return UntrackedAssetScriptsInfo.Empty;
+        }
+
+        var csprojByName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var trackedCs = new HashSet<string>(PathComparer);
+        foreach (var csprojPath in allCsprojs)
+        {
+            var projectName = Path.GetFileNameWithoutExtension(csprojPath);
+            if (!string.IsNullOrWhiteSpace(projectName))
+            {
+                csprojByName.TryAdd(projectName, csprojPath);
+            }
+
+            try
+            {
+                var doc = XDocument.Load(csprojPath);
+                var csprojDir = Path.GetDirectoryName(csprojPath) ?? projectRoot;
+                foreach (var compileFile in ResolveCompileFiles(doc, csprojDir, projectRoot))
+                {
+                    trackedCs.Add(Path.GetFullPath(compileFile));
+                }
+            }
+            catch
+            {
+                // Ignore malformed csproj while computing tracked scripts
+            }
+        }
+
+        var allUntrackedRelativePaths = new List<string>();
+        var mappedByCsproj = new Dictionary<string, List<string>>(PathComparer);
+        var unmappedRelativePaths = new List<string>();
+        var dirMarkerCache = new Dictionary<string, (bool FoundMarker, string? AssemblyName)>(PathComparer);
+
+        var dirStack = new Stack<string>();
+        dirStack.Push(fullAssetsDir);
+
+        while (dirStack.Count > 0)
+        {
+            var currentDir = dirStack.Pop();
+
+            IEnumerable<string> subDirs;
+            try
+            {
+                subDirs = Directory.EnumerateDirectories(currentDir, "*", SearchOption.TopDirectoryOnly);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                subDirs = Array.Empty<string>();
+            }
+
+            foreach (var subDir in subDirs)
+            {
+                var dirName = Path.GetFileName(subDir);
+                if (string.IsNullOrEmpty(dirName)
+                    || dirName.StartsWith('.')
+                    || dirName.EndsWith('~'))
+                {
+                    continue;
+                }
+
+                if (IsReparsePoint(subDir))
+                {
+                    continue;
+                }
+
+                dirStack.Push(subDir);
+            }
+
+            IEnumerable<string> csFiles;
+            try
+            {
+                csFiles = Directory.EnumerateFiles(currentDir, "*.cs", SearchOption.TopDirectoryOnly);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                continue;
+            }
+
+            foreach (var csFile in csFiles)
+            {
+                string fullCsPath;
+                try
+                {
+                    fullCsPath = Path.GetFullPath(csFile);
+                }
+                catch
+                {
+                    continue;
+                }
+
+                if (trackedCs.Contains(fullCsPath))
+                {
+                    continue;
+                }
+
+                var relPath = Path.GetRelativePath(projectRoot, fullCsPath).Replace('\\', '/');
+                allUntrackedRelativePaths.Add(relPath);
+
+                var owningAssembly = ResolveOwningAssemblyName(fullCsPath, fullAssetsDir, dirMarkerCache);
+                if (!string.IsNullOrWhiteSpace(owningAssembly)
+                    && csprojByName.TryGetValue(owningAssembly, out var matchedCsproj))
+                {
+                    if (!mappedByCsproj.TryGetValue(matchedCsproj, out var list))
+                    {
+                        list = new List<string>();
+                        mappedByCsproj[matchedCsproj] = list;
+                    }
+
+                    list.Add(fullCsPath);
+                }
+                else
+                {
+                    unmappedRelativePaths.Add(relPath);
+                }
+            }
+        }
+
+        allUntrackedRelativePaths.Sort(StringComparer.Ordinal);
+        unmappedRelativePaths.Sort(StringComparer.Ordinal);
+        foreach (var list in mappedByCsproj.Values)
+        {
+            list.Sort(PathComparer);
+        }
+
+        return new UntrackedAssetScriptsInfo(allUntrackedRelativePaths, mappedByCsproj, unmappedRelativePaths);
+    }
+
+    private static bool IsReparsePoint(string path)
+    {
+        try
+        {
+            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private static string? ResolveOwningAssemblyName(
+        string fullCsPath,
+        string fullAssetsDir,
+        Dictionary<string, (bool FoundMarker, string? AssemblyName)> dirMarkerCache)
+    {
+        var curDir = Path.GetDirectoryName(fullCsPath);
+        while (!string.IsNullOrWhiteSpace(curDir) && IsSameOrSubDirectory(curDir, fullAssetsDir))
+        {
+            var normalizedDir = Path.GetFullPath(curDir);
+            if (!dirMarkerCache.TryGetValue(normalizedDir, out var marker))
+            {
+                marker = FindDirectoryAssemblyMarker(normalizedDir);
+                dirMarkerCache[normalizedDir] = marker;
+            }
+
+            if (marker.FoundMarker)
+            {
+                return marker.AssemblyName;
+            }
+
+            if (string.Equals(
+                    normalizedDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                    fullAssetsDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                    PathComparison))
+            {
+                break;
+            }
+
+            curDir = Path.GetDirectoryName(normalizedDir);
+        }
+
+        var relFromAssets = Path.GetRelativePath(fullAssetsDir, fullCsPath).Replace('\\', '/');
+        var parts = relFromAssets.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var dirSegments = parts.Length > 1 ? parts[..^1] : Array.Empty<string>();
+
+        var hasEditor = dirSegments.Any(s => string.Equals(s, "Editor", StringComparison.OrdinalIgnoreCase));
+        var hasFirstPassSegment = dirSegments.Any(s =>
+            string.Equals(s, "Plugins", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(s, "Standard Assets", StringComparison.OrdinalIgnoreCase));
+        var underFirstPassRoot = dirSegments.Length > 0
+            && (string.Equals(dirSegments[0], "Plugins", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(dirSegments[0], "Standard Assets", StringComparison.OrdinalIgnoreCase));
+
+        if (hasEditor && hasFirstPassSegment)
+        {
+            return "Assembly-CSharp-Editor-firstpass";
+        }
+
+        if (hasEditor)
+        {
+            return "Assembly-CSharp-Editor";
+        }
+
+        if (underFirstPassRoot)
+        {
+            return "Assembly-CSharp-firstpass";
+        }
+
+        return "Assembly-CSharp";
+    }
+
+    private static (bool FoundMarker, string? AssemblyName) FindDirectoryAssemblyMarker(string directory)
+    {
+        try
+        {
+            var asmdef = Directory.EnumerateFiles(directory, "*.asmdef", SearchOption.TopDirectoryOnly)
+                .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+                .FirstOrDefault();
+            if (!string.IsNullOrWhiteSpace(asmdef))
+            {
+                var name = ReadJsonStringProperty(asmdef, "name");
+                if (string.IsNullOrWhiteSpace(name))
+                {
+                    name = Path.GetFileNameWithoutExtension(asmdef);
+                }
+
+                return (true, name);
+            }
+
+            var asmref = Directory.EnumerateFiles(directory, "*.asmref", SearchOption.TopDirectoryOnly)
+                .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+                .FirstOrDefault();
+            if (!string.IsNullOrWhiteSpace(asmref))
+            {
+                var reference = ReadJsonStringProperty(asmref, "reference");
+                if (!string.IsNullOrWhiteSpace(reference)
+                    && !reference.StartsWith("GUID:", StringComparison.OrdinalIgnoreCase))
+                {
+                    return (true, reference);
+                }
+
+                return (true, null);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+
+        return (false, null);
+    }
+
+    private static string? ReadJsonStringProperty(string filePath, string propertyName)
+    {
+        try
+        {
+            var json = File.ReadAllText(filePath);
+            using var doc = JsonDocument.Parse(
+                json,
+                new JsonDocumentOptions
+                {
+                    AllowTrailingCommas = true,
+                    CommentHandling = JsonCommentHandling.Skip
+                });
+            if (doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty(propertyName, out var prop)
+                && prop.ValueKind == JsonValueKind.String)
+            {
+                var value = prop.GetString()?.Trim();
+                return string.IsNullOrWhiteSpace(value) ? null : value;
+            }
+        }
+        catch
+        {
+        }
+
+        return null;
+    }
+
+    private static bool IsSameOrSubDirectory(string candidateDir, string rootDir)
+    {
+        var fullCandidate = Path.GetFullPath(candidateDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var fullRoot = Path.GetFullPath(rootDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (string.Equals(fullCandidate, fullRoot, PathComparison))
+        {
+            return true;
+        }
+
+        return fullCandidate.StartsWith(fullRoot + Path.DirectorySeparatorChar, PathComparison);
+    }
+
+    private static string BuildUntrackedTargetsXml(Dictionary<string, List<string>> mappedByCsproj)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("<Project>");
+        foreach (var (csprojPath, files) in mappedByCsproj.OrderBy(kv => kv.Key, PathComparer))
+        {
+            if (files.Count == 0)
+            {
+                continue;
+            }
+
+            var projectName = SecurityElement.Escape(Path.GetFileNameWithoutExtension(csprojPath));
+            sb.Append("  <ItemGroup Condition=\"'$(MSBuildProjectName)' == '")
+              .Append(projectName)
+              .AppendLine("'\">");
+            foreach (var file in files)
+            {
+                var escapedFile = SecurityElement.Escape(file);
+                sb.Append("    <Compile Include=\"")
+                  .Append(escapedFile)
+                  .AppendLine("\" />");
+            }
+
+            sb.AppendLine("  </ItemGroup>");
+        }
+
+        sb.AppendLine("</Project>");
+        return sb.ToString();
+    }
+
+    private static void ApplyUntrackedAssetScriptsMetadata(
+        OperationResult<UnityCompileDiagnoseData> result,
+        UntrackedAssetScriptsInfo untrackedInfo)
+    {
+        if (result.Status != OperationStatus.Completed
+            || result.Data is null
+            || untrackedInfo.AllUntrackedRelativePaths.Count == 0)
+        {
+            return;
+        }
+
+        result.Data.UntrackedAssetScripts = untrackedInfo.AllUntrackedRelativePaths
+            .Take(MaxUntrackedAssetScripts)
+            .ToList();
+
+        var mappedCount = untrackedInfo.MappedCount;
+        var unmappedCount = untrackedInfo.UnmappedRelativePaths.Count;
+
+        string note;
+        if (mappedCount > 0 && unmappedCount == 0)
+        {
+            note = $"（离线编译已临时注入 {mappedCount} 个未写入 .csproj 的新增 Assets 脚本；请稍后在 Unity Editor 中刷新工程文件）";
+        }
+        else if (mappedCount > 0 && unmappedCount > 0)
+        {
+            note = $"（离线编译已临时注入 {mappedCount} 个未写入 .csproj 的新增 Assets 脚本；请稍后在 Unity Editor 中刷新工程文件；另有 {unmappedCount} 个新增脚本因对应 .csproj 尚未由 Unity 生成而无法离线编入（可能导致 CS0246 假阴性））";
+        }
+        else
+        {
+            note = $"（检测到 {unmappedCount} 个新增脚本因对应 .csproj 尚未由 Unity 生成而无法离线编入（可能导致 CS0246 假阴性）；请稍后在 Unity Editor 中刷新工程文件）";
+        }
+
+        result.Data.Summary = string.IsNullOrEmpty(result.Data.Summary)
+            ? note
+            : result.Data.Summary + note;
     }
 
     private static string? FindDotnetSdkCscDll()

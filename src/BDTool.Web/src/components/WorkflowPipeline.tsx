@@ -1,10 +1,10 @@
 import { useRef, useState } from 'react'
 import {
-  AlertCircle, CheckCircle2, Clock, FileCode2, GitMerge, Loader2, RotateCcw,
-  ShieldCheck, XCircle,
+  Activity, AlertCircle, CheckCircle2, Clock, FileCode2, GitMerge, Loader2, PauseCircle, RotateCcw,
+  ShieldCheck, Square, Wrench, XCircle,
 } from 'lucide-react'
 import type {
-  WorkflowCatalogItem, WorkflowRun, WorkflowStepDiffResponse, WorkflowStepNode,
+  WorkflowCatalogItem, WorkflowRecentOperation, WorkflowRun, WorkflowStepDiffResponse, WorkflowStepNode,
 } from '../contracts/workflow'
 import { errorText } from '../lib/api'
 import type { Workbench } from '../store/workbenchStore'
@@ -78,87 +78,186 @@ function normalizeStepStatus(status: unknown): string {
   }
 }
 
-export function normalizeWorkflowRun(rawInput: unknown): WorkflowRun {
-  const raw = (rawInput && typeof rawInput === 'object' && 'run' in rawInput && (rawInput as { run?: unknown }).run && typeof (rawInput as { run?: unknown }).run === 'object')
-    ? (rawInput as { run: Record<string, unknown> }).run
-    : (rawInput as Record<string, unknown>)
+export function isWorkflowRunActive(status: WorkflowRun['status']): boolean {
+  return ['running', 'paused', 'waiting_gate', 'pending'].includes(normalizeRunStatus(status))
+}
 
-  const rawSteps = Array.isArray(raw?.steps) ? raw.steps : []
+export function normalizeWorkflowRun(rawInput: unknown): WorkflowRun {
+  const container = (rawInput && typeof rawInput === 'object') ? (rawInput as Record<string, unknown>) : {}
+  const unwrapped = (container.run && typeof container.run === 'object')
+    ? (container.run as Record<string, unknown>)
+    : (container.Run && typeof container.Run === 'object')
+      ? (container.Run as Record<string, unknown>)
+      : container
+  const raw = unwrapped
+
+  const rawSteps = Array.isArray(raw?.steps)
+    ? raw.steps
+    : Array.isArray(raw?.Steps)
+      ? raw.Steps
+      : []
   const steps: WorkflowStepNode[] = rawSteps
     .filter((s): s is Record<string, unknown> => !!s && typeof s === 'object')
     .map((s, index) => {
-      const rawStatus = s.status
+      const rawStatus = s.status ?? s.Status
       const normalizedStatus = normalizeStepStatus(rawStatus)
-      const kind = typeof (s.kind ?? s.stepType) === 'string' ? String(s.kind ?? s.stepType) : undefined
+      const kind = typeof (s.kind ?? s.Kind ?? s.stepType ?? s.StepType) === 'string'
+        ? String(s.kind ?? s.Kind ?? s.stepType ?? s.StepType)
+        : undefined
       const checkpoint = (s.latestCheckpoint && typeof s.latestCheckpoint === 'object')
         ? (s.latestCheckpoint as Record<string, unknown>)
-        : undefined
-      const attempts = Array.isArray(s.attempts) ? (s.attempts as Array<Record<string, unknown>>) : []
+        : (s.LatestCheckpoint && typeof s.LatestCheckpoint === 'object')
+          ? (s.LatestCheckpoint as Record<string, unknown>)
+          : undefined
+      const attempts = Array.isArray(s.attempts)
+        ? (s.attempts as Array<Record<string, unknown>>)
+        : Array.isArray(s.Attempts)
+          ? (s.Attempts as Array<Record<string, unknown>>)
+          : []
       const lastAttempt = attempts.length > 0 ? attempts[attempts.length - 1] : undefined
 
       const rawChangedFiles = Array.isArray(s.changedFiles)
         ? s.changedFiles
-        : Array.isArray(checkpoint?.changedFiles)
-          ? checkpoint.changedFiles
-          : undefined
+        : Array.isArray(s.ChangedFiles)
+          ? s.ChangedFiles
+          : Array.isArray(checkpoint?.changedFiles)
+            ? checkpoint.changedFiles
+            : Array.isArray(checkpoint?.ChangedFiles)
+              ? checkpoint.ChangedFiles
+              : undefined
       const changedFiles = rawChangedFiles?.map((item) =>
-        typeof item === 'string' ? item : String((item as Record<string, unknown>)?.path ?? ''),
+        typeof item === 'string'
+          ? item
+          : String((item as Record<string, unknown>)?.path ?? (item as Record<string, unknown>)?.Path ?? ''),
       ).filter(Boolean)
+
+      const rawModifiedFiles = Array.isArray(s.modifiedFiles)
+        ? s.modifiedFiles
+        : Array.isArray(s.ModifiedFiles)
+          ? s.ModifiedFiles
+          : undefined
+      const modifiedFiles = rawModifiedFiles
+        ?.map((item) =>
+          typeof item === 'string'
+            ? item
+            : String((item as Record<string, unknown>)?.path ?? (item as Record<string, unknown>)?.Path ?? ''),
+        )
+        .filter(Boolean)
+
+      const rawRecentOperations = Array.isArray(s.recentOperations)
+        ? s.recentOperations
+        : Array.isArray(s.RecentOperations)
+          ? s.RecentOperations
+          : undefined
+      const recentOperations: WorkflowRecentOperation[] | undefined = rawRecentOperations
+        ?.filter((op): op is Record<string, unknown> => !!op && typeof op === 'object')
+        .map((op) => {
+          const duration = op.durationMs ?? op.DurationMs
+          return {
+            toolName: String(op.toolName ?? op.ToolName ?? ''),
+            status: String(op.status ?? op.Status ?? ''),
+            timestampUtc: String(op.timestampUtc ?? op.TimestampUtc ?? ''),
+            durationMs: typeof duration === 'number' && Number.isFinite(duration)
+              ? duration
+              : (duration === null ? null : undefined),
+          }
+        })
+        .filter((op) => !!op.toolName)
+
+      const rawToolCallCount = s.toolCallCount ?? s.ToolCallCount
+      const toolCallCount = typeof rawToolCallCount === 'number' && Number.isFinite(rawToolCallCount)
+        ? rawToolCallCount
+        : undefined
 
       const rawChecks = Array.isArray(checkpoint?.gateChecks)
         ? checkpoint.gateChecks
-        : undefined
-      const derivedGate = s.gate ?? (rawChecks
+        : Array.isArray(checkpoint?.GateChecks)
+          ? checkpoint.GateChecks
+          : undefined
+      const derivedGate = (s.gate ?? s.Gate) ?? (rawChecks
         ? {
             status: checkpoint?.gatePassed === true ? 'passed' : checkpoint?.gatePassed === false ? 'failed' : (normalizedStatus === 'waiting_gate' ? 'waiting' : 'pending'),
             checks: rawChecks.map((c) => {
               const chk = c as Record<string, unknown>
               return {
-                name: String(chk.name ?? ''),
-                passed: typeof chk.passed === 'boolean' ? chk.passed : undefined,
-                detail: typeof (chk.detail ?? chk.message) === 'string' ? String(chk.detail ?? chk.message) : undefined,
+                name: String(chk.name ?? chk.Name ?? ''),
+                passed: typeof (chk.passed ?? chk.Passed) === 'boolean' ? Boolean(chk.passed ?? chk.Passed) : undefined,
+                detail: typeof (chk.detail ?? chk.Detail ?? chk.message ?? chk.Message) === 'string'
+                  ? String(chk.detail ?? chk.Detail ?? chk.message ?? chk.Message)
+                  : undefined,
               }
             }),
             requiresApproval: normalizedStatus === 'waiting_gate',
           }
         : undefined)
 
+      const stepId = String(s.stepId ?? s.StepId ?? '')
+      const titleVal = typeof (s.title ?? s.Title) === 'string' ? String(s.title ?? s.Title) : undefined
+      const nameVal = String(s.name ?? s.Name ?? titleVal ?? stepId)
+      const orderVal = s.order ?? s.Order
+
       return {
         ...(s as unknown as WorkflowStepNode),
-        stepId: String(s.stepId ?? ''),
-        name: String(s.name ?? s.title ?? s.stepId ?? ''),
+        stepId,
+        name: nameVal,
+        title: titleVal ?? nameVal,
         kind,
-        order: typeof s.order === 'number' ? s.order : index,
+        order: typeof orderVal === 'number' ? orderVal : index,
         status: normalizedStatus,
-        role: typeof (s.role ?? s.rolePresetId) === 'string' ? String(s.role ?? s.rolePresetId) : undefined,
-        seatId: (s.seatId ?? s.assignedSeatId ?? null) as string | null,
-        attemptId: (s.attemptId ?? s.activeAttemptId ?? null) as string | null,
-        branchName: (s.branchName ?? s.worktreeBranch ?? null) as string | null,
-        summary: (s.summary ?? lastAttempt?.summary ?? s.lastFeedback ?? null) as string | null,
-        error: (s.error ?? lastAttempt?.errorMessage ?? null) as string | null,
+        role: typeof (s.role ?? s.Role ?? s.rolePresetId ?? s.RolePresetId) === 'string'
+          ? String(s.role ?? s.Role ?? s.rolePresetId ?? s.RolePresetId)
+          : undefined,
+        seatId: (s.seatId ?? s.SeatId ?? s.assignedSeatId ?? s.AssignedSeatId ?? null) as string | null,
+        attemptId: (s.attemptId ?? s.AttemptId ?? s.activeAttemptId ?? s.ActiveAttemptId ?? null) as string | null,
+        worktreePath: (s.worktreePath ?? s.WorktreePath ?? null) as string | null,
+        branchName: (s.branchName ?? s.BranchName ?? s.worktreeBranch ?? s.WorktreeBranch ?? null) as string | null,
+        summary: (s.summary ?? s.Summary ?? lastAttempt?.summary ?? lastAttempt?.Summary ?? s.lastFeedback ?? s.LastFeedback ?? null) as string | null,
+        error: (s.error ?? s.Error ?? lastAttempt?.errorMessage ?? lastAttempt?.ErrorMessage ?? null) as string | null,
         gate: derivedGate as WorkflowStepNode['gate'],
+        gateSummary: (s.gateSummary ?? s.GateSummary ?? null) as string | null,
         changedFiles: changedFiles ?? null,
-        diff: (s.diff ?? checkpoint?.diffText ?? null) as string | null,
-        canRetry: typeof s.canRetry === 'boolean' ? s.canRetry : ['failed', 'blocked'].includes(normalizedStatus),
-        canApprove: typeof s.canApprove === 'boolean'
-          ? s.canApprove
+        diff: (s.diff ?? s.Diff ?? checkpoint?.diffText ?? checkpoint?.DiffText ?? null) as string | null,
+        canRetry: typeof (s.canRetry ?? s.CanRetry) === 'boolean'
+          ? Boolean(s.canRetry ?? s.CanRetry)
+          : ['failed', 'blocked'].includes(normalizedStatus),
+        canApprove: typeof (s.canApprove ?? s.CanApprove) === 'boolean'
+          ? Boolean(s.canApprove ?? s.CanApprove)
           : (normalizedStatus === 'waiting_gate' || (kind === 'approve' && normalizedStatus === 'blocked')),
-        canMerge: typeof s.canMerge === 'boolean'
-          ? s.canMerge
+        canMerge: typeof (s.canMerge ?? s.CanMerge) === 'boolean'
+          ? Boolean(s.canMerge ?? s.CanMerge)
           : (kind === 'merge' && ['waiting_gate', 'blocked'].includes(normalizedStatus)),
-        startedAt: (s.startedAt ?? s.startedAtUtc ?? null) as string | null,
-        completedAt: (s.completedAt ?? s.completedAtUtc ?? null) as string | null,
+        startedAt: (s.startedAt ?? s.StartedAt ?? s.startedAtUtc ?? s.StartedAtUtc ?? null) as string | null,
+        completedAt: (s.completedAt ?? s.CompletedAt ?? s.completedAtUtc ?? s.CompletedAtUtc ?? null) as string | null,
+        updatedAt: (s.updatedAt ?? s.UpdatedAt ?? s.updatedAtUtc ?? s.UpdatedAtUtc ?? null) as string | null,
+        lastActivityAtUtc: (s.lastActivityAtUtc ?? s.LastActivityAtUtc ?? null) as string | null,
+        currentAction: (s.currentAction ?? s.CurrentAction ?? null) as string | null,
+        lastToolCall: (s.lastToolCall ?? s.LastToolCall ?? null) as string | null,
+        toolCallCount,
+        recentOperations,
+        modifiedFiles,
       }
     })
 
+  const createdAt = (raw?.createdAt ?? raw?.CreatedAt ?? raw?.createdAtUtc ?? raw?.CreatedAtUtc) as string | undefined
+  const updatedAt = (raw?.updatedAt ?? raw?.UpdatedAt ?? raw?.updatedAtUtc ?? raw?.UpdatedAtUtc) as string | undefined
+
   return {
     ...(raw as unknown as WorkflowRun),
-    runId: String(raw?.runId ?? ''),
-    workflowId: String(raw?.workflowId ?? ''),
-    status: normalizeRunStatus(raw?.status),
+    runId: String(raw?.runId ?? raw?.RunId ?? ''),
+    workflowId: String(raw?.workflowId ?? raw?.WorkflowId ?? ''),
+    workflowName: (raw?.workflowName ?? raw?.WorkflowName) as string | undefined,
+    workspaceId: (raw?.workspaceId ?? raw?.WorkspaceId ?? null) as string | null,
+    seatId: (raw?.seatId ?? raw?.SeatId ?? null) as string | null,
+    groupId: (raw?.groupId ?? raw?.GroupId ?? null) as string | null,
+    objective: (raw?.objective ?? raw?.Objective) as string | undefined,
+    status: normalizeRunStatus(raw?.status ?? raw?.Status),
+    currentStepId: (raw?.currentStepId ?? raw?.CurrentStepId ?? null) as string | null,
+    worktreePath: (raw?.worktreePath ?? raw?.WorktreePath ?? null) as string | null,
     steps,
-    createdAt: (raw?.createdAt ?? raw?.createdAtUtc) as string | undefined,
-    updatedAt: (raw?.updatedAt ?? raw?.updatedAtUtc) as string | undefined,
+    createdAt,
+    updatedAt,
+    createdAtUtc: (raw?.createdAtUtc ?? raw?.CreatedAtUtc ?? createdAt) as string | undefined,
+    updatedAtUtc: (raw?.updatedAtUtc ?? raw?.UpdatedAtUtc ?? updatedAt) as string | undefined,
   }
 }
 
@@ -355,12 +454,30 @@ export function WorkflowPipeline({
     }, `已提交合入「${step.name}」`)
   }
 
-  function handleCancelRun() {
-    if (typeof workbench.api?.cancelWorkflow !== 'function') return
-    void runStepMutation(`cancel:${run.runId}`, () => workbench.api.cancelWorkflow(run.runId), '已取消工作流')
+  function handleHandoffRun() {
+    const fn = typeof workbench.handoffWorkflow === 'function'
+      ? () => workbench.handoffWorkflow(run.runId)
+      : typeof workbench.api?.handoffWorkflow === 'function'
+        ? () => workbench.api.handoffWorkflow(run.runId)
+        : undefined
+    if (!fn) return
+    void runStepMutation(`handoff:${run.runId}`, fn, '已暂停并交回主对话接管')
   }
 
-  const canCancelRun = !['completed', 'cancelled', 'failed'].includes(run.status)
+  function handleCancelRun() {
+    const fn = typeof workbench.cancelWorkflow === 'function'
+      ? () => workbench.cancelWorkflow(run.runId)
+      : typeof workbench.api?.cancelWorkflow === 'function'
+        ? () => workbench.api.cancelWorkflow(run.runId)
+        : undefined
+    if (!fn) return
+    void runStepMutation(`cancel:${run.runId}`, fn, '已停止工作流')
+  }
+
+  const canCancelRun = isWorkflowRunActive(run.status)
+  const canHandoffRun = run.status === 'running'
+  const hasHandoffHandler = typeof workbench.handoffWorkflow === 'function' || typeof workbench.api?.handoffWorkflow === 'function'
+  const hasCancelHandler = typeof workbench.cancelWorkflow === 'function' || typeof workbench.api?.cancelWorkflow === 'function'
 
   return (
     <div className={`workflow-pipeline-card ${compact ? 'is-compact' : ''}`} data-run-id={run.runId}>
@@ -377,16 +494,30 @@ export function WorkflowPipeline({
         {!compact && run.objective && (
           <p className="workflow-pipeline-objective">{run.objective}</p>
         )}
-        {!compact && canCancelRun && (
+        {canCancelRun && (hasHandoffHandler || hasCancelHandler) && (
           <div className="workflow-pipeline-head-actions">
-            <button
-              type="button"
-              className="text-button"
-              disabled={!!busyAction}
-              onClick={handleCancelRun}
-            >
-              取消工作流
-            </button>
+            {canHandoffRun && hasHandoffHandler && (
+              <button
+                type="button"
+                className="secondary-button workflow-head-btn"
+                disabled={!!busyAction}
+                onClick={handleHandoffRun}
+              >
+                <PauseCircle size={12} aria-hidden="true" />
+                {busyAction === `handoff:${run.runId}` ? '交回中…' : '暂停交回'}
+              </button>
+            )}
+            {hasCancelHandler && (
+              <button
+                type="button"
+                className="text-button workflow-head-stop-btn"
+                disabled={!!busyAction}
+                onClick={handleCancelRun}
+              >
+                <Square size={11} aria-hidden="true" />
+                {busyAction === `cancel:${run.runId}` ? '停止中…' : '停止工作流'}
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -432,6 +563,54 @@ export function WorkflowPipeline({
               Worktree: {selectedStep.worktreePath}
             </p>
           )}
+          {(selectedStep.currentAction ||
+            selectedStep.lastToolCall ||
+            (selectedStep.toolCallCount ?? 0) > 0 ||
+            !!selectedStep.modifiedFiles?.length ||
+            !!selectedStep.recentOperations?.length) && (
+            <div className="workflow-step-telemetry" aria-label="步骤实时遥测">
+              {selectedStep.currentAction && (
+                <p className="workflow-telemetry-action">
+                  <Activity size={12} aria-hidden="true" />
+                  <span>{selectedStep.currentAction}</span>
+                </p>
+              )}
+              {(selectedStep.lastToolCall || (selectedStep.toolCallCount ?? 0) > 0) && (
+                <div className="workflow-telemetry-meta">
+                  {selectedStep.lastToolCall && (
+                    <span className="worker-ext-tag">
+                      <Wrench size={11} aria-hidden="true" />
+                      最近工具: {selectedStep.lastToolCall}
+                    </span>
+                  )}
+                  {(selectedStep.toolCallCount ?? 0) > 0 && (
+                    <span className="worker-ext-tag">{selectedStep.toolCallCount} 次调用</span>
+                  )}
+                </div>
+              )}
+              {!!selectedStep.modifiedFiles?.length && (
+                <div className="formation-trace-paths" aria-label="实时修改文件">
+                  {selectedStep.modifiedFiles.map((file) => (
+                    <code key={file} className="lease-chip">{file}</code>
+                  ))}
+                </div>
+              )}
+              {!!selectedStep.recentOperations?.length && (
+                <details className="workflow-telemetry-ops" open={!compact && selectedStep.status === 'running'}>
+                  <summary>最近操作 ({selectedStep.recentOperations.length})</summary>
+                  <ul className="workflow-telemetry-ops-list">
+                    {selectedStep.recentOperations.slice(-6).reverse().map((op, idx) => (
+                      <li key={`${op.toolName}:${op.timestampUtc}:${idx}`}>
+                        <span className="mono">{op.toolName}</span>
+                        <span className={`workflow-op-status status-${op.status.toLowerCase()}`}>{op.status}</span>
+                        {typeof op.durationMs === 'number' && <small>{op.durationMs}ms</small>}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+            </div>
+          )}
           {selectedStep.summary && <p className="workflow-step-summary">{selectedStep.summary}</p>}
           {selectedStep.error && <p className="workflow-step-error">{selectedStep.error}</p>}
 
@@ -463,13 +642,17 @@ export function WorkflowPipeline({
             </div>
           )}
 
-          {!!selectedStep.changedFiles?.length && (
-            <div className="formation-trace-paths">
-              {selectedStep.changedFiles.map((file) => (
-                <code key={file} className="lease-chip">{file}</code>
-              ))}
-            </div>
-          )}
+          {(() => {
+            const modifiedSet = new Set(selectedStep.modifiedFiles ?? [])
+            const extraChanged = (selectedStep.changedFiles ?? []).filter((file) => !modifiedSet.has(file))
+            return !!extraChanged.length && (
+              <div className="formation-trace-paths">
+                {extraChanged.map((file) => (
+                  <code key={file} className="lease-chip">{file}</code>
+                ))}
+              </div>
+            )
+          })()}
 
           <div className="workflow-step-actions">
             <button

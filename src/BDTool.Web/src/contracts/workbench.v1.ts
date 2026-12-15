@@ -1,3 +1,5 @@
+import type { WorkflowRun } from "./workflow";
+
 export const WORKBENCH_PROTOCOL_VERSION = "1" as const;
 export const WORKBENCH_TOKEN_HEADER = "X-Workbench-Token" as const;
 
@@ -228,6 +230,7 @@ export interface WorkbenchProviderCapabilities {
   supportsImages: boolean;
   supportsPermissionMode: boolean;
   supportsSteer: boolean;
+  steerMode?: "native" | "interrupt" | "none";
   supportsNativeCompaction?: boolean;
   permissionModeDescriptions?: Partial<Record<WorkbenchPermissionMode, string>>;
 }
@@ -1043,6 +1046,7 @@ export interface WorkbenchSendMessageRequest {
 export interface WorkbenchSendMessageResponse {
   receipt: WorkbenchCommandReceipt;
   seat: WorkbenchSeatSession;
+  mode?: "mid_turn_steer" | "interrupt_steer";
 }
 
 export interface WorkbenchSteerRequest {
@@ -1051,6 +1055,7 @@ export interface WorkbenchSteerRequest {
   prompt?: string;
   attachmentIds?: string[];
   contextIds?: string[];
+  forceInterrupt?: boolean;
 }
 
 export type WorkbenchSteerResponse = WorkbenchSendMessageResponse;
@@ -1123,5 +1128,6 @@ export type WorkbenchServerWsMessage =
   | { type: "unity.status.updated"; workspaceId?: string; status?: unknown }
   | { type: "unity.console.updated"; workspaceId?: string; console?: unknown }
   | { type: "formation.proposed"; seatId?: string; proposal?: WorkbenchFormationProposal }
+  | { type: "workflow.updated"; payload?: { run?: WorkflowRun | unknown }; run?: WorkflowRun | unknown }
   | { type: "pong"; ts: number }
   | { type: "error"; code: string; message: string };

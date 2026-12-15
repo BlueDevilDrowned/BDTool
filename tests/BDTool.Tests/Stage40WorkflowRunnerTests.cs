@@ -667,7 +667,7 @@ public sealed class Stage40WorkflowRunnerTests : IDisposable
 
         // GET /api/v1/workflows/catalog
         var catalog = await wfHttp.GetFromJsonAsync<JsonElement>("/api/v1/workflows/catalog");
-        Assert.Equal(4, catalog.GetProperty("workflows").GetArrayLength());
+        Assert.Equal(5, catalog.GetProperty("workflows").GetArrayLength());
 
         // POST /api/v1/workflows (hits 502 on Execute -> Failed with 3-layer diagnostics on StepCheckpoint)
         using var createRes = await wfHttp.PostAsJsonAsync("/api/v1/workflows", new
@@ -698,7 +698,7 @@ public sealed class Stage40WorkflowRunnerTests : IDisposable
         var pluginRunJson = await pluginHttp.GetFromJsonAsync<JsonElement>($"/api/v1/plugins/{WorkflowPlugin.PluginId}/workflows/{runId}");
         Assert.Equal(runId, pluginRunJson.GetProperty("run").GetProperty("runId").GetString());
         var directCatalogJson = await pluginHttp.GetFromJsonAsync<JsonElement>("/api/v1/workflows/catalog");
-        Assert.Equal(4, directCatalogJson.GetProperty("workflows").GetArrayLength());
+        Assert.Equal(5, directCatalogJson.GetProperty("workflows").GetArrayLength());
         var directRunJson = await pluginHttp.GetFromJsonAsync<JsonElement>($"/api/v1/workflows/{runId}");
         Assert.Equal(runId, directRunJson.GetProperty("run").GetProperty("runId").GetString());
         using var putSiRes = await pluginHttp.PutAsJsonAsync($"/api/v1/workspaces/{wsId}/server-instructions", new { content = "# Stage 40 Team Rule" });

@@ -192,10 +192,12 @@ function WorkerPanel({ workbench, seatId, online, open, onOpenChange, openHistor
   const rootRef = useRef<HTMLDivElement>(null)
   const id = useId()
 
-  const { items, seats, workspaces } = useStore(workbench.store, useShallow(state => ({
+  const { items, seats, workspaces, workflowRunsById, workflowRevision } = useStore(workbench.store, useShallow(state => ({
     items: state.transcripts[seatId]?.items,
     seats: state.seats,
     workspaces: state.workspaces,
+    workflowRunsById: state.workflowRunsById,
+    workflowRevision: state.workflowRevision ?? 0,
   })))
   const currentSeat = seats.find(s => s.id === seatId)
   const workspace = workspaces.find(w => w.id === currentSeat?.workspaceId)
@@ -268,7 +270,24 @@ function WorkerPanel({ workbench, seatId, online, open, onOpenChange, openHistor
     const action = terminalFollowUp(card)
     return action ? [{ card, action }] : []
   })
-  const activeWorkflow = workflowRuns.find(run => !['completed', 'cancelled'].includes(run.status)) ?? workflowRuns[0]
+  const mergedWorkflowRuns = useMemo(() => {
+    const byId = new Map<string, WorkflowRun>()
+    for (const run of workflowRuns) {
+      if (run?.runId) byId.set(run.runId, run)
+    }
+    for (const run of Object.values(workflowRunsById ?? {})) {
+      if (!run?.runId) continue
+      if (run.seatId && run.seatId !== seatId) continue
+      if (!run.seatId && currentSeat?.workspaceId && run.workspaceId && run.workspaceId !== currentSeat.workspaceId) continue
+      const existing = byId.get(run.runId)
+      if (!existing || workflowRecencyMs(run) >= workflowRecencyMs(existing)) {
+        byId.set(run.runId, run)
+      }
+    }
+    return [...byId.values()].sort((a, b) => workflowRecencyMs(b) - workflowRecencyMs(a))
+  }, [workflowRuns, workflowRunsById, workflowRevision, seatId, currentSeat?.workspaceId])
+
+  const activeWorkflow = mergedWorkflowRuns.find(run => !['completed', 'cancelled'].includes(run.status)) ?? mergedWorkflowRuns[0]
   const workflowSteps = orderedWorkflowSteps(activeWorkflow?.steps)
   const workflowCompletedCount = workflowSteps.filter(step => step.status === 'completed').length
   const workflowActiveCount = workflowSteps.filter(step => ['running', 'waiting_gate', 'blocked', 'failed'].includes(step.status)).length
@@ -513,7 +532,9 @@ function WorkerPanel({ workbench, seatId, online, open, onOpenChange, openHistor
                       compact
                       onUpdated={(updated) => {
                         if (updated) {
-                          setWorkflowRuns(prev => prev.map(r => r.runId === updated.runId ? updated : r))
+                          setWorkflowRuns(prev => prev.some(r => r.runId === updated.runId)
+                            ? prev.map(r => r.runId === updated.runId ? updated : r)
+                            : [updated, ...prev])
                         } else {
                           setRevision(value => value + 1)
                         }

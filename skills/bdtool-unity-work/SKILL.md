@@ -21,9 +21,9 @@ description: 用于用户明确要求通过 BDTool 检查或修改 Unity 项目�
    - 若通过 `subagent__dispatch` 派发带 `taskCard` 的受限子代理，其沙盒仅开放精确 `writeScope` 的 **`workspace.apply`**（不开放 `workspace.patch-batch`）。
    - 若存在活跃编队，`holderId` 取自 `recommendedHolders`；漏配 `writePaths` 时使用 `formation.seat-update` / `formation.task-update` 增量扩权。
    - Unity 场景/组件/资产编辑由协调者或单一验证席位串行使用对应 `unity.*` / `workflow.*`（写前先做 `dryRun: true` 与 `git.checkpoint`）。
-3. **编译与真实验证（`workflow.*` 单步闭环 vs `workflow__*` 多步骤状态机）**：
-   - 单步代码修改闭环优先调用 **`workflow.verify-code-change`**（`{"clearConsole":true,"runTests":true,"testMode":"EditMode","diagnoseOnFailure":true}`），把 `console-clear` → `script.recompile` → 失败诊断 → `tests.run` 压缩为 1 次调用；必要时再调用 `unity.screenshot.capture` / `unity.runtime.interact` / `workflow.validate-build`。
-   - 多步骤长周期编排（`plan → execute → gate → review → approve`）使用 **`workflow__start` + `workflow__wait` + `workflow__status(compact: true)`**（状态落盘于 `.bdtool/state/workflows/`，通道断开时只读查询可离线降级回读）。
+3. **编译与真实验证（主 AI 迭代闭环 + `subagent__dispatch` vs `workflow__*` 多步骤状态机）**：
+   - **默认范式（主 AI 主导迭代）**：交互式/重上下文任务（含性能调优、场景排查、反复编辑-编译-压测）默认由主对话 AI 直接使用 **`workspace.patch-batch`** 与单步闭环 **`workflow.verify-code-change`**（`{"clearConsole":true,"runTests":true,"testMode":"EditMode","diagnoseOnFailure":true}`），把 `console-clear` → `script.recompile` → 失败诊断 → `tests.run` 压缩为 1 次调用；必要时补充 `unity.screenshot.capture` / `unity.runtime.interact` / `workflow.validate-build`，并按需用 **`subagent__dispatch`** 做并行只读探查或独立审查。
+   - **显式多步骤确定性流水线（`workflow__*`）**：仅在需要完整状态机（`execute-gate-review` / `plan-execute-gate-review` / `unity-safe-change` / `parallel-code-worktree`）时使用 **`workflow__start`**；**已有明确方案时优先选 `execute-gate-review`** 跳过重复规划，等待后台运行使用 **`workflow__wait(..., notifyOnCompletion: true)`** 代替高频轮询 `workflow__status(compact: true)`，需要中途无损切回主对话接管时调用 **`workflow__handoff`**（状态落盘于 `.bdtool/state/workflows/`，通道断开时只读查询可离线降级回读）。
 4. **断点续接与审查交付**：
    - 长任务跨轮中断前使用 **`formation.task-progress`** 记录检查点（下一轮先调用 `formation.status` 查看 `checkpoints[]` 与 `workspaceDirtySummary` 无损续接；编队超时可用 `formation.renew` 续期）。
    - 交付时汇总 `git.diff` + `Activity` / `Proof` / `activityIds` / `testJobIds` / `artifactPaths` → `formation.task-review`。

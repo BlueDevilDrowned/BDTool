@@ -8669,6 +8669,12 @@
               "diagnostics": {
                 "type": "array"
               },
+              "untrackedAssetScripts": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
               "summary": {
                 "type": "string"
               }

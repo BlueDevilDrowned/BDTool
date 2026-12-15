@@ -234,6 +234,29 @@ public sealed class McpToolOutputSchemaConformanceTests : IDisposable
             }
         });
         Assert.Empty(ValidateAgainstSchema(tools["project.console-status"].OutputSchema!.Value, nonNullConsole, "$"));
+
+        // Also validate unity.compile.diagnose with empty and non-empty UntrackedAssetScripts
+        foreach (var untracked in new[] { new List<string>(), new List<string> { "Assets/Scripts/MotorSettingsAsset.cs", "Assets/MyNewAsm/Foo.cs" } })
+        {
+            var diagnosePayload = OperationResultJsonSerializer.SerializeToElement(new OperationResult<UnityCompileDiagnoseData>
+            {
+                Status = OperationStatus.Completed,
+                Data = new UnityCompileDiagnoseData
+                {
+                    ProjectPath = _rootDir,
+                    ModeUsed = "dotnet",
+                    HasErrors = false,
+                    ErrorCount = 0,
+                    WarningCount = 0,
+                    BuildCommandRan = "dotnet build Assembly-CSharp.csproj --no-restore --nologo -v q",
+                    ExitCode = 0,
+                    Diagnostics = [],
+                    UntrackedAssetScripts = untracked,
+                    Summary = "离线 dotnet build 编译通过（警告=0）。"
+                }
+            });
+            Assert.Empty(ValidateAgainstSchema(tools["unity.compile.diagnose"].OutputSchema!.Value, diagnosePayload, "$"));
+        }
     }
 
     [Fact]

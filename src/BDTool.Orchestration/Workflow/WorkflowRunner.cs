@@ -22,6 +22,10 @@ namespace BDTool.Orchestration.Workflow;
 public sealed class WorkflowRunner
 {
     public const int StrictMaxFanOutDepth = 1;
+    private static readonly StringComparer PathComparer =
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+    private static readonly StringComparison PathComparison =
+        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
     private readonly FileWorkflowStore _store;
     private readonly WorkflowWorktreeManager _worktrees;
@@ -30,6 +34,7 @@ public sealed class WorkflowRunner
     private readonly IEditorWriteMutex _editorWriteMutex;
     private readonly Func<string, IReadOnlyList<WorkflowSeatCandidate>>? _seatProvider;
     private readonly Action<string, object>? _eventPublisher;
+    private readonly Action<WorkflowRun>? _runUpdatedCallback;
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _runGates = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _activeRunTokens = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, RunSignal> _runSignals = new(StringComparer.Ordinal);
@@ -43,7 +48,8 @@ public sealed class WorkflowRunner
         IWorkflowGateEvaluator? gateEvaluator = null,
         IEditorWriteMutex? editorWriteMutex = null,
         Func<string, IReadOnlyList<WorkflowSeatCandidate>>? seatProvider = null,
-        Action<string, object>? eventPublisher = null)
+        Action<string, object>? eventPublisher = null,
+        Action<WorkflowRun>? runUpdatedCallback = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _worktrees = worktrees ?? throw new ArgumentNullException(nameof(worktrees));
@@ -52,6 +58,7 @@ public sealed class WorkflowRunner
         _editorWriteMutex = editorWriteMutex ?? new FileEditorWriteMutex();
         _seatProvider = seatProvider;
         _eventPublisher = eventPublisher;
+        _runUpdatedCallback = runUpdatedCallback;
     }
 
     public IReadOnlyList<WorkflowDefinition> ListCatalog() => WorkflowCatalog.ListAll();
@@ -236,7 +243,7 @@ public sealed class WorkflowRunner
         }
     }
 
-    private static bool IsWaitConditionMet(WorkflowRun run, string? waitForStepId, out bool stepNotFound)
+    internal static bool IsWaitConditionMet(WorkflowRun run, string? waitForStepId, out bool stepNotFound)
     {
         stepNotFound = false;
         if (!string.IsNullOrWhiteSpace(waitForStepId))
@@ -869,6 +876,175 @@ public sealed class WorkflowRunner
         }
     }
 
+    /// <summary>
+    /// 无损暂停并交还主对话接管：取消运行中的步骤 CTS 并等待最多 2000ms，
+    /// 将工作流与运行中步骤状态平滑转为 PausedForHuman（不清理 Worktree、不丢弃检查点与进度），
+    /// 并返回结构化交接包（已改文件、最近工具操作、上游总结、局部输出）。
+    /// </summary>
+    public async Task<WorkflowHandoffResult> HandoffRunAsync(
+        string runId,
+        string? reason = null,
+        CancellationToken cancellationToken = default)
+    {
+        await EnsureRecoveredAsync(cancellationToken).ConfigureAwait(false);
+        if (_activeRunTokens.TryGetValue(runId, out var runningCts))
+        {
+            try { runningCts.Cancel(); } catch { }
+        }
+
+        var gate = _runGates.GetOrAdd(runId, static _ => new SemaphoreSlim(1, 1));
+        var gateAcquired = false;
+        using (var gateTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+        {
+            gateTimeoutCts.CancelAfter(TimeSpan.FromMilliseconds(2000));
+            try
+            {
+                await gate.WaitAsync(gateTimeoutCts.Token).ConfigureAwait(false);
+                gateAcquired = true;
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                if (_activeRunTokens.TryGetValue(runId, out var stuckCts))
+                {
+                    try { stuckCts.Cancel(); } catch { }
+                }
+            }
+        }
+
+        try
+        {
+            var run = await _store.GetAsync(runId, cancellationToken).ConfigureAwait(false)
+                ?? throw new KeyNotFoundException($"工作流运行实例不存在：{runId}");
+
+            var handoffReason = string.IsNullOrWhiteSpace(reason) ? "已交还主对话接管" : reason.Trim();
+            string? pausedStepId = null;
+
+            if (run.Status is not (WorkflowRunStatuses.Completed or WorkflowRunStatuses.Cancelled))
+            {
+                var now = DateTimeOffset.UtcNow;
+                run = await _store.MutateSyncAsync(runId, r =>
+                {
+                    if (r.Status is WorkflowRunStatuses.Completed or WorkflowRunStatuses.Cancelled)
+                    {
+                        return r;
+                    }
+
+                    string? detectedPausedStepId = null;
+                    var updatedSteps = r.Steps.Select(s =>
+                    {
+                        if (s.Status != WorkflowStepStatuses.Running)
+                        {
+                            return s;
+                        }
+
+                        detectedPausedStepId ??= s.StepId;
+                        var updatedAttempts = s.Attempts.Select(a =>
+                            a.Status == WorkflowAttemptStatuses.Running
+                                ? a with
+                                {
+                                    Status = WorkflowAttemptStatuses.Cancelled,
+                                    ErrorMessage = a.ErrorMessage ?? handoffReason,
+                                    CompletedAtUtc = now
+                                }
+                                : a).ToList();
+
+                        return s with
+                        {
+                            Status = WorkflowStepStatuses.PausedForHuman,
+                            LastFeedback = handoffReason,
+                            CurrentAction = handoffReason,
+                            Attempts = updatedAttempts,
+                            CompletedAtUtc = now
+                        };
+                    }).ToList();
+
+                    pausedStepId = detectedPausedStepId ?? r.CurrentStepId;
+                    return r with
+                    {
+                        Status = WorkflowRunStatuses.PausedForHuman,
+                        CurrentStepId = pausedStepId,
+                        BlockedReason = handoffReason,
+                        Steps = updatedSteps,
+                        UpdatedAtUtc = now
+                    };
+                }, cancellationToken).ConfigureAwait(false);
+
+                PublishWorkflowUpdated(run);
+            }
+            else
+            {
+                pausedStepId = run.CurrentStepId;
+            }
+
+            var pausedStep = !string.IsNullOrWhiteSpace(pausedStepId)
+                ? run.Steps.FirstOrDefault(s => string.Equals(s.StepId, pausedStepId, StringComparison.Ordinal))
+                : run.Steps.FirstOrDefault(s => s.Status == WorkflowStepStatuses.PausedForHuman);
+            pausedStepId ??= pausedStep?.StepId;
+
+            var modifiedFiles = new List<string>();
+            var seenModified = new HashSet<string>(PathComparer);
+            void AddModified(IEnumerable<string>? paths)
+            {
+                if (paths is null) return;
+                foreach (var p in paths)
+                {
+                    if (!string.IsNullOrWhiteSpace(p) && seenModified.Add(p))
+                    {
+                        modifiedFiles.Add(p);
+                    }
+                }
+            }
+
+            AddModified(pausedStep?.ModifiedFiles);
+            AddModified(pausedStep?.LatestCheckpoint?.ChangedFiles.Select(cf => cf.Path));
+            foreach (var s in run.Steps)
+            {
+                if (string.Equals(s.StepId, pausedStep?.StepId, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                AddModified(s.ModifiedFiles);
+                AddModified(s.LatestCheckpoint?.ChangedFiles.Select(cf => cf.Path));
+            }
+
+            var recentOps = pausedStep?.RecentOperations?.ToList() ?? [];
+            var upstreamSummaries = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var s in run.Steps)
+            {
+                if (s.Status == WorkflowStepStatuses.Passed)
+                {
+                    var summary = s.Attempts.LastOrDefault()?.Summary
+                        ?? s.LatestCheckpoint?.ReviewFeedback
+                        ?? s.LatestCheckpoint?.Artifacts.FirstOrDefault(a => string.Equals(a.Kind, "step-output", StringComparison.Ordinal))?.Summary;
+                    if (!string.IsNullOrWhiteSpace(summary))
+                    {
+                        upstreamSummaries[s.StepId] = summary;
+                    }
+                }
+            }
+
+            var partialOutput = pausedStep?.Attempts.LastOrDefault()?.Summary
+                ?? pausedStep?.LatestCheckpoint?.Artifacts.FirstOrDefault(a => string.Equals(a.Kind, "step-output", StringComparison.Ordinal))?.Summary
+                ?? pausedStep?.CurrentAction;
+
+            return new WorkflowHandoffResult(
+                Run: run,
+                PausedStepId: pausedStepId,
+                ModifiedFiles: modifiedFiles,
+                RecentOperations: recentOps,
+                UpstreamSummaries: upstreamSummaries,
+                PartialOutput: partialOutput);
+        }
+        finally
+        {
+            if (gateAcquired)
+            {
+                gate.Release();
+            }
+        }
+    }
+
     public async Task<WorkflowStepDiffResult> GetStepDiffAsync(
         string runId,
         string stepId,
@@ -1245,7 +1421,13 @@ public sealed class WorkflowRunner
                     AssignedModel = effectiveModel,
                     ActiveAttemptId = attemptId,
                     Attempts = UpsertStepAttempt(s.Attempts, initialAttempt),
-                    StartedAtUtc = s.StartedAtUtc ?? now
+                    StartedAtUtc = s.StartedAtUtc ?? now,
+                    LastActivityAtUtc = now,
+                    CurrentAction = $"正在执行 {step.Title}",
+                    LastToolCall = null,
+                    ToolCallCount = 0,
+                    RecentOperations = null,
+                    ModifiedFiles = null
                 }
                 : s).ToList(),
             UpdatedAtUtc = now
@@ -1346,7 +1528,8 @@ public sealed class WorkflowRunner
                 IsReadOnly = string.Equals(step.CapabilityIntent, WorkflowCapabilityIntents.ReadOnly, StringComparison.Ordinal),
                 FanOutDepth = 0,
                 PackedArtifacts = inputSnapshot.PackedArtifacts,
-                ReportExecutionSessionAsync = (execSessionId, ct) => BindStepExecutionSessionAsync(run.RunId, step.StepId, attemptId, execSessionId, ct)
+                ReportExecutionSessionAsync = (execSessionId, ct) => BindStepExecutionSessionAsync(run.RunId, step.StepId, attemptId, execSessionId, ct),
+                ReportStepActivityAsync = (activity, ct) => ReportStepActivityAsync(run.RunId, step.StepId, attemptId, activity, ct)
             };
 
             WorkflowStepExecutionResult execResult;
@@ -1432,52 +1615,39 @@ public sealed class WorkflowRunner
                     worktreeDegradedReason).ConfigureAwait(false);
             }
 
-            // Capture diff/hashes after execute/plan/review
+            // Capture diff/hashes after execute/plan/review (Tier 1: TargetFiles -> Tier 2: step-modified -> Tier 3: remaining non-baseline diff)
+            var latestRunSnapshot = await _store.GetAsync(run.RunId, cancellationToken).ConfigureAwait(false) ?? run;
+            var latestStepSnapshot = latestRunSnapshot.Steps.FirstOrDefault(s => string.Equals(s.StepId, step.StepId, StringComparison.Ordinal)) ?? step;
+            var stepExplicitModifiedPaths = MergeUniquePaths(latestStepSnapshot.ModifiedFiles, execResult.ChangedPaths, effectiveDir, maxItems: 20);
+            var prioritizedPaths = MergeUniquePaths(run.TargetFiles, stepExplicitModifiedPaths, effectiveDir, maxItems: 100);
+
             var diffText = string.Empty;
-            var changedFiles = new List<WorkflowChangedFile>();
-            var fileHashes = new Dictionary<string, string>(StringComparer.Ordinal);
+            var rawDiffFiles = new List<WorkflowChangedFile>();
             if (!string.IsNullOrWhiteSpace(worktreePath) && Directory.Exists(worktreePath))
             {
-                var wtDiff = await _worktrees.GetDiffAsync(worktreePath, worktreeBaseCommit, true, cancellationToken).ConfigureAwait(false);
+                var wtDiff = await _worktrees.GetDiffAsync(worktreePath, worktreeBaseCommit, true, cancellationToken, prioritizedPaths: prioritizedPaths).ConfigureAwait(false);
                 diffText = wtDiff.DiffText;
-                changedFiles = wtDiff.ChangedFiles;
+                rawDiffFiles = wtDiff.ChangedFiles;
             }
             else if (step.StepType == WorkflowStepTypes.Execute)
             {
                 var wsProbe = await _worktrees.ProbeGitAsync(effectiveDir, cancellationToken).ConfigureAwait(false);
                 if (wsProbe.IsGitRepository)
                 {
-                    var wsDiff = await _worktrees.GetDiffAsync(effectiveDir, wsProbe.HeadSha, true, cancellationToken).ConfigureAwait(false);
+                    var wsDiff = await _worktrees.GetDiffAsync(effectiveDir, wsProbe.HeadSha, true, cancellationToken, prioritizedPaths: prioritizedPaths).ConfigureAwait(false);
                     diffText = wsDiff.DiffText;
-                    var protectedPaths = BuildProtectedPathSet(effectiveDir, run.TargetFiles, execResult.ChangedPaths);
-                    changedFiles = FilterBaselineDirtyFiles(wsDiff.ChangedFiles, run.BaselineDirtyHashes, protectedPaths);
+                    var protectedPaths = BuildProtectedPathSet(effectiveDir, run.TargetFiles, stepExplicitModifiedPaths);
+                    rawDiffFiles = FilterBaselineDirtyFiles(wsDiff.ChangedFiles, run.BaselineDirtyHashes, protectedPaths);
                 }
             }
 
-            foreach (var cf in changedFiles)
-            {
-                fileHashes[cf.Path] = cf.Sha256;
-            }
-
-            foreach (var rel in execResult.ChangedPaths.Concat(run.TargetFiles).Distinct(StringComparer.Ordinal))
-            {
-                if (!TryResolveSafeWorkspaceFile(effectiveDir, rel, out var normalizedRel, out var abs))
-                {
-                    continue;
-                }
-
-                if (fileHashes.ContainsKey(normalizedRel))
-                {
-                    continue;
-                }
-
-                if (File.Exists(abs))
-                {
-                    var sha = await WorkflowWorktreeManager.ComputeSha256Async(abs, cancellationToken).ConfigureAwait(false);
-                    fileHashes[normalizedRel] = sha;
-                    changedFiles.Add(new WorkflowChangedFile(normalizedRel, "M", sha));
-                }
-            }
+            var (changedFiles, fileHashes) = await AssembleOrderedChangedFilesAsync(
+                effectiveDir,
+                run.TargetFiles,
+                stepExplicitModifiedPaths,
+                rawDiffFiles,
+                defaultTargetStatus: "M",
+                cancellationToken).ConfigureAwait(false);
 
             var artifacts = execResult.Artifacts.ToList();
             if (execResult.FanOutTasks.Count > 0)
@@ -1664,7 +1834,10 @@ public sealed class WorkflowRunner
                         ActiveAttemptId = attemptId,
                         LatestCheckpoint = checkpoint,
                         Attempts = UpsertStepAttempt(s.Attempts, attempt),
-                        CompletedAtUtc = completedAt
+                        CompletedAtUtc = completedAt,
+                        LastActivityAtUtc = completedAt,
+                        CurrentAction = null,
+                        ModifiedFiles = stepExplicitModifiedPaths.Count > 0 ? stepExplicitModifiedPaths : s.ModifiedFiles
                     }
                     : s).ToList(),
                 UpdatedAtUtc = completedAt
@@ -1763,7 +1936,8 @@ public sealed class WorkflowRunner
                 TargetSeat = selectedSeat,
                 IsReadOnly = false,
                 FanOutDepth = 1,
-                FanOutBranch = branchState
+                FanOutBranch = branchState,
+                ReportStepActivityAsync = (activity, ct) => ReportStepActivityAsync(run.RunId, step.StepId, attemptId, activity, ct)
             };
 
             WorkflowStepExecutionResult res;
@@ -1962,7 +2136,13 @@ public sealed class WorkflowRunner
                     Status = WorkflowStepStatuses.Running,
                     ActiveAttemptId = attemptId,
                     Attempts = UpsertStepAttempt(s.Attempts, initialAttempt),
-                    StartedAtUtc = s.StartedAtUtc ?? now
+                    StartedAtUtc = s.StartedAtUtc ?? now,
+                    LastActivityAtUtc = now,
+                    CurrentAction = $"正在执行 {gateStep.Title}",
+                    LastToolCall = null,
+                    ToolCallCount = 0,
+                    RecentOperations = null,
+                    ModifiedFiles = null
                 }
                 : s).ToList(),
             UpdatedAtUtc = now
@@ -1971,29 +2151,33 @@ public sealed class WorkflowRunner
         gateStep = FindStepOrThrow(run, gateStep.StepId);
 
         var checks = new List<WorkflowGateCheckResult>();
-        var changedFiles = new List<WorkflowChangedFile>();
-        var fileHashes = new Dictionary<string, string>(StringComparer.Ordinal);
+        var rawDiffFiles = new List<WorkflowChangedFile>();
         var diffBuilder = new StringBuilder();
         var effectiveDir = executeStep?.WorktreePath is { Length: > 0 } wt && Directory.Exists(wt) ? wt : run.ProjectPath;
+        var executeModifiedPaths = MergeUniquePaths(executeStep?.ModifiedFiles, null, effectiveDir, maxItems: 50);
+        var prioritizedPaths = MergeUniquePaths(run.TargetFiles, executeModifiedPaths, effectiveDir, maxItems: 100);
+        var protectedPaths = BuildProtectedPathSet(effectiveDir, run.TargetFiles, executeModifiedPaths);
 
         // 1. Collect Git Diff & SHA-256 across worktree branches or single worktree/workspace
+        var isWorktreeScoped = false;
         if (executeStep?.FanOutBranches is { Count: > 0 } branches)
         {
+            isWorktreeScoped = true;
             foreach (var b in branches)
             {
                 if (!string.IsNullOrWhiteSpace(b.WorktreePath) && Directory.Exists(b.WorktreePath))
                 {
-                    var bDiff = await _worktrees.GetDiffAsync(b.WorktreePath, b.WorktreeBaseCommit, true, cancellationToken).ConfigureAwait(false);
+                    var bDiff = await _worktrees.GetDiffAsync(b.WorktreePath, b.WorktreeBaseCommit, true, cancellationToken, prioritizedPaths: prioritizedPaths).ConfigureAwait(false);
                     if (!string.IsNullOrEmpty(bDiff.DiffText))
                     {
                         diffBuilder.AppendLine($"# Branch: {b.BranchId}");
                         diffBuilder.AppendLine(bDiff.DiffText);
                     }
-                    changedFiles.AddRange(bDiff.ChangedFiles);
+                    rawDiffFiles.AddRange(bDiff.ChangedFiles);
                 }
                 else
                 {
-                    changedFiles.AddRange(b.ChangedFiles);
+                    rawDiffFiles.AddRange(b.ChangedFiles);
                     if (!string.IsNullOrEmpty(b.DiffText))
                     {
                         diffBuilder.AppendLine(b.DiffText);
@@ -2001,28 +2185,25 @@ public sealed class WorkflowRunner
                 }
             }
 
-            checks.Add(new WorkflowGateCheckResult("git-diff-capture", true, $"已采集 {branches.Count} 个分支的 Diff 与变更清单（共 {changedFiles.Count} 个文件）"));
+            checks.Add(new WorkflowGateCheckResult("git-diff-capture", true, $"已采集 {branches.Count} 个分支的 Diff 与变更清单（共 {rawDiffFiles.Count} 个文件）"));
         }
         else if (!string.IsNullOrWhiteSpace(executeStep?.WorktreePath) && Directory.Exists(executeStep.WorktreePath))
         {
-            var wtDiff = await _worktrees.GetDiffAsync(executeStep.WorktreePath, executeStep.WorktreeBaseCommit, true, cancellationToken).ConfigureAwait(false);
+            isWorktreeScoped = true;
+            var wtDiff = await _worktrees.GetDiffAsync(executeStep.WorktreePath, executeStep.WorktreeBaseCommit, true, cancellationToken, prioritizedPaths: prioritizedPaths).ConfigureAwait(false);
             diffBuilder.Append(wtDiff.DiffText);
-            changedFiles.AddRange(wtDiff.ChangedFiles);
-            checks.Add(new WorkflowGateCheckResult("git-diff-capture", true, $"已采集隔离 Worktree Diff（{changedFiles.Count} 个变更文件）"));
+            rawDiffFiles.AddRange(wtDiff.ChangedFiles);
+            checks.Add(new WorkflowGateCheckResult("git-diff-capture", true, $"已采集隔离 Worktree Diff（{rawDiffFiles.Count} 个变更文件）"));
         }
         else
         {
             var probe = await _worktrees.ProbeGitAsync(effectiveDir, cancellationToken).ConfigureAwait(false);
             if (probe.IsGitRepository)
             {
-                var wsDiff = await _worktrees.GetDiffAsync(effectiveDir, probe.HeadSha, true, cancellationToken).ConfigureAwait(false);
+                var wsDiff = await _worktrees.GetDiffAsync(effectiveDir, probe.HeadSha, true, cancellationToken, prioritizedPaths: prioritizedPaths).ConfigureAwait(false);
                 diffBuilder.Append(wsDiff.DiffText);
-                var protectedPaths = BuildProtectedPathSet(
-                    effectiveDir,
-                    run.TargetFiles,
-                    executeStep?.LatestCheckpoint?.ChangedFiles.Select(cf => cf.Path));
-                changedFiles.AddRange(FilterBaselineDirtyFiles(wsDiff.ChangedFiles, run.BaselineDirtyHashes, protectedPaths));
-                checks.Add(new WorkflowGateCheckResult("git-diff-capture", true, $"已采集工作区 Git Diff（{changedFiles.Count} 个变更文件）"));
+                rawDiffFiles.AddRange(FilterBaselineDirtyFiles(wsDiff.ChangedFiles, run.BaselineDirtyHashes, protectedPaths));
+                checks.Add(new WorkflowGateCheckResult("git-diff-capture", true, $"已采集工作区 Git Diff（{rawDiffFiles.Count} 个变更文件）"));
             }
             else
             {
@@ -2030,41 +2211,36 @@ public sealed class WorkflowRunner
             }
         }
 
-        // Merge executeStep's recorded changed files & target files into SHA-256 verification
+        // Merge executeStep's recorded genuine non-baseline changed files (do NOT re-inject unchanged baseline dirt)
         if (executeStep?.LatestCheckpoint is { } execCp)
         {
-            foreach (var cf in execCp.ChangedFiles)
+            var filteredExecFiles = isWorktreeScoped
+                ? execCp.ChangedFiles
+                : FilterBaselineDirtyFiles(execCp.ChangedFiles, run.BaselineDirtyHashes, protectedPaths);
+            foreach (var cf in filteredExecFiles)
             {
-                if (!changedFiles.Any(existing => string.Equals(existing.Path, cf.Path, StringComparison.Ordinal)))
+                if (!rawDiffFiles.Any(existing => string.Equals(existing.Path, cf.Path, PathComparison)))
                 {
-                    changedFiles.Add(cf);
+                    rawDiffFiles.Add(cf);
                 }
             }
-        }
-
-        foreach (var cf in changedFiles)
-        {
-            fileHashes[cf.Path] = cf.Sha256;
         }
 
         foreach (var targetRel in run.TargetFiles)
         {
-            if (!TryResolveSafeWorkspaceFile(effectiveDir, targetRel, out var normalizedRel, out var abs))
+            if (!TryResolveSafeWorkspaceFile(effectiveDir, targetRel, out _, out _))
             {
                 checks.Add(new WorkflowGateCheckResult($"target-path:{targetRel}", false, $"目标路径非法或越界：{targetRel}"));
-                continue;
-            }
-
-            if (File.Exists(abs))
-            {
-                var sha = await WorkflowWorktreeManager.ComputeSha256Async(abs, cancellationToken).ConfigureAwait(false);
-                fileHashes[normalizedRel] = sha;
-                if (!changedFiles.Any(f => string.Equals(f.Path, normalizedRel, StringComparison.Ordinal)))
-                {
-                    changedFiles.Add(new WorkflowChangedFile(normalizedRel, "T", sha));
-                }
             }
         }
+
+        var (changedFiles, fileHashes) = await AssembleOrderedChangedFilesAsync(
+            effectiveDir,
+            run.TargetFiles,
+            executeModifiedPaths,
+            rawDiffFiles,
+            defaultTargetStatus: "T",
+            cancellationToken).ConfigureAwait(false);
 
         var missingHashes = fileHashes.Where(kv => string.IsNullOrWhiteSpace(kv.Value)).Select(kv => kv.Key).ToList();
         checks.Add(new WorkflowGateCheckResult(
@@ -2250,7 +2426,9 @@ public sealed class WorkflowRunner
                     LatestCheckpoint = checkpoint,
                     Attempts = UpsertStepAttempt(s.Attempts, attempt),
                     StartedAtUtc = s.StartedAtUtc ?? now,
-                    CompletedAtUtc = completedAt
+                    CompletedAtUtc = completedAt,
+                    LastActivityAtUtc = completedAt,
+                    CurrentAction = null
                 }
                 : s).ToList(),
             UpdatedAtUtc = completedAt
@@ -2761,10 +2939,10 @@ public sealed class WorkflowRunner
         IEnumerable<string> targetFiles,
         IEnumerable<string>? explicitChangedPaths = null)
     {
-        var protectedPaths = new HashSet<string>(StringComparer.Ordinal);
+        var protectedPaths = new HashSet<string>(PathComparer);
         var candidates = explicitChangedPaths is null
             ? targetFiles
-            : explicitChangedPaths.Concat(targetFiles);
+            : targetFiles.Concat(explicitChangedPaths);
         foreach (var rel in candidates)
         {
             if (string.IsNullOrWhiteSpace(rel))
@@ -2785,6 +2963,114 @@ public sealed class WorkflowRunner
         return protectedPaths;
     }
 
+    private static List<string> MergeUniquePaths(
+        IEnumerable<string>? primary,
+        IEnumerable<string>? secondary,
+        string effectiveDir,
+        int maxItems)
+    {
+        var result = new List<string>();
+        var seen = new HashSet<string>(PathComparer);
+        void AddRange(IEnumerable<string>? source)
+        {
+            if (source is null) return;
+            foreach (var raw in source)
+            {
+                if (result.Count >= maxItems) return;
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                var normalized = TryResolveSafeWorkspaceFile(effectiveDir, raw, out var safeRel, out _)
+                    ? safeRel
+                    : raw.Trim().Replace('\\', '/').TrimStart('/');
+                if (!string.IsNullOrWhiteSpace(normalized) && seen.Add(normalized))
+                {
+                    result.Add(normalized);
+                }
+            }
+        }
+
+        AddRange(primary);
+        AddRange(secondary);
+        return result;
+    }
+
+    private static async Task<(List<WorkflowChangedFile> ChangedFiles, Dictionary<string, string> FileHashes)> AssembleOrderedChangedFilesAsync(
+        string effectiveDir,
+        IReadOnlyList<string> targetFiles,
+        IReadOnlyList<string> stepModifiedPaths,
+        IReadOnlyList<WorkflowChangedFile> diffFiles,
+        string defaultTargetStatus,
+        CancellationToken cancellationToken)
+    {
+        var diffByPath = new Dictionary<string, WorkflowChangedFile>(PathComparer);
+        foreach (var cf in diffFiles)
+        {
+            var key = cf.Path.Replace('\\', '/');
+            diffByPath.TryAdd(key, cf with { Path = key });
+        }
+
+        var orderedFiles = new List<WorkflowChangedFile>();
+        var fileHashes = new Dictionary<string, string>(StringComparer.Ordinal);
+        var seen = new HashSet<string>(PathComparer);
+
+        async Task TryAppendPriorityPathAsync(string rawRel, string fallbackStatus)
+        {
+            if (string.IsNullOrWhiteSpace(rawRel))
+            {
+                return;
+            }
+
+            var hasSafe = TryResolveSafeWorkspaceFile(effectiveDir, rawRel, out var normalizedRel, out var abs);
+            var key = hasSafe ? normalizedRel : rawRel.Trim().Replace('\\', '/').TrimStart('/');
+            if (string.IsNullOrWhiteSpace(key) || !seen.Add(key))
+            {
+                return;
+            }
+
+            if (diffByPath.TryGetValue(key, out var existing))
+            {
+                orderedFiles.Add(existing);
+                fileHashes[existing.Path] = existing.Sha256;
+                return;
+            }
+
+            if (hasSafe && File.Exists(abs))
+            {
+                var sha = await WorkflowWorktreeManager.ComputeSha256Async(abs, cancellationToken).ConfigureAwait(false);
+                var entry = new WorkflowChangedFile(normalizedRel, fallbackStatus, sha);
+                orderedFiles.Add(entry);
+                fileHashes[normalizedRel] = sha;
+            }
+        }
+
+        // Tier 1: run.TargetFiles
+        foreach (var targetRel in targetFiles)
+        {
+            await TryAppendPriorityPathAsync(targetRel, defaultTargetStatus).ConfigureAwait(false);
+        }
+
+        // Tier 2: explicit step-modified paths
+        foreach (var modRel in stepModifiedPaths)
+        {
+            await TryAppendPriorityPathAsync(modRel, "M").ConfigureAwait(false);
+        }
+
+        // Tier 3: remaining genuine non-baseline diff files
+        foreach (var cf in diffFiles)
+        {
+            var key = cf.Path.Replace('\\', '/');
+            if (!seen.Add(key))
+            {
+                continue;
+            }
+
+            var normalized = cf with { Path = key };
+            orderedFiles.Add(normalized);
+            fileHashes[key] = normalized.Sha256;
+        }
+
+        return (orderedFiles, fileHashes);
+    }
+
     private static List<WorkflowChangedFile> FilterBaselineDirtyFiles(
         IEnumerable<WorkflowChangedFile> diffFiles,
         IReadOnlyDictionary<string, string>? baselineDirtyHashes,
@@ -2795,11 +3081,24 @@ public sealed class WorkflowRunner
             return diffFiles.ToList();
         }
 
+        IReadOnlyDictionary<string, string> baselineLookup = baselineDirtyHashes;
+        if (OperatingSystem.IsWindows())
+        {
+            var ci = new Dictionary<string, string>(baselineDirtyHashes.Count, PathComparer);
+            foreach (var kv in baselineDirtyHashes)
+            {
+                ci[kv.Key.Replace('\\', '/')] = kv.Value;
+            }
+
+            baselineLookup = ci;
+        }
+
         var filtered = new List<WorkflowChangedFile>();
         foreach (var cf in diffFiles)
         {
-            if (!protectedPaths.Contains(cf.Path)
-                && baselineDirtyHashes.TryGetValue(cf.Path, out var baselineHash))
+            var normalizedPath = cf.Path.Replace('\\', '/');
+            if (!protectedPaths.Contains(normalizedPath)
+                && baselineLookup.TryGetValue(normalizedPath, out var baselineHash))
             {
                 var currentHash = string.Equals(cf.Status, "D", StringComparison.Ordinal)
                     || string.Equals(cf.Sha256, "(deleted)", StringComparison.Ordinal)
@@ -2885,6 +3184,86 @@ public sealed class WorkflowRunner
         PublishWorkflowUpdated(updated);
     }
 
+    private async Task ReportStepActivityAsync(
+        string runId,
+        string stepId,
+        string attemptId,
+        WorkflowStepActivityUpdate activity,
+        CancellationToken cancellationToken)
+    {
+        if (activity is null)
+        {
+            return;
+        }
+
+        var mutated = false;
+        var updated = await _store.MutateSyncAsync(runId, r =>
+        {
+            var target = r.Steps.FirstOrDefault(s => string.Equals(s.StepId, stepId, StringComparison.Ordinal));
+            if (target is null
+                || target.Status != WorkflowStepStatuses.Running
+                || !string.Equals(target.ActiveAttemptId, attemptId, StringComparison.Ordinal))
+            {
+                return r;
+            }
+
+            mutated = true;
+            var recentOps = activity.RecentOperations is { Count: > 0 }
+                ? activity.RecentOperations.TakeLast(5).ToList()
+                : target.RecentOperations;
+
+            IReadOnlyList<string>? modifiedFiles = target.ModifiedFiles;
+            if (activity.ModifiedFiles is { Count: > 0 })
+            {
+                var merged = new List<string>();
+                var seen = new HashSet<string>(PathComparer);
+                if (target.ModifiedFiles is { Count: > 0 })
+                {
+                    foreach (var p in target.ModifiedFiles)
+                    {
+                        if (!string.IsNullOrWhiteSpace(p) && seen.Add(p) && merged.Count < 20)
+                        {
+                            merged.Add(p);
+                        }
+                    }
+                }
+
+                foreach (var p in activity.ModifiedFiles)
+                {
+                    if (!string.IsNullOrWhiteSpace(p) && seen.Add(p) && merged.Count < 20)
+                    {
+                        merged.Add(p);
+                    }
+                }
+
+                modifiedFiles = merged.Count > 0 ? merged : null;
+            }
+
+            var updatedSteps = r.Steps.Select(s => string.Equals(s.StepId, stepId, StringComparison.Ordinal)
+                ? s with
+                {
+                    LastActivityAtUtc = activity.LastActivityAtUtc,
+                    CurrentAction = string.IsNullOrWhiteSpace(activity.CurrentAction) ? s.CurrentAction : activity.CurrentAction,
+                    LastToolCall = string.IsNullOrWhiteSpace(activity.LastToolCall) ? s.LastToolCall : activity.LastToolCall,
+                    ToolCallCount = Math.Max(s.ToolCallCount, activity.ToolCallCount),
+                    RecentOperations = recentOps,
+                    ModifiedFiles = modifiedFiles
+                }
+                : s).ToList();
+
+            return r with
+            {
+                Steps = updatedSteps,
+                UpdatedAtUtc = activity.LastActivityAtUtc
+            };
+        }, cancellationToken).ConfigureAwait(false);
+
+        if (mutated)
+        {
+            PublishWorkflowUpdated(updated);
+        }
+    }
+
     private static List<StepAttempt> UpsertStepAttempt(IReadOnlyList<StepAttempt> existing, StepAttempt attempt)
     {
         var list = new List<StepAttempt>(existing.Count + 1);
@@ -2920,6 +3299,14 @@ public sealed class WorkflowRunner
         if (_runSignals.TryGetValue(run.RunId, out var signal))
         {
             signal.Pulse();
+        }
+
+        try
+        {
+            _runUpdatedCallback?.Invoke(run);
+        }
+        catch
+        {
         }
 
         PublishEvent("workflow.updated", new { run });

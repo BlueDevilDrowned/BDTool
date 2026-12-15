@@ -38,10 +38,13 @@ public sealed record WorktreeMergeResult(
 public sealed class WorkflowWorktreeManager
 {
     private const int MaxDiffChars = 256 * 1024;
+    private static readonly StringComparer PathComparer =
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+    private static readonly StringComparison PathComparison =
+        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
     private readonly string _worktreesRoot;
     private readonly Lazy<string?> _gitPath = new(ResolveGit);
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> _repoLocks = new(
-        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> _repoLocks = new(PathComparer);
 
     public WorkflowWorktreeManager(string storageRoot)
     {
@@ -164,13 +167,13 @@ public sealed class WorkflowWorktreeManager
 
     /// <summary>
     /// 轻量采集工作区在工作流启动前已存在的脏文件/未跟踪文件 SHA-256 基线（跳过 .bdtool/ 且不读取 256 KB 预览）。
-    /// 非 Git 仓库或非致命 Git 异常返回空字典。
+    /// 所有路径均统一规范化为相对于 projectPath 的正斜杠相对路径；非 Git 仓库或非致命 Git 异常返回空字典。
     /// </summary>
     public async Task<Dictionary<string, string>> CaptureDirtyBaselineAsync(
         string projectPath,
         CancellationToken cancellationToken = default)
     {
-        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        var result = new Dictionary<string, string>(PathComparer);
         try
         {
             var probe = await ProbeGitAsync(projectPath, cancellationToken).ConfigureAwait(false);
@@ -179,7 +182,8 @@ public sealed class WorkflowWorktreeManager
                 return result;
             }
 
-            var statusRes = await RunGitAsync(probe.RepoRoot, cancellationToken, "status", "--porcelain=v1", "-z", "-uall").ConfigureAwait(false);
+            var fullProjectPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(projectPath));
+            var statusRes = await RunGitAsync(fullProjectPath, cancellationToken, "status", "--porcelain=v1", "-z", "-uall", "--", ".").ConfigureAwait(false);
             if (statusRes.ExitCode != 0 || string.IsNullOrEmpty(statusRes.Output))
             {
                 return result;
@@ -205,16 +209,21 @@ public sealed class WorkflowWorktreeManager
                     }
                 }
 
-                var normalizedRel = rawPath.Replace('\\', '/');
-                if (string.IsNullOrWhiteSpace(normalizedRel)
-                    || normalizedRel.EndsWith('/')
-                    || normalizedRel.StartsWith(".bdtool/", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(normalizedRel, ".bdtool", StringComparison.OrdinalIgnoreCase))
+                if (string.IsNullOrWhiteSpace(rawPath) || rawPath.EndsWith('/'))
                 {
                     continue;
                 }
 
-                var absPath = Path.Combine(probe.RepoRoot, normalizedRel.Replace('/', Path.DirectorySeparatorChar));
+                if (!TryConvertRepoPathToWorkingRelative(probe.RepoRoot, fullProjectPath, rawPath, out var normalizedRel, out var absPath))
+                {
+                    continue;
+                }
+
+                if (IsIgnoredInternalPath(normalizedRel))
+                {
+                    continue;
+                }
+
                 var hash = string.Empty;
                 if (File.Exists(absPath))
                 {
@@ -241,7 +250,7 @@ public sealed class WorkflowWorktreeManager
         }
         catch
         {
-            return new Dictionary<string, string>(StringComparer.Ordinal);
+            return new Dictionary<string, string>(PathComparer);
         }
 
         return result;
@@ -252,7 +261,8 @@ public sealed class WorkflowWorktreeManager
         string? baseCommit,
         bool isGitRepository,
         CancellationToken cancellationToken = default,
-        int maxChangedFiles = 200)
+        int maxChangedFiles = 200,
+        IReadOnlyCollection<string>? prioritizedPaths = null)
     {
         if (!isGitRepository || string.IsNullOrWhiteSpace(workingDirectory) || !Directory.Exists(workingDirectory) || _gitPath.Value is null)
         {
@@ -273,18 +283,37 @@ public sealed class WorkflowWorktreeManager
                 DegradedMessage: probe.DegradedMessage);
         }
 
+        var fullWorkDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workingDirectory));
+        var repoRoot = !string.IsNullOrWhiteSpace(probe.RepoRoot)
+            ? Path.TrimEndingDirectorySeparator(Path.GetFullPath(probe.RepoRoot))
+            : fullWorkDir;
         var compareRef = !string.IsNullOrWhiteSpace(baseCommit) ? baseCommit.Trim() : probe.HeadSha;
         var changedFiles = new List<WorkflowChangedFile>();
         var diffBuilder = new StringBuilder();
         var fileCap = Math.Max(0, maxChangedFiles);
 
+        var prioritizedOrdered = new List<string>();
+        var priorityIndex = new Dictionary<string, int>(PathComparer);
+        if (prioritizedPaths is { Count: > 0 })
+        {
+            foreach (var raw in prioritizedPaths)
+            {
+                var norm = NormalizeWorkingRelativePath(fullWorkDir, raw);
+                if (!string.IsNullOrWhiteSpace(norm) && !IsIgnoredInternalPath(norm) && priorityIndex.TryAdd(norm, prioritizedOrdered.Count))
+                {
+                    prioritizedOrdered.Add(norm);
+                }
+            }
+        }
+
+        var trackedCandidates = new List<(string WorkingRel, string AbsPath, string StatusCode, int Additions, int Deletions)>();
+        var seenTracked = new HashSet<string>(PathComparer);
         if (!string.IsNullOrWhiteSpace(compareRef))
         {
-            var nameStatusRes = await RunGitAsync(workingDirectory, cancellationToken, "diff", "--name-status", "-z", compareRef).ConfigureAwait(false);
-            var numStatRes = await RunGitAsync(workingDirectory, cancellationToken, "diff", "--numstat", "-z", compareRef).ConfigureAwait(false);
-            var patchRes = await RunGitAsync(workingDirectory, cancellationToken, "diff", "--patch", "--find-renames", compareRef).ConfigureAwait(false);
+            var nameStatusRes = await RunGitAsync(fullWorkDir, cancellationToken, "diff", "--name-status", "-z", compareRef, "--", ".").ConfigureAwait(false);
+            var numStatRes = await RunGitAsync(fullWorkDir, cancellationToken, "diff", "--numstat", "-z", compareRef, "--", ".").ConfigureAwait(false);
+            var statsMap = ParseNumStat(numStatRes.ExitCode == 0 ? numStatRes.Output : string.Empty, repoRoot, fullWorkDir);
 
-            var statsMap = ParseNumStat(numStatRes.ExitCode == 0 ? numStatRes.Output : string.Empty);
             if (nameStatusRes.ExitCode == 0 && !string.IsNullOrEmpty(nameStatusRes.Output))
             {
                 var tokens = nameStatusRes.Output.Split('\0', StringSplitOptions.RemoveEmptyEntries);
@@ -302,91 +331,209 @@ public sealed class WorkflowWorktreeManager
                         relPath = tokens[++i];
                     }
 
-                    if (changedFiles.Count >= fileCap)
+                    if (!TryConvertRepoPathToWorkingRelative(repoRoot, fullWorkDir, relPath, out var workingRel, out var absPath))
                     {
-                        break;
+                        continue;
                     }
 
-                    var normalizedRel = relPath.Replace('\\', '/');
-                    var absPath = Path.Combine(workingDirectory, normalizedRel.Replace('/', Path.DirectorySeparatorChar));
-                    var sha = File.Exists(absPath) ? await ComputeSha256Async(absPath, cancellationToken).ConfigureAwait(false) : "(deleted)";
-                    var stat = statsMap.GetValueOrDefault(normalizedRel);
-                    changedFiles.Add(new WorkflowChangedFile(
-                        normalizedRel,
-                        statusCode[..1],
-                        sha,
-                        stat.Additions,
-                        stat.Deletions,
-                        Untracked: false));
-                }
-            }
+                    if (IsIgnoredInternalPath(workingRel) || !seenTracked.Add(workingRel))
+                    {
+                        continue;
+                    }
 
-            if (patchRes.ExitCode == 0 && !string.IsNullOrEmpty(patchRes.Output))
-            {
-                diffBuilder.Append(patchRes.Output);
+                    var stat = statsMap.GetValueOrDefault(workingRel);
+                    trackedCandidates.Add((workingRel, absPath, statusCode[..1], stat.Additions, stat.Deletions));
+                }
             }
         }
 
-        // Capture untracked files in working tree
-        if (changedFiles.Count < fileCap)
+        var untrackedCandidates = new List<(string WorkingRel, string AbsPath)>();
+        var seenUntracked = new HashSet<string>(PathComparer);
+        var untrackedRes = await RunGitAsync(fullWorkDir, cancellationToken, "ls-files", "--others", "--exclude-standard", "-z").ConfigureAwait(false);
+        if (untrackedRes.ExitCode == 0 && !string.IsNullOrEmpty(untrackedRes.Output))
         {
-            var untrackedRes = await RunGitAsync(workingDirectory, cancellationToken, "ls-files", "--others", "--exclude-standard", "-z").ConfigureAwait(false);
-            if (untrackedRes.ExitCode == 0 && !string.IsNullOrEmpty(untrackedRes.Output))
+            var untrackedPaths = untrackedRes.Output.Split('\0', StringSplitOptions.RemoveEmptyEntries);
+            foreach (var rawPath in untrackedPaths)
             {
-                var untrackedPaths = untrackedRes.Output.Split('\0', StringSplitOptions.RemoveEmptyEntries);
-                foreach (var rawPath in untrackedPaths)
+                var normalizedRel = NormalizeWorkingRelativePath(fullWorkDir, rawPath);
+                if (string.IsNullOrWhiteSpace(normalizedRel)
+                    || IsIgnoredInternalPath(normalizedRel)
+                    || seenTracked.Contains(normalizedRel)
+                    || !seenUntracked.Add(normalizedRel))
                 {
-                    if (changedFiles.Count >= fileCap)
-                    {
-                        break;
-                    }
+                    continue;
+                }
 
-                    var normalizedRel = rawPath.Replace('\\', '/');
-                    if (normalizedRel.StartsWith(".bdtool/", StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(normalizedRel, ".bdtool", StringComparison.OrdinalIgnoreCase))
-                    {
-                        continue;
-                    }
-
-                    if (changedFiles.Any(f => string.Equals(f.Path, normalizedRel, StringComparison.Ordinal)))
-                    {
-                        continue;
-                    }
-
-                    var absPath = Path.Combine(workingDirectory, normalizedRel.Replace('/', Path.DirectorySeparatorChar));
-                    if (!File.Exists(absPath))
-                    {
-                        continue;
-                    }
-
-                    var sha = await ComputeSha256Async(absPath, cancellationToken).ConfigureAwait(false);
-                    var lines = 0;
-                    var preview = await TryReadTextPreviewAsync(absPath, cancellationToken).ConfigureAwait(false);
-                    if (preview is not null)
-                    {
-                        lines = preview.Split('\n').Length;
-                        if (diffBuilder.Length < MaxDiffChars)
-                        {
-                            diffBuilder.AppendLine($"diff --git a/{normalizedRel} b/{normalizedRel}");
-                            diffBuilder.AppendLine("new file mode 100644");
-                            diffBuilder.AppendLine("--- /dev/null");
-                            diffBuilder.AppendLine($"+++ b/{normalizedRel}");
-                            foreach (var line in preview.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n'))
-                            {
-                                diffBuilder.Append('+').AppendLine(line);
-                            }
-                        }
-                    }
-
-                    changedFiles.Add(new WorkflowChangedFile(
-                        normalizedRel,
-                        "A",
-                        sha,
-                        Additions: lines,
-                        Deletions: 0,
-                        Untracked: true));
+                var absPath = Path.Combine(fullWorkDir, normalizedRel.Replace('/', Path.DirectorySeparatorChar));
+                if (File.Exists(absPath))
+                {
+                    untrackedCandidates.Add((normalizedRel, absPath));
                 }
             }
+        }
+
+        var priorityTracked = trackedCandidates
+            .Where(t => priorityIndex.ContainsKey(t.WorkingRel))
+            .OrderBy(t => priorityIndex[t.WorkingRel])
+            .ToList();
+        var otherTracked = trackedCandidates
+            .Where(t => !priorityIndex.ContainsKey(t.WorkingRel))
+            .ToList();
+
+        var priorityUntracked = untrackedCandidates
+            .Where(u => priorityIndex.ContainsKey(u.WorkingRel))
+            .OrderBy(u => priorityIndex[u.WorkingRel])
+            .ToList();
+        var otherUntracked = untrackedCandidates
+            .Where(u => !priorityIndex.ContainsKey(u.WorkingRel))
+            .ToList();
+
+        // Collect patch text: prioritize target/step-modified files first so the 256 KB cap keeps relevant changes
+        if (!string.IsNullOrWhiteSpace(compareRef))
+        {
+            if (prioritizedOrdered.Count > 0)
+            {
+                if (priorityTracked.Count > 0)
+                {
+                    var patchArgs = new List<string>(priorityTracked.Count + 5) { "diff", "--patch", "--find-renames", compareRef, "--" };
+                    foreach (var item in priorityTracked)
+                    {
+                        patchArgs.Add(item.WorkingRel);
+                    }
+
+                    var priorityPatchRes = await RunGitAsync(fullWorkDir, cancellationToken, patchArgs.ToArray()).ConfigureAwait(false);
+                    if (priorityPatchRes.ExitCode == 0 && !string.IsNullOrEmpty(priorityPatchRes.Output))
+                    {
+                        diffBuilder.Append(priorityPatchRes.Output);
+                    }
+                }
+            }
+            else
+            {
+                var patchRes = await RunGitAsync(fullWorkDir, cancellationToken, "diff", "--patch", "--find-renames", compareRef, "--", ".").ConfigureAwait(false);
+                if (patchRes.ExitCode == 0 && !string.IsNullOrEmpty(patchRes.Output))
+                {
+                    diffBuilder.Append(patchRes.Output);
+                }
+            }
+        }
+
+        // Hash & add prioritized tracked files first (always before applying cap)
+        var addedPaths = new HashSet<string>(PathComparer);
+        if (fileCap > 0)
+        {
+            foreach (var item in priorityTracked)
+            {
+                if (!addedPaths.Add(item.WorkingRel))
+                {
+                    continue;
+                }
+
+                var sha = File.Exists(item.AbsPath)
+                    ? await ComputeSha256Async(item.AbsPath, cancellationToken).ConfigureAwait(false)
+                    : "(deleted)";
+                changedFiles.Add(new WorkflowChangedFile(
+                    item.WorkingRel,
+                    item.StatusCode,
+                    sha,
+                    item.Additions,
+                    item.Deletions,
+                    Untracked: false));
+            }
+
+            // Hash & add prioritized untracked files next (including synthetic diff before unrelated workspace dirt)
+            foreach (var item in priorityUntracked)
+            {
+                if (!addedPaths.Add(item.WorkingRel))
+                {
+                    continue;
+                }
+
+                var sha = await ComputeSha256Async(item.AbsPath, cancellationToken).ConfigureAwait(false);
+                var lines = await AppendSyntheticNewFileDiffAsync(item.WorkingRel, item.AbsPath, diffBuilder, cancellationToken).ConfigureAwait(false);
+                changedFiles.Add(new WorkflowChangedFile(
+                    item.WorkingRel,
+                    "A",
+                    sha,
+                    Additions: lines,
+                    Deletions: 0,
+                    Untracked: true));
+            }
+        }
+
+        // Optionally append non-prioritized tracked patches when prioritized mode still has diff budget
+        if (!string.IsNullOrWhiteSpace(compareRef)
+            && prioritizedOrdered.Count > 0
+            && otherTracked.Count > 0
+            && diffBuilder.Length < MaxDiffChars)
+        {
+            var remainingDiffBatch = otherTracked.Take(50).ToList();
+            var otherPatchArgs = new List<string>(remainingDiffBatch.Count + 5) { "diff", "--patch", "--find-renames", compareRef, "--" };
+            foreach (var item in remainingDiffBatch)
+            {
+                otherPatchArgs.Add(item.WorkingRel);
+            }
+
+            var otherPatchRes = await RunGitAsync(fullWorkDir, cancellationToken, otherPatchArgs.ToArray()).ConfigureAwait(false);
+            if (otherPatchRes.ExitCode == 0 && !string.IsNullOrEmpty(otherPatchRes.Output))
+            {
+                var room = MaxDiffChars - diffBuilder.Length;
+                if (room > 0)
+                {
+                    diffBuilder.Append(otherPatchRes.Output.Length <= room
+                        ? otherPatchRes.Output
+                        : otherPatchRes.Output[..room]);
+                }
+            }
+        }
+
+        // Hash & add remaining tracked files up to fileCap
+        foreach (var item in otherTracked)
+        {
+            if (changedFiles.Count >= fileCap)
+            {
+                break;
+            }
+
+            if (!addedPaths.Add(item.WorkingRel))
+            {
+                continue;
+            }
+
+            var sha = File.Exists(item.AbsPath)
+                ? await ComputeSha256Async(item.AbsPath, cancellationToken).ConfigureAwait(false)
+                : "(deleted)";
+            changedFiles.Add(new WorkflowChangedFile(
+                item.WorkingRel,
+                item.StatusCode,
+                sha,
+                item.Additions,
+                item.Deletions,
+                Untracked: false));
+        }
+
+        // Hash & add remaining untracked files up to fileCap
+        foreach (var item in otherUntracked)
+        {
+            if (changedFiles.Count >= fileCap)
+            {
+                break;
+            }
+
+            if (!addedPaths.Add(item.WorkingRel))
+            {
+                continue;
+            }
+
+            var sha = await ComputeSha256Async(item.AbsPath, cancellationToken).ConfigureAwait(false);
+            var lines = await AppendSyntheticNewFileDiffAsync(item.WorkingRel, item.AbsPath, diffBuilder, cancellationToken).ConfigureAwait(false);
+            changedFiles.Add(new WorkflowChangedFile(
+                item.WorkingRel,
+                "A",
+                sha,
+                Additions: lines,
+                Deletions: 0,
+                Untracked: true));
         }
 
         var diffText = diffBuilder.ToString();
@@ -595,9 +742,133 @@ public sealed class WorkflowWorktreeManager
         }
     }
 
-    private static Dictionary<string, (int Additions, int Deletions)> ParseNumStat(string raw)
+    private static async Task<int> AppendSyntheticNewFileDiffAsync(
+        string normalizedRel,
+        string absPath,
+        StringBuilder diffBuilder,
+        CancellationToken cancellationToken)
     {
-        var result = new Dictionary<string, (int, int)>(StringComparer.Ordinal);
+        var lines = 0;
+        var preview = await TryReadTextPreviewAsync(absPath, cancellationToken).ConfigureAwait(false);
+        if (preview is not null)
+        {
+            lines = preview.Split('\n').Length;
+            if (diffBuilder.Length < MaxDiffChars)
+            {
+                diffBuilder.AppendLine($"diff --git a/{normalizedRel} b/{normalizedRel}");
+                diffBuilder.AppendLine("new file mode 100644");
+                diffBuilder.AppendLine("--- /dev/null");
+                diffBuilder.AppendLine($"+++ b/{normalizedRel}");
+                foreach (var line in preview.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n'))
+                {
+                    if (diffBuilder.Length >= MaxDiffChars)
+                    {
+                        break;
+                    }
+
+                    diffBuilder.Append('+').AppendLine(line);
+                }
+            }
+        }
+
+        return lines;
+    }
+
+    private static bool TryConvertRepoPathToWorkingRelative(
+        string repoRoot,
+        string workingDirectory,
+        string repoRelativePath,
+        out string workingRelativePath,
+        out string absolutePath)
+    {
+        workingRelativePath = string.Empty;
+        absolutePath = string.Empty;
+        if (string.IsNullOrWhiteSpace(repoRelativePath))
+        {
+            return false;
+        }
+
+        var normalizedRepoRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(repoRoot));
+        var normalizedWorkDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workingDirectory));
+        var cleanRepoRel = repoRelativePath.Trim().Replace('\\', '/').TrimStart('/');
+        if (string.IsNullOrEmpty(cleanRepoRel))
+        {
+            return false;
+        }
+
+        try
+        {
+            absolutePath = Path.GetFullPath(Path.Combine(normalizedRepoRoot, cleanRepoRel.Replace('/', Path.DirectorySeparatorChar)));
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (string.Equals(normalizedRepoRoot, normalizedWorkDir, PathComparison))
+        {
+            workingRelativePath = cleanRepoRel;
+            return true;
+        }
+
+        var workPrefix = normalizedWorkDir + Path.DirectorySeparatorChar;
+        if (!absolutePath.StartsWith(workPrefix, PathComparison))
+        {
+            return false;
+        }
+
+        workingRelativePath = Path.GetRelativePath(normalizedWorkDir, absolutePath).Replace('\\', '/');
+        return !string.IsNullOrWhiteSpace(workingRelativePath);
+    }
+
+    private static string? NormalizeWorkingRelativePath(string workingDirectory, string? rawPath)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath))
+        {
+            return null;
+        }
+
+        var trimmed = rawPath.Trim();
+        var normalizedWorkDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workingDirectory));
+        if (Path.IsPathFullyQualified(trimmed))
+        {
+            try
+            {
+                var full = Path.GetFullPath(trimmed);
+                var workPrefix = normalizedWorkDir + Path.DirectorySeparatorChar;
+                if (!full.StartsWith(workPrefix, PathComparison))
+                {
+                    return null;
+                }
+
+                return Path.GetRelativePath(normalizedWorkDir, full).Replace('\\', '/');
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        var rel = trimmed.Replace('\\', '/');
+        while (rel.StartsWith("./", StringComparison.Ordinal))
+        {
+            rel = rel[2..];
+        }
+
+        rel = rel.TrimStart('/');
+        return string.IsNullOrWhiteSpace(rel) ? null : rel;
+    }
+
+    private static bool IsIgnoredInternalPath(string normalizedRel) =>
+        normalizedRel.StartsWith(".bdtool/", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(normalizedRel, ".bdtool", StringComparison.OrdinalIgnoreCase);
+
+    private static Dictionary<string, (int Additions, int Deletions)> ParseNumStat(
+        string raw,
+        string repoRoot,
+        string workingDirectory)
+    {
+        var result = new Dictionary<string, (int, int)>(PathComparer);
         if (string.IsNullOrEmpty(raw))
         {
             return result;
@@ -626,7 +897,10 @@ public sealed class WorkflowWorktreeManager
 
             var add = int.TryParse(addText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var a) ? a : 0;
             var del = int.TryParse(delText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var d) ? d : 0;
-            result[path.Replace('\\', '/')] = (add, del);
+            if (TryConvertRepoPathToWorkingRelative(repoRoot, workingDirectory, path, out var workingRel, out _))
+            {
+                result[workingRel] = (add, del);
+            }
         }
 
         return result;

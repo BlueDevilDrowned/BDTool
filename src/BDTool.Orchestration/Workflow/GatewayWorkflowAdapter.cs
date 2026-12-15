@@ -34,7 +34,8 @@ internal static class WorkflowHostBridge
                 worktrees,
                 executor,
                 seatProvider: wsId => ListSeatCandidates(h, wsId),
-                eventPublisher: h.BroadcastEvent);
+                eventPublisher: h.BroadcastEvent,
+                runUpdatedCallback: h is WorkbenchLoopbackGateway gw ? gw.OnWorkflowRunUpdated : null);
         });
     }
 
@@ -231,6 +232,35 @@ internal static class WorkflowHostBridge
 
                 var run = await runner.CancelRunAsync(runId, reason, cancellationToken).ConfigureAwait(false);
                 return new PluginRouteResult(200, new { run });
+            }
+
+            case ["workflows", var runId, "handoff"] when method == "POST":
+            {
+                string? reason = null;
+                if (ctx.Http.Request.HasEntityBody && ctx.Http.Request.ContentLength64 != 0)
+                {
+                    try
+                    {
+                        var body = await ctx.ReadJsonAsync(cancellationToken).ConfigureAwait(false);
+                        reason = PluginHttpContext.OptionalText(body, "reason");
+                    }
+                    catch (JsonException)
+                    {
+                    }
+                }
+
+                var handoff = await runner.HandoffRunAsync(runId, reason, cancellationToken).ConfigureAwait(false);
+                return new PluginRouteResult(200, new
+                {
+                    status = "paused_for_handoff",
+                    runId = handoff.Run.RunId,
+                    pausedStepId = handoff.PausedStepId,
+                    modifiedFiles = handoff.ModifiedFiles,
+                    recentOperations = handoff.RecentOperations,
+                    upstreamSummaries = handoff.UpstreamSummaries,
+                    partialOutput = handoff.PartialOutput,
+                    run = handoff.Run
+                });
             }
 
             case ["workflows", var runId, "steps", var stepId, "diff"] when method == "GET":
@@ -444,6 +474,37 @@ internal static class WorkflowHostBridge
                 }
 
                 var normalizedRunId = req.RunId.Trim();
+                if (req.NotifyOnCompletion)
+                {
+                    var currentRun = await runner.GetRunAsync(normalizedRunId, callToken).ConfigureAwait(false);
+                    if (currentRun is null || (!string.IsNullOrWhiteSpace(effectiveWorkspaceId) && !string.Equals(currentRun.WorkspaceId, effectiveWorkspaceId, StringComparison.Ordinal)))
+                    {
+                        return JsonSerializer.Serialize(new { status = "not_found", error = $"未找到工作流运行实例：{req.RunId}" }, WorkbenchJson.Options);
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(req.WaitForStepId)
+                        && !currentRun.Steps.Any(s => string.Equals(s.StepId, req.WaitForStepId.Trim(), StringComparison.Ordinal)))
+                    {
+                        return JsonSerializer.Serialize(new { status = "not_found", error = $"未找到步骤：{req.WaitForStepId}" }, WorkbenchJson.Options);
+                    }
+
+                    if (host is WorkbenchLoopbackGateway gateway)
+                    {
+                        return gateway.RegisterWorkflowWait(callerSeatId, currentRun, req.WaitForStepId, req.Compact);
+                    }
+
+                    return JsonSerializer.Serialize(new
+                    {
+                        status = MapToolRunStatus(currentRun.Status),
+                        notifyOnCompletion = false,
+                        runId = currentRun.RunId,
+                        workflowId = currentRun.WorkflowId,
+                        currentStepId = currentRun.CurrentStepId,
+                        compact = req.Compact,
+                        run = req.Compact ? (object)WorkflowCompactProjector.ProjectRun(currentRun) : currentRun
+                    }, WorkbenchJson.Options);
+                }
+
                 var timeoutSeconds = Math.Clamp(req.TimeoutSeconds ?? 30, 1, 300);
                 var (run, timedOut, stepNotFound) = await runner.WaitForRunAsync(
                     normalizedRunId,
@@ -641,6 +702,34 @@ internal static class WorkflowHostBridge
                 }, WorkbenchJson.Options);
             }
 
+            case DirectLlmAgentRunner.WorkflowHandoffToolName:
+            {
+                if (string.IsNullOrWhiteSpace(req.RunId))
+                {
+                    return JsonSerializer.Serialize(new { status = "failed", error = "runId 不能为空" }, WorkbenchJson.Options);
+                }
+
+                var existing = await runner.GetRunAsync(req.RunId.Trim(), callToken).ConfigureAwait(false);
+                if (existing is null || (!string.IsNullOrWhiteSpace(effectiveWorkspaceId) && !string.Equals(existing.WorkspaceId, effectiveWorkspaceId, StringComparison.Ordinal)))
+                {
+                    return JsonSerializer.Serialize(new { status = "not_found", error = $"未找到工作流运行实例：{req.RunId}" }, WorkbenchJson.Options);
+                }
+
+                var handoff = await runner.HandoffRunAsync(existing.RunId, req.Reason, callToken).ConfigureAwait(false);
+                return JsonSerializer.Serialize(new
+                {
+                    status = "paused_for_handoff",
+                    compact = req.Compact,
+                    runId = handoff.Run.RunId,
+                    pausedStepId = handoff.PausedStepId,
+                    modifiedFiles = handoff.ModifiedFiles,
+                    recentOperations = handoff.RecentOperations,
+                    upstreamSummaries = handoff.UpstreamSummaries,
+                    partialOutput = handoff.PartialOutput,
+                    run = req.Compact ? (object)WorkflowCompactProjector.ProjectRun(handoff.Run) : handoff.Run
+                }, WorkbenchJson.Options);
+            }
+
             default:
                 return JsonSerializer.Serialize(new { status = "failed", error = $"不支持的工作流工具：{req.ToolName}" }, WorkbenchJson.Options);
         }
@@ -658,16 +747,48 @@ internal static class WorkflowHostBridge
 
     /// <summary>
     /// 使用宿主席位与 AgentWorkbenchService 执行工作流步骤，并将流/HTTP/内容三层错误映射到 StepCheckpoint。
+    /// 支持实时步骤遥测上报与瞬态网络故障同会话指数退避续跑。
     /// </summary>
-    private sealed class HostSeatWorkflowStepExecutor(IPluginHostContext host) : IWorkflowStepExecutor
+    internal sealed class HostSeatWorkflowStepExecutor : IWorkflowStepExecutor
     {
+        private const int MaxTransientRetries = 2;
+        private static readonly TimeSpan DefaultRetryBaseDelay = TimeSpan.FromSeconds(2);
+        private static readonly TimeSpan DeltaFlushInterval = TimeSpan.FromMilliseconds(1500);
+        private static readonly TimeSpan ToolFlushInterval = TimeSpan.FromMilliseconds(300);
+
+        private readonly IPluginHostContext _host;
+        private readonly TimeSpan _retryBaseDelay;
+
+        /// <summary>瞬态网络重试延迟提供器（测试可覆写为 10ms 以加速验证）。</summary>
+        internal static Func<int, TimeSpan> TransientRetryDelayProvider { get; set; } = DefaultTransientRetryDelay;
+
+        private static TimeSpan DefaultTransientRetryDelay(int retryAttempt) =>
+            TimeSpan.FromSeconds(2 * (1 << Math.Clamp(retryAttempt - 1, 0, 4)));
+
+        public HostSeatWorkflowStepExecutor(IPluginHostContext host, TimeSpan? retryBaseDelay = null)
+        {
+            _host = host ?? throw new ArgumentNullException(nameof(host));
+            _retryBaseDelay = retryBaseDelay is { TotalMilliseconds: >= 0 } d ? d : DefaultRetryBaseDelay;
+        }
+
+        private TimeSpan ComputeRetryDelay(int retryAttempt)
+        {
+            var provider = TransientRetryDelayProvider;
+            if (provider is not null && provider != DefaultTransientRetryDelay)
+            {
+                return provider(retryAttempt);
+            }
+
+            return TimeSpan.FromMilliseconds(_retryBaseDelay.TotalMilliseconds * (1 << Math.Clamp(retryAttempt - 1, 0, 4)));
+        }
+
         public async Task<WorkflowStepExecutionResult> ExecuteStepAsync(
             WorkflowStepExecutionRequest request,
             CancellationToken cancellationToken)
         {
             var seat = request.TargetSeat is not null
-                ? host.WorkspaceStore.FindSeat(request.TargetSeat.SeatId)
-                : host.WorkspaceStore.ListSeats().FirstOrDefault(s =>
+                ? _host.WorkspaceStore.FindSeat(request.TargetSeat.SeatId)
+                : _host.WorkspaceStore.ListSeats().FirstOrDefault(s =>
                     string.Equals(s.WorkspaceId, request.Run.WorkspaceId, StringComparison.Ordinal) && !s.Archived);
 
             var backendId = seat is not null
@@ -677,7 +798,7 @@ internal static class WorkflowHostBridge
                 ? request.InputSnapshot.Model
                 : seat?.Model;
             var (resolvedOk, profileId, modelId, useOpenCodeClientProfile, modelError) =
-                ResolveStepModelBinding(host, backendId, modelSelection);
+                ResolveStepModelBinding(_host, backendId, modelSelection);
             if (!resolvedOk)
             {
                 return new WorkflowStepExecutionResult
@@ -690,8 +811,8 @@ internal static class WorkflowHostBridge
                 };
             }
 
-            var services = host.ResolveWorkspaceServices(request.Run.WorkspaceId);
-            var session = host.AgentWorkbench.CreateSession(
+            var services = _host.ResolveWorkspaceServices(request.Run.WorkspaceId);
+            var session = _host.AgentWorkbench.CreateSession(
                 request.EffectiveWorkingDirectory,
                 $"Workflow {request.Run.RunId} · {request.Step.Title}",
                 backendId,
@@ -703,110 +824,627 @@ internal static class WorkflowHostBridge
                 await request.ReportExecutionSessionAsync(session.SessionId, cancellationToken).ConfigureAwait(false);
             }
 
-            var prompt = BuildStepPrompt(request);
-            var turnId = "wf-turn-" + Guid.NewGuid().ToString("N")[..10];
-            var preferences = host.WorkspaceStore.ReadPreferences();
-            var turnRequest = new AgentTurnRequest
-            {
-                TurnId = turnId,
-                SessionId = session.SessionId,
-                ProjectPath = request.EffectiveWorkingDirectory,
-                Prompt = prompt,
-                BackendId = backendId,
-                ProfileId = profileId ?? string.Empty,
-                UseOpenCodeClientProfile = useOpenCodeClientProfile,
-                ModelId = modelId ?? string.Empty,
-                PermissionMode = request.IsReadOnly ? AgentPermissionMode.ReadOnly : AgentPermissionMode.AutoApprove,
-                ActiveProviderId = services.ActiveProviderId,
-                WorkflowPluginEnabled = false,
-                RolePresetId = request.Step.RolePresetId ?? seat?.RolePresetId ?? string.Empty,
-                PersonalServerInstructions = preferences.ServerInstructions,
-                ReplyLanguage = preferences.ReplyLanguage,
-                WorkbenchStorageRoot = host.WorkspaceStore.RootDirectory
-            };
+            var initialPrompt = BuildStepPrompt(request);
+            var preferences = _host.WorkspaceStore.ReadPreferences();
+            var telemetry = new StepTelemetryTracker(request, cancellationToken);
+            AgentSessionRecord? lastSession = session;
 
-            AgentSessionRecord updatedSession;
             try
             {
-                using var wfStepScope = DirectLlmAgentRunner.BeginWorkflowStepScope();
-                updatedSession = await host.AgentWorkbench.RunTurnAsync(
-                    turnRequest,
-                    _ => { },
-                    approveMutatingToolAsync: (_, _) => Task.FromResult(!request.IsReadOnly),
-                    cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
+                for (var attempt = 0; attempt <= MaxTransientRetries; attempt++)
+                {
+                    var turnId = "wf-turn-" + Guid.NewGuid().ToString("N")[..10];
+                    var hasPriorContext = attempt > 0
+                        && (!string.IsNullOrWhiteSpace(lastSession?.ExternalThreadId)
+                            || (lastSession?.Messages.Count ?? 0) > 0
+                            || telemetry.ToolCallCount > 0);
+                    var prompt = hasPriorContext
+                        ? "上一次请求因网络临时波动中断，请基于当前会话已有上下文与已完成进度继续完成本步骤目标，避免重复执行已完成的操作。"
+                        : initialPrompt;
+
+                    var turnRequest = new AgentTurnRequest
+                    {
+                        TurnId = turnId,
+                        SessionId = session.SessionId,
+                        ProjectPath = request.EffectiveWorkingDirectory,
+                        Prompt = prompt,
+                        BackendId = backendId,
+                        ProfileId = profileId ?? string.Empty,
+                        UseOpenCodeClientProfile = useOpenCodeClientProfile,
+                        ModelId = modelId ?? string.Empty,
+                        PermissionMode = request.IsReadOnly ? AgentPermissionMode.ReadOnly : AgentPermissionMode.AutoApprove,
+                        ActiveProviderId = services.ActiveProviderId,
+                        WorkflowPluginEnabled = false,
+                        RolePresetId = request.Step.RolePresetId ?? seat?.RolePresetId ?? string.Empty,
+                        PersonalServerInstructions = preferences.ServerInstructions,
+                        ReplyLanguage = preferences.ReplyLanguage,
+                        WorkbenchStorageRoot = _host.WorkspaceStore.RootDirectory
+                    };
+
+                    AgentSessionRecord updatedSession;
+                    try
+                    {
+                        using var wfStepScope = DirectLlmAgentRunner.BeginWorkflowStepScope();
+                        updatedSession = await _host.AgentWorkbench.RunTurnAsync(
+                            turnRequest,
+                            telemetry.OnStreamEvent,
+                            approveMutatingToolAsync: (_, _) => Task.FromResult(!request.IsReadOnly),
+                            cancellationToken).ConfigureAwait(false);
+                        lastSession = updatedSession;
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        if (attempt < MaxTransientRetries && IsTransientNetworkFault(ex, null, null))
+                        {
+                            var retryNum = attempt + 1;
+                            await telemetry.ReportStatusActionAsync($"网络波动，正在第 {retryNum} 次同会话续跑...", cancellationToken).ConfigureAwait(false);
+                            var delay = ComputeRetryDelay(retryNum);
+                            if (delay > TimeSpan.Zero)
+                            {
+                                await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+                            }
+
+                            continue;
+                        }
+
+                        return new WorkflowStepExecutionResult
+                        {
+                            Succeeded = false,
+                            ErrorMessage = ex.Message,
+                            ChangedPaths = telemetry.GetModifiedFiles(),
+                            HttpLayer = new WorkbenchHttpLayerDto(null, "请求异常"),
+                            StreamLayer = new WorkbenchStreamLayerDto("turn_exception", ex.GetType().Name),
+                            ContentLayer = new WorkbenchContentLayerDto(false, false, true, ex.Message)
+                        };
+                    }
+
+                    var msg = updatedSession.Messages.LastOrDefault(m => string.Equals(m.TurnId, turnId, StringComparison.Ordinal) && m.Role == "assistant")
+                        ?? updatedSession.Messages.LastOrDefault(m => m.Role == "assistant");
+                    var evidence = msg?.TurnEvidence;
+                    var hasDraft = !string.IsNullOrWhiteSpace(msg?.Content)
+                        || !string.IsNullOrWhiteSpace(msg?.ReasoningContent)
+                        || (msg?.ToolCalls.Count ?? 0) > 0;
+                    var hasPreOutput = hasDraft
+                        || evidence?.UpstreamStage is "overload_output_possible" or "overload_after_prior_request" or "stream_error_after_output" or "stream_error_after_prior_request"
+                        || (evidence is not null && (evidence.ReportedInputTokens > 0 || evidence.ReportedOutputTokens > 0 || evidence.ReportedTotalTokens > 0));
+
+                    if (msg is null || !string.IsNullOrWhiteSpace(msg.ErrorMessage))
+                    {
+                        var err = msg?.ErrorMessage ?? "未收到模型助手输出";
+                        if (attempt < MaxTransientRetries && IsTransientNetworkFault(null, err, evidence))
+                        {
+                            var retryNum = attempt + 1;
+                            await telemetry.ReportStatusActionAsync($"网络波动，正在第 {retryNum} 次同会话续跑...", cancellationToken).ConfigureAwait(false);
+                            var delay = ComputeRetryDelay(retryNum);
+                            if (delay > TimeSpan.Zero)
+                            {
+                                await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+                            }
+
+                            continue;
+                        }
+
+                        var httpStatus = evidence?.UpstreamHttpStatus is >= 100 and <= 599 ? evidence.UpstreamHttpStatus : null;
+                        var httpLayer = new WorkbenchHttpLayerDto(
+                            httpStatus,
+                            httpStatus is { } code ? $"HTTP {code}" : "未取得上游 HTTP 状态");
+                        var streamLayer = new WorkbenchStreamLayerDto(
+                            evidence?.UpstreamStage ?? "failed",
+                            evidence?.UpstreamStage ?? "执行失败");
+                        var contentLayer = new WorkbenchContentLayerDto(
+                            hasPreOutput,
+                            hasDraft,
+                            !hasPreOutput && !hasDraft,
+                            hasDraft ? "已产生部分草稿" : hasPreOutput ? "前置输出或用量后失败" : "未收到前置输出与草稿");
+
+                        return new WorkflowStepExecutionResult
+                        {
+                            Succeeded = false,
+                            OutputText = msg?.Content,
+                            ErrorMessage = err,
+                            ChangedPaths = telemetry.GetModifiedFiles(),
+                            HttpLayer = httpLayer,
+                            StreamLayer = streamLayer,
+                            ContentLayer = contentLayer
+                        };
+                    }
+
+                    var content = msg.Content.Trim();
+                    string? reviewDecision = null;
+                    string? reviewFeedback = null;
+                    if (request.Step.StepType == WorkflowStepTypes.Review)
+                    {
+                        (reviewDecision, reviewFeedback) = TryParseReviewJson(content);
+                    }
+
+                    return new WorkflowStepExecutionResult
+                    {
+                        Succeeded = true,
+                        Summary = content.Length > 400 ? content[..400] + "..." : content,
+                        OutputText = content,
+                        ChangedPaths = telemetry.GetModifiedFiles(),
+                        ReviewDecision = reviewDecision,
+                        ReviewFeedback = reviewFeedback,
+                        HttpLayer = new WorkbenchHttpLayerDto(evidence?.UpstreamHttpStatus ?? 200, "HTTP 200 OK"),
+                        StreamLayer = new WorkbenchStreamLayerDto("completed", "正常完成"),
+                        ContentLayer = new WorkbenchContentLayerDto(true, hasDraft, !hasDraft, "已完成输出")
+                    };
+                }
+
                 return new WorkflowStepExecutionResult
                 {
                     Succeeded = false,
-                    ErrorMessage = ex.Message,
-                    HttpLayer = new WorkbenchHttpLayerDto(null, "请求异常"),
-                    StreamLayer = new WorkbenchStreamLayerDto("turn_exception", ex.GetType().Name),
-                    ContentLayer = new WorkbenchContentLayerDto(false, false, true, ex.Message)
+                    ErrorMessage = "步骤在瞬态网络重试后仍未完成。",
+                    ChangedPaths = telemetry.GetModifiedFiles()
                 };
             }
-
-            var msg = updatedSession.Messages.LastOrDefault(m => string.Equals(m.TurnId, turnId, StringComparison.Ordinal) && m.Role == "assistant")
-                ?? updatedSession.Messages.LastOrDefault(m => m.Role == "assistant");
-            var evidence = msg?.TurnEvidence;
-            var hasDraft = !string.IsNullOrWhiteSpace(msg?.Content)
-                || !string.IsNullOrWhiteSpace(msg?.ReasoningContent)
-                || (msg?.ToolCalls.Count ?? 0) > 0;
-            var hasPreOutput = hasDraft
-                || evidence?.UpstreamStage is "overload_output_possible" or "overload_after_prior_request" or "stream_error_after_output" or "stream_error_after_prior_request"
-                || (evidence is not null && (evidence.ReportedInputTokens > 0 || evidence.ReportedOutputTokens > 0 || evidence.ReportedTotalTokens > 0));
-
-            if (msg is null || !string.IsNullOrWhiteSpace(msg.ErrorMessage))
+            finally
             {
-                var err = msg?.ErrorMessage ?? "未收到模型助手输出";
-                var httpStatus = evidence?.UpstreamHttpStatus is >= 100 and <= 599 ? evidence.UpstreamHttpStatus : null;
-                var httpLayer = new WorkbenchHttpLayerDto(
-                    httpStatus,
-                    httpStatus is { } code ? $"HTTP {code}" : "未取得上游 HTTP 状态");
-                var streamLayer = new WorkbenchStreamLayerDto(
-                    evidence?.UpstreamStage ?? "failed",
-                    evidence?.UpstreamStage ?? "执行失败");
-                var contentLayer = new WorkbenchContentLayerDto(
-                    hasPreOutput,
-                    hasDraft,
-                    !hasPreOutput && !hasDraft,
-                    hasDraft ? "已产生部分草稿" : hasPreOutput ? "前置输出或用量后失败" : "未收到前置输出与草稿");
+                await telemetry.CompleteAndWaitAsync().ConfigureAwait(false);
+            }
+        }
 
-                return new WorkflowStepExecutionResult
+        internal static bool IsTransientNetworkFault(Exception? ex, string? errorMessage, AgentTurnEvidence? evidence)
+        {
+            if (evidence?.UpstreamHttpStatus is 429 or 502 or 503 or 504)
+            {
+                return true;
+            }
+
+            static bool MatchesTransientText(string? text)
+            {
+                if (string.IsNullOrWhiteSpace(text))
                 {
-                    Succeeded = false,
-                    OutputText = msg?.Content,
-                    ErrorMessage = err,
-                    HttpLayer = httpLayer,
-                    StreamLayer = streamLayer,
-                    ContentLayer = contentLayer
-                };
+                    return false;
+                }
+
+                return text.Contains("ECONNRESET", StringComparison.OrdinalIgnoreCase)
+                    || text.Contains("socket connection was closed", StringComparison.OrdinalIgnoreCase)
+                    || text.Contains("connection reset", StringComparison.OrdinalIgnoreCase)
+                    || text.Contains("broken pipe", StringComparison.OrdinalIgnoreCase)
+                    || text.Contains("response ended prematurely", StringComparison.OrdinalIgnoreCase)
+                    || text.Contains("ETIMEDOUT", StringComparison.OrdinalIgnoreCase)
+                    || text.Contains("bad gateway", StringComparison.OrdinalIgnoreCase)
+                    || text.Contains("service unavailable", StringComparison.OrdinalIgnoreCase)
+                    || text.Contains("gateway timeout", StringComparison.OrdinalIgnoreCase)
+                    || text.Contains("overloaded", StringComparison.OrdinalIgnoreCase)
+                    || text.Contains("HTTP 429", StringComparison.OrdinalIgnoreCase)
+                    || text.Contains("HTTP 502", StringComparison.OrdinalIgnoreCase)
+                    || text.Contains("HTTP 503", StringComparison.OrdinalIgnoreCase)
+                    || text.Contains("HTTP 504", StringComparison.OrdinalIgnoreCase)
+                    || text.Contains("status code 429", StringComparison.OrdinalIgnoreCase)
+                    || text.Contains("status code 502", StringComparison.OrdinalIgnoreCase)
+                    || text.Contains("status code 503", StringComparison.OrdinalIgnoreCase)
+                    || text.Contains("status code 504", StringComparison.OrdinalIgnoreCase)
+                    || text.Contains("429 Too Many Requests", StringComparison.OrdinalIgnoreCase);
             }
 
-            var content = msg.Content.Trim();
-            string? reviewDecision = null;
-            string? reviewFeedback = null;
-            if (request.Step.StepType == WorkflowStepTypes.Review)
+            if (MatchesTransientText(errorMessage) || MatchesTransientText(evidence?.UpstreamStage))
             {
-                (reviewDecision, reviewFeedback) = TryParseReviewJson(content);
+                return true;
             }
 
-            return new WorkflowStepExecutionResult
+            for (var current = ex; current is not null; current = current.InnerException)
             {
-                Succeeded = true,
-                Summary = content.Length > 400 ? content[..400] + "..." : content,
-                OutputText = content,
-                ReviewDecision = reviewDecision,
-                ReviewFeedback = reviewFeedback,
-                HttpLayer = new WorkbenchHttpLayerDto(evidence?.UpstreamHttpStatus ?? 200, "HTTP 200 OK"),
-                StreamLayer = new WorkbenchStreamLayerDto("completed", "正常完成"),
-                ContentLayer = new WorkbenchContentLayerDto(true, hasDraft, !hasDraft, "已完成输出")
-            };
+                if (MatchesTransientText(current.Message))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private sealed class StepTelemetryTracker
+        {
+            private static readonly StringComparer PathComparer =
+                OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+            private static readonly StringComparison PathComparison =
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+            private readonly WorkflowStepExecutionRequest _request;
+            private readonly CancellationToken _cancellationToken;
+            private readonly object _gate = new();
+            private readonly HashSet<string> _seenCallIds = new(StringComparer.Ordinal);
+            private readonly Dictionary<string, DateTimeOffset> _callStartTimes = new(StringComparer.Ordinal);
+            private readonly List<(string CallId, WorkflowRecentOperation Op)> _recentOps = [];
+            private readonly List<string> _modifiedFiles = [];
+            private readonly HashSet<string> _modifiedFileSet = new(PathComparer);
+
+            private DateTimeOffset _lastActivityAtUtc = DateTimeOffset.UtcNow;
+            private string? _currentAction;
+            private string? _lastToolCall;
+            private int _toolCallCount;
+            private DateTimeOffset _lastFlushAtUtc = DateTimeOffset.MinValue;
+            private int _flushInFlight;
+            private volatile bool _completed;
+            private Task _inFlightFlushTask = Task.CompletedTask;
+
+            public StepTelemetryTracker(WorkflowStepExecutionRequest request, CancellationToken cancellationToken)
+            {
+                _request = request;
+                _cancellationToken = cancellationToken;
+                _currentAction = $"正在执行 {request.Step.Title}";
+            }
+
+            public int ToolCallCount
+            {
+                get
+                {
+                    lock (_gate) return _toolCallCount;
+                }
+            }
+
+            public List<string> GetModifiedFiles()
+            {
+                lock (_gate) return [.. _modifiedFiles];
+            }
+
+            public void OnStreamEvent(AgentStreamEvent ev)
+            {
+                if (ev is null || _completed)
+                {
+                    return;
+                }
+
+                var now = DateTimeOffset.UtcNow;
+                TimeSpan minInterval;
+                bool shouldFlush;
+
+                lock (_gate)
+                {
+                    if (_completed)
+                    {
+                        return;
+                    }
+
+                    switch (ev.Kind)
+                    {
+                        case AgentStreamEventKind.ToolCallStarted when ev.ToolCall is not null:
+                        {
+                            var call = ev.ToolCall;
+                            var callId = string.IsNullOrWhiteSpace(call.CallId) ? Guid.NewGuid().ToString("N")[..8] : call.CallId;
+                            if (_seenCallIds.Add(callId))
+                            {
+                                _toolCallCount++;
+                                _callStartTimes[callId] = now;
+                            }
+
+                            _lastToolCall = call.ToolName;
+                            _currentAction = $"正在执行 {call.ToolName}";
+                            _lastActivityAtUtc = now;
+                            UpsertRecentOpLocked(callId, new WorkflowRecentOperation(call.ToolName, "running", now));
+                            TryRecordModifiedPathsLocked(call, isFinished: false);
+                            minInterval = _lastFlushAtUtc == DateTimeOffset.MinValue ? TimeSpan.Zero : ToolFlushInterval;
+                            shouldFlush = (now - _lastFlushAtUtc) >= minInterval;
+                            break;
+                        }
+
+                        case AgentStreamEventKind.ToolCallFinished when ev.ToolCall is not null:
+                        {
+                            var call = ev.ToolCall;
+                            var callId = string.IsNullOrWhiteSpace(call.CallId) ? Guid.NewGuid().ToString("N")[..8] : call.CallId;
+                            if (_seenCallIds.Add(callId))
+                            {
+                                _toolCallCount++;
+                            }
+
+                            int? durationMs = null;
+                            if (_callStartTimes.TryGetValue(callId, out var startedAt))
+                            {
+                                durationMs = Math.Max(0, (int)(now - startedAt).TotalMilliseconds);
+                            }
+
+                            var isError = string.Equals(call.Status, "error", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(call.Status, "failed", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(call.Status, "rejected", StringComparison.OrdinalIgnoreCase)
+                                || !string.IsNullOrEmpty(call.ErrorCode);
+                            var opStatus = isError ? "failed" : "completed";
+                            _lastToolCall = call.ToolName;
+                            _lastActivityAtUtc = now;
+                            UpsertRecentOpLocked(callId, new WorkflowRecentOperation(call.ToolName, opStatus, now, durationMs));
+                            if (!isError)
+                            {
+                                TryRecordModifiedPathsLocked(call, isFinished: true);
+                            }
+
+                            minInterval = ToolFlushInterval;
+                            shouldFlush = (now - _lastFlushAtUtc) >= minInterval;
+                            break;
+                        }
+
+                        case AgentStreamEventKind.TextDelta:
+                        case AgentStreamEventKind.ReasoningDelta:
+                        case AgentStreamEventKind.Status:
+                        {
+                            _lastActivityAtUtc = now;
+                            if (ev.Kind == AgentStreamEventKind.Status && !string.IsNullOrWhiteSpace(ev.Text))
+                            {
+                                _currentAction = ev.Text.Trim();
+                            }
+
+                            minInterval = DeltaFlushInterval;
+                            shouldFlush = (now - _lastFlushAtUtc) >= minInterval;
+                            break;
+                        }
+
+                        default:
+                            return;
+                    }
+                }
+
+                if (shouldFlush)
+                {
+                    TriggerFlushAsync();
+                }
+            }
+
+            public async Task ReportStatusActionAsync(string action, CancellationToken cancellationToken)
+            {
+                WorkflowStepActivityUpdate snapshot;
+                lock (_gate)
+                {
+                    _lastActivityAtUtc = DateTimeOffset.UtcNow;
+                    _currentAction = action;
+                    snapshot = CreateSnapshotLocked();
+                }
+
+                if (_request.ReportStepActivityAsync is null)
+                {
+                    return;
+                }
+
+                await WaitForCurrentFlushOnlyAsync().ConfigureAwait(false);
+                try
+                {
+                    await _request.ReportStepActivityAsync(snapshot, cancellationToken).ConfigureAwait(false);
+                    lock (_gate)
+                    {
+                        _lastFlushAtUtc = DateTimeOffset.UtcNow;
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch
+                {
+                }
+            }
+
+            public async Task CompleteAndWaitAsync()
+            {
+                _completed = true;
+                await WaitForCurrentFlushOnlyAsync().ConfigureAwait(false);
+            }
+
+            private async Task WaitForCurrentFlushOnlyAsync()
+            {
+                Task pending;
+                lock (_gate)
+                {
+                    pending = _inFlightFlushTask;
+                }
+
+                try
+                {
+                    await pending.ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+            }
+
+            private void TriggerFlushAsync()
+            {
+                if (_completed || _request.ReportStepActivityAsync is null)
+                {
+                    return;
+                }
+
+                if (Interlocked.CompareExchange(ref _flushInFlight, 1, 0) != 0)
+                {
+                    return;
+                }
+
+                WorkflowStepActivityUpdate snapshot;
+                lock (_gate)
+                {
+                    if (_completed)
+                    {
+                        Interlocked.Exchange(ref _flushInFlight, 0);
+                        return;
+                    }
+
+                    _lastFlushAtUtc = DateTimeOffset.UtcNow;
+                    snapshot = CreateSnapshotLocked();
+                }
+
+                var task = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await _request.ReportStepActivityAsync(snapshot, _cancellationToken).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                    }
+                    finally
+                    {
+                        Interlocked.Exchange(ref _flushInFlight, 0);
+                    }
+                }, CancellationToken.None);
+
+                lock (_gate)
+                {
+                    _inFlightFlushTask = task;
+                }
+            }
+
+            private WorkflowStepActivityUpdate CreateSnapshotLocked() =>
+                new(
+                    LastActivityAtUtc: _lastActivityAtUtc,
+                    CurrentAction: _currentAction,
+                    LastToolCall: _lastToolCall,
+                    ToolCallCount: _toolCallCount,
+                    RecentOperations: _recentOps.Count > 0 ? _recentOps.Select(x => x.Op).ToList() : null,
+                    ModifiedFiles: _modifiedFiles.Count > 0 ? [.. _modifiedFiles] : null);
+
+            private void UpsertRecentOpLocked(string callId, WorkflowRecentOperation op)
+            {
+                var idx = _recentOps.FindIndex(x => string.Equals(x.CallId, callId, StringComparison.Ordinal));
+                if (idx >= 0)
+                {
+                    _recentOps[idx] = (callId, op);
+                }
+                else
+                {
+                    _recentOps.Add((callId, op));
+                    while (_recentOps.Count > 5)
+                    {
+                        _recentOps.RemoveAt(0);
+                    }
+                }
+            }
+
+            private void TryRecordModifiedPathsLocked(AgentToolCallRecord call, bool isFinished)
+            {
+                if (!IsFileMutatingTool(call.ToolName, call.IsMutating))
+                {
+                    return;
+                }
+
+                if (string.IsNullOrWhiteSpace(call.ArgumentsJson))
+                {
+                    return;
+                }
+
+                try
+                {
+                    using var doc = JsonDocument.Parse(call.ArgumentsJson);
+                    var root = doc.RootElement;
+                    if (root.ValueKind != JsonValueKind.Object)
+                    {
+                        return;
+                    }
+
+                    // Skip dry-run previews (workspace.patch / workspace.patch-batch default dryRun=true unless explicitly false)
+                    if (root.TryGetProperty("dryRun", out var dryEl) && dryEl.ValueKind == JsonValueKind.True)
+                    {
+                        return;
+                    }
+
+                    if ((call.ToolName.Contains("workspace.patch", StringComparison.OrdinalIgnoreCase)
+                            || call.ToolName.Contains("workspace__patch", StringComparison.OrdinalIgnoreCase))
+                        && (!root.TryGetProperty("dryRun", out var explicitDryEl) || explicitDryEl.ValueKind != JsonValueKind.False))
+                    {
+                        return;
+                    }
+
+                    ExtractPathsFromObjectLocked(root);
+                }
+                catch
+                {
+                }
+            }
+
+            private void ExtractPathsFromObjectLocked(JsonElement obj)
+            {
+                foreach (var propName in new[] { "relativePath", "path", "filePath", "file_path", "targetPath" })
+                {
+                    if (obj.TryGetProperty(propName, out var el) && el.ValueKind == JsonValueKind.String)
+                    {
+                        TryAddModifiedPathLocked(el.GetString());
+                    }
+                }
+
+                foreach (var arrayProp in new[] { "patches", "edits", "files" })
+                {
+                    if (obj.TryGetProperty(arrayProp, out var arr) && arr.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var item in arr.EnumerateArray())
+                        {
+                            if (item.ValueKind == JsonValueKind.Object)
+                            {
+                                ExtractPathsFromObjectLocked(item);
+                            }
+                            else if (item.ValueKind == JsonValueKind.String)
+                            {
+                                TryAddModifiedPathLocked(item.GetString());
+                            }
+                        }
+                    }
+                }
+            }
+
+            private void TryAddModifiedPathLocked(string? rawPath)
+            {
+                if (string.IsNullOrWhiteSpace(rawPath) || _modifiedFiles.Count >= 20)
+                {
+                    return;
+                }
+
+                var trimmed = rawPath.Trim();
+                var workDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(_request.EffectiveWorkingDirectory));
+                string rel;
+                if (Path.IsPathFullyQualified(trimmed))
+                {
+                    try
+                    {
+                        var full = Path.GetFullPath(trimmed);
+                        var prefix = workDir + Path.DirectorySeparatorChar;
+                        if (!full.StartsWith(prefix, PathComparison))
+                        {
+                            return;
+                        }
+
+                        rel = Path.GetRelativePath(workDir, full).Replace('\\', '/');
+                    }
+                    catch
+                    {
+                        return;
+                    }
+                }
+                else
+                {
+                    rel = trimmed.Replace('\\', '/');
+                    while (rel.StartsWith("./", StringComparison.Ordinal))
+                    {
+                        rel = rel[2..];
+                    }
+
+                    rel = rel.TrimStart('/');
+                }
+
+                if (!string.IsNullOrWhiteSpace(rel) && _modifiedFileSet.Add(rel))
+                {
+                    _modifiedFiles.Add(rel);
+                }
+            }
+
+            private static bool IsFileMutatingTool(string toolName, bool isMutating)
+            {
+                if (string.IsNullOrWhiteSpace(toolName))
+                {
+                    return false;
+                }
+
+                var normalized = toolName.Trim().ToLowerInvariant();
+                if (normalized.Contains("workspace.patch", StringComparison.Ordinal)
+                    || normalized.Contains("workspace__patch", StringComparison.Ordinal)
+                    || normalized.Contains("workspace.apply", StringComparison.Ordinal)
+                    || normalized.Contains("workspace__apply", StringComparison.Ordinal)
+                    || normalized is "write_file" or "edit_file" or "apply_patch" or "write" or "edit")
+                {
+                    return true;
+                }
+
+                return isMutating && (normalized.Contains("write", StringComparison.Ordinal) || normalized.Contains("edit", StringComparison.Ordinal) || normalized.Contains("patch", StringComparison.Ordinal) || normalized.Contains("apply", StringComparison.Ordinal));
+            }
         }
 
         private static (bool Ok, string? ProfileId, string? ModelId, bool UseOpenCodeClientProfile, string? ErrorMessage)
@@ -917,7 +1555,7 @@ internal static class WorkflowHostBridge
             return (true, resolvedProfileId, resolvedModelId, false, null);
         }
 
-        private static string BuildStepPrompt(WorkflowStepExecutionRequest request)
+        internal static string BuildStepPrompt(WorkflowStepExecutionRequest request)
         {
             var lines = new List<string>
             {
@@ -927,6 +1565,15 @@ internal static class WorkflowHostBridge
                 $"WorkingDirectory: {request.EffectiveWorkingDirectory}",
                 $"AccessMode: {(request.IsReadOnly ? "ReadOnly" : request.Step.CapabilityIntent)}"
             };
+
+            if (request.InputSnapshot.TargetFiles.Count > 0)
+            {
+                lines.Add("TargetFiles:");
+                foreach (var targetFile in request.InputSnapshot.TargetFiles)
+                {
+                    lines.Add($"- {targetFile}");
+                }
+            }
 
             if (!string.IsNullOrWhiteSpace(request.InputSnapshot.Feedback))
             {

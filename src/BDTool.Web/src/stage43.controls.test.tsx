@@ -45,7 +45,15 @@ function openWorkbench(data: WorkbenchBootstrapResponse = bootstrap, api: Partia
   return workbench
 }
 
-function Harness({ workbench, seatId = seat.id }: { workbench: ReturnType<typeof createWorkbench>; seatId?: string }) {
+function Harness({
+  workbench,
+  seatId = seat.id,
+  targetOverride = target,
+}: {
+  workbench: ReturnType<typeof createWorkbench>
+  seatId?: string
+  targetOverride?: typeof target
+}) {
   const currentSeat = useStore(workbench.store, (state) => state.seats.find((s) => s.id === seatId)!)
   const transcript = useStore(workbench.store, (state) => state.transcripts[seatId] ?? emptyTranscript)
   const defaultPermissionMode = useStore(workbench.store, (state) => state.preferences.defaultPermissionMode)
@@ -55,7 +63,7 @@ function Harness({ workbench, seatId = seat.id }: { workbench: ReturnType<typeof
         workbench={workbench}
         seat={currentSeat}
         title={currentSeat.title}
-        target={target}
+        target={targetOverride}
         transcript={transcript}
         online
         collapseSteps={false}
@@ -249,4 +257,216 @@ it('shows 恢复继续 on cancelled Receipt and Composer recovery banner, marks 
     turnId: 'turn-cancelled-1',
   }))
   await waitFor(() => expect(wb.store.getState().seats[0].running).toBe(true))
+})
+
+it('renders direct-model native mid-turn steer reply chronologically below the steering message', () => {
+  const directTarget = {
+    ...target,
+    key: 'dsh:direct-model',
+    provider: 'dsh' as const,
+    instanceId: 'direct-model',
+    displayName: 'Direct Model',
+    capabilities: { ...target.capabilities, supportsSteer: true, steerMode: 'native' as const },
+  }
+  const idleSeat: WorkbenchSeatSession = {
+    ...seat,
+    provider: 'dsh',
+    instanceId: 'direct-model',
+    running: false,
+    activeTurnId: null,
+    lastSeq: 7,
+  }
+  const wb = openWorkbench({ ...bootstrap, targets: [directTarget], seats: [idleSeat] })
+  wb.store.setState({
+    transcripts: {
+      [seat.id]: {
+        ...emptyTranscript,
+        ready: true,
+        lastSeq: 7,
+        items: [
+          item('先检查整个工程', {
+            itemId: 'user:req-direct-1',
+            turnId: 'turn-steer-chrono',
+            kind: 'userMessage',
+            status: 'completed',
+            seq: 1,
+          }),
+          item('context__list', {
+            itemId: 'turn-steer-chrono:tool:pre-1',
+            turnId: 'turn-steer-chrono',
+            kind: 'toolCall',
+            status: 'completed',
+            tool: { callId: 'pre-1', name: 'context__list', inputJson: '{}', outputText: 'ok', isError: false },
+            seq: 2,
+          }),
+          item('已完成初步扫描，准备继续分析', {
+            itemId: 'turn-steer-chrono:assistant',
+            turnId: 'turn-steer-chrono',
+            kind: 'assistantMessage',
+            status: 'completed',
+            seq: 3,
+          }),
+          item('请优先看 Player.cs', {
+            itemId: 'user:steer-1',
+            turnId: 'turn-steer-chrono',
+            kind: 'userMessage',
+            status: 'completed',
+            seq: 4,
+          }),
+          item('context__read', {
+            itemId: 'turn-steer-chrono:tool:post-1',
+            turnId: 'turn-steer-chrono',
+            kind: 'toolCall',
+            status: 'completed',
+            tool: { callId: 'post-1', name: 'context__read', inputJson: '{"path":"Player.cs"}', outputText: 'Hp = 100', isError: false },
+            seq: 5,
+          }),
+          item('已优先检查 Player.cs，血量初始值为 100。', {
+            itemId: 'turn-steer-chrono:assistant:1',
+            turnId: 'turn-steer-chrono',
+            kind: 'assistantMessage',
+            status: 'completed',
+            seq: 6,
+          }),
+        ],
+        receipts: [
+          {
+            clientRequestId: 'req-direct-1',
+            seatId: seat.id,
+            turnId: 'turn-steer-chrono',
+            state: 'completed',
+            errorMessage: '',
+            seq: 7,
+            updatedAt: timestamp,
+          },
+        ],
+      },
+    },
+  })
+
+  const { container } = render(<Harness workbench={wb} targetOverride={directTarget} />)
+  const preReply = screen.getByText('已完成初步扫描，准备继续分析')
+  const steerMsg = screen.getByText('请优先看 Player.cs')
+  const postReply = screen.getByText('已优先检查 Player.cs，血量初始值为 100。')
+
+  // Pre-steer reply must appear before the steering user message
+  expect(preReply.compareDocumentPosition(steerMsg) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  // Post-steer reply must appear after the steering user message (never pinned at bottom)
+  expect(steerMsg.compareDocumentPosition(postReply) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  // Visual segments split cleanly on the steering userMessage
+  expect(container.querySelectorAll('.timeline-turn').length).toBe(2)
+})
+
+it('defaults opencode interrupt-steer targets to gentle queue on Enter and sends forceInterrupt=true via 中断并引导 without stuck optimistic items', async () => {
+  const openCodeTarget = {
+    ...target,
+    key: 'opencode:opencode',
+    provider: 'opencode' as const,
+    instanceId: 'opencode',
+    displayName: 'OpenCode',
+    capabilities: { ...target.capabilities, supportsSteer: false, steerMode: 'interrupt' as const },
+  }
+  const runningSeat: WorkbenchSeatSession = {
+    ...seat,
+    provider: 'opencode',
+    instanceId: 'opencode',
+    running: true,
+    activeTurnId: 'oc-turn-1',
+    permissionMode: 'auto',
+    lastSeq: 3,
+  }
+  let capturedSteerRequestId = ''
+  const send = vi.fn<WorkbenchApi['send']>()
+  const steer = vi.fn<WorkbenchApi['steer']>(async (_, req) => {
+    capturedSteerRequestId = req.clientRequestId
+    return {
+      seat: runningSeat,
+      mode: 'interrupt_steer',
+      receipt: {
+        clientRequestId: req.clientRequestId,
+        seatId: seat.id,
+        turnId: 'oc-turn-1',
+        state: 'completed',
+        errorMessage: '',
+        seq: 4,
+        updatedAt: timestamp,
+      },
+    }
+  })
+  const history = vi.fn<WorkbenchApi['history']>(async () => ({
+    seat: { ...runningSeat, running: false, activeTurnId: null, lastSeq: 7 },
+    items: [
+      item('初始扫描任务', { itemId: 'user:oc-req-1', turnId: 'oc-turn-1', kind: 'userMessage', status: 'completed', seq: 1 }),
+      item('长任务执行中...', { itemId: 'oc-turn-1:assistant', turnId: 'oc-turn-1', kind: 'assistantMessage', status: 'cancelled', seq: 2 }),
+      item('立即改用方案 B', { itemId: `user:${capturedSteerRequestId}`, turnId: 'oc-turn-2', kind: 'userMessage', status: 'completed', seq: 5 }),
+      item('已按方案 B 完成。', { itemId: 'oc-turn-2:assistant', turnId: 'oc-turn-2', kind: 'assistantMessage', status: 'completed', seq: 6 }),
+    ],
+    receipts: [
+      {
+        clientRequestId: 'oc-req-1',
+        seatId: seat.id,
+        turnId: 'oc-turn-1',
+        state: 'cancelled',
+        errorMessage: '已按引导请求中断当前步骤，切换至新方向',
+        seq: 4,
+        updatedAt: timestamp,
+      },
+      {
+        clientRequestId: `steer-cont-${capturedSteerRequestId}`,
+        seatId: seat.id,
+        turnId: 'oc-turn-2',
+        state: 'completed',
+        errorMessage: '',
+        seq: 7,
+        updatedAt: timestamp,
+      },
+    ],
+    watermarkSeq: 7,
+    deliveryUnknownPending: false,
+  }))
+
+  const wb = openWorkbench({
+    ...bootstrap,
+    targets: [openCodeTarget],
+    seats: [runningSeat],
+    preferences: { ...bootstrap.preferences, followUpMode: 'steer' },
+  }, { send, steer, history })
+
+  const { container } = render(<Harness workbench={wb} targetOverride={openCodeTarget} />)
+
+  // Calm queue status without misleading native steer toggle
+  expect(screen.getByText('运行中 · 发送将排入下一轮（不打断当前任务）')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: '引导当前任务' })).toBeNull()
+  const interruptBtn = screen.getByRole('button', { name: '中断并引导' })
+  expect(interruptBtn).toHaveProperty('disabled', true)
+
+  // Default Enter queues gently into 待发送队列 without interrupting or calling api.steer
+  const textarea = screen.getByRole('textbox', { name: '消息内容' })
+  fireEvent.change(textarea, { target: { value: '等这轮结束后再补充文档' } })
+  expect(interruptBtn).toHaveProperty('disabled', false)
+  fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: false })
+
+  await waitFor(() => expect(screen.getByText('待发送队列 (1)')).toBeTruthy())
+  expect(steer).not.toHaveBeenCalled()
+  expect(send).not.toHaveBeenCalled()
+
+  // Explicit 中断并引导 sends forceInterrupt: true, clears draft, reconciles history, and leaves no stuck optimistic item
+  fireEvent.change(textarea, { target: { value: '立即改用方案 B' } })
+  fireEvent.click(screen.getByRole('button', { name: '中断并引导' }))
+
+  await waitFor(() => expect(steer).toHaveBeenCalledTimes(1))
+  expect(steer).toHaveBeenCalledWith(seat.id, expect.objectContaining({
+    clientRequestId: expect.any(String),
+    prompt: '立即改用方案 B',
+    expectedTurnId: 'oc-turn-1',
+    forceInterrupt: true,
+  }))
+  await waitFor(() => expect((textarea as HTMLTextAreaElement).value).toBe(''))
+  await waitFor(() => expect(screen.getByText('已按方案 B 完成。')).toBeTruthy())
+
+  const steerPromptEl = screen.getByText('立即改用方案 B')
+  const steerReplyEl = screen.getByText('已按方案 B 完成。')
+  expect(steerPromptEl.compareDocumentPosition(steerReplyEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  expect(wb.store.getState().outgoing[seat.id]?.optimistic ?? []).toHaveLength(0)
+  expect(container.querySelector('.resume-stopped-banner')).toBeNull()
 })

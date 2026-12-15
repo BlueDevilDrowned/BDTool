@@ -150,10 +150,15 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             listener = new HttpListener();
             listener.Prefixes.Add(baseUri.AbsoluteUri);
             RestoreSubagentDispatches();
+            RestoreWorkflowWaits();
             listener.Start();
             BaseUri = baseUri;
             _listener = listener;
-            lock (_seatGate) ResumeSubagentWaitsLocked();
+            lock (_seatGate)
+            {
+                ResumeSubagentWaitsLocked();
+                ResumeWorkflowWaitsLocked();
+            }
             _acceptTask = Task.Run(() => AcceptLoopAsync(listener, _lifetime.Token), CancellationToken.None);
         }
 
@@ -1184,10 +1189,13 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                     SupportsArchive: true,
                     SupportsDelete: true,
                     SupportsImages: isDirect || isOpenCode || backend.Id is AgentWorkbenchService.CodexBackendId or AgentWorkbenchService.ClaudeBackendId,
-                    SupportsSteer: isDirect || isOpenCode || backend.Id is AgentWorkbenchService.CodexBackendId or AgentWorkbenchService.ClaudeBackendId,
+                    SupportsSteer: isDirect,
                     SupportsPermissionMode: true,
                     SupportsContextUsage: isDirect || isOpenCode,
-                    SupportsNativeCompaction: isOpenCode),
+                    SupportsNativeCompaction: isOpenCode,
+                    SteerMode: isDirect
+                        ? "native"
+                        : (isOpenCode || backend.Id is AgentWorkbenchService.CodexBackendId or AgentWorkbenchService.ClaudeBackendId ? "interrupt" : "none")),
                 isDirect && !modelHubEnabled
                     ? "「多 Key 模型与嵌合池」插件已停用，可在插件专区重新启用"
                     : isDirect && directModels.Count == 0
@@ -2530,7 +2538,8 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         string? thinking,
         string? permissionWire,
         string? rolePresetId = null, string? reservedTurnId = null,
-        bool skipUserTranscriptItem = false)
+        bool skipUserTranscriptItem = false,
+        string? userItemIdOverride = null)
     {
         var seatId = seat.Id;
         CheckHandoffRequestKeyLocked(seatId, clientRequestId, reservedTurnId);
@@ -2659,7 +2668,9 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             if (attachmentIds.Count != 0 || contextIds.Count != 0)
                 throw BadRequest("TASK_SCOPE_DENIED: 范围受限的回合不能继承附件。");
         }
-        var userItemId = "user:" + clientRequestId;
+        var userItemId = string.IsNullOrWhiteSpace(userItemIdOverride)
+            ? "user:" + clientRequestId
+            : userItemIdOverride;
 
         var imageDtos = new List<WorkbenchImageAttachmentDto>();
         var turnAttachments = new List<AgentAttachmentInput>();
@@ -2877,12 +2888,30 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
 
     private async Task ExecuteTurnAsync(string seatId, ActiveTurn turn, AgentTurnRequest turnRequest, DispatchReadScope? taskScope)
     {
-        var assistantItemId = turn.TurnId + ":assistant";
-        var reasoningItemId = turn.TurnId + ":reasoning";
+        var lastSeenSegment = turn.CurrentSteerSegment;
+        var assistantItemId = lastSeenSegment == 0 ? turn.TurnId + ":assistant" : $"{turn.TurnId}:assistant:{lastSeenSegment}";
+        var reasoningItemId = lastSeenSegment == 0 ? turn.TurnId + ":reasoning" : $"{turn.TurnId}:reasoning:{lastSeenSegment}";
         var assistantStarted = false;
         var reasoningStarted = false;
+        var anyAssistantEmitted = false;
         var assistantBuffer = new StringBuilder();
         var reasoningBuffer = new StringBuilder();
+
+        void SyncSteerSegment()
+        {
+            var currentSegment = turn.CurrentSteerSegment;
+            if (currentSegment == lastSeenSegment)
+            {
+                return;
+            }
+            lastSeenSegment = currentSegment;
+            assistantStarted = false;
+            reasoningStarted = false;
+            assistantBuffer.Clear();
+            reasoningBuffer.Clear();
+            assistantItemId = $"{turn.TurnId}:assistant:{lastSeenSegment}";
+            reasoningItemId = $"{turn.TurnId}:reasoning:{lastSeenSegment}";
+        }
 
         try
         {
@@ -3046,6 +3075,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                         switch (streamEvent.Kind)
                         {
                             case AgentStreamEventKind.ReasoningDelta when !string.IsNullOrEmpty(streamEvent.Text):
+                                SyncSteerSegment();
                                 reasoningBuffer.Append(streamEvent.Text);
                                 if (!reasoningStarted)
                                 {
@@ -3076,6 +3106,11 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                                 break;
 
                             case AgentStreamEventKind.TextDelta when !string.IsNullOrEmpty(streamEvent.Text):
+                                SyncSteerSegment();
+                                if (!string.IsNullOrWhiteSpace(streamEvent.Text))
+                                {
+                                    anyAssistantEmitted = true;
+                                }
                                 assistantBuffer.Append(streamEvent.Text);
                                 if (!assistantStarted)
                                 {
@@ -3193,7 +3228,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                     evidence?.UpstreamHttpStatus, evidence?.UpstreamStage);
                 return;
             }
-            if (string.IsNullOrWhiteSpace(assistantBuffer.ToString()))
+            if (!anyAssistantEmitted && string.IsNullOrWhiteSpace(assistantBuffer.ToString()))
             {
                 if (!string.IsNullOrWhiteSpace(lastAssistant?.Content))
                 {
@@ -3203,6 +3238,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                         {
                             return;
                         }
+                        SyncSteerSegment();
                         var events = new List<WorkbenchEventEnvelopeDto>();
                         AppendItemLocked(new WorkbenchTranscriptItemDto(
                             assistantItemId,
@@ -3390,7 +3426,9 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
 
                 var effectiveError = terminalState == "failed" && string.IsNullOrWhiteSpace(errorMessage)
                     ? "本轮执行异常中断。"
-                    : errorMessage;
+                    : terminalState == "cancelled" && !string.IsNullOrWhiteSpace(turn.InterruptSteerReason)
+                        ? turn.InterruptSteerReason
+                        : errorMessage;
 
                 try
                 {
@@ -3466,7 +3504,8 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                                 requestedModel: null,
                                 explicitProfileId: null,
                                 thinking: null,
-                                permissionWire: null);
+                                permissionWire: null,
+                                userItemIdOverride: "user:" + steerTurn.ClientRequestId);
                             startedFollowUp = true;
                         }
                         else if (latestSeat is not null
@@ -3518,6 +3557,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 try
                 {
                     ResumeSubagentWaitsLocked();
+                    ResumeWorkflowWaitsLocked();
                 }
                 catch
                 {
@@ -3579,6 +3619,11 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                     force ? "已强制中止当前轮次" : "中止超时，已强制终止当前轮次");
             }
 
+            if (force)
+            {
+                await CancelSeatRunningWorkflowsAsync(seatId, seat.WorkspaceId, force: true, cancellationToken).ConfigureAwait(false);
+            }
+
             WorkbenchSeatSessionDto latestSeat;
             lock (_seatGate)
             {
@@ -3589,6 +3634,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         }
 
         // No live active turn: recover any stale running state persisted in store.
+        bool staleCancelled;
         lock (_seatGate)
         {
             seat = RequireSeat(seatId);
@@ -3599,7 +3645,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 .Where(r => r.State is "accepted" or "active" or "queued")
                 .ToList();
 
-            var cancelled = false;
+            staleCancelled = false;
             if (seat.Running
                 || !string.IsNullOrWhiteSpace(seat.ActiveTurnId)
                 || staleItems.Count > 0
@@ -3626,11 +3672,18 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 events.Add(_store.AppendEvent(seatId, staleTurnId, string.Empty, "turn.cancelled", (_, _) =>
                     WorkbenchJson.ToElement(new { state = "cancelled", errorMessage = "已清理残留运行状态", staleRecovered = true })));
                 PublishEvents(events);
-                cancelled = true;
+                staleCancelled = true;
             }
-
-            return new { cancelled, forced = false, seat = WithActiveTurn(seat) };
         }
+
+        var cancelledWorkflows = await CancelSeatRunningWorkflowsAsync(seatId, seat.WorkspaceId, force, cancellationToken).ConfigureAwait(false);
+        WorkbenchSeatSessionDto finalSeat;
+        lock (_seatGate)
+        {
+            finalSeat = WithActiveTurn(_store.FindSeat(seatId) ?? seat);
+        }
+
+        return new { cancelled = staleCancelled || cancelledWorkflows > 0, forced = false, seat = finalSeat };
     }
 
     private Task<object> SteerActiveTurnAsync(string seatId, JsonElement body, CancellationToken cancellationToken)
@@ -3645,6 +3698,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         var attachmentIds = ReadOptionalStringArray(body, "attachmentIds");
         var contextIds = ReadOptionalStringArray(body, "contextIds");
         var expectedTurnId = OptionalText(body, "expectedTurnId")?.Trim();
+        var forceInterrupt = OptionalBool(body, "forceInterrupt") ?? false;
 
         if (string.IsNullOrWhiteSpace(prompt) && attachmentIds.Count == 0 && contextIds.Count == 0)
         {
@@ -3717,8 +3771,17 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
             {
                 var formattedPrompt = BuildSteeringPromptWithAttachments(prompt, attachmentNotes);
                 activeTurn.SteeringQueue.Enqueue(new SteeringMessage(clientRequestId, formattedPrompt, attachmentIds, contextIds));
+                activeTurn.AdvanceSteerSegment();
 
                 var events = new List<WorkbenchEventEnvelopeDto>();
+                foreach (var streamingItem in _store.ListItems(seatId)
+                    .Where(i => i.TurnId == activeTurn.TurnId
+                        && i.Status == "streaming"
+                        && i.Kind is "assistantMessage" or "reasoning"))
+                {
+                    AppendItemLocked(streamingItem with { Status = "completed" }, "item.upsert", events);
+                }
+
                 AppendItemLocked(new WorkbenchTranscriptItemDto(
                     "user:" + clientRequestId,
                     seatId,
@@ -3743,7 +3806,13 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
                 });
             }
 
+            if (!forceInterrupt)
+            {
+                throw new ApiError(409, "steer_not_supported", "当前 CLI 后端不支持无中断引导；消息可排入下一轮，或显式确认「中断并引导」。");
+            }
+
             activeTurn.PendingInterruptSteer = new PendingSteerTurn(clientRequestId, prompt, attachmentIds, contextIds);
+            activeTurn.InterruptSteerReason = "已按引导请求中断当前步骤，切换至新方向";
             var cliEvents = new List<WorkbenchEventEnvelopeDto>();
             var cliReceipt = AppendReceiptLocked(seatId, clientRequestId, activeTurn.TurnId, "completed", string.Empty, cliEvents);
             PublishEvents(cliEvents);
@@ -5133,6 +5202,7 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         private readonly CancellationTokenSource _cts;
         private int _completed;
         private int _disposed;
+        private int _steerSegment;
 
         public ActiveTurn(string turnId, string clientRequestId, CancellationToken hostToken)
         {
@@ -5149,6 +5219,9 @@ public sealed partial class WorkbenchLoopbackGateway : IDisposable, IPluginHostC
         public List<ToolPermissionRule>? PermissionRules { get; set; }
         public ConcurrentQueue<SteeringMessage> SteeringQueue { get; } = new();
         public PendingSteerTurn? PendingInterruptSteer { get; set; }
+        public string? InterruptSteerReason { get; set; }
+        public int CurrentSteerSegment => Volatile.Read(ref _steerSegment);
+        public int AdvanceSteerSegment() => Interlocked.Increment(ref _steerSegment);
         public bool TryMarkCompleted() => Interlocked.Exchange(ref _completed, 1) == 0;
 
         public void Cancel()

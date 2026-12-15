@@ -25,6 +25,8 @@ import type { Transcript } from './transcript'
 import { createOutgoing } from './outgoing'
 import type { OutgoingSeat } from './outgoing'
 import { createSettingsInventory } from './settingsInventory'
+import type { WorkflowRun } from '../contracts/workflow'
+import { normalizeWorkflowList, normalizeWorkflowRun } from '../components/WorkflowPipeline'
 
 export interface WorkbenchNotificationItem {
   id: string
@@ -70,6 +72,8 @@ export interface WorkbenchState extends Omit<WorkbenchBootstrapResponse, 'protoc
   patchRevision: number
   gitRevision: number
   unityRevision: number
+  workflowRunsById: Record<string, WorkflowRun>
+  workflowRevision: number
 }
 
 export interface DraftImage {
@@ -161,6 +165,7 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
     connection: 'offline', bootstrapReady: false, bootstrapError: '', notice: '', archivingGroupIds: [], preferences: defaultPreferences,
     notifications: [], toasts: [], unreadCompletedSeats: {}, backgroundAttentionSeats: {}, recentCompletedSeats: {}, inboxBySeat: {},
     patchRevision: 0, gitRevision: 0, unityRevision: 0,
+    workflowRunsById: {}, workflowRevision: 0,
   }))
   const terminalChannels = new Map<string, { onMessage: (message: TerminalMessage) => void; onAttach: () => void }>()
   const gapTimers = new Map<string, ReturnType<typeof setTimeout>>()
@@ -293,9 +298,24 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
         return { ...seat, ...update, running, activeTurnId, lastSeq: Math.max(seat.lastSeq, next.lastSeq) }
       })
       const outgoing = state.outgoing[seatId]
-      const optimistic = outgoing?.optimistic.filter((item) => !next.items.some((serverItem) => serverItem.itemId === item.itemId) &&
-        !next.receipts.some((receipt) => `user:${receipt.clientRequestId}` === item.itemId &&
-          (receipt.state === 'failed' || receipt.state === 'deliveryUnknown' || receipt.state === 'cancelled')))
+      const optimistic = outgoing?.optimistic.filter((item) => {
+        const reqId = item.itemId.startsWith('user:') ? item.itemId.slice(5) : ''
+        if (next.items.some((serverItem) =>
+          serverItem.itemId === item.itemId || (!!reqId && serverItem.itemId === `user:steer-cont-${reqId}`))) {
+          return false
+        }
+        const matchedReceipt = next.receipts.find((receipt) => `user:${receipt.clientRequestId}` === item.itemId)
+        if (matchedReceipt) {
+          if (matchedReceipt.state === 'failed' || matchedReceipt.state === 'deliveryUnknown' || matchedReceipt.state === 'cancelled') {
+            return false
+          }
+          if (matchedReceipt.state === 'completed' && matchedReceipt.turnId &&
+            next.items.some((serverItem) => !!serverItem.turnId && serverItem.turnId !== matchedReceipt.turnId && serverItem.seq > matchedReceipt.seq)) {
+            return false
+          }
+        }
+        return true
+      })
       return { transcripts: { ...state.transcripts, [seatId]: next }, seats,
         ...(outgoing && optimistic && optimistic.length !== outgoing.optimistic.length &&
           { outgoing: { ...state.outgoing, [seatId]: { ...outgoing, optimistic } } }) }
@@ -794,11 +814,48 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
     if (kind === 'group' && groups.some(group => group.id === id && group.formationRunId)) void refreshFormations().catch(reportError)
   }
 
+  function upsertWorkflowRun(raw: unknown): WorkflowRun | undefined {
+    if (!raw || typeof raw !== 'object') return undefined
+    const normalized = normalizeWorkflowRun(raw)
+    if (!normalized.runId) return undefined
+    store.setState((current) => ({
+      workflowRunsById: {
+        ...current.workflowRunsById,
+        [normalized.runId]: normalized,
+      },
+      workflowRevision: current.workflowRevision + 1,
+    }))
+    return normalized
+  }
+
+  async function refreshWorkflows(workspaceId?: string) {
+    if (typeof api.listWorkflows !== 'function') return []
+    try {
+      const targetWorkspaceId = workspaceId ?? (store.getState().workspaceId || undefined)
+      const res = await api.listWorkflows(undefined, targetWorkspaceId)
+      const runs = normalizeWorkflowList(res)
+      if (runs.length > 0) {
+        store.setState((current) => {
+          const next = { ...current.workflowRunsById }
+          for (const run of runs) next[run.runId] = run
+          return {
+            workflowRunsById: next,
+            workflowRevision: current.workflowRevision + 1,
+          }
+        })
+      }
+      return runs
+    } catch {
+      return []
+    }
+  }
+
   function selectWorkspace(workspaceId: string) {
     const state = store.getState()
     if (state.workspaceId === workspaceId) return
     store.setState({ workspaceId })
     selectSeat(conversationIndex(state.seats, state.groups).roots.find(seat => seat.workspaceId === workspaceId)?.id ?? '')
+    if (state.bootstrapReady) void refreshWorkflows(workspaceId)
   }
 
   async function refresh(preferredWorkspace?: string, preferredSeat?: string, includeFormations = false) {
@@ -842,6 +899,7 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
         preloadedSettings = true
         void settings.preload()
       }
+      void refreshWorkflows(workspaceId)
       if (includeFormations || data.groups.some((group) => group.formationRunId)) await refreshFormations().catch(reportError)
       return true
     } catch (error) {
@@ -912,6 +970,13 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
           }
           break
         }
+        case 'workflow.updated': {
+          const rawRun = (message.payload && typeof message.payload === 'object' && 'run' in message.payload
+            ? (message.payload as { run?: unknown }).run
+            : undefined) ?? message.run
+          upsertWorkflowRun(rawRun)
+          break
+        }
         case 'terminal.output':
         case 'terminal.exit': terminalChannels.get(message.terminalId)?.onMessage(message); break
         case 'error': reportError(message.message); break
@@ -928,7 +993,7 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
   const outgoing = createOutgoing(store, api, ({ seat, receipt }) => reconcileSend(seat, receipt), receiveSnapshot)
 
   return {
-    store, api, settings, outgoing, refresh, refreshFormations, syncFormationView, reportError, selectWorkspace, selectSeat, setPreferences, updatePreferences: setPreferences, checkPreferences, editDraft, addImages, addContextFiles, addContextFolders, addDroppedEntries, linkSeatPaths, unlinkSeatContext, archiveGroup, renameEntry, deleteEntry,
+    store, api, settings, outgoing, refresh, refreshFormations, refreshWorkflows, upsertWorkflowRun, syncFormationView, reportError, selectWorkspace, selectSeat, setPreferences, updatePreferences: setPreferences, checkPreferences, editDraft, addImages, addContextFiles, addContextFolders, addDroppedEntries, linkSeatPaths, unlinkSeatContext, archiveGroup, renameEntry, deleteEntry,
     markSeatRead, markAllNotificationsRead, dismissToast, dismissNotification,
     async updateSeat(seatId: string, patch: WorkbenchSeatUpdateRequest) {
       const updated = await api.updateSeat(seatId, patch)
@@ -1000,6 +1065,7 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
       ws.stop()
     },
     reconcileSend,
+    reconcileHistory: receiveSnapshot,
     reconcileReceipt(seatId: string, receipt: WorkbenchCommandReceipt) {
       updateTranscript(seatId, (transcript) => ({ ...transcript, receipts: upsertReceipt(transcript.receipts, receipt) }))
       void outgoing.refreshDelivery(seatId, true)
@@ -1241,6 +1307,20 @@ export function createWorkbench(providedApi?: WorkbenchApi, socketUrl = () => we
         void refreshFormations().catch(() => {})
       }
       return res
+    },
+    async cancelWorkflow(runId: string, reason?: string) {
+      if (typeof api.cancelWorkflow !== 'function') return undefined
+      const updated = await api.cancelWorkflow(runId, reason)
+      const normalized = upsertWorkflowRun(updated) ?? normalizeWorkflowRun(updated)
+      store.setState({ notice: '已停止工作流' })
+      return normalized
+    },
+    async handoffWorkflow(runId: string, reason?: string) {
+      if (typeof api.handoffWorkflow !== 'function') return undefined
+      const updated = await api.handoffWorkflow(runId, reason)
+      const normalized = upsertWorkflowRun(updated) ?? normalizeWorkflowRun(updated)
+      store.setState({ notice: '已暂停并交回主对话接管' })
+      return normalized
     },
   }
 }

@@ -147,9 +147,10 @@ export function createOutgoing(store: StoreApi<WorkbenchState>, api: WorkbenchAp
     }))
   }
 
-  function finish(seatId: string, job: MessageJob) {
+  function finish(seatId: string, job: MessageJob, clearOptimistic = false) {
     update(seatId, (outgoing) => ({
       ...releaseRequest(outgoing, job), info: undefined,
+      ...(clearOptimistic ? { optimistic: removeOptimistic(outgoing, job) } : {}),
       queue: outgoing.queue.filter((entry) => entry.key !== job.key),
     }))
   }
@@ -276,7 +277,7 @@ export function createOutgoing(store: StoreApi<WorkbenchState>, api: WorkbenchAp
           ...releaseRequest(outgoing, job),
           [job.mode === 'send' ? 'awaiting' : 'steerAwaiting']: { jobKey: job.key, requestId: job.request.clientRequestId },
         }))
-      } else finish(seatId, job)
+      } else finish(seatId, job, job.mode === 'steer' && response.mode === 'interrupt_steer')
       if (!job.steer && store.getState().seats.find((seat) => seat.id === seatId)?.permissionMode === job.request.permissionMode) {
         update(seatId, (outgoing) => outgoing, (draft) =>
           draft.permissionMode === job.request.permissionMode ? { ...draft, permissionMode: undefined } : draft)

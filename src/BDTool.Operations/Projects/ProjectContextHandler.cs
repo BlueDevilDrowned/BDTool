@@ -359,6 +359,8 @@ public sealed class ProjectContextHandler : IOperationHandler
         },
         SafetyRules = new List<string>
         {
+            "默认由主对话 AI 直接主导迭代式探查、代码改动与性能/验证闭环（优先使用 workspace.patch-batch 与 workflow.verify-code-change，按需通过 subagent__dispatch 派发并行子任务或独立审查）。",
+            "仅在显式需要多步骤确定性流水线时使用 workflow__*；已有明确方案时优先使用 execute-gate-review 跳过重复规划，等待后台运行使用 workflow__wait(notifyOnCompletion=true) 避免盲目轮询，需要接管时调用 workflow__handoff 无损暂停并取回已改文件与进度。",
             "写入前优先 dryRun=true 预检并持有最新 SHA-256（CAS）。",
             "存在活跃 Formation 任务时，workspace 写入必须携带 holderId（如 seatId）并遵守 writePaths 与写租约规则。",
             "宿主不支持子智能体派发时立即降级为单协调者顺序推进（single-coordinator-sequential），禁止阻塞或伪造 agentId/sessionId。",
@@ -393,8 +395,8 @@ public sealed class ProjectContextHandler : IOperationHandler
                 : string.Empty);
 
         var guidance = hostSubagentSupported
-            ? $"宿主支持工作台 subagent__* 子智能体派发：可使用 formation.* 拆解任务并由 subagent__dispatch/status/wait/cancel 派发叶子席位（受限 taskCard 写子代理仅开放 workspace.apply，协调者可使用 workspace.patch-batch），回填真实 agentId/sessionId；独立的持久化工作流状态机由 workflow__*（通过 bdtool-mcp 通道或离线磁盘/AppData 回退）提供，与 hostSubagentDispatchSupported 相互独立，多步骤编排请使用 workflow__*，单步 Unity 编译测试闭环请使用 workflow.verify-code-change。{workflowStateNote}"
-            : $"当前宿主未启用工作台 subagent__* 子智能体派发（fallbackMode=single-coordinator-sequential）：formation 席位仅代表逻辑角色分区（Logical Role Scope），无法为席位独立切换模型；请直接由单协调者按 4 阶段顺序推进，优先使用 workspace.patch-batch 与单步闭环 workflow.verify-code-change，并用 formation.task-progress 持久化断点检查点。workflow__* 工具独立于 hostSubagentDispatchSupported，可通过 bdtool-mcp 通道或离线磁盘/AppData 回退运行（只读检查可用 workflow__catalog / workflow__list / workflow__status）。{workflowStateNote}";
+            ? $"宿主支持工作台 subagent__* 子智能体派发：默认由主对话 AI 主导迭代式探索、修改与基准/编译验证（协调者使用 workspace.patch-batch 与 workflow.verify-code-change），并按需通过 formation.* + subagent__dispatch/status/wait/cancel 派发并行叶子席位或独立审查（受限 taskCard 写子代理仅开放 workspace.apply），回填真实 agentId/sessionId；独立的持久化多步骤工作流状态机由 workflow__*（通过 bdtool-mcp 通道或离线磁盘/AppData 回退）提供，仅在显式需要确定性多步骤流水线时使用（已有明确方案优先选 execute-gate-review，等待优先用 workflow__wait(notifyOnCompletion=true)，中途接管用 workflow__handoff 无损暂停）。{workflowStateNote}"
+            : $"当前宿主未启用工作台 subagent__* 子智能体派发（fallbackMode=single-coordinator-sequential）：formation 席位仅代表逻辑角色分区（Logical Role Scope），无法为席位独立切换模型；请直接由主对话单协调者按 4 阶段顺序主导迭代探索、修改与验证，优先使用 workspace.patch-batch 与单步闭环 workflow.verify-code-change，并用 formation.task-progress 持久化断点检查点。workflow__* 工具独立于 hostSubagentDispatchSupported，仅在显式需要多步骤确定性流水线时使用（已有明确方案优先选 execute-gate-review，等待使用 workflow__wait(notifyOnCompletion=true)，中途接管使用 workflow__handoff，只读检查可用 workflow__catalog / workflow__list / workflow__status）。{workflowStateNote}";
 
         return new ProjectCollaborationContext
         {

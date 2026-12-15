@@ -421,11 +421,6 @@ public sealed partial class WorkbenchLoopbackGateway
                 {
                     resolvedTarget = template;
                 }
-                else if (deniedCapability is not null)
-                {
-                    return Task.FromResult(BuildResult(false, AgentWorkbenchService.DirectModelBackendId,
-                        null, deniedCapability, deniedReason, initialDiagnostics));
-                }
                 else if (TryResolveDirectModelFallback(requestedModel, callerSeat, formationSeat, out _, out _, out var fallbackError))
                 {
                     var defaultPerm = !string.IsNullOrWhiteSpace(callerSeat.PermissionMode)
@@ -448,6 +443,11 @@ public sealed partial class WorkbenchLoopbackGateway
                     return Task.FromResult(BuildResult(false, AgentWorkbenchService.DirectModelBackendId,
                         null, "model", fallbackError ?? ("指定的执行模型不可用：" + requestedModel), initialDiagnostics));
                 }
+                else if (deniedCapability is not null)
+                {
+                    return Task.FromResult(BuildResult(false, AgentWorkbenchService.DirectModelBackendId,
+                        null, deniedCapability, deniedReason, initialDiagnostics));
+                }
                 else
                 {
                     return Task.FromResult(BuildResult(false, Backend(callerSeat),
@@ -462,11 +462,6 @@ public sealed partial class WorkbenchLoopbackGateway
             if (template is not null)
             {
                 resolvedTarget = template;
-            }
-            else if (deniedCapability is not null)
-            {
-                return Task.FromResult(BuildResult(false, AgentWorkbenchService.DirectModelBackendId,
-                    null, deniedCapability, deniedReason, initialDiagnostics));
             }
             else if (TryResolveDirectModelFallback(requestedModel, callerSeat, formationSeat, out _, out _, out var fallbackError))
             {
@@ -489,6 +484,11 @@ public sealed partial class WorkbenchLoopbackGateway
             {
                 return Task.FromResult(BuildResult(false, AgentWorkbenchService.DirectModelBackendId,
                     null, "model", fallbackError ?? ("指定的执行模型不可用：" + requestedModel), initialDiagnostics));
+            }
+            else if (deniedCapability is not null)
+            {
+                return Task.FromResult(BuildResult(false, AgentWorkbenchService.DirectModelBackendId,
+                    null, deniedCapability, deniedReason, initialDiagnostics));
             }
             else
             {
@@ -2134,10 +2134,6 @@ public sealed partial class WorkbenchLoopbackGateway
             {
                 template = compatibleTemplate;
             }
-            else if (rejected is not null)
-            {
-                throw rejected;
-            }
             else if (TryResolveDirectModelFallback(requestedModel, callerSeat, formationSeat, out var fallbackModel, out var fallbackProfileId, out var fallbackError))
             {
                 synthesizedDirect = true;
@@ -2147,6 +2143,10 @@ public sealed partial class WorkbenchLoopbackGateway
             else if (!string.IsNullOrWhiteSpace(requestedModel))
             {
                 throw BadRequest(fallbackError ?? ("指定的执行模型不可用：" + requestedModel));
+            }
+            else if (rejected is not null)
+            {
+                throw rejected;
             }
             else
             {
