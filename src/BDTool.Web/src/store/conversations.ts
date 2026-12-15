@@ -5,7 +5,7 @@ export function conversationIndex(seats: WorkbenchSeatSession[], groups: Workben
   const activeGroups = new Set(groups.filter(group => !group.archived).map(group => group.id))
   const active = seats.filter(seat => !seat.archived && activeGroups.has(seat.groupId))
   const byId = new Map(active.map(seat => [seat.id, seat]))
-  const roots = active.filter(seat => !seat.ownerSeatId)
+  const roots = active.filter(seat => !seat.ownerSeatId && !(seat.groupId === `grp-${seat.id}` && /^Workflow wf-/i.test(seat.title)))
   const rootBySeat = new Map(roots.map(seat => [seat.id, seat]))
   const members = new Map(roots.map(seat => [seat.id, [seat]]))
   for (const seat of active) {

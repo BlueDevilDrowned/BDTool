@@ -487,6 +487,27 @@ public sealed class WorkbenchWorkspaceStore
         }
     }
 
+    internal static bool IsInternalBackgroundSession(AgentSessionRecord session)
+    {
+        if (session.IsInternal)
+        {
+            return true;
+        }
+
+        var title = session.Title?.Trim();
+        if (string.IsNullOrEmpty(title))
+        {
+            return false;
+        }
+
+        return title.StartsWith("Workflow wf-", StringComparison.OrdinalIgnoreCase)
+            || title.StartsWith("子智能体 (", StringComparison.Ordinal)
+            || title.StartsWith("执行官 (", StringComparison.Ordinal)
+            || title.StartsWith("研究员 (", StringComparison.Ordinal)
+            || title.StartsWith("审查员 (", StringComparison.Ordinal)
+            || title.StartsWith("协调员 (", StringComparison.Ordinal);
+    }
+
     public void ImportWorkbenchSessions(WorkbenchWorkspaceDto workspace, IReadOnlyList<AgentSessionRecord> sessions)
     {
         if (sessions.Count == 0)
@@ -499,8 +520,28 @@ public sealed class WorkbenchWorkspaceStore
             var dirty = false;
             foreach (var session in sessions)
             {
-                if (_seats.Values.Any(s => string.Equals(s.ExternalSessionId, session.SessionId, StringComparison.Ordinal) ||
-                    string.Equals(s.Id, session.SessionId, StringComparison.Ordinal)))
+                var isInternal = IsInternalBackgroundSession(session);
+                var existingSeat = _seats.Values.FirstOrDefault(s =>
+                    string.Equals(s.ExternalSessionId, session.SessionId, StringComparison.Ordinal)
+                    || string.Equals(s.Id, session.SessionId, StringComparison.Ordinal));
+                if (existingSeat is not null)
+                {
+                    if (isInternal
+                        && !existingSeat.Archived
+                        && string.IsNullOrWhiteSpace(existingSeat.OwnerSeatId)
+                        && string.Equals(existingSeat.GroupId, "grp-" + existingSeat.Id, StringComparison.Ordinal)
+                        && _groups.TryGetValue(existingSeat.GroupId, out var existingGroup)
+                        && string.Equals(existingGroup.Kind, "single", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _seats[existingSeat.Id] = existingSeat with { Archived = true };
+                        _groups[existingGroup.Id] = existingGroup with { Archived = true };
+                        dirty = true;
+                    }
+
+                    continue;
+                }
+
+                if (isInternal)
                 {
                     continue;
                 }

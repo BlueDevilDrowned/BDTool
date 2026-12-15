@@ -251,4 +251,140 @@ public sealed class Stage44OfflineCompileDiagnoseTests : IDisposable
         Assert.Equal(["Assets/Scripts/AddedLegacyType.cs"], res.Data.UntrackedAssetScripts);
         Assert.Contains("离线编译已临时注入 1 个未写入 .csproj 的新增 Assets 脚本", res.Data.Summary, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public async Task UntrackedNewScript_DualEditorAndPlayerCsproj_InjectsIntoBothAndExcludesEditorScriptsFromPlayer()
+    {
+        var scriptsDir = Path.Combine(_project.ProjectPath, "Assets", "Scripts");
+        var editorDir = Path.Combine(_project.ProjectPath, "Assets", "Editor");
+        Directory.CreateDirectory(scriptsDir);
+        Directory.CreateDirectory(editorDir);
+
+        File.WriteAllText(
+            Path.Combine(scriptsDir, "CharacterMotor.cs"),
+            "public class CharacterMotor { public MotorSettingsAsset Settings = new MotorSettingsAsset(); }\n");
+
+        // Brand-new runtime script NOT listed in either Assembly-CSharp.csproj or Assembly-CSharp.Player.csproj
+        File.WriteAllText(
+            Path.Combine(scriptsDir, "MotorSettingsAsset.cs"),
+            "public class MotorSettingsAsset { public float MaxSpeed = 12f; }\n");
+
+        // Brand-new Editor-only script (uses a symbol only defined when UNITY_EDITOR is set)
+        File.WriteAllText(
+            Path.Combine(editorDir, "MotorEditorTool.cs"),
+            "#if !UNITY_EDITOR\n#error Editor script must not be injected into Player project\n#endif\npublic class MotorEditorTool {}\n");
+
+        File.WriteAllText(
+            Path.Combine(editorDir, "ExistingEditor.cs"),
+            "public class ExistingEditor { public MotorEditorTool Tool = new MotorEditorTool(); }\n");
+
+        File.WriteAllText(
+            Path.Combine(_project.ProjectPath, "Assembly-CSharp.csproj"),
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net10.0</TargetFramework>
+                <AssemblyName>Assembly-CSharp</AssemblyName>
+                <DefineConstants>UNITY_EDITOR</DefineConstants>
+                <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+              </PropertyGroup>
+              <ItemGroup>
+                <Compile Include="Assets\Scripts\CharacterMotor.cs" />
+              </ItemGroup>
+            </Project>
+            """);
+
+        File.WriteAllText(
+            Path.Combine(_project.ProjectPath, "Assembly-CSharp.Player.csproj"),
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net10.0</TargetFramework>
+                <AssemblyName>Assembly-CSharp</AssemblyName>
+                <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+              </PropertyGroup>
+              <ItemGroup>
+                <Compile Include="Assets\Scripts\CharacterMotor.cs" />
+              </ItemGroup>
+            </Project>
+            """);
+
+        File.WriteAllText(
+            Path.Combine(_project.ProjectPath, "Assembly-CSharp-Editor.csproj"),
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net10.0</TargetFramework>
+                <AssemblyName>Assembly-CSharp-Editor</AssemblyName>
+                <DefineConstants>UNITY_EDITOR</DefineConstants>
+                <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+              </PropertyGroup>
+              <ItemGroup>
+                <Compile Include="Assets\Editor\ExistingEditor.cs" />
+              </ItemGroup>
+            </Project>
+            """);
+
+        var service = new UnityOfflineCompileDiagnosticService();
+        var res = await service.DiagnoseAsync(
+            new UnityCompileDiagnoseRequest
+            {
+                ProjectPath = _project.ProjectPath,
+                Mode = "dotnet",
+                MaxDiagnostics = 50
+            },
+            CancellationToken.None);
+
+        Assert.Equal(OperationStatus.Completed, res.Status);
+        Assert.NotNull(res.Data);
+        Assert.False(res.Data.HasErrors, $"Expected 0 errors across Editor+Player csproj, got: {string.Join("; ", res.Data.Diagnostics.Select(d => $"{d.Code}:{d.File}:{d.Message}"))}");
+        Assert.Equal(0, res.Data.ErrorCount);
+        Assert.NotNull(res.Data.UntrackedAssetScripts);
+        Assert.Equal(["Assets/Editor/MotorEditorTool.cs", "Assets/Scripts/MotorSettingsAsset.cs"], res.Data.UntrackedAssetScripts);
+        Assert.Contains("离线编译已临时注入 2 个未写入 .csproj 的新增 Assets 脚本", res.Data.Summary, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task EditorLogAndDotnetDiagnostics_PrioritizeErrorsBeforeWarningsAndPreserveExactAssetsErrorCount()
+    {
+        var logPath = Path.Combine(_project.ProjectPath, "Editor.log");
+        var lines = new List<string> { "Refresh: detecting if any assets need to be imported or removed ..." };
+        for (var i = 1; i <= 80; i++)
+        {
+            lines.Add($"Assets/Scripts/WarnFile.cs({i},5): warning CS0168: The variable 'w{i}' is declared but never used");
+        }
+
+        for (var i = 1; i <= 4; i++)
+        {
+            lines.Add($"Assets/TF2/Code/Movement/CharacterMotor.cs({i * 10},12): error CS0246: The type or namespace name 'MotorSettingsAsset' could not be found");
+        }
+
+        File.WriteAllLines(logPath, lines);
+
+        var service = new UnityOfflineCompileDiagnosticService();
+        var res = await service.DiagnoseAsync(
+            new UnityCompileDiagnoseRequest
+            {
+                ProjectPath = _project.ProjectPath,
+                Mode = "editor-log",
+                EditorLogPath = logPath,
+                MaxDiagnostics = 20
+            },
+            CancellationToken.None);
+
+        Assert.Equal(OperationStatus.Completed, res.Status);
+        Assert.NotNull(res.Data);
+        Assert.True(res.Data.HasErrors);
+        Assert.Equal(4, res.Data.ErrorCount);
+        Assert.Equal(80, res.Data.WarningCount);
+        Assert.Equal(4, res.Data.AssetsErrorCount);
+        Assert.Equal(20, res.Data.Diagnostics.Count);
+        Assert.All(res.Data.Diagnostics.Take(4), d =>
+        {
+            Assert.Equal("error", d.Severity);
+            Assert.Equal("CS0246", d.Code);
+            Assert.Equal("Assets", d.Category);
+        });
+        Assert.All(res.Data.Diagnostics.Skip(4), d => Assert.Equal("warning", d.Severity));
+    }
 }

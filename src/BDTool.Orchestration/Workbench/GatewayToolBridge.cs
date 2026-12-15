@@ -506,11 +506,17 @@ public sealed class GatewayToolBridge
             };
         }
 
+        var activeScopeAllowsTool = DispatchReadScope.Current.Value is { } activeScope
+            && activeScope.AllowsTool(normalizedToolName);
+
         var requiresApproval = ruleDecision switch
         {
             PermissionDecisionKind.Allow => false,
             PermissionDecisionKind.Ask => true,
-            _ => isMutating && !dryRun && permissionMode == AgentPermissionMode.ConfirmWrites
+            _ => isMutating
+                && !dryRun
+                && permissionMode == AgentPermissionMode.ConfirmWrites
+                && !activeScopeAllowsTool
         };
 
         if (requiresApproval)

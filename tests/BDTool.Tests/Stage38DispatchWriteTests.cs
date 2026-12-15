@@ -107,10 +107,6 @@ public sealed partial class Stage28FormationBindingAndParallelTests
         Assert.Equal("direct-model", refused.GetProperty("selectedBackend").GetString());
         Assert.Equal("workspace.apply", refused.GetProperty("missingCapability").GetString());
         Assert.Contains("只读", refused.GetProperty("reason").GetString());
-        var unavailable = JsonSerializer.Deserialize<JsonElement>(await gateway.HandleSubagentToolFromTurnAsync(caller, request with { SeatId = "", RequestId = "unavailable" }, default));
-        Assert.Equal("direct-model", unavailable.GetProperty("selectedBackend").GetString());
-        Assert.Equal("workspace.apply", unavailable.GetProperty("missingCapability").GetString());
-        Assert.Contains("只读", unavailable.GetProperty("reason").GetString());
         (await http.PatchAsJsonAsync($"/api/v1/seats/{candidates[1]}", new { permissionMode = "full" })).EnsureSuccessStatusCode();
         var native = JsonSerializer.Deserialize<JsonElement>(await gateway.HandleSubagentToolFromTurnAsync(caller, request with { SeatId = caller, RequestId = "native" }, default));
         Assert.Equal("opencode", native.GetProperty("selectedBackend").GetString());

@@ -3254,8 +3254,8 @@ public sealed partial class DirectLlmAgentRunner
                     ["permissionMode"] = new JsonObject
                     {
                         ["type"] = "string",
-                        ["enum"] = new JsonArray("ask", "auto"),
-                        ["description"] = "Optional permission mode for the worker seat: \"ask\" or \"auto\"."
+                        ["enum"] = new JsonArray("ask", "auto", "full"),
+                        ["description"] = "Optional permission mode for the worker seat: \"ask\" (read-only), \"auto\" (scoped write), or \"full\" (auto-approve writes, narrowed by caller permissionMode)."
                     },
                     ["seatId"] = new JsonObject
                     {

@@ -610,6 +610,186 @@ public sealed class Stage44OpenCodeAndSubagentWriteTests : IDisposable
         return shPath;
     }
 
+    [Fact]
+    public async Task Stage44_CreateSeatFullAndAuto_ReusesVirginOwnedSeat_AllowsScopedWrite_CollapsesEmpty_AndDoesNotLeakToSidebar()
+    {
+        var targetFile = "Assets/Scripts/CreatedByWorker.cs";
+        var runtime = BDToolComposition.Create(new BDToolCompositionOptions
+        {
+            ProjectPath = _projectDir,
+            DataRoot = _dataDir,
+            CatalogPath = RepoPaths.CatalogFile
+        });
+        var profiles = new FileModelProfileStore(_dataDir);
+        var profile = profiles.SaveProfile(new ModelProfileSaveRequest
+        {
+            DisplayName = "Stage44SeatFix",
+            ModelId = "worker-model",
+            BaseUrl = "https://mock.local/v1",
+            ProviderKind = ModelProviderKind.OpenAiCompatible,
+            ApiKey = "mock"
+        });
+        var modelKey = WorkbenchLoopbackGateway.BuildAggregatedModelKey(profile.Id, profile.ModelId);
+
+        var releaseParent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = new Queue<string>(["apply", "done"]);
+        var handler = new StubHttpMessageHandler(async (req, ct) =>
+        {
+            var bodyText = await req.Content!.ReadAsStringAsync(ct);
+            if (bodyText.Contains("HOLD_PARENT_TURN", StringComparison.Ordinal))
+            {
+                await releaseParent.Task.WaitAsync(ct);
+                return InspectionCompletion("parent done");
+            }
+
+            var body = JsonSerializer.Deserialize<JsonElement>(bodyText);
+            var step = calls.Dequeue();
+            if (step == "apply")
+            {
+                return ToolCallSse("call-apply", "workspace__apply", JsonSerializer.Serialize(new
+                {
+                    relativePath = targetFile,
+                    content = "public class CreatedByWorker {}\n",
+                    expectedSha256 = "",
+                    createIfMissing = true,
+                    dryRun = false
+                }));
+            }
+
+            var toolMsg = ReadLastToolMessage(body);
+            Assert.Contains("\"status\":\"completed\"", toolMsg, StringComparison.Ordinal);
+            return InspectionCompletion("write done");
+        });
+
+        var service = new AgentWorkbenchService(
+            profiles,
+            runtime.Catalog,
+            runtime.Gateway,
+            sessionStore: new AgentSessionStore(),
+            httpMessageHandler: handler);
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var token = timeout.Token;
+        using var gateway = CreateTestGateway(runtime, profiles, service);
+        await gateway.StartAsync();
+        using var http = CreateClient(gateway);
+        var ws = await CreateWorkspaceAsync(http, token);
+
+        using var parentResp = await http.PostAsJsonAsync("/api/v1/groups", new
+        {
+            workspaceId = ws,
+            title = "Main Seat",
+            provider = "dsh",
+            instanceId = "direct-model",
+            model = modelKey
+        }, token);
+        parentResp.EnsureSuccessStatusCode();
+        var caller = (await parentResp.Content.ReadFromJsonAsync<JsonElement>(token))
+            .GetProperty("seat").GetProperty("id").GetString()!;
+        (await http.PatchAsJsonAsync($"/api/v1/seats/{caller}", new { permissionMode = "full" }, token)).EnsureSuccessStatusCode();
+
+        using var holdResp = await http.PostAsJsonAsync($"/api/v1/seats/{caller}/messages", new
+        {
+            clientRequestId = "req-hold-stage44-1",
+            prompt = "HOLD_PARENT_TURN"
+        }, token);
+        holdResp.EnsureSuccessStatusCode();
+        var parentTurnId = (await holdResp.Content.ReadFromJsonAsync<JsonElement>(token))
+            .GetProperty("receipt").GetProperty("turnId").GetString()!;
+
+        try
+        {
+            // 1. subagent__create_seat with permissionMode="full" persists "full" and AgentPermissionMode.AutoApprove on disk.
+            var fullCreateJson = await gateway.HandleSubagentToolFromTurnAsync(
+                caller,
+                new DirectLlmAgentRunner.SubagentToolRequest(
+                    DirectLlmAgentRunner.CreateSeatTool, "", "", "executor", null, null, false, null, null, null,
+                    Title: "Full Worker", PermissionMode: "full"),
+                token,
+                ws,
+                parentTurnId);
+            var fullCreated = JsonSerializer.Deserialize<JsonElement>(fullCreateJson);
+            Assert.Equal("completed", fullCreated.GetProperty("status").GetString());
+            Assert.Equal("full", fullCreated.GetProperty("permissionMode").GetString());
+            Assert.Equal("autoApprove", fullCreated.GetProperty("agentPermissionMode").GetString());
+            var fullSeatId = fullCreated.GetProperty("seatId").GetString()!;
+            var fullDiskSession = service.GetSession(_projectDir, fullSeatId);
+            Assert.NotNull(fullDiskSession);
+            Assert.Equal(AgentPermissionMode.AutoApprove, fullDiskSession!.PermissionMode);
+            Assert.True(fullDiskSession.IsInternal);
+
+            // Empty unused seat (attempts: []) can be collapsed cleanly!
+            var collapseJson = await gateway.HandleSubagentToolFromTurnAsync(
+                caller,
+                new DirectLlmAgentRunner.SubagentToolRequest(
+                    DirectLlmAgentRunner.CollapseSeatTool, fullSeatId, "", null, null, null, false, null, null, null),
+                token,
+                ws,
+                parentTurnId);
+            var collapsed = JsonSerializer.Deserialize<JsonElement>(collapseJson);
+            Assert.Equal("completed", collapsed.GetProperty("status").GetString());
+            Assert.True(collapsed.GetProperty("collapsed").GetBoolean());
+
+            // 2. subagent__create_seat(permissionMode="auto") + subagent__dispatch(seatId: autoSeatId, freshContext: true)
+            //    MUST reuse autoSeatId (no empty shell!) AND allow scoped workspace__apply without hanging on ConfirmWrites!
+            var autoCreateJson = await gateway.HandleSubagentToolFromTurnAsync(
+                caller,
+                new DirectLlmAgentRunner.SubagentToolRequest(
+                    DirectLlmAgentRunner.CreateSeatTool, "", "", "executor", null, null, false, null, null, null,
+                    Title: "Scoped Auto Worker", PermissionMode: "auto"),
+                token,
+                ws,
+                parentTurnId);
+            var autoSeatId = JsonSerializer.Deserialize<JsonElement>(autoCreateJson).GetProperty("seatId").GetString()!;
+            var writeCard = JsonSerializer.Serialize(new
+            {
+                goal = "Create CreatedByWorker.cs",
+                background = "Stage 44.1 test",
+                readScope = "none",
+                writeScope = targetFile,
+                acceptanceCriteria = "file created",
+                stopConditions = "error"
+            });
+            var dispatchJson = await gateway.HandleSubagentToolFromTurnAsync(
+                caller,
+                new DirectLlmAgentRunner.SubagentToolRequest(
+                    "subagent__dispatch",
+                    autoSeatId,
+                    "Create target file",
+                    "executor",
+                    null,
+                    null,
+                    false,
+                    null,
+                    null,
+                    null,
+                    RequestId: "reuse-virgin-seat",
+                    FreshContext: true,
+                    TaskCardJson: writeCard),
+                token,
+                ws,
+                parentTurnId);
+            var dispatchRes = JsonSerializer.Deserialize<JsonElement>(dispatchJson);
+            Assert.Equal("completed", dispatchRes.GetProperty("status").GetString());
+            Assert.Equal(autoSeatId, dispatchRes.GetProperty("seatId").GetString());
+            Assert.True(File.Exists(Path.Combine(_projectDir, targetFile)));
+
+            // 3. Reloading bootstrap on a fresh store MUST NOT import internal subagent/workflow sessions as top-level sidebar conversations.
+            var wfSession = service.CreateSession(_projectDir, "Workflow wf-abc123 · Execute", AgentWorkbenchService.DirectModelBackendId, profile.Id, AgentPermissionMode.AutoApprove);
+            service.MarkSessionInternal(_projectDir, wfSession.SessionId);
+            var freshStoreDir = Path.Combine(_rootDir, "fresh-store");
+            Directory.CreateDirectory(freshStoreDir);
+            var freshStore = new WorkbenchWorkspaceStore(freshStoreDir);
+            var freshWs = freshStore.UpsertWorkspace(_projectDir, "Reloaded", false, null);
+            freshStore.ImportWorkbenchSessions(freshWs, service.ListSessions(_projectDir));
+            Assert.DoesNotContain(freshStore.ListSeats(), s => s.Id == fullSeatId || s.Id == autoSeatId || s.Id == wfSession.SessionId);
+        }
+        finally
+        {
+            releaseParent.TrySetResult();
+        }
+    }
+
     private WorkbenchLoopbackGateway CreateTestGateway(BDToolRuntime runtime, FileModelProfileStore profiles, AgentWorkbenchService service)
     {
         WorkbenchWorkspaceServices ServicesFactory(string projectPath, string? providerId) => new()

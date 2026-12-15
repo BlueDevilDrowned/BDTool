@@ -25,7 +25,7 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
     private const int MaxUntrackedAssetScripts = 100;
     private const int MaxTailLines = 8000;
     private const long MaxTailReadBytes = 2 * 1024 * 1024;
-    private static readonly TimeSpan BuildTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan BuildTimeout = TimeSpan.FromSeconds(90);
     private static readonly StringComparer PathComparer = OperatingSystem.IsWindows()
         ? StringComparer.OrdinalIgnoreCase
         : StringComparer.Ordinal;
@@ -334,11 +334,11 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
         }
 
         var blockStart = FindLatestCompilationBlockStart(lines, projectRoot);
-        var diagnostics = ParseDiagnostics(lines.Skip(blockStart), projectRoot, "editor-log", maxDiagnostics, out var errorCount, out var warningCount);
+        var parsed = ParseDiagnosticsDetailed(lines.Skip(blockStart), projectRoot, "editor-log", maxDiagnostics);
 
-        var summary = errorCount > 0
-            ? $"从 Editor.log 检测到 {errorCount} 个编译错误、{warningCount} 个警告（返回 {diagnostics.Count} 条明细）。"
-            : $"从 Editor.log 未检测到编译错误（警告={warningCount}）。";
+        var summary = parsed.ErrorCount > 0
+            ? $"从 Editor.log 检测到 {parsed.ErrorCount} 个编译错误、{parsed.WarningCount} 个警告（返回 {parsed.Items.Count} 条明细）。"
+            : $"从 Editor.log 未检测到编译错误（警告={parsed.WarningCount}）。";
 
         return new OperationResult<UnityCompileDiagnoseData>
         {
@@ -347,11 +347,15 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
             {
                 ProjectPath = projectRoot,
                 ModeUsed = "editor-log",
-                HasErrors = errorCount > 0,
-                ErrorCount = errorCount,
-                WarningCount = warningCount,
+                HasErrors = parsed.ErrorCount > 0,
+                ErrorCount = parsed.ErrorCount,
+                WarningCount = parsed.WarningCount,
+                AssetsErrorCount = parsed.AssetsErrorCount,
+                PackagesErrorCount = parsed.PackagesErrorCount,
+                OtherErrorCount = parsed.OtherErrorCount,
+                ErrorCountsByScope = CreateScopeCountMap(parsed.AssetsErrorCount, parsed.PackagesErrorCount, parsed.OtherErrorCount),
                 EditorLogPath = logPath,
-                Diagnostics = diagnostics,
+                Diagnostics = parsed.Items,
                 Summary = summary
             }
         };
@@ -408,10 +412,14 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
             return first.Result;
         }
 
-        var aggregatedDiagnostics = new List<UnityCompileDiagnosticItem>(maxDiagnostics);
+        var aggregatedErrors = new List<UnityCompileDiagnosticItem>();
+        var aggregatedWarnings = new List<UnityCompileDiagnosticItem>();
         var seenDiagKeys = new HashSet<string>(StringComparer.Ordinal);
         var totalErrors = 0;
         var totalWarnings = 0;
+        var totalAssetsErrors = 0;
+        var totalPackagesErrors = 0;
+        var totalOtherErrors = 0;
         var lastNonZeroExitCode = first.Result.Data.ExitCode is > 0 or < 0 ? first.Result.Data.ExitCode : null;
         var commandsRan = new List<string>();
 
@@ -427,6 +435,9 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
                 lastNonZeroExitCode = data.ExitCode;
             }
 
+            var addedAssetsErrs = 0;
+            var addedPackagesErrs = 0;
+            var addedOtherErrs = 0;
             foreach (var item in data.Diagnostics)
             {
                 var key = $"{item.Severity}|{item.Code}|{item.File}|{item.Line}|{item.Column}|{item.Message}";
@@ -438,15 +449,32 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
                 if (string.Equals(item.Severity, "error", StringComparison.OrdinalIgnoreCase))
                 {
                     totalErrors++;
+                    var category = string.IsNullOrWhiteSpace(item.Category) ? ClassifyDiagnosticScope(item.File) : item.Category;
+                    switch (category)
+                    {
+                        case "Assets":
+                            totalAssetsErrors++;
+                            addedAssetsErrs++;
+                            break;
+                        case "Packages":
+                            totalPackagesErrors++;
+                            addedPackagesErrs++;
+                            break;
+                        default:
+                            totalOtherErrors++;
+                            addedOtherErrs++;
+                            break;
+                    }
+
+                    aggregatedErrors.Add(item);
                 }
                 else if (string.Equals(item.Severity, "warning", StringComparison.OrdinalIgnoreCase))
                 {
                     totalWarnings++;
-                }
-
-                if (aggregatedDiagnostics.Count < maxDiagnostics)
-                {
-                    aggregatedDiagnostics.Add(item);
+                    if (aggregatedWarnings.Count < maxDiagnostics)
+                    {
+                        aggregatedWarnings.Add(item);
+                    }
                 }
             }
 
@@ -454,6 +482,12 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
             if (data.ErrorCount > parsedErrs)
             {
                 totalErrors += data.ErrorCount - parsedErrs;
+                var extraAssets = Math.Max(0, data.AssetsErrorCount - data.Diagnostics.Count(d => string.Equals(d.Severity, "error", StringComparison.OrdinalIgnoreCase) && string.Equals(d.Category, "Assets", StringComparison.OrdinalIgnoreCase)));
+                var extraPackages = Math.Max(0, data.PackagesErrorCount - data.Diagnostics.Count(d => string.Equals(d.Severity, "error", StringComparison.OrdinalIgnoreCase) && string.Equals(d.Category, "Packages", StringComparison.OrdinalIgnoreCase)));
+                var extraOther = Math.Max(0, data.OtherErrorCount - data.Diagnostics.Count(d => string.Equals(d.Severity, "error", StringComparison.OrdinalIgnoreCase) && !string.Equals(d.Category, "Assets", StringComparison.OrdinalIgnoreCase) && !string.Equals(d.Category, "Packages", StringComparison.OrdinalIgnoreCase)));
+                totalAssetsErrors += extraAssets;
+                totalPackagesErrors += extraPackages;
+                totalOtherErrors += extraOther;
             }
 
             var parsedWarns = data.Diagnostics.Count(d => string.Equals(d.Severity, "warning", StringComparison.OrdinalIgnoreCase));
@@ -482,6 +516,7 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
             MergeOutcome(next.Result.Data);
         }
 
+        var aggregatedDiagnostics = AssemblePrioritizedDiagnostics(aggregatedErrors, aggregatedWarnings, maxDiagnostics);
         var exitCode = lastNonZeroExitCode ?? 0;
         var hasErrors = totalErrors > 0 || exitCode != 0;
         var summary = totalErrors > 0
@@ -500,6 +535,10 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
                 HasErrors = hasErrors,
                 ErrorCount = totalErrors,
                 WarningCount = totalWarnings,
+                AssetsErrorCount = totalAssetsErrors,
+                PackagesErrorCount = totalPackagesErrors,
+                OtherErrorCount = totalOtherErrors,
+                ErrorCountsByScope = CreateScopeCountMap(totalAssetsErrors, totalPackagesErrors, totalOtherErrors),
                 BuildCommandRan = string.Join(" ; ", commandsRan),
                 ExitCode = exitCode,
                 Diagnostics = aggregatedDiagnostics,
@@ -564,7 +603,10 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
 
             var combinedText = firstRun.Stdout + "\n" + firstRun.Stderr;
             var combinedLines = SplitLines(firstRun.Stdout).Concat(SplitLines(firstRun.Stderr)).ToList();
-            var diagnostics = ParseDiagnostics(combinedLines, projectRoot, "dotnet", maxDiagnostics, out var errorCount, out var warningCount);
+            var parsed = ParseDiagnosticsDetailed(combinedLines, projectRoot, "dotnet", maxDiagnostics);
+            var diagnostics = parsed.Items;
+            var errorCount = parsed.ErrorCount;
+            var warningCount = parsed.WarningCount;
             var exitCode = firstRun.ExitCode;
 
             // Unity 生成的 .csproj 默认缺少 Temp/obj/*/project.assets.json；
@@ -597,7 +639,10 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
                         commandDisplay = $"dotnet restore --ignore-failed-sources && dotnet build \"{targetFileName}\" --no-restore --nologo -v q";
                         exitCode = retryRun.ExitCode;
                         combinedLines = SplitLines(retryRun.Stdout).Concat(SplitLines(retryRun.Stderr)).ToList();
-                        diagnostics = ParseDiagnostics(combinedLines, projectRoot, "dotnet", maxDiagnostics, out errorCount, out warningCount);
+                        parsed = ParseDiagnosticsDetailed(combinedLines, projectRoot, "dotnet", maxDiagnostics);
+                        diagnostics = parsed.Items;
+                        errorCount = parsed.ErrorCount;
+                        warningCount = parsed.WarningCount;
                     }
                 }
 
@@ -641,6 +686,10 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
                         HasErrors = hasErrors,
                         ErrorCount = errorCount,
                         WarningCount = warningCount,
+                        AssetsErrorCount = parsed.AssetsErrorCount,
+                        PackagesErrorCount = parsed.PackagesErrorCount,
+                        OtherErrorCount = parsed.OtherErrorCount,
+                        ErrorCountsByScope = CreateScopeCountMap(parsed.AssetsErrorCount, parsed.PackagesErrorCount, parsed.OtherErrorCount),
                         BuildCommandRan = commandDisplay,
                         ExitCode = exitCode,
                         Diagnostics = diagnostics,
@@ -780,9 +829,14 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
         try
         {
             var builtProjectOutputs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            var aggregatedDiagnostics = new List<UnityCompileDiagnosticItem>();
+            var aggregatedErrors = new List<UnityCompileDiagnosticItem>();
+            var aggregatedWarnings = new List<UnityCompileDiagnosticItem>();
+            var seenKeys = new HashSet<string>(StringComparer.Ordinal);
             var totalErrors = 0;
             var totalWarnings = 0;
+            var totalAssetsErrors = 0;
+            var totalPackagesErrors = 0;
+            var totalOtherErrors = 0;
             var lastExitCode = 0;
             string? lastRspName = null;
 
@@ -809,14 +863,56 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
                     lastExitCode = outcome.ExitCode;
                 }
 
-                totalErrors += outcome.ErrorCount;
-                totalWarnings += outcome.WarningCount;
                 foreach (var item in outcome.Diagnostics)
                 {
-                    if (aggregatedDiagnostics.Count < maxDiagnostics)
+                    var key = $"{item.Severity}|{item.Code}|{item.File}|{item.Line}|{item.Column}|{item.Message}";
+                    if (!seenKeys.Add(key))
                     {
-                        aggregatedDiagnostics.Add(item);
+                        continue;
                     }
+
+                    if (string.Equals(item.Severity, "error", StringComparison.OrdinalIgnoreCase))
+                    {
+                        totalErrors++;
+                        var cat = string.IsNullOrWhiteSpace(item.Category) ? ClassifyDiagnosticScope(item.File) : item.Category;
+                        switch (cat)
+                        {
+                            case "Assets":
+                                totalAssetsErrors++;
+                                break;
+                            case "Packages":
+                                totalPackagesErrors++;
+                                break;
+                            default:
+                                totalOtherErrors++;
+                                break;
+                        }
+
+                        aggregatedErrors.Add(item);
+                    }
+                    else
+                    {
+                        totalWarnings++;
+                        if (aggregatedWarnings.Count < maxDiagnostics)
+                        {
+                            aggregatedWarnings.Add(item);
+                        }
+                    }
+                }
+
+                var parsedErrs = outcome.Diagnostics.Count(d => string.Equals(d.Severity, "error", StringComparison.OrdinalIgnoreCase));
+                if (outcome.ErrorCount > parsedErrs)
+                {
+                    totalErrors += outcome.ErrorCount - parsedErrs;
+                    totalAssetsErrors += Math.Max(0, outcome.AssetsErrorCount - outcome.Diagnostics.Count(d => string.Equals(d.Severity, "error", StringComparison.OrdinalIgnoreCase) && string.Equals(d.Category, "Assets", StringComparison.OrdinalIgnoreCase)));
+                    totalPackagesErrors += Math.Max(0, outcome.PackagesErrorCount - outcome.Diagnostics.Count(d => string.Equals(d.Severity, "error", StringComparison.OrdinalIgnoreCase) && string.Equals(d.Category, "Packages", StringComparison.OrdinalIgnoreCase)));
+                    totalOtherErrors += Math.Max(0, outcome.OtherErrorCount - outcome.Diagnostics.Count(d => string.Equals(d.Severity, "error", StringComparison.OrdinalIgnoreCase) && !string.Equals(d.Category, "Assets", StringComparison.OrdinalIgnoreCase) && !string.Equals(d.Category, "Packages", StringComparison.OrdinalIgnoreCase)));
+                }
+
+                var parsedWarns = outcome.Diagnostics.Count(d => string.Equals(d.Severity, "warning", StringComparison.OrdinalIgnoreCase));
+                if (outcome.WarningCount > parsedWarns)
+                {
+                    totalWarnings += outcome.WarningCount - parsedWarns;
                 }
             }
 
@@ -830,6 +926,7 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
                 return null;
             }
 
+            var aggregatedDiagnostics = AssemblePrioritizedDiagnostics(aggregatedErrors, aggregatedWarnings, maxDiagnostics);
             return new OperationResult<UnityCompileDiagnoseData>
             {
                 Status = OperationStatus.Completed,
@@ -840,6 +937,10 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
                     HasErrors = totalErrors > 0 || lastExitCode != 0,
                     ErrorCount = totalErrors,
                     WarningCount = totalWarnings,
+                    AssetsErrorCount = totalAssetsErrors,
+                    PackagesErrorCount = totalPackagesErrors,
+                    OtherErrorCount = totalOtherErrors,
+                    ErrorCountsByScope = CreateScopeCountMap(totalAssetsErrors, totalPackagesErrors, totalOtherErrors),
                     BuildCommandRan = $"dotnet \"{Path.GetFileName(cscDllPath)}\" @{lastRspName}",
                     ExitCode = lastExitCode,
                     Diagnostics = aggregatedDiagnostics,
@@ -860,6 +961,9 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
         int ExitCode,
         int ErrorCount,
         int WarningCount,
+        int AssetsErrorCount,
+        int PackagesErrorCount,
+        int OtherErrorCount,
         List<UnityCompileDiagnosticItem> Diagnostics);
 
     private async Task<SingleCscOutcome?> CompileSingleCsprojWithCscAsync(
@@ -974,11 +1078,14 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
             .Select(e => e.Value.Trim().ToLowerInvariant())
             .FirstOrDefault(v => v is "enable" or "warnings" or "annotations");
 
-        var asmName = csproj.Descendants()
-            .Where(e => e.Name.LocalName == "AssemblyName")
-            .Select(e => e.Value.Trim())
-            .FirstOrDefault(v => !string.IsNullOrWhiteSpace(v))
-            ?? Path.GetFileNameWithoutExtension(csprojPath);
+        var projectFileName = Path.GetFileNameWithoutExtension(csprojPath);
+        var asmName = !string.IsNullOrWhiteSpace(projectFileName)
+            ? projectFileName
+            : csproj.Descendants()
+                .Where(e => e.Name.LocalName == "AssemblyName")
+                .Select(e => e.Value.Trim())
+                .FirstOrDefault(v => !string.IsNullOrWhiteSpace(v))
+                ?? "Assembly-CSharp";
         var safeAsmName = string.Concat(asmName.Select(ch => char.IsLetterOrDigit(ch) || ch is '_' or '.' or '-' ? ch : '_'));
         var rspName = $"{safeAsmName}.rsp";
         var rspPath = Path.Combine(tempDir, rspName);
@@ -1041,8 +1148,16 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
         }
 
         var cscLines = SplitLines(cscRun.Stdout).Concat(SplitLines(cscRun.Stderr));
-        var diagnostics = ParseDiagnostics(cscLines, projectRoot, "csc-fallback", maxDiagnostics, out var errorCount, out var warningCount);
-        return new SingleCscOutcome(rspName, cscRun.ExitCode, errorCount, warningCount, diagnostics);
+        var parsed = ParseDiagnosticsDetailed(cscLines, projectRoot, "csc-fallback", maxDiagnostics);
+        return new SingleCscOutcome(
+            rspName,
+            cscRun.ExitCode,
+            parsed.ErrorCount,
+            parsed.WarningCount,
+            parsed.AssetsErrorCount,
+            parsed.PackagesErrorCount,
+            parsed.OtherErrorCount,
+            parsed.Items);
     }
 
     private static List<string> ResolveProjectGraph(string projectRoot, string rootCsproj)
@@ -1281,14 +1396,16 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
     private sealed record UntrackedAssetScriptsInfo(
         List<string> AllUntrackedRelativePaths,
         Dictionary<string, List<string>> MappedByCsproj,
-        List<string> UnmappedRelativePaths)
+        List<string> UnmappedRelativePaths,
+        int MappedScriptCount)
     {
         public static readonly UntrackedAssetScriptsInfo Empty = new(
             new List<string>(),
             new Dictionary<string, List<string>>(PathComparer),
-            new List<string>());
+            new List<string>(),
+            0);
 
-        public int MappedCount => MappedByCsproj.Values.Sum(list => list.Count);
+        public int MappedCount => MappedScriptCount;
     }
 
     private static UntrackedAssetScriptsInfo DiscoverUntrackedAssetScripts(
@@ -1327,7 +1444,8 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
         }
 
         var csprojByName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var trackedCs = new HashSet<string>(PathComparer);
+        var trackedByCsproj = new Dictionary<string, HashSet<string>>(PathComparer);
+        var trackedAny = new HashSet<string>(PathComparer);
         foreach (var csprojPath in allCsprojs)
         {
             var projectName = Path.GetFileNameWithoutExtension(csprojPath);
@@ -1336,13 +1454,17 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
                 csprojByName.TryAdd(projectName, csprojPath);
             }
 
+            var trackedSet = new HashSet<string>(PathComparer);
+            trackedByCsproj[csprojPath] = trackedSet;
             try
             {
                 var doc = XDocument.Load(csprojPath);
                 var csprojDir = Path.GetDirectoryName(csprojPath) ?? projectRoot;
                 foreach (var compileFile in ResolveCompileFiles(doc, csprojDir, projectRoot))
                 {
-                    trackedCs.Add(Path.GetFullPath(compileFile));
+                    var fullCompileFile = Path.GetFullPath(compileFile);
+                    trackedSet.Add(fullCompileFile);
+                    trackedAny.Add(fullCompileFile);
                 }
             }
             catch
@@ -1354,7 +1476,8 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
         var allUntrackedRelativePaths = new List<string>();
         var mappedByCsproj = new Dictionary<string, List<string>>(PathComparer);
         var unmappedRelativePaths = new List<string>();
-        var dirMarkerCache = new Dictionary<string, (bool FoundMarker, string? AssemblyName)>(PathComparer);
+        var mappedUniqueScripts = new HashSet<string>(PathComparer);
+        var dirMarkerCache = new Dictionary<string, (bool FoundMarker, string? AssemblyName, bool IsEditorOnly)>(PathComparer);
 
         var dirStack = new Stack<string>();
         dirStack.Push(fullAssetsDir);
@@ -1413,29 +1536,64 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
                     continue;
                 }
 
-                if (trackedCs.Contains(fullCsPath))
+                var (owningAssembly, isEditorOnly) = ResolveOwningAssembly(fullCsPath, fullAssetsDir, dirMarkerCache);
+                var candidateTargets = new List<string>(2);
+                if (!string.IsNullOrWhiteSpace(owningAssembly))
+                {
+                    if (csprojByName.TryGetValue(owningAssembly, out var primaryCsproj))
+                    {
+                        candidateTargets.Add(primaryCsproj);
+                    }
+
+                    if (!isEditorOnly
+                        && !owningAssembly.EndsWith(".Player", StringComparison.OrdinalIgnoreCase)
+                        && csprojByName.TryGetValue(owningAssembly + ".Player", out var playerCsproj)
+                        && !candidateTargets.Contains(playerCsproj, PathComparer))
+                    {
+                        candidateTargets.Add(playerCsproj);
+                    }
+                }
+
+                if (candidateTargets.Count == 0)
+                {
+                    if (trackedAny.Contains(fullCsPath))
+                    {
+                        continue;
+                    }
+
+                    var unmappedRelPath = Path.GetRelativePath(projectRoot, fullCsPath).Replace('\\', '/');
+                    allUntrackedRelativePaths.Add(unmappedRelPath);
+                    unmappedRelativePaths.Add(unmappedRelPath);
+                    continue;
+                }
+
+                var missingTargets = new List<string>(candidateTargets.Count);
+                foreach (var targetCsproj in candidateTargets)
+                {
+                    if (!trackedByCsproj.TryGetValue(targetCsproj, out var trackedSet) || !trackedSet.Contains(fullCsPath))
+                    {
+                        missingTargets.Add(targetCsproj);
+                    }
+                }
+
+                if (missingTargets.Count == 0)
                 {
                     continue;
                 }
 
                 var relPath = Path.GetRelativePath(projectRoot, fullCsPath).Replace('\\', '/');
                 allUntrackedRelativePaths.Add(relPath);
+                mappedUniqueScripts.Add(fullCsPath);
 
-                var owningAssembly = ResolveOwningAssemblyName(fullCsPath, fullAssetsDir, dirMarkerCache);
-                if (!string.IsNullOrWhiteSpace(owningAssembly)
-                    && csprojByName.TryGetValue(owningAssembly, out var matchedCsproj))
+                foreach (var targetCsproj in missingTargets)
                 {
-                    if (!mappedByCsproj.TryGetValue(matchedCsproj, out var list))
+                    if (!mappedByCsproj.TryGetValue(targetCsproj, out var list))
                     {
                         list = new List<string>();
-                        mappedByCsproj[matchedCsproj] = list;
+                        mappedByCsproj[targetCsproj] = list;
                     }
 
                     list.Add(fullCsPath);
-                }
-                else
-                {
-                    unmappedRelativePaths.Add(relPath);
                 }
             }
         }
@@ -1447,7 +1605,11 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
             list.Sort(PathComparer);
         }
 
-        return new UntrackedAssetScriptsInfo(allUntrackedRelativePaths, mappedByCsproj, unmappedRelativePaths);
+        return new UntrackedAssetScriptsInfo(
+            allUntrackedRelativePaths,
+            mappedByCsproj,
+            unmappedRelativePaths,
+            mappedUniqueScripts.Count);
     }
 
     private static bool IsReparsePoint(string path)
@@ -1462,11 +1624,16 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
         }
     }
 
-    private static string? ResolveOwningAssemblyName(
+    private static (string? AssemblyName, bool IsEditorOnly) ResolveOwningAssembly(
         string fullCsPath,
         string fullAssetsDir,
-        Dictionary<string, (bool FoundMarker, string? AssemblyName)> dirMarkerCache)
+        Dictionary<string, (bool FoundMarker, string? AssemblyName, bool IsEditorOnly)> dirMarkerCache)
     {
+        var relFromAssets = Path.GetRelativePath(fullAssetsDir, fullCsPath).Replace('\\', '/');
+        var parts = relFromAssets.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var dirSegments = parts.Length > 1 ? parts[..^1] : Array.Empty<string>();
+        var hasEditorSegment = dirSegments.Any(s => string.Equals(s, "Editor", StringComparison.OrdinalIgnoreCase));
+
         var curDir = Path.GetDirectoryName(fullCsPath);
         while (!string.IsNullOrWhiteSpace(curDir) && IsSameOrSubDirectory(curDir, fullAssetsDir))
         {
@@ -1479,7 +1646,7 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
 
             if (marker.FoundMarker)
             {
-                return marker.AssemblyName;
+                return (marker.AssemblyName, marker.IsEditorOnly || hasEditorSegment);
             }
 
             if (string.Equals(
@@ -1493,11 +1660,6 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
             curDir = Path.GetDirectoryName(normalizedDir);
         }
 
-        var relFromAssets = Path.GetRelativePath(fullAssetsDir, fullCsPath).Replace('\\', '/');
-        var parts = relFromAssets.Split('/', StringSplitOptions.RemoveEmptyEntries);
-        var dirSegments = parts.Length > 1 ? parts[..^1] : Array.Empty<string>();
-
-        var hasEditor = dirSegments.Any(s => string.Equals(s, "Editor", StringComparison.OrdinalIgnoreCase));
         var hasFirstPassSegment = dirSegments.Any(s =>
             string.Equals(s, "Plugins", StringComparison.OrdinalIgnoreCase)
             || string.Equals(s, "Standard Assets", StringComparison.OrdinalIgnoreCase));
@@ -1505,25 +1667,25 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
             && (string.Equals(dirSegments[0], "Plugins", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(dirSegments[0], "Standard Assets", StringComparison.OrdinalIgnoreCase));
 
-        if (hasEditor && hasFirstPassSegment)
+        if (hasEditorSegment && hasFirstPassSegment)
         {
-            return "Assembly-CSharp-Editor-firstpass";
+            return ("Assembly-CSharp-Editor-firstpass", true);
         }
 
-        if (hasEditor)
+        if (hasEditorSegment)
         {
-            return "Assembly-CSharp-Editor";
+            return ("Assembly-CSharp-Editor", true);
         }
 
         if (underFirstPassRoot)
         {
-            return "Assembly-CSharp-firstpass";
+            return ("Assembly-CSharp-firstpass", false);
         }
 
-        return "Assembly-CSharp";
+        return ("Assembly-CSharp", false);
     }
 
-    private static (bool FoundMarker, string? AssemblyName) FindDirectoryAssemblyMarker(string directory)
+    private static (bool FoundMarker, string? AssemblyName, bool IsEditorOnly) FindDirectoryAssemblyMarker(string directory)
     {
         try
         {
@@ -1538,7 +1700,8 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
                     name = Path.GetFileNameWithoutExtension(asmdef);
                 }
 
-                return (true, name);
+                var isEditorOnly = IsAsmdefEditorOnly(asmdef);
+                return (true, name, isEditorOnly);
             }
 
             var asmref = Directory.EnumerateFiles(directory, "*.asmref", SearchOption.TopDirectoryOnly)
@@ -1550,17 +1713,49 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
                 if (!string.IsNullOrWhiteSpace(reference)
                     && !reference.StartsWith("GUID:", StringComparison.OrdinalIgnoreCase))
                 {
-                    return (true, reference);
+                    return (true, reference, false);
                 }
 
-                return (true, null);
+                return (true, null, false);
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
         }
 
-        return (false, null);
+        return (false, null, false);
+    }
+
+    private static bool IsAsmdefEditorOnly(string asmdefPath)
+    {
+        try
+        {
+            var json = File.ReadAllText(asmdefPath);
+            using var doc = JsonDocument.Parse(
+                json,
+                new JsonDocumentOptions
+                {
+                    AllowTrailingCommas = true,
+                    CommentHandling = JsonCommentHandling.Skip
+                });
+            if (doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("includePlatforms", out var includePlatforms)
+                && includePlatforms.ValueKind == JsonValueKind.Array)
+            {
+                var platforms = includePlatforms.EnumerateArray()
+                    .Where(e => e.ValueKind == JsonValueKind.String)
+                    .Select(e => e.GetString()?.Trim())
+                    .Where(s => !string.IsNullOrWhiteSpace(s))
+                    .ToList();
+                return platforms.Count > 0
+                    && platforms.All(p => string.Equals(p, "Editor", StringComparison.OrdinalIgnoreCase));
+            }
+        }
+        catch
+        {
+        }
+
+        return false;
     }
 
     private static string? ReadJsonStringProperty(string filePath, string propertyName)
@@ -1899,6 +2094,73 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
         return blockBoundaries[^1];
     }
 
+    private sealed record ParsedDiagnosticsResult(
+        List<UnityCompileDiagnosticItem> Items,
+        int ErrorCount,
+        int WarningCount,
+        int AssetsErrorCount,
+        int PackagesErrorCount,
+        int OtherErrorCount);
+
+    private static Dictionary<string, int> CreateScopeCountMap(int assetsErrors, int packagesErrors, int otherErrors) =>
+        new(StringComparer.Ordinal)
+        {
+            ["Assets"] = assetsErrors,
+            ["Packages"] = packagesErrors,
+            ["Other"] = otherErrors
+        };
+
+    private static List<UnityCompileDiagnosticItem> AssemblePrioritizedDiagnostics(
+        List<UnityCompileDiagnosticItem> errors,
+        List<UnityCompileDiagnosticItem> warnings,
+        int maxDiagnostics)
+    {
+        var result = new List<UnityCompileDiagnosticItem>(Math.Min(maxDiagnostics, errors.Count + warnings.Count));
+        if (maxDiagnostics <= 0)
+        {
+            return result;
+        }
+
+        if (errors.Count <= maxDiagnostics)
+        {
+            result.AddRange(errors);
+        }
+        else
+        {
+            foreach (var item in errors)
+            {
+                if (string.Equals(item.Category, "Assets", StringComparison.OrdinalIgnoreCase))
+                {
+                    result.Add(item);
+                    if (result.Count >= maxDiagnostics)
+                    {
+                        return result;
+                    }
+                }
+            }
+
+            foreach (var item in errors)
+            {
+                if (!string.Equals(item.Category, "Assets", StringComparison.OrdinalIgnoreCase))
+                {
+                    result.Add(item);
+                    if (result.Count >= maxDiagnostics)
+                    {
+                        return result;
+                    }
+                }
+            }
+        }
+
+        var remaining = maxDiagnostics - result.Count;
+        if (remaining > 0 && warnings.Count > 0)
+        {
+            result.AddRange(warnings.Take(remaining));
+        }
+
+        return result;
+    }
+
     private static List<UnityCompileDiagnosticItem> ParseDiagnostics(
         IEnumerable<string> lines,
         string projectRoot,
@@ -1907,10 +2169,26 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
         out int errorCount,
         out int warningCount)
     {
-        errorCount = 0;
-        warningCount = 0;
+        var parsed = ParseDiagnosticsDetailed(lines, projectRoot, source, maxDiagnostics);
+        errorCount = parsed.ErrorCount;
+        warningCount = parsed.WarningCount;
+        return parsed.Items;
+    }
 
-        var items = new List<UnityCompileDiagnosticItem>();
+    private static ParsedDiagnosticsResult ParseDiagnosticsDetailed(
+        IEnumerable<string> lines,
+        string projectRoot,
+        string source,
+        int maxDiagnostics)
+    {
+        var errorCount = 0;
+        var warningCount = 0;
+        var assetsErrorCount = 0;
+        var packagesErrorCount = 0;
+        var otherErrorCount = 0;
+
+        var errorItems = new List<UnityCompileDiagnosticItem>();
+        var warningItems = new List<UnityCompileDiagnosticItem>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var rawLine in lines)
@@ -1993,19 +2271,33 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
             if (item.Severity == "error")
             {
                 errorCount++;
+                switch (item.Category)
+                {
+                    case "Assets":
+                        assetsErrorCount++;
+                        break;
+                    case "Packages":
+                        packagesErrorCount++;
+                        break;
+                    default:
+                        otherErrorCount++;
+                        break;
+                }
+
+                errorItems.Add(item);
             }
             else
             {
                 warningCount++;
-            }
-
-            if (items.Count < maxDiagnostics)
-            {
-                items.Add(item);
+                if (warningItems.Count < maxDiagnostics)
+                {
+                    warningItems.Add(item);
+                }
             }
         }
 
-        return items;
+        var items = AssemblePrioritizedDiagnostics(errorItems, warningItems, maxDiagnostics);
+        return new ParsedDiagnosticsResult(items, errorCount, warningCount, assetsErrorCount, packagesErrorCount, otherErrorCount);
     }
 
     public static string ClassifyDiagnosticScope(string? filePath)
@@ -2038,9 +2330,13 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
         IReadOnlyList<UnityCompileDiagnosticItem> liveDiagnostics,
         int maxDiagnostics)
     {
-        var items = new List<UnityCompileDiagnosticItem>(Math.Min(maxDiagnostics, liveDiagnostics.Count));
+        var errorItems = new List<UnityCompileDiagnosticItem>();
+        var warningItems = new List<UnityCompileDiagnosticItem>();
         var errorCount = 0;
         var warningCount = 0;
+        var assetsErrors = 0;
+        var packagesErrors = 0;
+        var otherErrors = 0;
 
         foreach (var raw in liveDiagnostics)
         {
@@ -2062,18 +2358,32 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
             if (string.Equals(item.Severity, "error", StringComparison.OrdinalIgnoreCase))
             {
                 errorCount++;
+                switch (category)
+                {
+                    case "Assets":
+                        assetsErrors++;
+                        break;
+                    case "Packages":
+                        packagesErrors++;
+                        break;
+                    default:
+                        otherErrors++;
+                        break;
+                }
+
+                errorItems.Add(item);
             }
             else
             {
                 warningCount++;
-            }
-
-            if (items.Count < maxDiagnostics)
-            {
-                items.Add(item);
+                if (warningItems.Count < maxDiagnostics)
+                {
+                    warningItems.Add(item);
+                }
             }
         }
 
+        var items = AssemblePrioritizedDiagnostics(errorItems, warningItems, maxDiagnostics);
         return new OperationResult<UnityCompileDiagnoseData>
         {
             Status = OperationStatus.Completed,
@@ -2085,6 +2395,10 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
                 EditorCompilationFailed = true,
                 ErrorCount = errorCount,
                 WarningCount = warningCount,
+                AssetsErrorCount = assetsErrors,
+                PackagesErrorCount = packagesErrors,
+                OtherErrorCount = otherErrors,
+                ErrorCountsByScope = CreateScopeCountMap(assetsErrors, packagesErrors, otherErrors),
                 EditorLogPath = resolvedLogPath,
                 Diagnostics = items,
                 Summary = $"从实时 Console 读取到 {errorCount} 个编译错误、{warningCount} 个警告。"
@@ -2104,42 +2418,57 @@ public sealed class UnityOfflineCompileDiagnosticService : IUnityOfflineCompileD
             result.Data.EditorCompilationFailed = liveCompilationFailed.Value;
         }
 
-        var assetsErrors = 0;
-        var packagesErrors = 0;
-        var otherErrors = 0;
         foreach (var item in result.Data.Diagnostics)
         {
             if (string.IsNullOrWhiteSpace(item.Category))
             {
                 item.Category = ClassifyDiagnosticScope(item.File);
             }
-
-            if (string.Equals(item.Severity, "error", StringComparison.OrdinalIgnoreCase))
-            {
-                switch (item.Category)
-                {
-                    case "Assets":
-                        assetsErrors++;
-                        break;
-                    case "Packages":
-                        packagesErrors++;
-                        break;
-                    default:
-                        otherErrors++;
-                        break;
-                }
-            }
         }
 
-        result.Data.AssetsErrorCount = assetsErrors;
-        result.Data.PackagesErrorCount = packagesErrors;
-        result.Data.OtherErrorCount = otherErrors;
-        result.Data.ErrorCountsByScope = new Dictionary<string, int>(StringComparer.Ordinal)
+        var hasPrecomputedScopeCounts = result.Data.ErrorCountsByScope is { Count: > 0 }
+            && result.Data.ErrorCountsByScope.ContainsKey("Assets")
+            && result.Data.ErrorCountsByScope.ContainsKey("Packages")
+            && result.Data.ErrorCountsByScope.ContainsKey("Other");
+
+        int assetsErrors;
+        int packagesErrors;
+        int otherErrors;
+        if (hasPrecomputedScopeCounts)
         {
-            ["Assets"] = assetsErrors,
-            ["Packages"] = packagesErrors,
-            ["Other"] = otherErrors
-        };
+            assetsErrors = result.Data.AssetsErrorCount;
+            packagesErrors = result.Data.PackagesErrorCount;
+            otherErrors = result.Data.OtherErrorCount;
+        }
+        else
+        {
+            assetsErrors = 0;
+            packagesErrors = 0;
+            otherErrors = 0;
+            foreach (var item in result.Data.Diagnostics)
+            {
+                if (string.Equals(item.Severity, "error", StringComparison.OrdinalIgnoreCase))
+                {
+                    switch (item.Category)
+                    {
+                        case "Assets":
+                            assetsErrors++;
+                            break;
+                        case "Packages":
+                            packagesErrors++;
+                            break;
+                        default:
+                            otherErrors++;
+                            break;
+                    }
+                }
+            }
+
+            result.Data.AssetsErrorCount = assetsErrors;
+            result.Data.PackagesErrorCount = packagesErrors;
+            result.Data.OtherErrorCount = otherErrors;
+            result.Data.ErrorCountsByScope = CreateScopeCountMap(assetsErrors, packagesErrors, otherErrors);
+        }
 
         if (result.Data.ErrorCount > 0 && !result.Data.Summary.Contains("Assets/=", StringComparison.Ordinal))
         {

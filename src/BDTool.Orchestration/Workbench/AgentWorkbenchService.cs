@@ -177,6 +177,23 @@ public sealed class AgentWorkbenchService : IAgentWorkbenchService
     public AgentSessionRecord? GetSession(string projectPath, string sessionId) =>
         _sessionStore.Load(projectPath, sessionId);
 
+    public void MarkSessionInternal(string projectPath, string sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(projectPath) || string.IsNullOrWhiteSpace(sessionId))
+        {
+            return;
+        }
+
+        var session = _sessionStore.Load(projectPath, sessionId);
+        if (session is null || session.IsInternal)
+        {
+            return;
+        }
+
+        session.IsInternal = true;
+        _sessionStore.Save(session);
+    }
+
     public bool DeleteSession(string projectPath, string sessionId) =>
         _sessionStore.Delete(projectPath, sessionId);
 

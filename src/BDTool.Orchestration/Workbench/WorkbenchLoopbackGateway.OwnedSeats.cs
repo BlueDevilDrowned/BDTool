@@ -39,9 +39,11 @@ public sealed partial class WorkbenchLoopbackGateway
         if (seat?.OwnerSeatId != callerSeatId || seat.WorkspaceId != RequireSeat(callerSeatId).WorkspaceId)
             throw NotFound("未找到当前对话的执行席位");
         var attempts = _subagentDispatches.Values.Where(r => r.TargetSeatId == seatId).ToArray();
-        if (_activeTurns.ContainsKey(seatId) || seat.Running || attempts.Length == 0 ||
+        var receipts = _store.ListReceipts(seatId);
+        if (_activeTurns.ContainsKey(seatId) || seat.Running ||
+            (attempts.Length == 0 && receipts.Count > 0) ||
             attempts.Any(r => r.Snapshot().State is not ("completed" or "cancelled" or "failed")) ||
-            _store.ListReceipts(seatId).Any(r => _unreadableDispatchFiles.Contains(r.ClientRequestId)))
+            receipts.Any(r => _unreadableDispatchFiles.Contains(r.ClientRequestId)))
             throw Conflict("执行席位仍在运行或缺少确定的终态回执");
         if (!seat.Collapsed)
         {

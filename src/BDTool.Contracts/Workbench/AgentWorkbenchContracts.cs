@@ -141,6 +141,10 @@ namespace BDTool.Contracts.Workbench
         public DateTimeOffset CreatedAtUtc { get; set; }
         public DateTimeOffset UpdatedAtUtc { get; set; }
         public string ExternalThreadId { get; set; } = string.Empty;
+#if NET10_0
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+#endif
+        public bool IsInternal { get; set; }
         public List<string> LinkedPaths { get; set; } = new List<string>();
         public List<AgentMessageRecord> Messages { get; set; } = new List<AgentMessageRecord>();
     }

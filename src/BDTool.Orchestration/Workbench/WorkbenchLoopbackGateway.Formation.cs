@@ -1086,19 +1086,78 @@ public sealed partial class WorkbenchLoopbackGateway
 
             if (freshContext && selectedExisting && targetSeat.Id != callerSeatId)
             {
-                // The selected seat supplies its backend/model policy, never its transcript or linked contexts.
-                var backend = WorkbenchWorkspaceStore.MapWireToBackend(targetSeat.Provider, targetSeat.InstanceId);
-                var session = _agentWorkbench.CreateSession(targetSeat.WorkingDirectory ?? RequireWorkspace(callerSeat.WorkspaceId).RootPath,
-                    targetSeat.Title, backend, ResolveSeatModel(targetSeat, model ?? targetSeat.Model, null).ProfileId ?? string.Empty,
-                    WorkbenchWorkspaceStore.MapWireToPermission(Permission(targetSeat)));
-                var now = DateTimeOffset.UtcNow;
-                lock (_seatGate)
+                var effectivePermWire = Permission(targetSeat);
+                var effectivePerm = WorkbenchWorkspaceStore.MapWireToPermission(effectivePermWire);
+                var isVirginExplicitOwnedSeat = false;
+                if (!string.IsNullOrWhiteSpace(requestedSeatId)
+                    && string.Equals(targetSeat.OwnerSeatId, callerSeatId, StringComparison.Ordinal)
+                    && !targetSeat.Running
+                    && !targetSeat.Archived
+                    && !targetSeat.Collapsed)
                 {
-                    var events = new List<WorkbenchEventEnvelopeDto>();
-                    targetSeat = AppendSeatLocked(targetSeat with { Id = session.SessionId, ExternalSessionId = session.SessionId, GroupId = callerSeat.GroupId,
-                        Model = model ?? targetSeat.Model, PermissionMode = Permission(targetSeat), Running = false, ActiveTurnId = null, LinkedContexts = null, LastSeq = 0,
-                        CreatedAt = now, UpdatedAt = now, Archived = false, OwnerSeatId = callerSeatId, Collapsed = false }, events);
-                    PublishEvents(events);
+                    lock (_seatGate)
+                    {
+                        var liveSeat = _store.FindSeat(targetSeat.Id);
+                        if (liveSeat is not null
+                            && string.Equals(liveSeat.OwnerSeatId, callerSeatId, StringComparison.Ordinal)
+                            && !liveSeat.Running
+                            && !liveSeat.Archived
+                            && !liveSeat.Collapsed
+                            && !_activeTurns.ContainsKey(liveSeat.Id)
+                            && !_subagentDispatches.Values.Any(r => string.Equals(r.TargetSeatId, liveSeat.Id, StringComparison.Ordinal))
+                            && _store.ListReceipts(liveSeat.Id).Count == 0
+                            && _store.ListItems(liveSeat.Id).Count == 0)
+                        {
+                            var workDir = liveSeat.WorkingDirectory ?? RequireWorkspace(callerSeat.WorkspaceId).RootPath;
+                            var existingSession = _agentWorkbench.GetSession(workDir, liveSeat.ExternalSessionId ?? liveSeat.Id);
+                            if (existingSession is null || existingSession.Messages.Count == 0)
+                            {
+                                isVirginExplicitOwnedSeat = true;
+                                var updatedModel = model ?? liveSeat.Model;
+                                if (!string.Equals(liveSeat.Model, updatedModel, StringComparison.Ordinal)
+                                    || !string.Equals(liveSeat.PermissionMode, effectivePermWire, StringComparison.Ordinal))
+                                {
+                                    var events = new List<WorkbenchEventEnvelopeDto>();
+                                    targetSeat = AppendSeatLocked(liveSeat with
+                                    {
+                                        Model = updatedModel,
+                                        PermissionMode = effectivePermWire,
+                                        UpdatedAt = DateTimeOffset.UtcNow
+                                    }, events);
+                                    PublishEvents(events);
+                                }
+                                else
+                                {
+                                    targetSeat = liveSeat;
+                                }
+
+                                if (existingSession is not null)
+                                {
+                                    existingSession.PermissionMode = effectivePerm;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!isVirginExplicitOwnedSeat)
+                {
+                    // The selected seat supplies its backend/model policy, never its transcript or linked contexts.
+                    var backend = WorkbenchWorkspaceStore.MapWireToBackend(targetSeat.Provider, targetSeat.InstanceId);
+                    var sessionDir = targetSeat.WorkingDirectory ?? RequireWorkspace(callerSeat.WorkspaceId).RootPath;
+                    var session = _agentWorkbench.CreateSession(sessionDir,
+                        targetSeat.Title, backend, ResolveSeatModel(targetSeat, model ?? targetSeat.Model, null).ProfileId ?? string.Empty,
+                        effectivePerm);
+                    MarkSessionInternalIfSupported(sessionDir, session.SessionId);
+                    var now = DateTimeOffset.UtcNow;
+                    lock (_seatGate)
+                    {
+                        var events = new List<WorkbenchEventEnvelopeDto>();
+                        targetSeat = AppendSeatLocked(targetSeat with { Id = session.SessionId, ExternalSessionId = session.SessionId, GroupId = callerSeat.GroupId,
+                            Model = model ?? targetSeat.Model, PermissionMode = effectivePermWire, Running = false, ActiveTurnId = null, LinkedContexts = null, LastSeq = 0,
+                            CreatedAt = now, UpdatedAt = now, Archived = false, OwnerSeatId = callerSeatId, Collapsed = false }, events);
+                        PublishEvents(events);
+                    }
                 }
             }
 
@@ -1924,8 +1983,8 @@ public sealed partial class WorkbenchLoopbackGateway
         if (!string.IsNullOrWhiteSpace(req.PermissionMode))
         {
             requestedPerm = req.PermissionMode.Trim().ToLowerInvariant();
-            if (requestedPerm is not ("ask" or "auto"))
-                throw BadRequest("permissionMode 仅支持 ask 或 auto");
+            if (requestedPerm is not ("ask" or "auto" or "full"))
+                throw BadRequest("permissionMode 仅支持 ask、auto 或 full");
         }
 
         var basePerm = requestedPerm
@@ -1955,6 +2014,7 @@ public sealed partial class WorkbenchLoopbackGateway
             AgentWorkbenchService.DirectModelBackendId,
             resolvedProfileId ?? string.Empty,
             permission);
+        MarkSessionInternalIfSupported(effectiveDir, createdSession.SessionId);
 
         var now = DateTimeOffset.UtcNow;
         var workerSeat = new WorkbenchSeatSessionDto(
@@ -1992,8 +2052,22 @@ public sealed partial class WorkbenchLoopbackGateway
             ownerSeatId = callerSeatId,
             formationMemberId = saved.FormationMemberId,
             title = saved.Title,
-            permissionMode = saved.PermissionMode
+            permissionMode = saved.PermissionMode,
+            agentPermissionMode = permission switch
+            {
+                AgentPermissionMode.ReadOnly => "readOnly",
+                AgentPermissionMode.AutoApprove => "autoApprove",
+                _ => "confirmWrites"
+            }
         }, WorkbenchJson.Options);
+    }
+
+    private void MarkSessionInternalIfSupported(string projectPath, string sessionId)
+    {
+        if (_agentWorkbench is AgentWorkbenchService concreteWorkbench)
+        {
+            concreteWorkbench.MarkSessionInternal(projectPath, sessionId);
+        }
     }
 
     private async Task<WorkbenchSeatSessionDto> ResolveOrCreateSubagentTargetSeatAsync(
@@ -2196,6 +2270,7 @@ public sealed partial class WorkbenchLoopbackGateway
             backendId,
             profId ?? string.Empty,
             permission);
+        MarkSessionInternalIfSupported(effectiveDir, createdSession.SessionId);
 
         var now = DateTimeOffset.UtcNow;
         var targetGroupId = group?.Id ?? callerSeat.GroupId;

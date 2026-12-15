@@ -8703,7 +8703,7 @@
           }
         }
       },
-      "timeoutSeconds": 60,
+      "timeoutSeconds": 120,
       "artifacts": [],
       "implemented": true,
       "milestone": "S20",

@@ -818,6 +818,10 @@ internal static class WorkflowHostBridge
                 backendId,
                 profileId,
                 request.IsReadOnly ? AgentPermissionMode.ReadOnly : AgentPermissionMode.AutoApprove);
+            if (_host.AgentWorkbench is AgentWorkbenchService concreteWorkbench)
+            {
+                concreteWorkbench.MarkSessionInternal(request.EffectiveWorkingDirectory, session.SessionId);
+            }
 
             if (request.ReportExecutionSessionAsync is not null)
             {
