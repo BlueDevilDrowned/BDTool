@@ -1,0 +1,23 @@
+{
+  "name": "@bdtool/opencode-model-hub",
+  "version": "0.1.0",
+  "description": "In-app multi-key custom provider & model pool settings plugin for OpenCode V2 (hot-reload, no restart).",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./rpc": "./src/rpc.ts",
+    "./gui-experimental": "./dist/gui-experimental.cjs"
+  },
+  "files": [
+    "src",
+    "dist"
+  ],
+  "scripts": {
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.5.1"
+  }
+}

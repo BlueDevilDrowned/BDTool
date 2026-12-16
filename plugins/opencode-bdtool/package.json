@@ -1,0 +1,21 @@
+{
+  "name": "opencode-bdtool-workspace",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm run build --workspaces",
+    "typecheck": "npm run typecheck --workspaces",
+    "test": "npm run test --workspaces"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.5.1",
+    "@types/node": "^22.10.0",
+    "solid-js": "^1.9.5",
+    "typescript": "^5.8.2",
+    "vite": "^7.0.0",
+    "vite-plugin-solid": "^2.11.0",
+    "vitest": "^3.1.1"
+  }
+}

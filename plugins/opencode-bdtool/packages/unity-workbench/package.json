@@ -1,0 +1,23 @@
+{
+  "name": "@bdtool/opencode-unity",
+  "version": "0.1.0",
+  "description": "Zero-config Unity engineering plugin for OpenCode V2: auto bdtool-mcp & skills injection, live status pill, diagnostics/tests/gate panel.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./rpc": "./src/rpc.ts",
+    "./gui-experimental": "./dist/gui-experimental.cjs"
+  },
+  "files": [
+    "src",
+    "dist"
+  ],
+  "scripts": {
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.5.1"
+  }
+}
