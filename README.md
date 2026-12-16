@@ -1,8 +1,18 @@
 # BDTool
 
+> [!WARNING]
+> **本项目已停止维护（Archived / End of Life）**
+>
+> 原 **BDTool Studio** 桌面工作台（`BDTool.Desktop` / `BDTool.Web`）与内置多引擎工作流外壳已正式归档停止维护。
+> 核心 Unity 确定性工具链（`bdtool-mcp` / `bdtool` / `com.bdtool.ai-core`）与全新解耦的 OpenCode V2 插件套件（`@bdtool/opencode-model-hub`、`@bdtool/opencode-unity`）已整体迁移至独立新仓库持续演进：
+>
+> 👉 **新仓库地址：[BlueDevilDrowned/bdtool-opencode](https://github.com/BlueDevilDrowned/bdtool-opencode)**
+>
+> 本仓库仅作为 `v1.11.9` 及之前版本的历史留档。
+
 **BDTool** 是面向 Unity 工程与 AI 编程协作的本地工具链与桌面工作台（**BDTool Studio**）。项目将受控的本地 Workspace、Git、Unity Editor 双向桥接、多智能体编队（Formation）、CLI / stdio MCP 服务以及基于 WebView2 + React 的 AI 对话工作台整合在同一套契约驱动架构中。
 
-> **当前版本**：`v1.11.9`（里程碑 `M8.1` · 公共契约 `1.0.0` · 内置 Unity 插件 `0.3.3`）
+> **归档版本**：`v1.11.9`（里程碑 `M8.1` · 公共契约 `1.0.0` · 内置 Unity 插件 `0.3.3` · 已停止维护，请前往 [bdtool-opencode](https://github.com/BlueDevilDrowned/bdtool-opencode)）
 
 ---
 
