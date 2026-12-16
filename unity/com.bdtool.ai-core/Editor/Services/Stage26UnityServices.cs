@@ -978,161 +978,181 @@ namespace BDTool.UnityCore
             var worlds = new List<EcsWorldInfoModel>();
             var systems = new List<EcsSystemInfoModel>();
             var subScenes = new List<EcsSubSceneInfoModel>();
+            var diagnostics = new List<string>();
             int max = request.MaxResults <= 0 ? 100 : Math.Min(request.MaxResults, 500);
 
             try
             {
-                object allWorldsObj = worldType.GetProperty("All", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
-                List<object> allWorlds = EnumerateCollectionSafely(allWorldsObj);
-                foreach (object world in allWorlds)
+                PropertyInfo allProp = worldType.GetProperty("All", BindingFlags.Public | BindingFlags.Static);
+                if (allProp == null)
                 {
-                    if (world == null) continue;
-
-                    string wName = string.Empty;
-                    bool isCreated = false;
-                    try
+                    diagnostics.Add("World.All 属性不存在");
+                }
+                else
+                {
+                    object allWorldsObj = allProp.GetValue(null);
+                    List<object> allWorlds = EnumerateCollectionSafely(allWorldsObj, diagnostics, "World.All");
+                    foreach (object world in allWorlds)
                     {
-                        Type currentWorldType = world.GetType();
-                        wName = currentWorldType.GetProperty("Name", BindingFlags.Public | BindingFlags.Instance)?.GetValue(world) as string ?? string.Empty;
-                        if (!string.IsNullOrWhiteSpace(request.WorldName)
-                            && !string.Equals(wName, request.WorldName.Trim(), StringComparison.OrdinalIgnoreCase))
+                        if (world == null) continue;
+
+                        string wName = string.Empty;
+                        bool isCreated = false;
+                        try
                         {
+                            Type currentWorldType = world.GetType();
+                            wName = currentWorldType.GetProperty("Name", BindingFlags.Public | BindingFlags.Instance)?.GetValue(world) as string ?? string.Empty;
+                            if (!string.IsNullOrWhiteSpace(request.WorldName)
+                                && !string.Equals(wName, request.WorldName.Trim(), StringComparison.OrdinalIgnoreCase))
+                            {
+                                continue;
+                            }
+
+                            isCreated = currentWorldType.GetProperty("IsCreated", BindingFlags.Public | BindingFlags.Instance)?.GetValue(world) is bool c && c;
+                        }
+                        catch (Exception ex)
+                        {
+                            diagnostics.Add("World 元数据读取失败: " + UnwrapExceptionMessage(ex));
                             continue;
                         }
 
-                        isCreated = currentWorldType.GetProperty("IsCreated", BindingFlags.Public | BindingFlags.Instance)?.GetValue(world) is bool c && c;
-                    }
-                    catch
-                    {
-                        continue;
-                    }
-
-                    int sysCount = 0;
-                    try
-                    {
-                        object sysObj = world.GetType().GetProperty("Systems", BindingFlags.Public | BindingFlags.Instance)?.GetValue(world);
-                        List<object> sysList = EnumerateCollectionSafely(sysObj);
-                        foreach (object sys in sysList)
-                        {
-                            if (sys == null) continue;
-                            sysCount++;
-                            if (action == "systems" && systems.Count < max)
-                            {
-                                string sysName = string.Empty;
-                                bool enabled = true;
-                                try
-                                {
-                                    Type sysType = sys.GetType();
-                                    sysName = sysType.FullName ?? sysType.Name;
-                                    PropertyInfo enabledProp = sysType.GetProperty("Enabled", BindingFlags.Public | BindingFlags.Instance);
-                                    if (enabledProp != null && enabledProp.GetValue(sys) is bool e)
-                                    {
-                                        enabled = e;
-                                    }
-                                }
-                                catch
-                                {
-                                    enabled = true;
-                                }
-
-                                systems.Add(new EcsSystemInfoModel
-                                {
-                                    WorldName = wName,
-                                    SystemName = string.IsNullOrEmpty(sysName) ? "(unknown)" : sysName,
-                                    Enabled = enabled
-                                });
-                            }
-                        }
-                    }
-                    catch
-                    {
-                    }
-
-                    int entityCount = 0;
-                    int archetypeCount = 0;
-                    if (isCreated)
-                    {
+                        int sysCount = 0;
                         try
                         {
-                            object em = world.GetType().GetProperty("EntityManager", BindingFlags.Public | BindingFlags.Instance)?.GetValue(world);
-                            if (em != null)
+                            PropertyInfo systemsProp = world.GetType().GetProperty("Systems", BindingFlags.Public | BindingFlags.Instance);
+                            if (systemsProp == null)
                             {
-                                Type emType = em.GetType();
-                                try
+                                diagnostics.Add($"World[{wName}].Systems 属性不存在");
+                            }
+                            else
+                            {
+                                object sysObj = systemsProp.GetValue(world);
+                                List<object> sysList = EnumerateCollectionSafely(sysObj, diagnostics, $"World[{wName}].Systems");
+                                foreach (object sys in sysList)
                                 {
-                                    if (emType.GetProperty("NumberOfArchetypes", BindingFlags.Public | BindingFlags.Instance)?.GetValue(em) is int archCount)
+                                    if (sys == null) continue;
+                                    sysCount++;
+                                    if (action == "systems" && systems.Count < max)
                                     {
-                                        archetypeCount = archCount;
+                                        string sysName = string.Empty;
+                                        bool enabled = true;
+                                        try
+                                        {
+                                            Type sysType = sys.GetType();
+                                            sysName = sysType.FullName ?? sysType.Name;
+                                            PropertyInfo enabledProp = sysType.GetProperty("Enabled", BindingFlags.Public | BindingFlags.Instance);
+                                            if (enabledProp != null && enabledProp.GetValue(sys) is bool e)
+                                            {
+                                                enabled = e;
+                                            }
+                                        }
+                                        catch
+                                        {
+                                            enabled = true;
+                                        }
+
+                                        systems.Add(new EcsSystemInfoModel
+                                        {
+                                            WorldName = wName,
+                                            SystemName = string.IsNullOrEmpty(sysName) ? "(unknown)" : sysName,
+                                            Enabled = enabled
+                                        });
                                     }
                                 }
-                                catch
-                                {
-                                }
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            diagnostics.Add($"World[{wName}].Systems: " + UnwrapExceptionMessage(ex));
+                        }
 
-                                try
+                        int entityCount = 0;
+                        int archetypeCount = 0;
+                        if (isCreated)
+                        {
+                            try
+                            {
+                                object em = world.GetType().GetProperty("EntityManager", BindingFlags.Public | BindingFlags.Instance)?.GetValue(world);
+                                if (em != null)
                                 {
-                                    _ = emType.GetProperty("EntityCapacity", BindingFlags.Public | BindingFlags.Instance)?.GetValue(em);
-                                }
-                                catch
-                                {
-                                }
-
-                                try
-                                {
-                                    MethodInfo[] methods = emType.GetMethods(BindingFlags.Public | BindingFlags.Instance);
-                                    MethodInfo getAllEntities = methods.FirstOrDefault(m =>
-                                        m.Name == "GetAllEntities"
-                                        && m.GetParameters().Length == 1
-                                        && m.GetParameters()[0].ParameterType.FullName == "Unity.Collections.Allocator")
-                                        ?? methods.FirstOrDefault(m =>
-                                            m.Name == "GetAllEntities"
-                                            && m.GetParameters().Length == 0);
-
-                                    if (getAllEntities != null)
+                                    Type emType = em.GetType();
+                                    try
                                     {
-                                        ParameterInfo[] ps = getAllEntities.GetParameters();
-                                        object[] args = ps.Length == 1
-                                            ? new object[] { Enum.Parse(ps[0].ParameterType, "Temp") }
-                                            : Array.Empty<object>();
-                                        object nativeArr = getAllEntities.Invoke(em, args);
-                                        if (nativeArr != null)
+                                        if (emType.GetProperty("NumberOfArchetypes", BindingFlags.Public | BindingFlags.Instance)?.GetValue(em) is int archCount)
                                         {
-                                            try
+                                            archetypeCount = archCount;
+                                        }
+                                    }
+                                    catch
+                                    {
+                                    }
+
+                                    try
+                                    {
+                                        _ = emType.GetProperty("EntityCapacity", BindingFlags.Public | BindingFlags.Instance)?.GetValue(em);
+                                    }
+                                    catch
+                                    {
+                                    }
+
+                                    try
+                                    {
+                                        MethodInfo[] methods = emType.GetMethods(BindingFlags.Public | BindingFlags.Instance);
+                                        MethodInfo getAllEntities = methods.FirstOrDefault(m =>
+                                            m.Name == "GetAllEntities"
+                                            && m.GetParameters().Length == 1
+                                            && m.GetParameters()[0].ParameterType.FullName == "Unity.Collections.Allocator")
+                                            ?? methods.FirstOrDefault(m =>
+                                                m.Name == "GetAllEntities"
+                                                && m.GetParameters().Length == 0);
+
+                                        if (getAllEntities != null)
+                                        {
+                                            ParameterInfo[] ps = getAllEntities.GetParameters();
+                                            object[] args = ps.Length == 1
+                                                ? new object[] { Enum.Parse(ps[0].ParameterType, "Temp") }
+                                                : Array.Empty<object>();
+                                            object nativeArr = getAllEntities.Invoke(em, args);
+                                            if (nativeArr != null)
                                             {
-                                                if (nativeArr.GetType().GetProperty("Length", BindingFlags.Public | BindingFlags.Instance)?.GetValue(nativeArr) is int len)
+                                                try
                                                 {
-                                                    entityCount = len;
+                                                    if (nativeArr.GetType().GetProperty("Length", BindingFlags.Public | BindingFlags.Instance)?.GetValue(nativeArr) is int len)
+                                                    {
+                                                        entityCount = len;
+                                                    }
                                                 }
-                                            }
-                                            finally
-                                            {
-                                                (nativeArr as IDisposable)?.Dispose();
+                                                finally
+                                                {
+                                                    (nativeArr as IDisposable)?.Dispose();
+                                                }
                                             }
                                         }
                                     }
-                                }
-                                catch
-                                {
+                                    catch
+                                    {
+                                    }
                                 }
                             }
+                            catch
+                            {
+                            }
                         }
-                        catch
-                        {
-                        }
-                    }
 
-                    worlds.Add(new EcsWorldInfoModel
-                    {
-                        Name = wName,
-                        IsCreated = isCreated,
-                        SystemCount = sysCount,
-                        EntityCount = entityCount,
-                        ArchetypeCount = archetypeCount
-                    });
+                        worlds.Add(new EcsWorldInfoModel
+                        {
+                            Name = wName,
+                            IsCreated = isCreated,
+                            SystemCount = sysCount,
+                            EntityCount = entityCount,
+                            ArchetypeCount = archetypeCount
+                        });
+                    }
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                diagnostics.Add("World.All 扫描失败: " + UnwrapExceptionMessage(ex));
             }
 
             if (action == "subscenes")
@@ -1160,15 +1180,26 @@ namespace BDTool.UnityCore
                                     IsLoaded = isLoaded
                                 });
                             }
-                            catch
+                            catch (Exception ex)
                             {
+                                diagnostics.Add("SubScene 读取失败: " + UnwrapExceptionMessage(ex));
                             }
                         }
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
+                    diagnostics.Add("SubScene 扫描失败: " + UnwrapExceptionMessage(ex));
                 }
+            }
+
+            int totalSystemCount = worlds.Sum(w => w.SystemCount);
+            string message = action == "systems"
+                ? $"Entities 已安装：发现 {worlds.Count} 个 World，共 {totalSystemCount} 个 System（返回 {systems.Count} 条明细），{subScenes.Count} 个 SubScene。"
+                : $"Entities 已安装：发现 {worlds.Count} 个 World，共 {totalSystemCount} 个 System，{subScenes.Count} 个 SubScene。";
+            if (diagnostics.Count > 0)
+            {
+                message += "（诊断：" + string.Join("; ", diagnostics.Take(3)) + "）";
             }
 
             return new EcsInspectResult
@@ -1178,11 +1209,14 @@ namespace BDTool.UnityCore
                 Worlds = worlds,
                 Systems = systems,
                 SubScenes = subScenes,
-                Message = $"Entities 已安装：发现 {worlds.Count} 个 World，{systems.Count} 个 System，{subScenes.Count} 个 SubScene。"
+                Message = message
             };
         }
 
-        private static List<object> EnumerateCollectionSafely(object collection)
+        private static List<object> EnumerateCollectionSafely(
+            object collection,
+            List<string> diagnostics,
+            string contextName)
         {
             var items = new List<object>();
             if (collection == null)
@@ -1191,88 +1225,205 @@ namespace BDTool.UnityCore
             }
 
             Type type = collection.GetType();
-            PropertyInfo countProp = type.GetProperty("Count", BindingFlags.Public | BindingFlags.Instance);
-            MethodInfo getItem = type.GetMethod(
-                "get_Item",
-                BindingFlags.Public | BindingFlags.Instance,
-                null,
-                new[] { typeof(int) },
-                null);
-            if (countProp != null && countProp.PropertyType == typeof(int) && getItem != null)
+            var strategyErrors = new List<string>();
+
+            // 1. 公开 Count + get_Item(int)（跳过 byref 返回类型，避免反射 NotSupportedException）
+            try
             {
-                int count = (int)countProp.GetValue(collection);
-                if (count > 0)
+                PropertyInfo countProp = type.GetProperty("Count", BindingFlags.Public | BindingFlags.Instance);
+                MethodInfo getItem = type.GetMethod(
+                    "get_Item",
+                    BindingFlags.Public | BindingFlags.Instance,
+                    null,
+                    new[] { typeof(int) },
+                    null);
+                if (countProp != null && countProp.PropertyType == typeof(int) && getItem != null && !getItem.ReturnType.IsByRef)
                 {
-                    items.Capacity = count;
-                }
+                    int count = (int)countProp.GetValue(collection);
+                    if (count > 0)
+                    {
+                        items.Capacity = count;
+                    }
 
-                for (int i = 0; i < count; i++)
-                {
-                    items.Add(getItem.Invoke(collection, new object[] { i }));
-                }
+                    for (int i = 0; i < count; i++)
+                    {
+                        items.Add(getItem.Invoke(collection, new object[] { i }));
+                    }
 
-                return items;
+                    return items;
+                }
+            }
+            catch (Exception ex)
+            {
+                items.Clear();
+                strategyErrors.Add("indexer: " + UnwrapExceptionMessage(ex));
             }
 
-            MethodInfo getEnumerator = type.GetMethod(
-                "GetEnumerator",
-                BindingFlags.Public | BindingFlags.Instance,
-                null,
-                Type.EmptyTypes,
-                null);
-            if (getEnumerator != null)
+            // 2. 显式或隐式 IReadOnlyList<T> 接口
+            try
             {
-                object enumerator = getEnumerator.Invoke(collection, null);
-                if (enumerator != null)
+                Type readOnlyListIface = type.GetInterfaces().FirstOrDefault(i =>
+                    i.IsGenericType && i.GetGenericTypeDefinition() == typeof(IReadOnlyList<>));
+                if (readOnlyListIface != null)
                 {
-                    try
+                    Type elemType = readOnlyListIface.GetGenericArguments()[0];
+                    Type readOnlyCollectionIface = typeof(IReadOnlyCollection<>).MakeGenericType(elemType);
+                    PropertyInfo countProp = readOnlyCollectionIface.GetProperty("Count");
+                    MethodInfo getItem = readOnlyListIface.GetMethod("get_Item", new[] { typeof(int) });
+                    if (countProp != null && getItem != null)
                     {
-                        Type enumType = enumerator.GetType();
-                        MethodInfo moveNext = enumType.GetMethod(
-                            "MoveNext",
-                            BindingFlags.Public | BindingFlags.Instance,
-                            null,
-                            Type.EmptyTypes,
-                            null);
-                        PropertyInfo currentProp = enumType.GetProperty(
-                            "Current",
-                            BindingFlags.Public | BindingFlags.Instance);
-                        if (moveNext != null && currentProp != null)
+                        int count = (int)countProp.GetValue(collection);
+                        if (count > 0)
                         {
-                            while (moveNext.Invoke(enumerator, null) is bool hasNext && hasNext)
-                            {
-                                items.Add(currentProp.GetValue(enumerator));
-                            }
-
-                            return items;
+                            items.Capacity = count;
                         }
 
-                        if (enumerator is IEnumerator stdEnumerator)
+                        for (int i = 0; i < count; i++)
                         {
-                            while (stdEnumerator.MoveNext())
-                            {
-                                items.Add(stdEnumerator.Current);
-                            }
-
-                            return items;
+                            items.Add(getItem.Invoke(collection, new object[] { i }));
                         }
-                    }
-                    finally
-                    {
-                        (enumerator as IDisposable)?.Dispose();
+
+                        return items;
                     }
                 }
             }
+            catch (Exception ex)
+            {
+                items.Clear();
+                strategyErrors.Add("IReadOnlyList<T>: " + UnwrapExceptionMessage(ex));
+            }
 
+            // 3. 公开 GetEnumerator()（兼容 struct / class 枚举器，如 NoAllocReadOnlyCollection<T>.Enumerator）
+            try
+            {
+                MethodInfo getEnumerator = type.GetMethod(
+                    "GetEnumerator",
+                    BindingFlags.Public | BindingFlags.Instance,
+                    null,
+                    Type.EmptyTypes,
+                    null);
+                if (getEnumerator != null)
+                {
+                    object enumerator = getEnumerator.Invoke(collection, null);
+                    if (enumerator != null && TryDrainEnumerator(enumerator, items))
+                    {
+                        return items;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                items.Clear();
+                strategyErrors.Add("GetEnumerator: " + UnwrapExceptionMessage(ex));
+            }
+
+            // 4. 泛型 IEnumerable<T>.GetEnumerator()
+            try
+            {
+                Type genericEnumerable = type.GetInterfaces().FirstOrDefault(i =>
+                    i.IsGenericType && i.GetGenericTypeDefinition() == typeof(IEnumerable<>));
+                if (genericEnumerable != null)
+                {
+                    MethodInfo getEnumerator = genericEnumerable.GetMethod("GetEnumerator", Type.EmptyTypes);
+                    if (getEnumerator != null)
+                    {
+                        object enumerator = getEnumerator.Invoke(collection, null);
+                        if (enumerator != null && TryDrainEnumerator(enumerator, items))
+                        {
+                            return items;
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                items.Clear();
+                strategyErrors.Add("IEnumerable<T>: " + UnwrapExceptionMessage(ex));
+            }
+
+            // 5. 非泛型 IEnumerable 回退
             if (collection is IEnumerable enumerable)
             {
-                foreach (object item in enumerable)
+                try
                 {
-                    items.Add(item);
+                    foreach (object item in enumerable)
+                    {
+                        items.Add(item);
+                    }
+
+                    return items;
+                }
+                catch (Exception ex)
+                {
+                    items.Clear();
+                    strategyErrors.Add("IEnumerable: " + UnwrapExceptionMessage(ex));
+                }
+            }
+
+            if (diagnostics != null)
+            {
+                if (strategyErrors.Count > 0)
+                {
+                    diagnostics.Add($"{contextName} ({type.Name}) 枚举失败: {string.Join(" | ", strategyErrors)}");
+                }
+                else
+                {
+                    diagnostics.Add($"{contextName} ({type.Name}) 不支持枚举");
                 }
             }
 
             return items;
+        }
+
+        private static bool TryDrainEnumerator(object enumerator, List<object> items)
+        {
+            try
+            {
+                if (enumerator is IEnumerator stdEnumerator)
+                {
+                    while (stdEnumerator.MoveNext())
+                    {
+                        items.Add(stdEnumerator.Current);
+                    }
+
+                    return true;
+                }
+
+                Type enumType = enumerator.GetType();
+                MethodInfo moveNext = enumType.GetMethod(
+                    "MoveNext",
+                    BindingFlags.Public | BindingFlags.Instance,
+                    null,
+                    Type.EmptyTypes,
+                    null);
+                PropertyInfo currentProp = enumType.GetProperty(
+                    "Current",
+                    BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly)
+                    ?? enumType.GetProperty("Current", BindingFlags.Public | BindingFlags.Instance);
+                if (moveNext != null && currentProp != null)
+                {
+                    while (moveNext.Invoke(enumerator, null) is bool hasNext && hasNext)
+                    {
+                        items.Add(currentProp.GetValue(enumerator));
+                    }
+
+                    return true;
+                }
+
+                return false;
+            }
+            finally
+            {
+                (enumerator as IDisposable)?.Dispose();
+            }
+        }
+
+        private static string UnwrapExceptionMessage(Exception ex)
+        {
+            Exception inner = ex is TargetInvocationException tie && tie.InnerException != null
+                ? tie.InnerException
+                : ex;
+            return $"{inner.GetType().Name}: {inner.Message}";
         }
     }
 

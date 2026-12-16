@@ -120,7 +120,7 @@ internal static class AkioTestsAndScreenshotProtocol
             };
         }
 
-        var camera = GetOptionalString(fields, "camera", CapabilityIds.UnityScreenshotCapture)?.Trim();
+        var camera = GetOptionalString(fields, "camera", CapabilityIds.UnityScreenshotCapture)?.Trim().TrimStart('/').Trim();
         if (string.IsNullOrEmpty(camera))
         {
             camera = null;

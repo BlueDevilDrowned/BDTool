@@ -231,18 +231,13 @@ internal static class OfficialStage5Protocol
         var existedBefore = File.Exists(fullAssetPath);
         var previousSha = existedBefore ? ComputeFileSha256(fullAssetPath) : null;
 
-        if (existedBefore && !parsed.Overwrite && string.Equals(parsed.Action, "create", StringComparison.Ordinal))
-        {
-            throw new OfficialPipelineException(ErrorCodes.PreconditionFailed, "目标 AnimatorController 已存在且 overwrite=false：" + parsed.AssetPath);
-        }
-
-        if (parsed.Action is "add_parameter" or "add_state" && !existedBefore)
-        {
-            throw new OfficialPipelineException(ErrorCodes.NotFound, "目标 AnimatorController 不存在：" + parsed.AssetPath);
-        }
-
         if (parsed.Action == "create")
         {
+            if (existedBefore && !parsed.Overwrite)
+            {
+                throw new OfficialPipelineException(ErrorCodes.PreconditionFailed, "目标 AnimatorController 已存在且 overwrite=false：" + parsed.AssetPath);
+            }
+
             var parameters = new Dictionary<string, object?>(StringComparer.Ordinal)
             {
                 ["path"] = parsed.AssetPath,
@@ -290,6 +285,29 @@ internal static class OfficialStage5Protocol
             }, SerializerOptions);
         }
 
+        if (!existedBefore)
+        {
+            throw new OfficialPipelineException(ErrorCodes.NotFound, "目标 AnimatorController 不存在：" + parsed.AssetPath);
+        }
+
+        if (parsed.Action == "inspect")
+        {
+            return JsonSerializer.Serialize(new UnityAnimatorControllerData
+            {
+                AssetPath = parsed.AssetPath,
+                Action = parsed.Action,
+                DryRun = parsed.DryRun,
+                Saved = false,
+                Verified = true,
+                PreviousSha256 = previousSha,
+                NewSha256 = previousSha,
+                ParameterName = parsed.ParameterName,
+                ParameterType = parsed.ParameterType,
+                StateName = parsed.StateName,
+                Message = "AnimatorController 盘面存在。"
+            }, SerializerOptions);
+        }
+
         if (parsed.Action == "add_parameter")
         {
             await client.ExecuteAsync(projectPath, "animation.animator add_parameter", new Dictionary<string, object?>(StringComparer.Ordinal)
@@ -308,6 +326,12 @@ internal static class OfficialStage5Protocol
                 ["name"] = parsed.StateName!,
                 ["dry-run"] = parsed.DryRun
             }, timeoutMilliseconds, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            throw new OfficialPipelineException(
+                ErrorCodes.CapabilityUnsupported,
+                $"Official Provider 当前不支持 unity.animator.controller 的 action：{parsed.Action}。仅支持 create、inspect、add_parameter 与 add_state。");
         }
 
         var currentSha = File.Exists(fullAssetPath) ? ComputeFileSha256(fullAssetPath) : null;
@@ -605,13 +629,25 @@ internal static class OfficialStage5Protocol
 
     private static AnimatorParsed ReadAnimatorInput(JsonElement root)
     {
+        if (root.ValueKind != JsonValueKind.Object)
+        {
+            throw new ArgumentException("输入必须是 JSON 对象。");
+        }
+
+        var action = (GetOptionalString(root, "action") ?? "create").Trim().ToLowerInvariant();
+        if (action is "add_layer" or "set_state_motion" or "add_transition" or "remove_transition" or "add_condition" or "add_blend_tree")
+        {
+            throw new OfficialPipelineException(
+                ErrorCodes.CapabilityUnsupported,
+                $"Official Provider 当前不支持 unity.animator.controller 的 action：{action}。仅支持 create、inspect、add_parameter 与 add_state。");
+        }
+
         EnsureNoUnknownProperties(root, "action", "assetPath", "overwrite", "dryRun", "parameterName", "parameterType", "stateName");
         var assetPath = RequireNonEmptyString(root, "assetPath").Replace('\\', '/');
         if (!assetPath.StartsWith("Assets/", StringComparison.Ordinal) || !assetPath.EndsWith(".controller", StringComparison.OrdinalIgnoreCase) || assetPath.Contains("..", StringComparison.Ordinal))
         {
             throw new ArgumentException("assetPath 必须是项目 Assets/ 下的 .controller 路径。");
         }
-        var action = (GetOptionalString(root, "action") ?? "create").Trim().ToLowerInvariant();
         if (action is not ("create" or "add_parameter" or "add_state" or "inspect"))
         {
             throw new ArgumentException("action 仅支持 create、add_parameter、add_state 或 inspect。");

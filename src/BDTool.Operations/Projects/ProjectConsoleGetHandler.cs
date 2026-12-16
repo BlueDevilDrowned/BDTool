@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Globalization;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -17,15 +19,23 @@ public sealed class ProjectConsoleGetHandler : IOperationHandler
     public const string StableOperationId = "project.console-get";
     public string OperationId => StableOperationId;
 
+    private static readonly JsonSerializerOptions ReadOptions = new()
+    {
+        PropertyNameCaseInsensitive = true
+    };
+
     public async Task<OperationResult> ExecuteAsync(
         OperationRequest request, IOperationContext context, CancellationToken cancellationToken)
     {
         JsonElement input;
+        string? query;
+        string editorInputJson;
         try
         {
             using var document = JsonDocument.Parse(string.IsNullOrWhiteSpace(request.InputJson) ? "{}" : request.InputJson);
             input = document.RootElement.Clone();
-            Validate(input);
+            Validate(input, out query);
+            editorInputJson = BuildEditorInputJson(input);
         }
         catch (JsonException exception)
         {
@@ -40,7 +50,7 @@ public sealed class ProjectConsoleGetHandler : IOperationHandler
             {
                 ProjectPath = request.ProjectPath,
                 OperationId = OperationId,
-                InputJson = input.GetRawText(),
+                InputJson = editorInputJson,
                 TimeoutSeconds = request.TimeoutSeconds > 0 ? request.TimeoutSeconds : 30
             }, cancellationToken).ConfigureAwait(false);
 
@@ -61,8 +71,10 @@ public sealed class ProjectConsoleGetHandler : IOperationHandler
                 };
                 if (result.Status == OperationStatus.Completed)
                 {
-                    response.Data = JsonSerializer.Deserialize<ProjectConsoleLogData>(result.OutputJson)
+                    var data = JsonSerializer.Deserialize<ProjectConsoleLogData>(result.OutputJson, ReadOptions)
                         ?? throw new JsonException("Console 日志结果为空。");
+                    ApplyNoiseAndQueryFiltering(data, query, response.Warnings);
+                    response.Data = data;
                 }
 
                 return response;
@@ -85,13 +97,175 @@ public sealed class ProjectConsoleGetHandler : IOperationHandler
         }
     }
 
-    private static void Validate(JsonElement input)
+    /// <summary>
+    /// 识别 Akio / unity-cli-bridge 例行连接心跳日志（非错误/警告级别）。
+    /// 仅过滤常规 info/log 条目，绝不抑制真实 error/exception/warning 日志。
+    /// </summary>
+    internal static bool IsBridgeConnectionNoise(string? message, string? level = null, string? logType = null)
     {
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            return false;
+        }
+
+        if (IsElevatedLogSeverity(level, logType))
+        {
+            return false;
+        }
+
+        if (!message.Contains("[unity-cli-bridge]", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return message.Contains("Client connected", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("Client disconnected", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool IsBridgeConnectionNoise(ProjectConsoleLogEntry? entry) =>
+        entry is not null && IsBridgeConnectionNoise(entry.Message, entry.Level, entry.LogType);
+
+    internal static bool QueryExplicitlyTargetsBridgeNoise(string? query)
+    {
+        if (string.IsNullOrWhiteSpace(query))
+        {
+            return false;
+        }
+
+        return query.Contains("unity-cli-bridge", StringComparison.OrdinalIgnoreCase)
+            || query.Contains("Client connected", StringComparison.OrdinalIgnoreCase)
+            || query.Contains("Client disconnected", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsElevatedLogSeverity(string? level, string? logType)
+    {
+        if (!string.IsNullOrWhiteSpace(level))
+        {
+            var normalizedLevel = level.Trim();
+            if (normalizedLevel.Equals("error", StringComparison.OrdinalIgnoreCase)
+                || normalizedLevel.Equals("exception", StringComparison.OrdinalIgnoreCase)
+                || normalizedLevel.Equals("assert", StringComparison.OrdinalIgnoreCase)
+                || normalizedLevel.Equals("fatal", StringComparison.OrdinalIgnoreCase)
+                || normalizedLevel.Equals("warn", StringComparison.OrdinalIgnoreCase)
+                || normalizedLevel.Equals("warning", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(logType))
+        {
+            var normalizedLogType = logType.Trim();
+            if (normalizedLogType.Equals("Error", StringComparison.OrdinalIgnoreCase)
+                || normalizedLogType.Equals("Exception", StringComparison.OrdinalIgnoreCase)
+                || normalizedLogType.Equals("Assert", StringComparison.OrdinalIgnoreCase)
+                || normalizedLogType.Equals("Warning", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static void ApplyNoiseAndQueryFiltering(
+        ProjectConsoleLogData data,
+        string? query,
+        List<KernelWarning> warnings)
+    {
+        if (data.Entries is null)
+        {
+            data.Entries = new List<ProjectConsoleLogEntry>();
+        }
+
+        var includeBridgeNoise = QueryExplicitlyTargetsBridgeNoise(query);
+        var filteredNoiseCount = 0;
+
+        if (!includeBridgeNoise && data.Entries.Count > 0)
+        {
+            var kept = new List<ProjectConsoleLogEntry>(data.Entries.Count);
+            foreach (var entry in data.Entries)
+            {
+                if (IsBridgeConnectionNoise(entry))
+                {
+                    filteredNoiseCount++;
+                    continue;
+                }
+
+                kept.Add(entry);
+            }
+
+            if (filteredNoiseCount > 0)
+            {
+                data.Entries = kept;
+                data.Returned = kept.Count;
+                if (data.Counts is not null)
+                {
+                    ProjectConsoleStatusHandler.SubtractBridgeNoise(data.Counts, filteredNoiseCount);
+                }
+
+                warnings.Add(new KernelWarning
+                {
+                    Code = "BRIDGE_NOISE_FILTERED",
+                    Message = $"已自动过滤 {filteredNoiseCount} 条 [unity-cli-bridge] 例行连接/断开日志；如需查看请传 query=\"unity-cli-bridge\"。",
+                    Details = new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["filteredCount"] = filteredNoiseCount.ToString(CultureInfo.InvariantCulture)
+                    }
+                });
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(query) && data.Entries.Count > 0)
+        {
+            var matched = new List<ProjectConsoleLogEntry>(data.Entries.Count);
+            foreach (var entry in data.Entries)
+            {
+                if (MatchesQuery(entry, query))
+                {
+                    matched.Add(entry);
+                }
+            }
+
+            data.Entries = matched;
+            data.Returned = matched.Count;
+        }
+    }
+
+    private static bool MatchesQuery(ProjectConsoleLogEntry entry, string query) =>
+        (!string.IsNullOrEmpty(entry.Message) && entry.Message.Contains(query, StringComparison.OrdinalIgnoreCase))
+        || (!string.IsNullOrEmpty(entry.File) && entry.File.Contains(query, StringComparison.OrdinalIgnoreCase))
+        || (!string.IsNullOrEmpty(entry.ErrorCode) && entry.ErrorCode.Contains(query, StringComparison.OrdinalIgnoreCase));
+
+    private static string BuildEditorInputJson(JsonElement input)
+    {
+        if (!input.TryGetProperty("query", out _))
+        {
+            return input.GetRawText();
+        }
+
+        var forwarded = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        foreach (var property in input.EnumerateObject())
+        {
+            if (string.Equals(property.Name, "query", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            forwarded[property.Name] = property.Value;
+        }
+
+        return JsonSerializer.Serialize(forwarded);
+    }
+
+    private static void Validate(JsonElement input, out string? query)
+    {
+        query = null;
         if (input.ValueKind != JsonValueKind.Object)
             throw new JsonException("输入必须是 JSON 对象。");
         foreach (var property in input.EnumerateObject())
         {
-            if (property.Name is not ("tail" or "level" or "since" or "sinceSession"))
+            if (property.Name is not ("tail" or "level" or "since" or "sinceSession" or "query"))
                 throw new JsonException("不支持字段 " + property.Name + "。");
         }
 
@@ -108,5 +282,15 @@ public sealed class ProjectConsoleGetHandler : IOperationHandler
         if (input.TryGetProperty("sinceSession", out var session)
             && (session.ValueKind != JsonValueKind.String || session.GetString()!.Length > 128))
             throw new JsonException("sinceSession 无效。");
+        if (input.TryGetProperty("query", out var queryElement) && queryElement.ValueKind != JsonValueKind.Null)
+        {
+            if (queryElement.ValueKind != JsonValueKind.String || queryElement.GetString()!.Length > 256)
+            {
+                throw new JsonException("query 无效。");
+            }
+
+            var trimmed = queryElement.GetString()!.Trim();
+            query = string.IsNullOrEmpty(trimmed) ? null : trimmed;
+        }
     }
 }

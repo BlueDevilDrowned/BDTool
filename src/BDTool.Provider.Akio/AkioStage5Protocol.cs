@@ -100,36 +100,67 @@ internal static class AkioStage5Protocol
 
     internal static AnimatorRequest ParseAnimatorRequest(string inputJson)
     {
-        using var doc = ParseObject(inputJson, CapabilityIds.UnityAnimatorController,
-            static name => name is "action" or "assetPath" or "overwrite" or "dryRun" or "parameterName" or "parameterType" or "stateName");
-        var root = doc.RootElement;
-        var assetPath = RequireString(root, "assetPath").Replace('\\', '/');
-        if (!assetPath.StartsWith("Assets/", StringComparison.Ordinal) || !assetPath.EndsWith(".controller", StringComparison.OrdinalIgnoreCase) || assetPath.Contains("..", StringComparison.Ordinal))
+        JsonDocument doc;
+        try
         {
-            throw InvalidInput(CapabilityIds.UnityAnimatorController, "asset_path_invalid");
+            doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(inputJson) ? "{}" : inputJson);
+        }
+        catch (JsonException)
+        {
+            throw InvalidInput(CapabilityIds.UnityAnimatorController, "invalid_json");
         }
 
-        var action = (GetOptionalString(root, "action") ?? "create").Trim().ToLowerInvariant();
-        if (action is not ("create" or "add_parameter" or "add_state" or "inspect"))
+        using (doc)
         {
-            throw InvalidInput(CapabilityIds.UnityAnimatorController, "action_invalid");
-        }
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                throw InvalidInput(CapabilityIds.UnityAnimatorController, "expected_object");
+            }
 
-        var overwrite = GetOptionalBoolean(root, "overwrite", false);
-        var dryRun = GetOptionalBoolean(root, "dryRun", true);
-        var parameterName = GetOptionalString(root, "parameterName");
-        var parameterType = GetOptionalString(root, "parameterType");
-        var stateName = GetOptionalString(root, "stateName");
-        if (action == "add_parameter" && string.IsNullOrWhiteSpace(parameterName))
-        {
-            throw InvalidInput(CapabilityIds.UnityAnimatorController, "parameter_name_required");
-        }
-        if (action == "add_state" && string.IsNullOrWhiteSpace(stateName))
-        {
-            throw InvalidInput(CapabilityIds.UnityAnimatorController, "state_name_required");
-        }
+            var action = (GetOptionalString(root, "action") ?? "create").Trim().ToLowerInvariant();
+            if (action is "add_layer" or "set_state_motion" or "add_transition" or "remove_transition" or "add_condition" or "add_blend_tree")
+            {
+                throw new EditorException(
+                    ErrorCodes.CapabilityUnsupported,
+                    $"Akio Stage5 协议当前不支持 unity.animator.controller 的 action：{action}。仅支持 create 与 inspect。");
+            }
 
-        return new AnimatorRequest(action, assetPath, overwrite, dryRun, parameterName, parameterType, stateName);
+            foreach (var prop in root.EnumerateObject())
+            {
+                if (prop.Name is not ("action" or "assetPath" or "overwrite" or "dryRun" or "parameterName" or "parameterType" or "stateName"))
+                {
+                    throw InvalidInput(CapabilityIds.UnityAnimatorController, "unknown_field:" + prop.Name);
+                }
+            }
+
+            var assetPath = RequireString(root, "assetPath").Replace('\\', '/');
+            if (!assetPath.StartsWith("Assets/", StringComparison.Ordinal) || !assetPath.EndsWith(".controller", StringComparison.OrdinalIgnoreCase) || assetPath.Contains("..", StringComparison.Ordinal))
+            {
+                throw InvalidInput(CapabilityIds.UnityAnimatorController, "asset_path_invalid");
+            }
+
+            if (action is not ("create" or "add_parameter" or "add_state" or "inspect"))
+            {
+                throw InvalidInput(CapabilityIds.UnityAnimatorController, "action_invalid");
+            }
+
+            var overwrite = GetOptionalBoolean(root, "overwrite", false);
+            var dryRun = GetOptionalBoolean(root, "dryRun", true);
+            var parameterName = GetOptionalString(root, "parameterName");
+            var parameterType = GetOptionalString(root, "parameterType");
+            var stateName = GetOptionalString(root, "stateName");
+            if (action == "add_parameter" && string.IsNullOrWhiteSpace(parameterName))
+            {
+                throw InvalidInput(CapabilityIds.UnityAnimatorController, "parameter_name_required");
+            }
+            if (action == "add_state" && string.IsNullOrWhiteSpace(stateName))
+            {
+                throw InvalidInput(CapabilityIds.UnityAnimatorController, "state_name_required");
+            }
+
+            return new AnimatorRequest(action, assetPath, overwrite, dryRun, parameterName, parameterType, stateName);
+        }
     }
 
     internal static ProfilerRequest ParseProfilerRequest(string inputJson)
@@ -320,34 +351,60 @@ internal static class AkioStage5Protocol
         int timeoutMilliseconds,
         CancellationToken cancellationToken)
     {
-        if (request.Action is "add_parameter" or "add_state")
+        if (request.Action is not ("create" or "inspect"))
         {
-            throw new EditorException(ErrorCodes.CapabilityUnsupported, "Akio 当前仅支持通过 create_animator_controller 创建控制器（含参数/状态），不支持对已有资产增量追加。");
+            throw new EditorException(
+                ErrorCodes.CapabilityUnsupported,
+                $"Akio 当前仅支持通过 create_animator_controller 创建控制器（含参数/状态）或 inspect，不支持动作：{request.Action}。");
         }
 
         var fullPath = Path.GetFullPath(Path.Combine(projectPath, request.AssetPath));
         var existed = File.Exists(fullPath);
         var prevSha = existed ? ComputeFileSha256(fullPath) : null;
-        if (request.Action == "create" && existed && !request.Overwrite)
-        {
-            throw new EditorException(ErrorCodes.PreconditionFailed, "目标 AnimatorController 已存在且 overwrite=false：" + request.AssetPath);
-        }
 
-        if (request.DryRun || request.Action == "inspect")
+        if (request.Action == "inspect")
         {
+            if (!existed)
+            {
+                throw new EditorException(ErrorCodes.NotFound, "目标 AnimatorController 不存在：" + request.AssetPath);
+            }
+
             return Completed(handle, new UnityAnimatorControllerData
             {
                 AssetPath = request.AssetPath,
                 Action = request.Action,
                 DryRun = request.DryRun,
                 Saved = false,
-                Verified = request.Action == "inspect" ? existed : true,
+                Verified = true,
                 PreviousSha256 = prevSha,
                 NewSha256 = prevSha,
                 ParameterName = request.ParameterName,
                 ParameterType = request.ParameterType,
                 StateName = request.StateName,
-                Message = request.DryRun ? "Akio AnimatorController 预览通过。" : (existed ? "AnimatorController 盘面存在。" : "AnimatorController 不存在。")
+                Message = "AnimatorController 盘面存在。"
+            });
+        }
+
+        if (existed && !request.Overwrite)
+        {
+            throw new EditorException(ErrorCodes.PreconditionFailed, "目标 AnimatorController 已存在且 overwrite=false：" + request.AssetPath);
+        }
+
+        if (request.DryRun)
+        {
+            return Completed(handle, new UnityAnimatorControllerData
+            {
+                AssetPath = request.AssetPath,
+                Action = request.Action,
+                DryRun = true,
+                Saved = false,
+                Verified = true,
+                PreviousSha256 = prevSha,
+                NewSha256 = prevSha,
+                ParameterName = request.ParameterName,
+                ParameterType = request.ParameterType,
+                StateName = request.StateName,
+                Message = "Akio AnimatorController 预览通过。"
             });
         }
 

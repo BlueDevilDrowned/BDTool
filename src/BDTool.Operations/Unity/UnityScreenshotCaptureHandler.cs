@@ -51,6 +51,14 @@ public sealed class UnityScreenshotCaptureHandler : IOperationHandler
                 exception.Message);
         }
 
+        var normalizedCamera = NormalizeCameraPath(input.Camera);
+        if (!string.Equals(normalizedCamera, input.Camera, StringComparison.Ordinal))
+        {
+            input = input with { Camera = normalizedCamera };
+        }
+
+        var explicitDimensionsRequested = HasExplicitWidthOrHeight(request.InputJson);
+
         if (cancellationToken.IsCancellationRequested)
         {
             return OperationResults.Failure<UnityScreenshotCaptureData>(
@@ -249,7 +257,58 @@ public sealed class UnityScreenshotCaptureHandler : IOperationHandler
             }
         };
         result.Artifacts.Add(artifact);
+        if (string.Equals(input.Source, "screen", StringComparison.Ordinal) && explicitDimensionsRequested)
+        {
+            result.Warnings.Add(new KernelWarning
+            {
+                Code = "SCREEN_DIMENSIONS_IGNORED",
+                Message = "source=screen 按当前窗口实际分辨率截图，已忽略传入的 width/height 参数；如需指定分辨率请使用 source=camera。",
+                Details = new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["requestedWidth"] = input.Width.ToString(CultureInfo.InvariantCulture),
+                    ["requestedHeight"] = input.Height.ToString(CultureInfo.InvariantCulture),
+                    ["actualWidth"] = data.Width.ToString(CultureInfo.InvariantCulture),
+                    ["actualHeight"] = data.Height.ToString(CultureInfo.InvariantCulture)
+                }
+            });
+        }
+
         return result;
+    }
+
+    internal static string? NormalizeCameraPath(string? camera)
+    {
+        if (string.IsNullOrWhiteSpace(camera))
+        {
+            return null;
+        }
+
+        var normalized = camera.Trim().TrimStart('/');
+        return string.IsNullOrEmpty(normalized) ? null : normalized;
+    }
+
+    private static bool HasExplicitWidthOrHeight(string? inputJson)
+    {
+        if (string.IsNullOrWhiteSpace(inputJson))
+        {
+            return false;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(inputJson);
+            if (document.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            return (document.RootElement.TryGetProperty("width", out var widthProp) && widthProp.ValueKind != JsonValueKind.Null)
+                || (document.RootElement.TryGetProperty("height", out var heightProp) && heightProp.ValueKind != JsonValueKind.Null);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     internal static bool IsValidPng(byte[] bytes)

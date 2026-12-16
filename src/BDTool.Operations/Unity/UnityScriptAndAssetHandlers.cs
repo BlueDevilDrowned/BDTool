@@ -700,6 +700,7 @@ public sealed class UnityAssetFindHandler : IOperationHandler
                     var data = JsonSerializer.Deserialize<UnityAssetFindData>(editorRes.OutputJson, SerializerOptions);
                     if (data is not null)
                     {
+                        PopulateMissingFileSizes(request.ProjectPath, data);
                         return new OperationResult<UnityAssetFindData>
                         {
                             Status = OperationStatus.Completed,
@@ -715,6 +716,45 @@ public sealed class UnityAssetFindHandler : IOperationHandler
         }
 
         return ScanAssetsLocally(request.ProjectPath, query, assetType, folder, limit);
+    }
+
+    private static void PopulateMissingFileSizes(string projectPath, UnityAssetFindData data)
+    {
+        if (data.Items is null || data.Items.Count == 0 || string.IsNullOrWhiteSpace(projectPath))
+        {
+            return;
+        }
+
+        string projectRoot;
+        try
+        {
+            projectRoot = PathPolicy.NormalizeProjectRoot(projectPath);
+        }
+        catch (PathPolicyException)
+        {
+            return;
+        }
+
+        foreach (var item in data.Items)
+        {
+            if (item is null || item.SizeBytes > 0 || string.IsNullOrWhiteSpace(item.AssetPath))
+            {
+                continue;
+            }
+
+            try
+            {
+                var abs = PathPolicy.ResolveRelativePath(projectRoot, item.AssetPath);
+                if (File.Exists(abs))
+                {
+                    item.SizeBytes = new FileInfo(abs).Length;
+                }
+            }
+            catch (Exception ex) when (ex is PathPolicyException or IOException or UnauthorizedAccessException)
+            {
+                // 忽略外部虚拟路径（如 Packages/）或瞬态文件访问异常，保留原始 SizeBytes。
+            }
+        }
     }
 
     private static OperationResult<UnityAssetFindData> ScanAssetsLocally(

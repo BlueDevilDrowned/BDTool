@@ -398,6 +398,7 @@ export function createUnityWorkbenchPlugin(
                   defaultDirectory,
                   "--editor-provider",
                   paths.editorProvider,
+                  "--disable-workbench-tools",
                 ],
                 cwd: defaultDirectory,
                 timeout: new Mcp.TimeoutConfig({

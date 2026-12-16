@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -48,6 +49,9 @@ public sealed class ApplicationGateway : IApplicationGateway
     public const string ActivityArtifactVerifyFailed = "ACTIVITY_ARTIFACT_VERIFY_FAILED";
 
     private static readonly Lazy<string?> s_currentProcessStartTimeUtc = new(ResolveCurrentProcessStartTimeUtc);
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> s_editorProjectGates = new(
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+    private static readonly AsyncLocal<int> s_editorGateDepth = new();
 
     private readonly IOperationCatalog _catalog;
     private readonly IOperationHandlerRegistry _handlers;
@@ -274,6 +278,8 @@ public sealed class ApplicationGateway : IApplicationGateway
         using var executionCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         executionCts.CancelAfter(TimeSpan.FromSeconds(effectiveSeconds));
         IEditorWriteLockLease? editorWriteLease = null;
+        SemaphoreSlim? editorProjectGate = null;
+        var acquiredEditorGate = false;
         try
         {
             if (RequiresEditorWriteLock(descriptor, request)
@@ -325,6 +331,19 @@ public sealed class ApplicationGateway : IApplicationGateway
                         return (busy, providerId);
                     }
                 }
+            }
+
+            if (editorWriteLease is null
+                && _projectPath.Length > 0
+                && s_editorGateDepth.Value == 0
+                && RequiresEditorProjectGate(descriptor))
+            {
+                editorProjectGate = s_editorProjectGates.GetOrAdd(
+                    NormalizeEditorGateKey(_projectPath),
+                    static _ => new SemaphoreSlim(1, 1));
+                await editorProjectGate.WaitAsync(executionCts.Token).ConfigureAwait(false);
+                acquiredEditorGate = true;
+                s_editorGateDepth.Value++;
             }
 
             var handlerRequest = StripHolderIdForEditorHandlers(descriptor, request);
@@ -396,6 +415,12 @@ public sealed class ApplicationGateway : IApplicationGateway
         }
         finally
         {
+            if (acquiredEditorGate)
+            {
+                s_editorGateDepth.Value = Math.Max(0, s_editorGateDepth.Value - 1);
+                editorProjectGate!.Release();
+            }
+
             if (editorWriteLease is not null)
             {
                 await editorWriteLease.DisposeAsync().ConfigureAwait(false);
@@ -457,6 +482,13 @@ public sealed class ApplicationGateway : IApplicationGateway
             return;
         }
 
+        if ((string.Equals(descriptor.Effect, OperationEffects.EditorWrite, StringComparison.Ordinal)
+             || string.Equals(descriptor.Effect, OperationEffects.Runtime, StringComparison.Ordinal))
+            && FormationWorkspaceScopeGuard.IsReadOnlyEditorAction(request.OperationId, request.InputJson))
+        {
+            return;
+        }
+
         await BDTool.Core.Capabilities.ProjectVerifiedCapabilitiesStore.TryRecordVerifiedAsync(
             _projectPath,
             providerId,
@@ -464,6 +496,48 @@ public sealed class ApplicationGateway : IApplicationGateway
             request.OperationId,
             activity.ActivityId,
             CancellationToken.None).ConfigureAwait(false);
+    }
+
+    private static bool RequiresEditorProjectGate(OperationDescriptor descriptor)
+    {
+        if (descriptor.Id is "operations.invoke"
+            or "operations.batch"
+            or "unity.compile.diagnose"
+            or "unity.editor.discover"
+            or "unity.package.list")
+        {
+            return false;
+        }
+
+        if (descriptor.Id.StartsWith("project.console-", StringComparison.Ordinal)
+            || string.Equals(descriptor.Id, "project.inspect", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        if (descriptor.Environment.Any(env => string.Equals(env, "editor", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        if (descriptor.RequiredCapabilities.Any(cap => cap.StartsWith("unity.", StringComparison.Ordinal)))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static string NormalizeEditorGateKey(string projectPath)
+    {
+        try
+        {
+            return Path.GetFullPath(projectPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+        catch
+        {
+            return projectPath.Trim();
+        }
     }
 
     private static bool RequiresEditorWriteLock(OperationDescriptor descriptor, OperationRequest request)

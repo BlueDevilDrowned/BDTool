@@ -31,6 +31,7 @@ internal sealed class McpCommandLineOptions
     public string? HolderId { get; set; }
     public bool ToolSearch { get; set; }
     public bool DumpMedia { get; set; }
+    public bool DisableWorkbenchTools { get; set; }
     public string Error { get; set; } = string.Empty;
 }
 
@@ -40,9 +41,14 @@ internal sealed class McpCommandLineOptions
 /// </summary>
 internal static class McpCommandLine
 {
+    public const string DisableWorkbenchToolsEnvVar = "BDTOOL_DISABLE_WORKBENCH_TOOLS";
+
     public static McpCommandLineOptions Parse(string[] args)
     {
-        var result = new McpCommandLineOptions();
+        var result = new McpCommandLineOptions
+        {
+            DisableWorkbenchTools = IsTruthyFlagValue(Environment.GetEnvironmentVariable(DisableWorkbenchToolsEnvVar))
+        };
         if (args.Length == 0)
         {
             result.Kind = McpCommandKind.Serve;
@@ -87,6 +93,7 @@ internal static class McpCommandLine
         var formatSeen = false;
         var toolSearchSeen = false;
         var dumpMediaSeen = false;
+        var disableWorkbenchToolsSeen = false;
 
         for (; index < args.Length; index++)
         {
@@ -197,6 +204,15 @@ internal static class McpCommandLine
                     dumpMediaSeen = true;
                     result.DumpMedia = true;
                     break;
+                case "--disable-workbench-tools" when result.Kind is McpCommandKind.Serve or McpCommandKind.Config:
+                    if (disableWorkbenchToolsSeen)
+                    {
+                        return Fail(result, "重复选项 --disable-workbench-tools。");
+                    }
+
+                    disableWorkbenchToolsSeen = true;
+                    result.DisableWorkbenchTools = true;
+                    break;
                 case "--format" when result.Kind == McpCommandKind.Config:
                     if (formatSeen || !TryReadValue(args, ref index, out var format))
                     {
@@ -224,6 +240,18 @@ internal static class McpCommandLine
         }
 
         return result;
+    }
+
+    internal static bool IsTruthyFlagValue(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return false;
+        }
+
+        var normalized = value.Trim();
+        return string.Equals(normalized, "1", StringComparison.Ordinal)
+            || string.Equals(normalized, "true", StringComparison.OrdinalIgnoreCase);
     }
 
     private static McpCommandLineOptions Fail(McpCommandLineOptions options, string message)

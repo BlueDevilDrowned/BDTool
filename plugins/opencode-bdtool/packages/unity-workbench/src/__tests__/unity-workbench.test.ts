@@ -655,6 +655,7 @@ describe("Server plugin registration behavior", () => {
         unityDir,
         "--editor-provider",
         "auto",
+        "--disable-workbench-tools",
       ]);
       expect(mcpConfig.cwd).toBe(unityDir);
     }

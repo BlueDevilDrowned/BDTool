@@ -505,6 +505,7 @@ public sealed class UnityUiManageHandler : IOperationHandler
         ArgumentNullException.ThrowIfNull(context);
         cancellationToken.ThrowIfCancellationRequested();
 
+        string action;
         string? prefabPath;
         bool dryRun;
         string editorInput;
@@ -513,7 +514,7 @@ public sealed class UnityUiManageHandler : IOperationHandler
         {
             using var doc = OperationInputParser.ParseObject(request.InputJson, s_allowed);
             var root = doc.RootElement;
-            var action = (OperationInputParser.GetNullableString(root, "action")?.Trim() ?? "inspect").ToLowerInvariant();
+            action = (OperationInputParser.GetNullableString(root, "action")?.Trim() ?? "inspect").ToLowerInvariant();
             if (action is not ("inspect" or "create_canvas" or "configure_rect" or "set_text" or "set_image"))
             {
                 throw new OperationInputException("action 仅支持 inspect、create_canvas、configure_rect、set_text 或 set_image。");
@@ -546,7 +547,7 @@ public sealed class UnityUiManageHandler : IOperationHandler
         }
 
         var uiScope = new[] { string.IsNullOrWhiteSpace(prefabPath) ? "scene:active" : prefabPath! };
-        return await UnityStage13HandlerSupport.SubmitAndPollAsync<UnityUiManageData>(
+        var result = await UnityStage13HandlerSupport.SubmitAndPollAsync<UnityUiManageData>(
             OperationId, projectRoot, editorInput, mutating: true, dryRun, uiScope, request, context,
             data =>
             {
@@ -557,7 +558,43 @@ public sealed class UnityUiManageHandler : IOperationHandler
             },
             data => data.Saved && data.TargetKind == "prefab" ? new[] { data.AssetOrScenePath } : Array.Empty<string>(),
             cancellationToken).ConfigureAwait(false);
+
+        if (result.Status == OperationStatus.Completed
+            && string.Equals(action, "inspect", StringComparison.Ordinal)
+            && result.Data is not null
+            && !HasAnyUguiComponent(result.Data))
+        {
+            const string noUguiMessage = "目标对象上未检测到 UGUI 组件（Canvas / RectTransform / Text / Image / Button），请确认 objectPath 是否指向 UI 元素。";
+            result.Warnings.Add(new KernelWarning
+            {
+                Code = "NO_UGUI_COMPONENTS",
+                Message = noUguiMessage,
+                Details = new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["objectPath"] = result.Data.ObjectPath ?? string.Empty
+                }
+            });
+            if (string.IsNullOrWhiteSpace(result.Data.Message)
+                || string.Equals(result.Data.Message.Trim(), "UGUI 状态检视完成。", StringComparison.Ordinal))
+            {
+                result.Data.Message = noUguiMessage;
+            }
+        }
+
+        return result;
     }
+
+    internal static bool HasAnyUguiComponent(UnityUiManageData data) =>
+        !string.IsNullOrWhiteSpace(data.CanvasRenderMode)
+        || !string.IsNullOrWhiteSpace(data.RectAnchorMin)
+        || !string.IsNullOrWhiteSpace(data.RectAnchorMax)
+        || !string.IsNullOrWhiteSpace(data.RectAnchoredPosition)
+        || !string.IsNullOrWhiteSpace(data.RectSizeDelta)
+        || data.TextValue is not null
+        || data.FontSize.HasValue
+        || !string.IsNullOrWhiteSpace(data.ColorHex)
+        || !string.IsNullOrWhiteSpace(data.SpriteAssetPath)
+        || data.PersistentListeners is { Count: > 0 };
 }
 
 /// <summary>unity.asset.importer：读写 TextureImporter / ModelImporter / AudioImporter 并受控重导入。</summary>

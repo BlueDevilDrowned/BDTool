@@ -737,7 +737,7 @@ internal static class OfficialTestsAndScreenshotProtocol
             };
         }
 
-        var camera = ReadOptionalString(root, "camera")?.Trim();
+        var camera = ReadOptionalString(root, "camera")?.Trim().TrimStart('/').Trim();
         if (string.IsNullOrEmpty(camera))
         {
             camera = null;

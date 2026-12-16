@@ -57,7 +57,9 @@ internal static class McpServerHost
         var holderId = ResolveHolderId(command);
         var invoker = CreateInvoker(command, runtime, capture, holderId, testOptions: null);
         var resources = new McpResources(runtime.Catalog, invoker, session);
-        var subagents = McpWorkbenchSubagents.FromEnvironment(runtime.ProjectPath);
+        var subagents = ShouldDisableWorkbenchTools(command)
+            ? null
+            : McpWorkbenchSubagents.FromEnvironment(runtime.ProjectPath);
         using var hostDispatchScope = PushHostDispatchCapabilitiesIfEnabled(subagents);
         var fingerprint = await ProbeInstanceFingerprintAsync(
                 runtime,
@@ -127,7 +129,9 @@ internal static class McpServerHost
         var holderId = ResolveHolderId(command);
         var invoker = CreateInvoker(command, runtime, capture, holderId, testOptions);
         var resources = new McpResources(runtime.Catalog, invoker, session);
-        var subagents = McpWorkbenchSubagents.FromEnvironment(runtime.ProjectPath, testOptions?.WorkbenchStorageRoot);
+        var subagents = ShouldDisableWorkbenchTools(command)
+            ? null
+            : McpWorkbenchSubagents.FromEnvironment(runtime.ProjectPath, testOptions?.WorkbenchStorageRoot);
         using var hostDispatchScope = PushHostDispatchCapabilitiesIfEnabled(subagents);
         var fingerprint = await ProbeInstanceFingerprintAsync(
                 runtime,
@@ -292,6 +296,10 @@ internal static class McpServerHost
         ["unityVersion"] = fingerprint.UnityVersion is null ? null : JsonValue.Create(fingerprint.UnityVersion),
         ["editorPid"] = fingerprint.EditorPid is null ? null : JsonValue.Create(fingerprint.EditorPid.Value)
     };
+
+    private static bool ShouldDisableWorkbenchTools(McpCommandLineOptions command) =>
+        command.DisableWorkbenchTools
+        || McpCommandLine.IsTruthyFlagValue(Environment.GetEnvironmentVariable(McpCommandLine.DisableWorkbenchToolsEnvVar));
 
     private static IDisposable? PushHostDispatchCapabilitiesIfEnabled(McpWorkbenchSubagents? subagents)
     {
