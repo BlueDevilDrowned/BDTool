@@ -257,7 +257,9 @@ public sealed class UnityScreenshotCaptureHandler : IOperationHandler
             }
         };
         result.Artifacts.Add(artifact);
-        if (string.Equals(input.Source, "screen", StringComparison.Ordinal) && explicitDimensionsRequested)
+        if (string.Equals(input.Source, "screen", StringComparison.Ordinal)
+            && explicitDimensionsRequested
+            && (data.Width != input.Width || data.Height != input.Height))
         {
             result.Warnings.Add(new KernelWarning
             {

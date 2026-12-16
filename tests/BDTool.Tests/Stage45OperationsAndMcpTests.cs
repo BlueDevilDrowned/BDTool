@@ -134,6 +134,19 @@ public sealed class Stage45OperationsAndMcpTests : IDisposable
 
         Assert.Equal(OperationStatus.Completed, withoutDimensions.Status);
         Assert.Empty(withoutDimensions.Warnings);
+
+        var matchingDimensions = await handler.ExecuteAsync(
+            new OperationRequest
+            {
+                OperationId = CapabilityIds.UnityScreenshotCapture,
+                ProjectPath = _project.ProjectPath,
+                InputJson = """{"view":"game","source":"screen","width":1920,"height":1080}"""
+            },
+            context,
+            CancellationToken.None);
+
+        Assert.Equal(OperationStatus.Completed, matchingDimensions.Status);
+        Assert.Empty(matchingDimensions.Warnings);
     }
 
     [Fact]

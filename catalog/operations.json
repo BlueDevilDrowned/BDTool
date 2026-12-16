@@ -1166,6 +1166,10 @@
           "sinceSession": {
             "type": "string",
             "maxLength": 128
+          },
+          "query": {
+            "type": "string",
+            "maxLength": 256
           }
         }
       },
